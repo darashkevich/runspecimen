@@ -59,10 +59,12 @@ def assert_tripwire_feasible(contract: Contract) -> None:
     spec = contract.tripwire
     if spec is None or not spec.enabled:
         return
-    if contract.isolation.backend == "none":
+    if contract.isolation.backend not in {"sandbox-exec", "bwrap"}:
         raise PreflightError(
             "tripwire requires isolation.backend of sandbox-exec or bwrap "
-            "(backend none cannot confine network or force a proxy path)"
+            f"(got {contract.isolation.backend!r}; docker/podman/microvm forward "
+            "proxy env to the client only, not into the container/VM netns, so "
+            "network observation is not enforced)"
         )
     if contract.execution_approval is not None:
         raise PreflightError(

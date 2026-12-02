@@ -10,15 +10,21 @@ the local proxy observed versus `tripwire.allowed_hosts`.
 When a contract sets `tripwire.enabled` (or includes a `tripwire` object),
 RunSpecimen:
 
-1. Requires opt-in isolation (`sandbox-exec` or `bwrap`). Backend `none` fails closed.
+1. Requires opt-in isolation (`sandbox-exec` or `bwrap`). Backend `none`,
+   `docker`, `podman`, and `microvm` fail closed (container/VM backends do not
+   inject the proxy into the workload netns, so the ledger would be empty).
 2. Plants unique, harmless FAKE credentials in the workspace before spawn:
    a fake `.env`, an AWS profile stub under `.aws/credentials`, and an SSH key
    stub under `.ssh/id_rsa.runspecimen-canary` (kinds are selectable).
    Each value embeds a marker tied to the run ID.
 3. When `isolation.network` is true, starts a small loopback HTTP/CONNECT proxy,
    injects `HTTP(S)_PROXY` into the job environment, and records every outbound
-   host the proxy sees. On macOS `sandbox-exec`, the seatbelt profile allows
-   network only to that proxy peer.
+   host the proxy sees. **Forwarding is CONNECT-only:** plain HTTP methods are
+   ledgered then answered `501` (absolute-form forward is not implemented).
+   Workloads that need plain HTTP through the proxy will break when
+   `HTTP_PROXY` is injected; use HTTPS/CONNECT or keep `isolation.network`
+   false. On macOS `sandbox-exec`, the seatbelt profile allows network only to
+   that proxy peer.
 4. After the run, records bait reads (atime best-effort and/or marker in
    captures/outputs), scans stdout/stderr/required outputs for markers
    (including base64 and URL encodings), removes the bait files so
@@ -87,6 +93,9 @@ Platform notes:
   egress is **not** blocked. The ledger records proxied hosts only.
 - The proxy does **not** decrypt HTTPS. Domain fronting / SNI tricks against
   the CONNECT target remain possible.
+- Plain HTTP through the proxy is **not** forwarded (CONNECT-only). Injecting
+  `HTTP_PROXY` can break plain-HTTP clients; those requests are recorded then
+  rejected with `501`.
 - Bait read via atime is best-effort and may be silent on `noatime` mounts;
   marker-in-output remains the stronger signal.
 

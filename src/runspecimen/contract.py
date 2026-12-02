@@ -340,9 +340,12 @@ def _parse_tripwire(raw: Any, *, isolation: IsolationSpec) -> TripwireSpec | Non
             seen_bait.add(kind)
             bait.append(kind)
 
-    if isolation.backend == "none":
+    if isolation.backend not in {"sandbox-exec", "bwrap"}:
         raise ContractError(
-            "tripwire requires isolation.backend of sandbox-exec or bwrap"
+            "tripwire requires isolation.backend of sandbox-exec or bwrap "
+            f"(got {isolation.backend!r}; docker/podman/microvm do not inject "
+            "the tripwire proxy into the container/VM network namespace, so the "
+            "ledger would be empty)"
         )
     if not isolation.network and allowed_hosts:
         raise ContractError(

@@ -104,6 +104,13 @@ without the field. Legacy receipts without a bound approval fail verify.
   [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md),
   [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md), [MCP_PINNING.md](MCP_PINNING.md),
   and [PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
+- **Tripwire is the intentional certificate-field exception** (not a sidecar):
+  when enabled, a `tripwire` object is bound into `certificate.json` /
+  `certificate_id` so the canary/ledger claim is tamper-evident with the core
+  receipt. Historical non-tripwire receipts omit the field and still verify.
+  Full attestation also lives at `tripwire_attestation.json` under the run
+  state directory. See [TRIPWIRE.md](TRIPWIRE.md) and
+  [ADR-006-tripwire-certificate-field.md](ADR-006-tripwire-certificate-field.md).
 
 ## Compatibility matrix (engine ↔ schemas)
 
