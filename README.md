@@ -43,6 +43,7 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 - [Submission](docs/SUBMISSION.md) — marketplace submission checklist (Cursor/Codex/Claude/Grok)
 - [Release identity](docs/RELEASE_IDENTITY.md) — live vs draft vs next tag; checksum-only vs attested
 - [Threat model](docs/THREAT_MODEL.md) — trusted boundary and residual risks
+- [Exfiltration tripwire](docs/TRIPWIRE.md) — canary bait + outbound host ledger (opt-in; honest limits)
 - [Schema compatibility](docs/SCHEMA_COMPATIBILITY.md) — contract/receipt versions
 - [Ed25519 receipts (optional)](docs/ED25519_RECEIPTS.md) — offline public-key verify
 - [Phased roadmap](docs/ROADMAP_PHASED.md) — feature and UX pipeline

@@ -139,6 +139,18 @@ class GoldenReceiptTests(unittest.TestCase):
             certificate_id_material(with_isolation)["isolation"]["backend"],
             "none",
         )
+        with_tripwire = dict(body)
+        with_tripwire["tripwire"] = {
+            "enabled": True,
+            "bait_planted": True,
+            "bait_read": False,
+            "bait_seen_leaving": False,
+            "clean": True,
+        }
+        trip_bound = sha256_bytes(canonical_json_bytes(certificate_id_material(with_tripwire)))
+        self.assertNotEqual(plain, trip_bound)
+        self.assertNotIn("tripwire", certificate_id_material(body))
+        self.assertTrue(certificate_id_material(with_tripwire)["tripwire"]["enabled"])
 
 
 if __name__ == "__main__":

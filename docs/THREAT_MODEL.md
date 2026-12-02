@@ -82,6 +82,18 @@ limits (wall clock, capture bytes) are not an isolation backend. The macOS app
 sandbox on the GUI process does not confine a CLI the user runs in Terminal,
 and it does not replace the contract backend.
 
+### Exfiltration tripwire (opt-in)
+
+Optional `tripwire` plants unique fake credentials and may ledger outbound hosts
+through a local proxy when `isolation.network` is true. It fails closed without
+`sandbox-exec`/`bwrap`. A clean attestation means bait was not observed on
+watched channels (and contacted hosts stayed within `allowed_hosts` when a
+ledger was kept). It does **not** prove absence of all exfiltration. Covert
+channels, secrets outside planted bait, and non-proxied traffic are out of
+scope. The proxy does not decrypt HTTPS. On macOS, tools that ignore proxy
+settings are blocked rather than logged. `sandbox-exec` is deprecated by Apple.
+See [TRIPWIRE.md](TRIPWIRE.md).
+
 ## Receipt authentication vs signatures
 
 - **Hash-chained events + certificate_id** — integrity of recorded local evidence.

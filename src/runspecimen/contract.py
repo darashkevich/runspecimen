@@ -164,6 +164,15 @@ class IsolationSpec:
 
 
 @dataclass(frozen=True)
+class TripwireSpec:
+    """Opt-in exfiltration tripwire (canary bait + optional outbound ledger)."""
+
+    enabled: bool
+    allowed_hosts: tuple[str, ...]
+    bait: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class PolicyRef:
     """Workspace-local shared policy. The file bytes are part of the contract hash."""
 
@@ -196,6 +205,7 @@ class Contract:
     postflight: PostflightSpec
     runtime: RuntimeSpec | None
     isolation: IsolationSpec
+    tripwire: TripwireSpec | None
     policy: PolicyRef | None
     task_manifest: TaskManifestRef | None
     path: Path
@@ -214,6 +224,8 @@ class Contract:
 
 
 _ISOLATION_BACKENDS = frozenset({"none", "sandbox-exec", "bwrap"})
+_TRIPWIRE_BAIT_KINDS = frozenset({"env", "aws_profile", "ssh_key"})
+_MAX_ALLOWED_HOSTS = 64
 
 
 def _parse_isolation(raw: Any) -> IsolationSpec:
@@ -236,6 +248,83 @@ def _parse_isolation(raw: Any) -> IsolationSpec:
             "none does not confine the network"
         )
     return IsolationSpec(backend=backend, network=network)
+
+
+def _parse_host_token(value: str, label: str) -> str:
+    host = _require_str(value, label).lower()
+    if any(ch.isspace() for ch in host):
+        raise ContractError(f"{label} must not contain whitespace")
+    if "/" in host or "\\" in host:
+        raise ContractError(f"{label} must be a hostname, not a URL path")
+    if host.startswith(".") or host.endswith("."):
+        raise ContractError(f"{label} must not start or end with '.'")
+    if ":" in host:
+        raise ContractError(f"{label} must not include a port (host only)")
+    return host
+
+
+def _parse_tripwire(raw: Any, *, isolation: IsolationSpec) -> TripwireSpec | None:
+    if raw is None:
+        return None
+    obj = _require_dict(raw, "tripwire")
+    _reject_unknown(obj, {"enabled", "allowed_hosts", "bait"}, "tripwire")
+    if "enabled" in obj:
+        enabled = _require_bool(obj.get("enabled"), "tripwire.enabled")
+    else:
+        enabled = True
+    if not enabled:
+        # Explicitly disabled object still fails closed on unknown shape above.
+        return TripwireSpec(enabled=False, allowed_hosts=(), bait=())
+
+    hosts_raw = obj.get("allowed_hosts", [])
+    hosts_list = _require_list(hosts_raw, "tripwire.allowed_hosts")
+    if len(hosts_list) > _MAX_ALLOWED_HOSTS:
+        raise ContractError(
+            f"tripwire.allowed_hosts exceeds max length {_MAX_ALLOWED_HOSTS}"
+        )
+    allowed_hosts = tuple(
+        _parse_host_token(h, f"tripwire.allowed_hosts[{i}]")
+        for i, h in enumerate(hosts_list)
+    )
+    # Deduplicate while preserving order.
+    seen_hosts: set[str] = set()
+    dedup_hosts: list[str] = []
+    for host in allowed_hosts:
+        if host not in seen_hosts:
+            seen_hosts.add(host)
+            dedup_hosts.append(host)
+    allowed_hosts = tuple(dedup_hosts)
+
+    bait_raw = obj.get("bait", list(_TRIPWIRE_BAIT_KINDS))
+    bait_list = _require_list(bait_raw, "tripwire.bait")
+    if not bait_list:
+        raise ContractError("tripwire.bait must be a non-empty array when tripwire is enabled")
+    bait: list[str] = []
+    seen_bait: set[str] = set()
+    for i, item in enumerate(bait_list):
+        kind = _require_str(item, f"tripwire.bait[{i}]")
+        if kind not in _TRIPWIRE_BAIT_KINDS:
+            raise ContractError(
+                "tripwire.bait entries must be one of: env, aws_profile, ssh_key"
+            )
+        if kind not in seen_bait:
+            seen_bait.add(kind)
+            bait.append(kind)
+
+    if isolation.backend == "none":
+        raise ContractError(
+            "tripwire requires isolation.backend of sandbox-exec or bwrap"
+        )
+    if not isolation.network and allowed_hosts:
+        raise ContractError(
+            "tripwire.allowed_hosts must be empty when isolation.network is false"
+        )
+
+    return TripwireSpec(
+        enabled=True,
+        allowed_hosts=allowed_hosts,
+        bait=tuple(bait),
+    )
 
 
 _EXECUTION_APPROVALS = frozenset({"local", "companion", "dual"})
@@ -325,6 +414,7 @@ def parse_contract(
             "postflight",
             "runtime",
             "isolation",
+            "tripwire",
             "policy",
             "task_manifest",
             "execution_approval",
@@ -510,6 +600,7 @@ def parse_contract(
         )
 
     isolation = _parse_isolation(data.get("isolation"))
+    tripwire = _parse_tripwire(data.get("tripwire"), isolation=isolation)
     policy = _parse_policy(data.get("policy"))
     task_manifest = _parse_task_manifest_ref(data.get("task_manifest"))
     execution_approval = _parse_execution_approval(data.get("execution_approval"))
@@ -530,6 +621,7 @@ def parse_contract(
         postflight=postflight,
         runtime=runtime_spec,
         isolation=isolation,
+        tripwire=tripwire,
         policy=policy,
         task_manifest=task_manifest,
         path=path.resolve(),

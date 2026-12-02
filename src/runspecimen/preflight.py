@@ -26,6 +26,7 @@ from runspecimen.policy import execution_constraints
 from runspecimen.paths import ensure_within, resolve_workspace, run_state_dir
 from runspecimen.state import load_state, update_state
 from runspecimen.runtime import runtime_matches, runtime_provenance
+from runspecimen.tripwire import assert_tripwire_feasible
 
 
 def check_predecessor(workspace: Path, contract: Contract) -> None:
@@ -133,6 +134,7 @@ def _preflight_under_lease(
         raise PreflightError("isolation backend does not match the approval")
     if approval.get("policy") != policy:
         raise PreflightError("shared policy does not match the approval")
+    assert_tripwire_feasible(contract)
 
     ts = time.time() if now is None else now
     ok, reason = approval_is_valid(

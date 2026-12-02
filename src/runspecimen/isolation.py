@@ -171,12 +171,29 @@ def _scheme_string(path: Path) -> str:
     return '"' + escaped + '"'
 
 
-def seatbelt_profile(workspace: Path, *, network_allowed: bool) -> str:
+def seatbelt_profile(
+    workspace: Path,
+    *,
+    network_allowed: bool,
+    proxy_only_port: int | None = None,
+) -> str:
     root = workspace.resolve()
     if root == Path("/"):
         raise PreflightError("refusing seatbelt confinement for a workspace of /")
     workspace_lit = _scheme_string(root)
-    network_rule = "(allow network*)" if network_allowed else "(deny network*)"
+    if proxy_only_port is not None:
+        if not isinstance(proxy_only_port, int) or not (1 <= proxy_only_port <= 65535):
+            raise PreflightError("tripwire proxy_only_port must be an integer 1..65535")
+        # Deny general network; allow only the local tripwire proxy peer.
+        network_rules = [
+            f'(allow network-outbound (remote ip "127.0.0.1:{proxy_only_port}"))',
+            f'(allow network-outbound (remote ip "localhost:{proxy_only_port}"))',
+            "(deny network*)",
+        ]
+    elif network_allowed:
+        network_rules = ["(allow network*)"]
+    else:
+        network_rules = ["(deny network*)"]
     return "\n".join(
         [
             "(version 1)",
@@ -192,7 +209,7 @@ def seatbelt_profile(workspace: Path, *, network_allowed: bool) -> str:
             "(allow file-read-metadata)",
             "(allow file-map-executable)",
             f"(allow file-write* (subpath {workspace_lit}))",
-            network_rule,
+            *network_rules,
             "",
         ]
     )
@@ -218,8 +235,15 @@ def confinement_argv(
 
     if backend == "sandbox-exec":
         profile_path.parent.mkdir(parents=True, exist_ok=True)
+        proxy_port = plan.get("proxy_only_port")
+        if proxy_port is not None and not isinstance(proxy_port, int):
+            raise PreflightError("isolation plan proxy_only_port must be an integer")
         profile_path.write_text(
-            seatbelt_profile(workspace, network_allowed=plan.get("network") == "allowed"),
+            seatbelt_profile(
+                workspace,
+                network_allowed=plan.get("network") == "allowed",
+                proxy_only_port=proxy_port if isinstance(proxy_port, int) else None,
+            ),
             encoding="utf-8",
         )
         return [tool, "-f", str(profile_path), *launch_argv]

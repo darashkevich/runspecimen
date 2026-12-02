@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-No unreleased changes.
+### Features
+
+- Opt-in exfiltration tripwire receipt: plant unique canary bait (fake `.env`,
+  AWS profile stub, SSH key stub), record bait reads and marker leaks
+  (including base64/URL encodings) in the hash-chained event log, and when
+  `isolation.network` is true run a loopback HTTP/CONNECT proxy that ledgers
+  outbound hosts vs `tripwire.allowed_hosts`. Additive optional `tripwire`
+  receipt field. Requires `sandbox-exec` or `bwrap`. Honest limits documented
+  in `docs/TRIPWIRE.md` (clean ≠ proved no leak; proxy does not decrypt HTTPS;
+  macOS non-proxy tools are blocked not logged; `sandbox-exec` deprecated by
+  Apple).
 
 ## 0.2.0rc17 - 2026-12-02
 
