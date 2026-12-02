@@ -25,12 +25,22 @@ class TestKeyutilSharedModule(unittest.TestCase):
             self.assertEqual(keys_dir(workspace), expected)
 
     def test_validate_keys_dir_security_accepts_normal_dirs(self):
-        """Normal directories should pass security validation."""
+        """Normal directories should pass security validation.
+
+        Compare via filesystem identity / resolved paths so macOS TMPDIR
+        aliases (/var vs /private/var) do not fail Path equality after the
+        production helper resolves the workspace.
+        """
         with tempfile.TemporaryDirectory() as ws:
             workspace = Path(ws)
-            (workspace / ".runspecimen" / "keys").mkdir(parents=True)
+            expected = workspace / ".runspecimen" / "keys"
+            expected.mkdir(parents=True)
             result = _validate_keys_dir_security(workspace)
-            self.assertEqual(result, workspace / ".runspecimen" / "keys")
+            self.assertTrue(
+                result.samefile(expected),
+                f"{result!s} is not the same directory as {expected!s}",
+            )
+            self.assertEqual(result, expected.resolve())
 
     def test_validate_keys_dir_security_rejects_symlinked_control_plane(self):
         """Symlinked .runspecimen should be rejected."""
