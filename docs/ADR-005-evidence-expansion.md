@@ -68,6 +68,7 @@ All new artifacts share:
 | `eval_suite` / `eval_result` | Workflow regression | Fixture/config version binding |
 | `fastpath_config` | Opt-in exact-match skip of eval providers | Suite embed or sidecar; never an approval |
 | `reproduction_receipt` | PoC run claim wrapping a verified certificate | Sidecar only; does not alter certificate schema (see `docs/REPRODUCTION_RECEIPTS.md`) |
+| `human_presence_receipt` | Opt-in human-presence attestation at approval | Sidecar only; does not alter certificate schema (see `docs/HUMAN_PRESENCE.md`) |
 
 ### Compatibility
 

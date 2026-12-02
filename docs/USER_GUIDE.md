@@ -92,6 +92,24 @@ This proves a specific PoC ran under approved, bounded, unmodified conditions.
 It does **not** prove the vulnerability is real, exploitable in production, or
 that the code is safe. Details: [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md).
 
+## Human-presence receipts (opt-in)
+
+After a real-terminal `approve`, optionally bind a presence attestation to that
+approval without changing `certificate.json`:
+
+```bash
+runspecimen human-presence emit --workspace . --campaign-id CAMP --run-id RUN \
+  --method tty_challenge
+runspecimen human-presence verify --workspace . --campaign-id CAMP --run-id RUN
+```
+
+This proves a human-presence attestation was produced and verified under
+approved, bounded conditions. It does **not** prove the specific human's
+identity, that they understood what they approved, or that no human was
+coerced. The Secure Enclave method is a documented interface that fails closed
+without a real helper (never fakes hardware). Details:
+[HUMAN_PRESENCE.md](HUMAN_PRESENCE.md).
+
 ## Install
 
 Requirements: Python 3.9+, POSIX (`fcntl` leases), stdlib only.

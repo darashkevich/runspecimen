@@ -18,6 +18,14 @@
   in `docs/TRIPWIRE.md` (clean ≠ proved no leak; proxy does not decrypt HTTPS;
   macOS non-proxy tools are blocked not logged; `sandbox-exec` deprecated by
   Apple).
+- Opt-in human-presence receipts (`schema_kind: human_presence_receipt`): after
+  a real-terminal approve, `runspecimen human-presence challenge|emit|verify|show`
+  can bind a time-bound presence challenge (TTY nonce echo, or a documented
+  Secure Enclave interface that fails closed without a real helper) into an
+  additive sidecar. Proves a presence attestation was produced and verified
+  under approved, bounded conditions. Does **not** prove the specific human's
+  identity, understanding, or freedom from coercion. Does not redesign
+  `certificate.json`. See `docs/HUMAN_PRESENCE.md`.
 
 ## 0.2.0rc17 - 2026-12-02
 

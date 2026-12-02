@@ -6,7 +6,8 @@ authentication remains a shared-secret MAC and is not a schema version by itself
 
 Evidence-layer sidecar documents (task manifests, evidence reports, freshness
 reports, config bundles, decisions, snapshots, usage ledgers, coordination
-plans, eval suites/results, fastpath configs, reproduction receipts) use
+plans, eval suites/results, fastpath configs, reproduction receipts,
+human-presence receipts) use
 `schema_kind` + `schema_version` + `artifact_digest` as defined in
 `docs/ADR-005-evidence-expansion.md`. Unsupported kinds/versions fail closed.
 They do not replace `verify`.
@@ -89,10 +90,12 @@ without the field. Legacy receipts without a bound approval fail verify.
   replace schema validation and does not provide non-repudiation.
 - Live `verify` still rehashes contract, source, runtime, and outputs when
   requested; a matching `schema_version` alone never means “green verified.”
-- `requirements`, `freshness`, `digest`, `diff`, and `reproduce` are separate
-  from `verify`. A `reproduction_receipt` sidecar wraps an issued certificate; it
-  does not add top-level certificate fields. See
-  [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md).
+- `requirements`, `freshness`, `digest`, `diff`, `reproduce`, and
+  `human-presence` are separate from `verify`. A `reproduction_receipt`
+  sidecar wraps an issued certificate; a `human_presence_receipt` sidecar
+  binds a presence challenge to an existing approval. Neither adds top-level
+  certificate fields. See [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md)
+  and [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md).
 
 ## Compatibility matrix (engine ↔ schemas)
 

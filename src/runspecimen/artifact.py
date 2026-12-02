@@ -32,6 +32,7 @@ SCHEMA_KINDS = frozenset(
         "evidence_attestation",
         "evidence_report_pointer",
         "reproduction_receipt",
+        "human_presence_receipt",
     }
 )
 
