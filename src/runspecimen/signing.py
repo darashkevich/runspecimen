@@ -47,6 +47,7 @@ from runspecimen.atomic import atomic_write_json, read_json
 from runspecimen.errors import SigningError
 from runspecimen.hashutil import canonical_json_bytes, sha256_bytes
 from runspecimen.paths import ensure_dir
+from runspecimen._keyutil import keys_dir, _validate_keys_dir_security
 
 # Key configuration
 KEY_LENGTH_BYTES = 32  # 256-bit key for HMAC-SHA256
@@ -179,42 +180,6 @@ class SignedCertificate:
             key_id=sig.get("key_id", "unknown"),
             algorithm=sig.get("algorithm", "unknown"),
         )
-
-
-def keys_dir(workspace: Path) -> Path:
-    """Return the keys directory for a workspace."""
-    return workspace / ".runspecimen" / "keys"
-
-
-def _validate_keys_dir_security(workspace: Path) -> Path:
-    """Validate the keys directory is secure (not symlinked).
-
-    SECURITY: Symlinked control-plane directories are ALWAYS rejected,
-    even when the target is inside the workspace. Symlinks create unexpected
-    aliasing and TOCTOU hazards in security-critical paths.
-
-    Returns the resolved keys directory path.
-    Raises SigningError if security checks fail.
-    """
-    workspace = workspace.resolve()
-    control_plane = workspace / ".runspecimen"
-    kdir = control_plane / "keys"
-
-    # SECURITY: Reject ANY symlinked .runspecimen directory
-    if control_plane.exists() and control_plane.is_symlink():
-        resolved = control_plane.resolve()
-        raise SigningError(
-            f".runspecimen must not be a symlink: {control_plane} -> {resolved}"
-        )
-
-    # SECURITY: Reject ANY symlinked keys directory
-    if kdir.exists() and kdir.is_symlink():
-        resolved = kdir.resolve()
-        raise SigningError(
-            f"keys directory must not be a symlink: {kdir} -> {resolved}"
-        )
-
-    return kdir.resolve() if kdir.exists() else kdir
 
 
 def _safe_key_path(workspace: Path, key_id: str) -> Path:
@@ -358,10 +323,13 @@ _REQUIRED_CERT_FIELDS = frozenset({
 
 
 def _recompute_certificate_id(cert: dict[str, Any]) -> str:
-    """Recompute the certificate_id from the certificate body."""
-    from runspecimen.schema import certificate_id_material
+    """Recompute the certificate_id from the certificate body.
 
-    return sha256_bytes(canonical_json_bytes(certificate_id_material(cert)))
+    Delegates to the canonical implementation in certificate module.
+    """
+    from runspecimen.certificate import _recompute_certificate_id as _cert_recompute
+
+    return _cert_recompute(cert)
 
 
 def validate_certificate_schema(cert: dict[str, Any]) -> tuple[bool, str]:

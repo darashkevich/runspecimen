@@ -3,12 +3,55 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
 from runspecimen.contract import load_contract
 from runspecimen.errors import RunSpecimenError
+from runspecimen.present import emit_result
+
+
+def _want_pretty(args: argparse.Namespace) -> bool:
+    """Extract pretty flag from args, defaulting to False."""
+    return bool(getattr(args, "pretty", False))
+
+
+def _color_mode(args: argparse.Namespace) -> str:
+    """Extract color mode from args, defaulting to 'auto'."""
+    return str(getattr(args, "color", "auto") or "auto")
+
+
+def _cli_context(args: argparse.Namespace) -> dict[str, Any]:
+    """Build CLI context dict for emit_result."""
+    ctx: dict[str, Any] = {"command": getattr(args, "command", None)}
+    workspace = getattr(args, "workspace", None)
+    if workspace is not None:
+        ctx["workspace"] = str(workspace)
+    return ctx
+
+
+def _emit(
+    payload: object,
+    args: argparse.Namespace,
+    *,
+    kind: str,
+    json_kwargs: dict[str, Any] | None = None,
+) -> None:
+    """Emit output using the standard CLI output infrastructure.
+
+    Uses emit_result for consistent handling of --pretty and --color flags.
+    """
+    kwargs = {"indent": 2, "sort_keys": True, "default": str}
+    if json_kwargs:
+        kwargs.update(json_kwargs)
+    emit_result(
+        payload,
+        pretty=_want_pretty(args),
+        color=_color_mode(args),
+        kind=kind,
+        context=_cli_context(args),
+        json_kwargs=kwargs,
+    )
 
 
 def register_expansion_parsers(sub: Any) -> None:
@@ -235,7 +278,7 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         from runspecimen.scenes import run_scenes
 
         result = run_scenes(workspace=workspace, prepare_only=bool(args.prepare_only))
-        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        _emit(result, args, kind="scenes")
         return 0 if result.get("ok") else 1
     return None
 
@@ -255,20 +298,18 @@ def _requirements(args: argparse.Namespace, workspace: Path) -> int:
 
     if args.requirements_command == "validate":
         manifest = load_task_manifest(args.manifest)
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "manifest_id": manifest.id,
-                    "manifest_hash": manifest.manifest_hash,
-                    "requirements": [r.id for r in manifest.requirements],
-                    "providers_needed": sorted(
-                        {r.check.provider for r in manifest.requirements if r.check}
-                    ),
-                },
-                indent=2,
-                sort_keys=True,
-            )
+        _emit(
+            {
+                "ok": True,
+                "manifest_id": manifest.id,
+                "manifest_hash": manifest.manifest_hash,
+                "requirements": [r.id for r in manifest.requirements],
+                "providers_needed": sorted(
+                    {r.check.provider for r in manifest.requirements if r.check}
+                ),
+            },
+            args,
+            kind="requirements",
         )
         return 0
     if args.requirements_command == "check":
@@ -301,7 +342,7 @@ def _requirements(args: argparse.Namespace, workspace: Path) -> int:
                     "Agents must not type APPROVE. Unapproved check commands never execute."
                 ),
             }
-            print(json.dumps(out, indent=2, sort_keys=True, default=str))
+            _emit(out, args, kind="requirements")
             return 2
         path = write_evidence_report(
             workspace, contract.campaign_id, contract.run_id, report
@@ -329,19 +370,14 @@ def _requirements(args: argparse.Namespace, workspace: Path) -> int:
             "ci": ci_machine_report(annotated),
             "report": annotated,
         }
-        print(json.dumps(out, indent=2, sort_keys=True, default=str))
-        # Exit 0 is checks_passed, not receipt binding. Exit 1 means the
-        # configured checks failed or the final state is not certifiable.
+        _emit(out, args, kind="requirements")
         return 0 if checks_passed else 1
     if args.requirements_command == "report":
         report = load_evidence_report(workspace, args.campaign_id, args.run_id)
-        print(
-            json.dumps(
-                {"report": report, "ci": ci_machine_report(report)},
-                indent=2,
-                sort_keys=True,
-                default=str,
-            )
+        _emit(
+            {"report": report, "ci": ci_machine_report(report)},
+            args,
+            kind="requirements",
         )
         return 0
     raise RunSpecimenError(f"unknown requirements command: {args.requirements_command}")
@@ -356,7 +392,7 @@ def _freshness(args: argparse.Namespace, workspace: Path) -> int:
         from runspecimen.freshness import load_freshness_report
 
         report = load_freshness_report(workspace, args.campaign_id, args.run_id)
-        print(json.dumps({"report": report}, indent=2, sort_keys=True, default=str))
+        _emit({"report": report}, args, kind="freshness")
         return 0
     if args.freshness_command not in {"check", "evaluate"}:
         raise RunSpecimenError(f"unknown freshness command: {args.freshness_command}")
@@ -373,26 +409,12 @@ def _freshness(args: argparse.Namespace, workspace: Path) -> int:
         workspace=workspace, contract=contract, manifest=manifest
     )
     if args.freshness_command == "evaluate":
-        print(
-            json.dumps(
-                {"wrote": False, "report": report},
-                indent=2,
-                sort_keys=True,
-                default=str,
-            )
-        )
+        _emit({"wrote": False, "report": report}, args, kind="freshness")
         return 0 if report.get("applicability") == "applicable" else 1
     path = write_freshness_report(
         workspace, contract.campaign_id, contract.run_id, report
     )
-    print(
-        json.dumps(
-            {"freshness_report": str(path), "report": report},
-            indent=2,
-            sort_keys=True,
-            default=str,
-        )
-    )
+    _emit({"freshness_report": str(path), "report": report}, args, kind="freshness")
     return 0 if report.get("applicability") == "applicable" else 1
 
 
@@ -407,21 +429,21 @@ def _config(args: argparse.Namespace, workspace: Path) -> int:
     )
 
     if args.config_command == "inspect":
-        print(json.dumps(inspect_environment(workspace=workspace), indent=2, sort_keys=True))
+        _emit(inspect_environment(workspace=workspace), args, kind="config")
         return 0
     if args.config_command == "preview":
         bundle = read_json(args.bundle)
-        print(json.dumps(preview_apply(workspace, bundle), indent=2, sort_keys=True))
+        _emit(preview_apply(workspace, bundle), args, kind="config")
         return 0
     if args.config_command == "apply":
         bundle = read_json(args.bundle)
-        print(json.dumps(apply_bundle(workspace, bundle), indent=2, sort_keys=True))
+        _emit(apply_bundle(workspace, bundle), args, kind="config")
         return 0
     if args.config_command == "export":
-        print(json.dumps(export_bundle(workspace, args.out), indent=2, sort_keys=True))
+        _emit(export_bundle(workspace, args.out), args, kind="config")
         return 0
     if args.config_command == "rollback":
-        print(json.dumps(rollback_bundle(workspace, args.backup), indent=2, sort_keys=True))
+        _emit(rollback_bundle(workspace, args.backup), args, kind="config")
         return 0
     raise RunSpecimenError(f"unknown config command: {args.config_command}")
 
@@ -446,19 +468,19 @@ def _decisions(args: argparse.Namespace, workspace: Path) -> int:
             affected_files=list(args.affected_file),
             supersedes=args.supersedes,
         )
-        print(json.dumps(doc, indent=2, sort_keys=True))
+        _emit(doc, args, kind="decisions")
         return 0
     if args.decisions_command == "list":
-        print(json.dumps(list_decisions(workspace), indent=2, sort_keys=True))
+        _emit(list_decisions(workspace), args, kind="decisions")
         return 0
     if args.decisions_command == "search":
-        print(json.dumps(search_decisions(workspace, args.query), indent=2, sort_keys=True))
+        _emit(search_decisions(workspace, args.query), args, kind="decisions")
         return 0
     if args.decisions_command == "show":
-        print(json.dumps(load_decision(workspace, args.id), indent=2, sort_keys=True))
+        _emit(load_decision(workspace, args.id), args, kind="decisions")
         return 0
     if args.decisions_command == "review-flags":
-        print(json.dumps(review_flags(workspace), indent=2, sort_keys=True))
+        _emit(review_flags(workspace), args, kind="decisions")
         return 0
     raise RunSpecimenError(f"unknown decisions command: {args.decisions_command}")
 
@@ -479,34 +501,28 @@ def _snapshot(args: argparse.Namespace, workspace: Path) -> int:
             roots=list(contract.source.roots),
             excludes=list(contract.source.excludes),
         )
-        print(json.dumps(record, indent=2, sort_keys=True))
+        _emit(record, args, kind="snapshot")
         return 0
     record = load_snapshot_record(workspace, args.id)
     if args.snapshot_command == "preview-restore":
-        print(
-            json.dumps(
-                provider.preview_restore(workspace=workspace, record=record, dest=args.dest),
-                indent=2,
-                sort_keys=True,
-            )
+        _emit(
+            provider.preview_restore(workspace=workspace, record=record, dest=args.dest),
+            args,
+            kind="snapshot",
         )
         return 0
     if args.snapshot_command == "restore":
-        print(
-            json.dumps(
-                provider.restore(workspace=workspace, record=record, dest=args.dest),
-                indent=2,
-                sort_keys=True,
-            )
+        _emit(
+            provider.restore(workspace=workspace, record=record, dest=args.dest),
+            args,
+            kind="snapshot",
         )
         return 0
     if args.snapshot_command == "compare":
-        print(
-            json.dumps(
-                compare_snapshot_to_workspace(workspace, record),
-                indent=2,
-                sort_keys=True,
-            )
+        _emit(
+            compare_snapshot_to_workspace(workspace, record),
+            args,
+            kind="snapshot",
         )
         return 0
     raise RunSpecimenError(f"unknown snapshot command: {args.snapshot_command}")
@@ -516,20 +532,18 @@ def _usage(args: argparse.Namespace, workspace: Path) -> int:
     from runspecimen.usage import import_usage, summarize_usage
 
     if args.usage_command == "import":
-        print(
-            json.dumps(
-                import_usage(
-                    workspace=workspace,
-                    provider_name=args.provider,
-                    export_path=args.export,
-                ),
-                indent=2,
-                sort_keys=True,
-            )
+        _emit(
+            import_usage(
+                workspace=workspace,
+                provider_name=args.provider,
+                export_path=args.export,
+            ),
+            args,
+            kind="usage",
         )
         return 0
     if args.usage_command == "summarize":
-        print(json.dumps(summarize_usage(workspace), indent=2, sort_keys=True))
+        _emit(summarize_usage(workspace), args, kind="usage")
         return 0
     raise RunSpecimenError(f"unknown usage command: {args.usage_command}")
 
@@ -547,11 +561,11 @@ def _coordination(args: argparse.Namespace) -> int:
         parsed = parse_coordination_plan(plan)
         if "artifact_digest" not in parsed:
             parsed = bind_artifact_digest(parsed)
-        print(json.dumps({"ok": True, "plan": parsed}, indent=2, sort_keys=True))
+        _emit({"ok": True, "plan": parsed}, args, kind="coordination")
         return 0
     if args.coordination_command == "readiness":
         result = evaluate_readiness(plan)
-        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        _emit(result, args, kind="coordination")
         return 0 if result.get("ready") else 1
     raise RunSpecimenError(f"unknown coordination command: {args.coordination_command}")
 
@@ -572,14 +586,7 @@ def _eval(args: argparse.Namespace, workspace: Path) -> int:
             suite = bind_artifact_digest(suite)
         result = run_eval_suite(workspace=workspace, suite=suite)
         path = write_eval_result(workspace, result)
-        print(
-            json.dumps(
-                {"result_path": str(path), "result": result},
-                indent=2,
-                sort_keys=True,
-                default=str,
-            )
-        )
+        _emit({"result_path": str(path), "result": result}, args, kind="eval")
         return 0 if result.get("passed_deterministic") else 1
     if args.eval_command == "complete":
         from runspecimen.fastpath import complete_fastpath_request, load_fastpath_config
@@ -588,20 +595,13 @@ def _eval(args: argparse.Namespace, workspace: Path) -> int:
         result = complete_fastpath_request(
             workspace=workspace, text=args.input, config=compiled
         )
-        print(json.dumps(result, indent=2, sort_keys=True))
+        _emit(result, args, kind="eval")
         return 0
     if args.eval_command == "compare":
         baseline = read_json(args.baseline)
         candidate = read_json(args.candidate)
         cmp = compare_eval_results(baseline, candidate)
-        print(
-            json.dumps(
-                cmp,
-                indent=2,
-                sort_keys=True,
-                default=str,
-            )
-        )
+        _emit(cmp, args, kind="eval")
         drifted = bool(cmp.get("suite_digest_mismatch")) or bool(cmp.get("deltas"))
         return 1 if drifted else 0
     raise RunSpecimenError(f"unknown eval command: {args.eval_command}")
