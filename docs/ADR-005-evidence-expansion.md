@@ -67,6 +67,7 @@ All new artifacts share:
 | `coordination_plan` | Multi-repo readiness | Per-workspace approval preserved |
 | `eval_suite` / `eval_result` | Workflow regression | Fixture/config version binding |
 | `fastpath_config` | Opt-in exact-match skip of eval providers | Suite embed or sidecar; never an approval |
+| `mcp_tool_pin_receipt` | Pinned MCP tool-definition hashes + call match/mismatch | Sidecar only; not certificate.json; see `docs/MCP_PINNING.md` |
 
 ### Compatibility
 

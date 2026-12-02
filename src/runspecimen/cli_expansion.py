@@ -245,6 +245,99 @@ def register_expansion_parsers(sub: Any) -> None:
         help="Only materialize fixtures and print human APPROVE instructions",
     )
 
+    # mcp-pin (tool-definition pinning + tool-call receipts; ADR-005 sidecar)
+    p_mcp = sub.add_parser(
+        "mcp-pin",
+        help=(
+            "Pin MCP tool definitions and emit tool-call receipts "
+            "(does not change certificate.json; not proof the server is safe)"
+        ),
+    )
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_pin_command", required=True)
+
+    p_cap = mcp_sub.add_parser(
+        "capture",
+        help="Capture and pin in-scope MCP tool definitions + server identity",
+    )
+    _ws(p_cap)
+    p_cap.add_argument("--campaign-id", required=True)
+    p_cap.add_argument("--run-id", required=True)
+    p_cap.add_argument("--contract", type=Path, default=None)
+    p_cap.add_argument(
+        "--adapter",
+        type=Path,
+        default=None,
+        help="Path to the narrow RunSpecimen MCP adapter script",
+    )
+    p_cap.add_argument(
+        "--tools-json",
+        type=Path,
+        default=None,
+        help="Offline catalog JSON {server, tools} (mutually exclusive with --adapter)",
+    )
+
+    p_assert = mcp_sub.add_parser(
+        "assert",
+        help="Re-hash the live catalog and refuse on drift from stored pins",
+    )
+    _ws(p_assert)
+    p_assert.add_argument("--campaign-id", required=True)
+    p_assert.add_argument("--run-id", required=True)
+    p_assert.add_argument("--adapter", type=Path, default=None)
+    p_assert.add_argument("--tools-json", type=Path, default=None)
+
+    p_check = mcp_sub.add_parser(
+        "check-call",
+        help="Verify one live tool definition at invocation time (fail closed)",
+    )
+    _ws(p_check)
+    p_check.add_argument("--campaign-id", required=True)
+    p_check.add_argument("--run-id", required=True)
+    p_check.add_argument("--tool", required=True)
+    p_check.add_argument(
+        "--definition-json",
+        type=Path,
+        required=True,
+        help="JSON file with the live tool definition (name/description/inputSchema)",
+    )
+    p_check.add_argument(
+        "--server-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file with live server identity",
+    )
+
+    p_emit = mcp_sub.add_parser(
+        "emit",
+        help="Write mcp_tool_pin_receipt sidecar from stored pins + call log",
+    )
+    _ws(p_emit)
+    p_emit.add_argument("--campaign-id", required=True)
+    p_emit.add_argument("--run-id", required=True)
+    p_emit.add_argument("--out", type=Path, default=None)
+
+    p_ver = mcp_sub.add_parser(
+        "verify",
+        help="Verify an mcp_tool_pin_receipt sidecar (not certificate verify)",
+    )
+    _ws(p_ver)
+    p_ver.add_argument("--campaign-id", required=True)
+    p_ver.add_argument("--run-id", required=True)
+    p_ver.add_argument("--receipt", type=Path, default=None)
+    p_ver.add_argument(
+        "--require-live-catalog",
+        action="store_true",
+        help="Also re-check the live adapter/tools-json catalog against pins",
+    )
+    p_ver.add_argument("--adapter", type=Path, default=None)
+    p_ver.add_argument("--tools-json", type=Path, default=None)
+
+    p_show = mcp_sub.add_parser(
+        "show",
+        help="Show a recorded mcp_tool_pin_receipt without live verification",
+    )
+    p_show.add_argument("--receipt", type=Path, required=True)
+
 
 def _ws(p: argparse.ArgumentParser) -> None:
     p.add_argument(
@@ -280,7 +373,113 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         result = run_scenes(workspace=workspace, prepare_only=bool(args.prepare_only))
         _emit(result, args, kind="scenes")
         return 0 if result.get("ok") else 1
+    if cmd == "mcp-pin":
+        return _mcp_pin(args, workspace)
     return None
+
+
+def _mcp_pin(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.atomic import read_json
+    from runspecimen.mcp_pinning import (
+        assert_pins_unchanged,
+        capture_pins,
+        check_tool_call,
+        emit_mcp_tool_pin_receipt,
+        load_pin_document,
+        mcp_tool_pins_path,
+        resolve_catalog,
+        show_mcp_tool_pin_receipt,
+        verify_mcp_tool_pin_receipt,
+    )
+    from runspecimen.paths import run_state_dir
+
+    if args.mcp_pin_command == "show":
+        result = show_mcp_tool_pin_receipt(args.receipt)
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "capture":
+        contract_hash = None
+        if args.contract is not None:
+            contract = load_contract(args.contract)
+            if contract.campaign_id != args.campaign_id or contract.run_id != args.run_id:
+                raise RunSpecimenError(
+                    "contract campaign_id/run_id do not match --campaign-id/--run-id"
+                )
+            contract_hash = contract.contract_hash
+        result = capture_pins(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            contract_hash=contract_hash,
+            adapter=args.adapter,
+            tools_json=args.tools_json,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "assert":
+        state_dir = run_state_dir(workspace, args.campaign_id, args.run_id)
+        pins = load_pin_document(mcp_tool_pins_path(state_dir))
+        catalog = resolve_catalog(adapter=args.adapter, tools_json=args.tools_json)
+        assert_pins_unchanged(pins, catalog)
+        _emit(
+            {
+                "ok": True,
+                "campaign_id": args.campaign_id,
+                "run_id": args.run_id,
+                "toolset_hash": pins.get("toolset_hash"),
+                "server_identity_hash": pins.get("server_identity_hash"),
+            },
+            args,
+            kind="mcp-pin",
+        )
+        return 0
+
+    if args.mcp_pin_command == "check-call":
+        definition = read_json(args.definition_json)
+        if not isinstance(definition, dict):
+            raise RunSpecimenError("--definition-json must contain a JSON object")
+        server = None
+        if args.server_json is not None:
+            server = read_json(args.server_json)
+            if not isinstance(server, dict):
+                raise RunSpecimenError("--server-json must contain a JSON object")
+        result = check_tool_call(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            tool_name=args.tool,
+            live_definition=definition,
+            live_server=server,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "emit":
+        result = emit_mcp_tool_pin_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            out_path=args.out,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "verify":
+        result = verify_mcp_tool_pin_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            receipt_path=args.receipt,
+            require_live_catalog=bool(args.require_live_catalog),
+            adapter=args.adapter,
+            tools_json=args.tools_json,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    raise RunSpecimenError(f"unknown mcp-pin command: {args.mcp_pin_command}")
 
 
 def _requirements(args: argparse.Namespace, workspace: Path) -> int:

@@ -182,6 +182,15 @@ class TaskManifestRef:
 
 
 @dataclass(frozen=True)
+class McpToolPinningSpec:
+    """Opt-in MCP tool-definition pinning (sidecar receipt; not certificate)."""
+
+    enabled: bool
+    adapter: str | None = None
+    tools_json: str | None = None
+
+
+@dataclass(frozen=True)
 class Contract:
     version: int
     campaign_id: str
@@ -202,6 +211,7 @@ class Contract:
     contract_hash: str
     raw: dict[str, Any] = field(repr=False)
     execution_approval: str | None = None
+    mcp_tool_pinning: McpToolPinningSpec | None = None
 
 
     @property
@@ -251,6 +261,32 @@ def _parse_execution_approval(raw: Any) -> str | None:
             "execution_approval must be local, companion, or dual"
         )
     return value
+
+
+def _parse_mcp_tool_pinning(raw: Any) -> McpToolPinningSpec | None:
+    """Opt-in MCP tool-definition pinning. Absent means disabled."""
+    if raw is None:
+        return None
+    obj = _require_dict(raw, "mcp_tool_pinning")
+    _reject_unknown(obj, {"enabled", "adapter", "tools_json"}, "mcp_tool_pinning")
+    if "enabled" in obj:
+        enabled = _require_bool(obj.get("enabled"), "mcp_tool_pinning.enabled")
+    else:
+        # Object present defaults to enabled (tripwire house style).
+        enabled = True
+    if not enabled:
+        return McpToolPinningSpec(enabled=False)
+    adapter = obj.get("adapter")
+    if adapter is not None:
+        adapter = _require_str(adapter, "mcp_tool_pinning.adapter")
+    tools_json = obj.get("tools_json")
+    if tools_json is not None:
+        tools_json = _require_str(tools_json, "mcp_tool_pinning.tools_json")
+    if adapter is not None and tools_json is not None:
+        raise ContractError(
+            "mcp_tool_pinning.adapter and mcp_tool_pinning.tools_json are mutually exclusive"
+        )
+    return McpToolPinningSpec(enabled=True, adapter=adapter, tools_json=tools_json)
 
 
 def _parse_policy(raw: Any) -> PolicyRef | None:
@@ -328,6 +364,7 @@ def parse_contract(
             "policy",
             "task_manifest",
             "execution_approval",
+            "mcp_tool_pinning",
         },
         "contract",
     )
@@ -513,6 +550,7 @@ def parse_contract(
     policy = _parse_policy(data.get("policy"))
     task_manifest = _parse_task_manifest_ref(data.get("task_manifest"))
     execution_approval = _parse_execution_approval(data.get("execution_approval"))
+    mcp_tool_pinning = _parse_mcp_tool_pinning(data.get("mcp_tool_pinning"))
 
     if contract_hash is None:
         contract_hash = hash_contract_file(path)
@@ -536,6 +574,7 @@ def parse_contract(
         contract_hash=contract_hash,
         raw=data,
         execution_approval=execution_approval,
+        mcp_tool_pinning=mcp_tool_pinning,
     )
 
 

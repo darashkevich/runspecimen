@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-No unreleased changes.
+### Features
+
+- Opt-in MCP tool-definition pinning + tool-call receipts (`schema_kind: mcp_tool_pin_receipt`). Capture hashes of in-scope MCP tool definitions and server identity under the workspace lease, re-check at preflight/run and on adapter `tools/call`, fail closed on mismatch, and emit a sidecar receipt. Does not change `certificate.json`. Honest limits: does not prove the MCP server is trustworthy, that a pinned-but-malicious tool is safe, or that out-of-scope tools were not used elsewhere. See `docs/MCP_PINNING.md`.
 
 ## 0.2.0rc17 - 2026-12-02
 

@@ -406,6 +406,10 @@ def complete_approval_document(
             "isolation_backend": isolation.get("backend"),
         },
     )
+    # Opt-in MCP tool-definition pin (sidecar only; not certificate.json).
+    from runspecimen.mcp_pinning import capture_pins_for_contract
+
+    capture_pins_for_contract(contract, workspace, hold_lease=False)
     update_state(
         state_dir,
         phase="approved",

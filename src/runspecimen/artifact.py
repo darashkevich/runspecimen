@@ -31,6 +31,7 @@ SCHEMA_KINDS = frozenset(
         "fastpath_config",
         "evidence_attestation",
         "evidence_report_pointer",
+        "mcp_tool_pin_receipt",
     }
 )
 
