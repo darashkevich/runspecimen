@@ -579,27 +579,42 @@ def _classical_verify_ed25519(
     block: dict[str, Any],
     *,
     public_key_hex: str | None = None,
-) -> None:
+    allow_embedded: bool = False,
+) -> bool:
+    """Verify Ed25519 classical block.
+
+    Returns ``True`` when an external trust anchor was used (authenticated),
+    ``False`` when only the receipt-embedded public key was checked
+    (consistency-only). Raises on crypto failure or missing trust material.
+    """
     from runspecimen.pubkey import require_ed25519
 
     nacl_signing = require_ed25519()
     if block.get("scheme") != CLASSICAL_ED25519:
         raise HybridPQError("classical block is not ed25519")
-    trust = public_key_hex or block.get("public_key")
-    if not trust:
+    trusted = False
+    if public_key_hex:
+        trust = public_key_hex
+        trusted = True
+        embedded = block.get("public_key")
+        if embedded and str(embedded).lower() != str(public_key_hex).lower():
+            raise HybridPQError(
+                "trusted Ed25519 public key does not match receipt public_key"
+            )
+    elif allow_embedded and block.get("public_key"):
+        trust = block.get("public_key")
+        trusted = False
+    else:
         raise HybridPQError(
             "Ed25519 classical verify requires an externally trusted public key "
-            "(or embedded key for consistency-only checks — hybrid verify "
-            "requires --pq-public-key / classical trust inputs for trusted ok)"
+            "(--ed25519-public-key); receipt-embedded keys alone are consistency-only"
         )
-    # For hybrid trusted success we require an explicit trust anchor when
-    # public_key_hex is provided; when only embedded is used, still verify
-    # crypto consistency but callers mark classical_trusted accordingly.
     try:
         vk = nacl_signing.VerifyKey(bytes.fromhex(str(trust)))
         vk.verify(message, bytes.fromhex(str(block.get("signature") or "")))
     except Exception as exc:  # noqa: BLE001 — any crypto failure is classical verify failure
         raise HybridPQError(f"classical Ed25519 verification failed: {exc}") from exc
+    return trusted
 
 
 def _pq_keys_dir(workspace: Path) -> Path:
@@ -979,12 +994,20 @@ def verify_hybrid_receipt(
     """Verify classical and/or PQ blocks according to ``mode``.
 
     Fail-closed rules:
-    - Unknown suite / schema → refuse.
+    - Unknown suite / schema / mode → refuse.
+    - Suite classical/PQ components must match signature blocks present.
+    - A hybrid suite must not authenticate as classical-only HMAC/Ed25519.
     - ``mode=pq`` or ``mode=hybrid`` (or ``require_pq=True``) with missing PQ
       backend → refuse (no silent classical-only success).
     - Software-test PQ provenance refused unless ``allow_software_mock``.
-    - Classical-only receipts / ``mode=classical`` still verify without PQ.
+    - Authenticated ``ok: true`` requires external trust inputs for Ed25519/PQ
+      (receipt-embedded keys alone yield consistency-only, ``ok: false``).
     """
+    if mode not in ("classical", "pq", "hybrid"):
+        raise HybridPQError(
+            f"unknown verify mode: {mode!r} (expected classical|pq|hybrid); fail closed"
+        )
+
     if receipt is None:
         if receipt_path is None:
             raise HybridPQError("verify needs receipt or receipt_path")
@@ -1000,6 +1023,35 @@ def verify_hybrid_receipt(
         raise HybridPQError("hybrid receipt missing certificate object")
     message = _message_for_certificate(certificate)
 
+    sign_mode = receipt.get("sign_mode")
+    if sign_mode is not None and sign_mode not in ("classical", "pq", "hybrid"):
+        raise HybridPQError(f"receipt has unknown sign_mode: {sign_mode!r}")
+
+    # A suite that includes PQ must not authenticate under classical-only mode.
+    if suite.pq is not None and mode == "classical":
+        raise HybridPQError(
+            f"suite {suite.name!r} includes a PQ component; classical-only verify "
+            "is refused (would report ok without checking the PQ block). Use "
+            "mode=hybrid or mode=pq."
+        )
+    if suite.classical is None and mode == "classical":
+        raise HybridPQError(
+            f"suite {suite.name!r} has no classical component; classical verify refused"
+        )
+    if suite.pq is None and mode == "pq":
+        raise HybridPQError(
+            f"suite {suite.name!r} has no PQ component; pq verify refused"
+        )
+    if suite.classical is None and mode == "hybrid":
+        raise HybridPQError(
+            f"suite {suite.name!r} has no classical component; hybrid verify refused"
+        )
+    if suite.pq is None and mode == "hybrid":
+        raise HybridPQError(
+            f"suite {suite.name!r} has no PQ component; hybrid verify refused "
+            "(use mode=classical for classical-only suites)"
+        )
+
     if require_pq is None:
         require_pq = mode in ("pq", "hybrid")
 
@@ -1008,14 +1060,22 @@ def verify_hybrid_receipt(
 
     classical_checked = False
     classical_ok = False
+    classical_trusted = False
     pq_checked = False
     pq_ok = False
+    pq_trusted = False
     pq_status = "not_requested"
+    status = "authenticated"
 
     if mode in ("classical", "hybrid"):
         if not isinstance(classical_block, dict):
             raise HybridPQError("receipt missing classical_signature block")
         scheme = classical_block.get("scheme")
+        if suite.classical is not None and scheme != suite.classical:
+            raise HybridPQError(
+                f"classical scheme {scheme!r} does not match suite "
+                f"{suite.name!r} classical={suite.classical!r}"
+            )
         if scheme == CLASSICAL_HMAC:
             if classical_hmac_key is None:
                 raise HybridPQError(
@@ -1025,14 +1085,28 @@ def verify_hybrid_receipt(
             _classical_verify_hmac(message, classical_block, classical_hmac_key)
             classical_checked = True
             classical_ok = True
+            classical_trusted = True  # HMAC key is always an external trust input
         elif scheme == CLASSICAL_ED25519:
-            _classical_verify_ed25519(
-                message,
-                classical_block,
-                public_key_hex=classical_ed25519_public_key_hex,
-            )
-            classical_checked = True
-            classical_ok = True
+            # Authenticated path requires external pubkey; otherwise try
+            # consistency-only against the embedded key and refuse ok:true.
+            if classical_ed25519_public_key_hex:
+                classical_trusted = _classical_verify_ed25519(
+                    message,
+                    classical_block,
+                    public_key_hex=classical_ed25519_public_key_hex,
+                )
+                classical_checked = True
+                classical_ok = True
+            else:
+                classical_trusted = _classical_verify_ed25519(
+                    message,
+                    classical_block,
+                    public_key_hex=None,
+                    allow_embedded=True,
+                )
+                classical_checked = True
+                classical_ok = True
+                status = "consistency_only"
         else:
             raise HybridPQError(f"unsupported classical scheme in receipt: {scheme!r}")
 
@@ -1041,6 +1115,28 @@ def verify_hybrid_receipt(
             raise HybridPQError("receipt missing pq_signature block")
         provenance = str(pq_block.get("key_provenance") or "")
         algorithm = str(pq_block.get("algorithm") or "")
+        family = str(pq_block.get("family") or "")
+        software_mock_block = (
+            provenance == PROVENANCE_SOFTWARE_TEST
+            or algorithm == PQ_ALGORITHM_SOFTWARE_MOCK_V1
+            or family == PQ_SOFTWARE_MOCK
+        )
+        # Refuse software-mock provenance before suite/family checks so the
+        # failure reason stays "software-test", not a misleading family mismatch.
+        if software_mock_block and not allow_software_mock:
+            raise HybridPQError(
+                "PQ block has software-test / software-mock-pq provenance; "
+                "refusing (not a real ML-DSA/SLH-DSA result). Pass "
+                "allow_software_mock only in tests."
+            )
+        if suite.pq is not None and family and family != suite.pq:
+            # Software-mock receipts may claim family software-mock-pq under a
+            # real suite name only when allow_software_mock is set.
+            if not (allow_software_mock and software_mock_block and family == PQ_SOFTWARE_MOCK):
+                raise HybridPQError(
+                    f"PQ family {family!r} does not match suite "
+                    f"{suite.name!r} pq={suite.pq!r}"
+                )
         if provenance == PROVENANCE_SOFTWARE_TEST or algorithm == PQ_ALGORITHM_SOFTWARE_MOCK_V1:
             if not allow_software_mock:
                 raise HybridPQError(
@@ -1067,6 +1163,7 @@ def verify_hybrid_receipt(
                 raise HybridPQError("software-mock PQ public key mismatch")
             pq_checked = True
             pq_ok = True
+            pq_trusted = True  # mock private key is an explicit trust input
             pq_status = "software-mock-verified"
         else:
             # Real PQ path — never silently skip.
@@ -1076,55 +1173,110 @@ def verify_hybrid_receipt(
                     "PQ verification requested but PQ backend is unavailable "
                     f"(fail closed): {provider.unavailable_reason()}"
                 )
-            trust_hex = pq_public_key_hex or pq_block.get("public_key")
-            if not trust_hex:
-                raise HybridPQError("PQ verify requires a public key trust input")
-            if pq_public_key_hex and pq_block.get("public_key") and (
-                pq_public_key_hex.lower() != str(pq_block["public_key"]).lower()
-            ):
-                raise HybridPQError(
-                    "trusted PQ public key does not match receipt public_key"
-                )
-            if algorithm != provider.algorithm_id:
-                raise HybridPQError(
-                    f"PQ algorithm mismatch: provider {provider.algorithm_id!r}, "
-                    f"receipt {algorithm!r}"
-                )
-            if not provider.verify(
-                message,
-                str(pq_block.get("signature") or ""),
-                str(trust_hex),
-            ):
-                raise HybridPQError("PQ signature verification failed")
-            pq_checked = True
-            pq_ok = True
-            pq_status = "pq-verified"
-    elif mode == "classical" and isinstance(pq_block, dict):
-        # Classical-only verify of a hybrid receipt: classical checked; PQ
-        # present but not evaluated — report explicitly (not success-as-checked).
-        pq_status = "present-not-checked"
+            if not pq_public_key_hex:
+                # Consistency-only against embedded key — not authenticated.
+                trust_hex = pq_block.get("public_key")
+                if not trust_hex:
+                    raise HybridPQError(
+                        "PQ verify requires an externally trusted public key "
+                        "(--pq-public-key); receipt-embedded keys alone are "
+                        "consistency-only and no embedded key is present"
+                    )
+                if algorithm != provider.algorithm_id:
+                    raise HybridPQError(
+                        f"PQ algorithm mismatch: provider {provider.algorithm_id!r}, "
+                        f"receipt {algorithm!r}"
+                    )
+                if not provider.verify(
+                    message,
+                    str(pq_block.get("signature") or ""),
+                    str(trust_hex),
+                ):
+                    raise HybridPQError("PQ signature verification failed")
+                pq_checked = True
+                pq_ok = True
+                pq_trusted = False
+                pq_status = "consistency_only"
+                status = "consistency_only"
+            else:
+                if pq_block.get("public_key") and (
+                    pq_public_key_hex.lower() != str(pq_block["public_key"]).lower()
+                ):
+                    raise HybridPQError(
+                        "trusted PQ public key does not match receipt public_key"
+                    )
+                if algorithm != provider.algorithm_id:
+                    raise HybridPQError(
+                        f"PQ algorithm mismatch: provider {provider.algorithm_id!r}, "
+                        f"receipt {algorithm!r}"
+                    )
+                if not provider.verify(
+                    message,
+                    str(pq_block.get("signature") or ""),
+                    str(pq_public_key_hex),
+                ):
+                    raise HybridPQError("PQ signature verification failed")
+                pq_checked = True
+                pq_ok = True
+                pq_trusted = True
+                pq_status = "pq-verified"
     elif mode == "classical":
         pq_status = "absent"
 
-    ok = True
+    crypto_ok = True
     if mode in ("classical", "hybrid") and not (classical_checked and classical_ok):
-        ok = False
+        crypto_ok = False
     if mode in ("pq", "hybrid") and not (pq_checked and pq_ok):
-        ok = False
+        crypto_ok = False
     if require_pq and not (pq_checked and pq_ok):
-        ok = False
+        crypto_ok = False
 
-    if not ok:
+    if not crypto_ok:
         raise HybridPQError("hybrid signature verification failed")
+
+    # Authenticated success requires external trust for every checked block.
+    authenticated = True
+    if mode in ("classical", "hybrid") and classical_checked and not classical_trusted:
+        authenticated = False
+    if mode in ("pq", "hybrid") and pq_checked and not pq_trusted:
+        authenticated = False
+
+    if not authenticated:
+        status = "consistency_only"
+        return {
+            "ok": False,
+            "status": status,
+            "algorithm_suite": suite.name,
+            "verify_mode": mode,
+            "classical_checked": classical_checked,
+            "classical_ok": classical_ok,
+            "classical_trusted": classical_trusted,
+            "pq_checked": pq_checked,
+            "pq_ok": pq_ok,
+            "pq_trusted": pq_trusted,
+            "pq_status": pq_status,
+            "artifact_digest": receipt.get("artifact_digest"),
+            "certificate_id": receipt.get("certificate_id"),
+            "limits": receipt.get("limits") or dict(_LIMITS_DOC),
+            "note": (
+                "Crypto consistency checked against receipt-embedded keys only; "
+                "not authenticated. Supply external classical/PQ trust inputs "
+                "(--ed25519-public-key / --pq-public-key / workspace HMAC key) "
+                "for authenticated verification. Not an OS sandbox."
+            ),
+        }
 
     return {
         "ok": True,
+        "status": "authenticated",
         "algorithm_suite": suite.name,
         "verify_mode": mode,
         "classical_checked": classical_checked,
         "classical_ok": classical_ok,
+        "classical_trusted": classical_trusted,
         "pq_checked": pq_checked,
         "pq_ok": pq_ok,
+        "pq_trusted": pq_trusted,
         "pq_status": pq_status,
         "artifact_digest": receipt.get("artifact_digest"),
         "certificate_id": receipt.get("certificate_id"),

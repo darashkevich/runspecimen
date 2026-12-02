@@ -183,7 +183,7 @@ class HybridPQReceiptTests(unittest.TestCase):
         self.assertIn("does not prove", verified["note"].lower())
         self.assertIn("unbreakable", verified["note"].lower())
 
-    def test_classical_verify_of_hybrid_does_not_claim_pq_checked(self) -> None:
+    def test_classical_verify_of_hybrid_suite_fails_closed(self) -> None:
         cert = _sample_cert()
         hmac_key = SigningKey.generate(key_id="hy-hmac2")
         mock_pq = SoftwareMockPQProvider()
@@ -197,16 +197,14 @@ class HybridPQReceiptTests(unittest.TestCase):
             allow_software_mock=True,
             mock_provider=mock_pq,
         )
-        verified = verify_hybrid_receipt(
-            receipt=receipt,
-            mode="classical",
-            classical_hmac_key=hmac_key,
-            require_pq=False,
-        )
-        self.assertTrue(verified["ok"])
-        self.assertTrue(verified["classical_ok"])
-        self.assertFalse(verified["pq_checked"])
-        self.assertEqual(verified["pq_status"], "present-not-checked")
+        with self.assertRaises(HybridPQError) as ctx:
+            verify_hybrid_receipt(
+                receipt=receipt,
+                mode="classical",
+                classical_hmac_key=hmac_key,
+                require_pq=False,
+            )
+        self.assertIn("pq component", str(ctx.exception).lower())
 
     def test_pq_required_fails_closed_when_backend_unavailable(self) -> None:
         cert = _sample_cert()
