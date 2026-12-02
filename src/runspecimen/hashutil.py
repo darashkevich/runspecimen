@@ -10,6 +10,26 @@ from pathlib import Path
 from runspecimen.errors import PathEscapeError, ProvenanceError
 from runspecimen.paths import ensure_within
 
+DEFAULT_SOURCE_EXCLUDES: list[str] = [
+    ".runspecimen",
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    "*.pyc",
+    ".DS_Store",
+    ".tools",
+]
+"""Default patterns excluded from source hashing.
+
+These paths are always excluded when computing source hashes:
+- .runspecimen: RunSpecimen's own control plane directory
+- .git, .hg, .svn: Version control system directories
+- __pycache__, *.pyc: Python bytecode artifacts
+- .DS_Store: macOS Finder metadata
+- .tools: Common tool/IDE directory
+"""
+
 
 def canonical_json_bytes(obj: object) -> bytes:
     import json
@@ -63,17 +83,7 @@ def iter_source_files(
     excludes: list[str],
 ) -> list[Path]:
     workspace = workspace.resolve()
-    default_excludes = [
-        ".runspecimen",
-        ".git",
-        ".hg",
-        ".svn",
-        "__pycache__",
-        "*.pyc",
-        ".DS_Store",
-        ".tools",
-    ]
-    all_excludes = [*default_excludes, *excludes]
+    all_excludes = [*DEFAULT_SOURCE_EXCLUDES, *excludes]
     files: list[Path] = []
     seen: set[Path] = set()
 

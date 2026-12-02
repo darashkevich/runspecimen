@@ -212,6 +212,12 @@ class EventLog:
                     if exclusive:
                         self._ensure_file_unlocked()
                 except BaseException:
+                    # Lock acquisition or file creation failed. Release any partial
+                    # lock and close the descriptor before re-raising. The broad
+                    # except covers SIGINT (KeyboardInterrupt), SystemExit, and
+                    # unexpected errors during flock/file creation. The inner OSError
+                    # catch on unlock is best-effort: if unlock fails we still must
+                    # close the fd to avoid a leak.
                     try:
                         fcntl.flock(fd, fcntl.LOCK_UN)
                     except OSError:
@@ -261,6 +267,10 @@ class EventLog:
                     fh.flush()
                     os.fsync(fh.fileno())
             except Exception:
+                # Write, flush, or fsync failed. If os.fdopen succeeded, it owns
+                # the descriptor and will close it in __exit__. If os.fdopen did
+                # not complete (fd >= 0), we must close it ourselves to avoid a
+                # descriptor leak. The event is lost but the log stays consistent.
                 if fd >= 0:
                     try:
                         os.close(fd)
