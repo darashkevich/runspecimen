@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from runspecimen.approve import load_approval
 from runspecimen.certificate import load_certificate, verify_run_receipt
 from runspecimen.contract import load_contract
 from runspecimen.errors import CertificateError, RunSpecimenError
