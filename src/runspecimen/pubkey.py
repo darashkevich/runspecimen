@@ -46,6 +46,7 @@ from runspecimen.signing import (
     validate_certificate_schema,
     validate_key_id,
 )
+from runspecimen._keyutil import keys_dir, _validate_keys_dir_security
 
 try:
     import fcntl
@@ -80,10 +81,6 @@ def require_ed25519() -> Any:
     return nacl_signing
 
 
-def keys_dir(workspace: Path) -> Path:
-    return workspace / ".runspecimen" / "keys"
-
-
 def private_key_path(workspace: Path, key_id: str) -> Path:
     validate_key_id(key_id)
     return keys_dir(workspace) / f"{key_id}{_PRIVATE_SUFFIX}"
@@ -92,23 +89,6 @@ def private_key_path(workspace: Path, key_id: str) -> Path:
 def public_key_path(workspace: Path, key_id: str) -> Path:
     validate_key_id(key_id)
     return keys_dir(workspace) / f"{key_id}{_PUBLIC_SUFFIX}"
-
-
-def _validate_keys_dir_security(workspace: Path) -> Path:
-    """Reject symlinked control-plane / keys directories (same posture as HMAC)."""
-    workspace = workspace.resolve()
-    control_plane = workspace / ".runspecimen"
-    kdir = control_plane / "keys"
-
-    if control_plane.exists() and control_plane.is_symlink():
-        raise SigningError(
-            f".runspecimen must not be a symlink: {control_plane} -> {control_plane.resolve()}"
-        )
-    if kdir.exists() and kdir.is_symlink():
-        raise SigningError(
-            f"keys directory must not be a symlink: {kdir} -> {kdir.resolve()}"
-        )
-    return kdir
 
 
 def _exclusive_create_flags() -> int:
