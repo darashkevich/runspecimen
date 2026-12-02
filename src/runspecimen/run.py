@@ -23,7 +23,13 @@ from runspecimen.contract import check_contract_paths, load_contract, validate_c
 from runspecimen.errors import LeaseError, PreflightError, RunError
 from runspecimen.events import EventLog, utc_now_iso
 from runspecimen.hashutil import hash_source
-from runspecimen.isolation import assert_tool_unchanged, confinement_argv, plans_match
+from runspecimen.isolation import (
+    assert_tool_unchanged,
+    confinement_argv,
+    is_oci_backend,
+    plans_match,
+    stop_oci_container,
+)
 from runspecimen.isolation_image import assert_image_unchanged, event_body as isolation_image_event
 from runspecimen.lease import hold_workspace_lease
 from runspecimen.policy import execution_constraints_with_image
@@ -522,6 +528,33 @@ def _stop_process(proc: subprocess.Popen) -> None:
         ) from exc
 
 
+def _confirm_oci_cleanup(
+    proc: subprocess.Popen,
+    isolation: dict[str, Any],
+    oci_cidfile: Path | None,
+) -> str:
+    """After process-group stop, kill/confirm any OCI container.
+
+    Returns the cleanup_scope string. Raises ``_CleanupUnconfirmed`` when an
+    OCI backend was used and container termination cannot be confirmed — never
+    set ``cleanup_confirmed=True`` on that path.
+    """
+    backend = str(isolation.get("backend") or "")
+    if not is_oci_backend(backend):
+        return "process_group"
+    if oci_cidfile is None:
+        raise _CleanupUnconfirmed(
+            proc,
+            "oci cidfile was not captured; container cleanup unconfirmed",
+        )
+    confirmed, detail = stop_oci_container(isolation, oci_cidfile)
+    if not confirmed:
+        raise _CleanupUnconfirmed(
+            proc, f"oci container cleanup unconfirmed: {detail}"
+        )
+    return "process_group+oci_container"
+
+
 def _best_effort_write_captures(
     state_dir: Path, stdout_data: bytes, stderr_data: bytes
 ) -> None:
@@ -842,7 +875,15 @@ def _run_under_lease(
     update_state(state_dir, **running_fields)
 
     deadline = time.monotonic() + contract.caps.wall_timeout_sec
+    oci_cidfile: Path | None = None
     try:
+        # Pin enforcement applies to every execution path, including holder-owned
+        # spawn. Checking only the non-holder branch would let a held contract
+        # bypass MCP tool-definition pins.
+        from runspecimen.mcp_pinning import assert_contract_pins_unchanged
+
+        assert_contract_pins_unchanged(contract, workspace)
+
         # Held policies are supervised inside the holder after preflight checks.
         # The client must not Popen that path. Ordinary phrase-approved runs still spawn here.
         if holder_receipt is not None:
@@ -929,6 +970,13 @@ def _run_under_lease(
         else:
             launch_argv = [str(runtime["resolved_executable"]), *contract.argv[1:]]
 
+        if is_oci_backend(str(isolation.get("backend") or "")):
+            oci_cidfile = state_dir / "oci.cid"
+            if oci_cidfile.exists():
+                try:
+                    oci_cidfile.unlink()
+                except OSError as exc:
+                    raise PreflightError(f"cannot clear oci cidfile: {exc}") from exc
         launch_argv = confinement_argv(
             isolation,
             launch_argv,
@@ -936,12 +984,9 @@ def _run_under_lease(
             cwd=cwd,
             profile_path=state_dir / "isolation.sb",
             image_record=isolation_image,
+            cidfile=oci_cidfile,
         )
         assert_tool_unchanged(isolation)
-        from runspecimen.mcp_pinning import assert_contract_pins_unchanged
-
-        # Same fail-closed abort posture as isolation tool drift.
-        assert_contract_pins_unchanged(contract, workspace)
 
         bound_runtime = approval.get("runtime") if isinstance(approval, dict) else runtime
         try:
@@ -1006,12 +1051,15 @@ def _run_under_lease(
 
     stdout = _Capture(contract.caps.stdout_max_bytes)
     stderr = _Capture(contract.caps.stderr_max_bytes)
+    cleanup_scope = "process_group"
     try:
         timed_out = _supervise_process(proc, stdout, stderr, deadline)
         _stop_process(proc)
+        cleanup_scope = _confirm_oci_cleanup(proc, isolation, oci_cidfile)
     except BaseException as exc:
         try:
             _stop_process(proc)
+            cleanup_scope = _confirm_oci_cleanup(proc, isolation, oci_cidfile)
         except _CleanupUnconfirmed as pending:
             # Capture writes must not replace the retain path.
             pending.interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit, _RunInterrupted))
@@ -1019,27 +1067,38 @@ def _run_under_lease(
             _best_effort_write_captures(state_dir, bytes(stdout.data), bytes(stderr.data))
             raise pending from exc
         result = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit, _RunInterrupted)) else "failed"
-        try:
-            partial = tripwire.finalize(
-                log=log,
-                stdout=bytes(stdout.data),
-                stderr=bytes(stderr.data),
-                output_paths=contract.asserted_output_paths,
-            ) or {}
-        except Exception:  # noqa: BLE001
+        # Tripwire-enabled contracts must not silently drop finalize failures
+        # from a "successful" certificate path. On this already-failed path,
+        # surface finalize errors into state but still re-raise the original.
+        partial: dict[str, Any] = {}
+        finalize_error: str | None = None
+        if tripwire.enabled:
+            try:
+                partial = tripwire.finalize(
+                    log=log,
+                    stdout=bytes(stdout.data),
+                    stderr=bytes(stderr.data),
+                    output_paths=contract.asserted_output_paths,
+                ) or {}
+            except Exception as finalize_exc:  # noqa: BLE001
+                tripwire.abort()
+                finalize_error = f"tripwire finalize failed: {finalize_exc}"
+                partial = {}
+        else:
             tripwire.abort()
-            partial = {}
         terminal: dict[str, Any] = {
             "phase": "failed",
             "run_result": result,
             "cleanup_confirmed": True,
-            "cleanup_scope": "process_group",
+            "cleanup_scope": cleanup_scope,
             "exit_code": proc.returncode,
             "error": f"run {result}: {type(exc).__name__}",
             "run_finished_at": utc_now_iso(),
             "stdout_truncated": stdout.truncated,
             "stderr_truncated": stderr.truncated,
         }
+        if finalize_error:
+            terminal["error"] = f"{terminal['error']}; {finalize_error}"
         if partial:
             terminal["tripwire"] = partial
         _write_terminal_state(state_dir, **terminal)
@@ -1058,16 +1117,49 @@ def _run_under_lease(
     exit_code = proc.returncode
     finished = utc_now_iso()
     tripwire_attestation: dict[str, Any] = {}
-    try:
-        tripwire_attestation = tripwire.finalize(
-            log=log,
-            stdout=stdout_data,
-            stderr=stderr_data,
-            output_paths=contract.asserted_output_paths,
-        ) or {}
-    except Exception:  # noqa: BLE001
+    if tripwire.enabled:
+        try:
+            tripwire_attestation = tripwire.finalize(
+                log=log,
+                stdout=stdout_data,
+                stderr=stderr_data,
+                output_paths=contract.asserted_output_paths,
+            ) or {}
+        except Exception as finalize_exc:
+            tripwire.abort()
+            # Fail closed: never issue a clean completed/timeout result without
+            # tripwire evidence when tripwire was enabled for the contract.
+            _best_effort_write_captures(state_dir, stdout_data, stderr_data)
+            _write_terminal_state(
+                state_dir,
+                phase="failed",
+                run_result="failed",
+                cleanup_confirmed=True,
+                cleanup_scope=cleanup_scope,
+                exit_code=exit_code,
+                timed_out=bool(timed_out),
+                run_finished_at=finished,
+                stdout_truncated=stdout_trunc,
+                stderr_truncated=stderr_trunc,
+                error=f"tripwire finalize failed: {finalize_exc}",
+            )
+            try:
+                log.append(
+                    "run_failed",
+                    {"error": f"tripwire finalize failed: {type(finalize_exc).__name__}"},
+                )
+            except OSError:
+                pass
+            raise RunError(
+                f"tripwire finalize failed; refusing successful certificate path: {finalize_exc}"
+            ) from finalize_exc
+        if not tripwire_attestation:
+            tripwire.abort()
+            raise RunError(
+                "tripwire finalize returned no attestation; refusing successful certificate path"
+            )
+    else:
         tripwire.abort()
-        tripwire_attestation = {}
     if timed_out:
         result = {
             "run_result": "timeout",
@@ -1082,7 +1174,7 @@ def _run_under_lease(
             "phase": "failed",
             "run_result": "timeout",
             "cleanup_confirmed": True,
-            "cleanup_scope": "process_group",
+            "cleanup_scope": cleanup_scope,
             "exit_code": exit_code,
             "timed_out": True,
             "run_finished_at": finished,
@@ -1114,7 +1206,7 @@ def _run_under_lease(
         "phase": "completed",
         "run_result": "completed",
         "cleanup_confirmed": True,
-        "cleanup_scope": "process_group",
+        "cleanup_scope": cleanup_scope,
         "exit_code": exit_code,
         "timed_out": False,
         "run_finished_at": finished,

@@ -100,6 +100,10 @@ class FakeDockerIsolationTests(RunSpecimenTestCase):
                     '  while [ "$#" -gt 0 ]; do',
                     '    case "$1" in',
                     '      --rm) shift ;;',
+                    '      --pull) shift; shift ;;',
+                    '      --cidfile)',
+                    '        echo "fake-cid-$$" > "$2"',
+                    "        shift; shift ;;",
                     '      --network) shift; shift ;;',
                     '      --mount|--workdir) shift; shift ;;',
                     "      *)",
@@ -110,6 +114,8 @@ class FakeDockerIsolationTests(RunSpecimenTestCase):
                     "  done",
                     "  exit 1",
                     "fi",
+                    'if [ "$1" = "rm" ]; then exit 0; fi',
+                    'if [ "$1" = "inspect" ]; then echo "Error: No such object" >&2; exit 1; fi',
                 ]
             )
         lines.extend(['echo "unexpected docker argv: $*" >&2', "exit 2", ""])
@@ -139,6 +145,7 @@ class FakeDockerIsolationTests(RunSpecimenTestCase):
         record = image_attestation(
             IsolationSpec(backend="docker", network=False, image="example/app:tag")
         )
+        cidfile = self.ws / "oci.cid"
         argv = confinement_argv(
             plan,
             [sys.executable, "-c", "print('hi')"],
@@ -146,13 +153,18 @@ class FakeDockerIsolationTests(RunSpecimenTestCase):
             cwd=self.ws,
             profile_path=self.ws / "isolation.sb",
             image_record=record,
+            cidfile=cidfile,
         )
         self.assertEqual(argv[0], str(Path(tool).resolve()))
         self.assertEqual(argv[1], "run")
         self.assertIn("--network", argv)
         self.assertIn("none", argv)
         self.assertIn(f"example/app@{_DIGEST}", argv)
-        self.assertNotIn("pull", argv)
+        self.assertIn("--pull", argv)
+        pull_idx = argv.index("--pull")
+        self.assertEqual(argv[pull_idx + 1], "never")
+        self.assertIn("--cidfile", argv)
+        self.assertEqual(argv[argv.index("--cidfile") + 1], str(cidfile))
 
     def test_missing_local_image_fails_closed(self) -> None:
         bin_dir = self.ws.parent / f"docker-miss-{self.ws.name}"

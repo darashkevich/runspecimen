@@ -28,6 +28,11 @@ _PLAN_IDENTITY_KEYS = ("backend", "enforced", "network", "tool", "tool_sha256")
 _OCI_BACKENDS = frozenset({"docker", "podman"})
 
 
+def is_oci_backend(backend: str | None) -> bool:
+    """True for docker/podman backends that need container-id cleanup."""
+    return backend in _OCI_BACKENDS
+
+
 def discover_tool(backend: str) -> str | None:
     """Locate a backend by name. This does not execute it."""
     if backend == "none":
@@ -293,8 +298,14 @@ def confinement_argv(
     cwd: Path,
     profile_path: Path,
     image_record: dict[str, Any] | None = None,
+    cidfile: Path | None = None,
 ) -> list[str]:
-    """Wrap an approved argv. ``none`` returns the argv unchanged."""
+    """Wrap an approved argv. ``none`` returns the argv unchanged.
+
+    For OCI backends, ``cidfile`` (when set) is passed as ``--cidfile`` so the
+    caller can kill/confirm the container on timeout. ``--pull=never`` keeps the
+    offline/local-image contract fail-closed when the local image is missing.
+    """
     backend = plan.get("backend")
     if backend == "none":
         return list(launch_argv)
@@ -358,10 +369,20 @@ def confinement_argv(
         pinned = image_record.get("pinned_ref")
         if not isinstance(pinned, str) or not pinned:
             raise PreflightError("isolation_image is missing pinned_ref")
+        if cidfile is None:
+            raise PreflightError(
+                f"isolation backend {backend!r} requires a cidfile path so "
+                "timeout cleanup can kill and confirm the container"
+            )
+        # Fail closed on a missing local image: never pull from a registry.
         argv = [
             tool,
             "run",
             "--rm",
+            "--pull",
+            "never",
+            "--cidfile",
+            str(cidfile),
             "--mount",
             f"type=bind,source={workspace},target={workspace}",
             "--workdir",
@@ -400,6 +421,85 @@ def confinement_argv(
         return argv
 
     raise PreflightError(f"unknown isolation backend {backend!r}")
+
+
+def stop_oci_container(
+    plan: dict[str, Any],
+    cidfile: Path,
+    *,
+    timeout_sec: float = 5.0,
+) -> tuple[bool, str]:
+    """Force-remove the container named in ``cidfile`` and confirm it is gone.
+
+    Returns ``(confirmed, detail)``. Confirmation requires either a successful
+    inspect that reports the container is absent, or an inspect failure after
+    ``rm -f`` that indicates the runtime no longer knows the ID. Do not treat
+    ``--rm`` alone as proof of termination.
+    """
+    import subprocess
+
+    backend = plan.get("backend")
+    if backend not in _OCI_BACKENDS:
+        return False, f"not an OCI backend: {backend!r}"
+    tool = plan.get("tool")
+    if not isinstance(tool, str) or not tool:
+        return False, "isolation plan missing tool path"
+    if not cidfile.is_file():
+        return False, f"oci cidfile missing: {cidfile}"
+    try:
+        cid = cidfile.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return False, f"cannot read oci cidfile: {exc}"
+    if not cid or any(ch.isspace() for ch in cid) or len(cid) > 128:
+        return False, "oci cidfile empty or malformed"
+
+    try:
+        subprocess.run(  # noqa: S603
+            [tool, "rm", "-f", cid],
+            check=False,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"oci rm -f failed: {exc}"
+
+    try:
+        inspect = subprocess.run(  # noqa: S603
+            [tool, "inspect", "-f", "{{.State.Running}}", cid],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"oci inspect after rm unconfirmed: {exc}"
+
+    if inspect.returncode != 0:
+        # Runtime no longer knows the ID → confirmed gone.
+        return True, f"container {cid[:12]} removed"
+    running = (inspect.stdout or "").strip().lower()
+    if running in {"false", "0"}:
+        # Still present but not running — attempt a second remove, then re-check.
+        try:
+            subprocess.run(  # noqa: S603
+                [tool, "rm", "-f", cid],
+                check=False,
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+            inspect2 = subprocess.run(  # noqa: S603
+                [tool, "inspect", "-f", "{{.State.Running}}", cid],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"oci re-rm/inspect unconfirmed: {exc}"
+        if inspect2.returncode != 0:
+            return True, f"container {cid[:12]} removed after stopped"
+        return False, f"container {cid[:12]} still present after rm"
+    return False, f"container {cid[:12]} still running after rm -f"
 
 
 def resolve_isolation(
