@@ -138,7 +138,7 @@ def _write_exclusive_bytes(path: Path, data: bytes, *, mode: int) -> None:
             raise SigningError(f"key path is not a regular file after create: {path}")
         os.write(fd, data)
         os.fsync(fd)
-    except Exception:
+    except Exception:  # noqa: BLE001 — cleanup fd and partially written file; re-raises
         os.close(fd)
         try:
             path.unlink(missing_ok=True)
@@ -422,7 +422,7 @@ def _write_rotation_journal(path: Path, payload: dict[str, Any]) -> None:
         _write_exclusive_bytes(tmp, data, mode=0o644)
         os.replace(str(tmp), str(path))
         _fsync_dir(parent)
-    except Exception:
+    except Exception:  # noqa: BLE001 — cleanup temp journal file; re-raises
         _unlink_quiet(tmp)
         raise
 
@@ -917,7 +917,7 @@ def _save_ed25519_keypair_unlocked(
             base_journal = _commit_phase(journal_path, base_journal, "fresh_priv_installed")
             try:
                 _rename_nofollow(pub_tmp, pub)
-            except Exception:
+            except Exception:  # noqa: BLE001 — rollback priv on pub rename failure; re-raises
                 _unlink_quiet(priv)
                 raise
             _fsync_dir(kdir)
@@ -936,7 +936,7 @@ def _save_ed25519_keypair_unlocked(
             )
         try:
             _rename_nofollow(pub_tmp, pub)
-        except Exception:
+        except Exception:  # noqa: BLE001 — restore pub backup on rename failure; re-raises
             if pub_bak is not None:
                 _rename_nofollow(pub_bak, pub)
                 pub_bak = None
@@ -954,7 +954,7 @@ def _save_ed25519_keypair_unlocked(
             )
         try:
             _rename_nofollow(priv_tmp, priv)
-        except Exception:
+        except Exception:  # noqa: BLE001 — full rollback (priv and pub) on failure; re-raises
             _unlink_quiet(priv)
             if priv_bak is not None:
                 _rename_nofollow(priv_bak, priv)
@@ -974,7 +974,7 @@ def _save_ed25519_keypair_unlocked(
         _commit_phase(journal_path, base_journal, "complete")
         _unlink_quiet(journal_path)
         return priv, pub
-    except Exception:
+    except Exception:  # noqa: BLE001 — invoke rollback helper for incomplete rotation; re-raises
         _rollback_in_process()
         raise
 
@@ -1050,7 +1050,7 @@ def export_ed25519_public_key(workspace: Path, key_id: str, output: Path) -> Pat
         try:
             _write_exclusive_bytes(tmp, (public.hex() + "\n").encode("utf-8"), mode=0o644)
             _replace_file(tmp, output)
-        except Exception:
+        except Exception:  # noqa: BLE001 — cleanup temp file on export failure; re-raises
             _unlink_quiet(tmp)
             raise
         return output

@@ -267,7 +267,7 @@ def load_signing_key(workspace: Path, key_id: str) -> SigningKey:
 
     try:
         data = read_json(key_path)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — wrap any read/parse failure as SigningError
         raise SigningError(f"failed to read key file: {e}") from e
 
     if data.get("key_id") != key_id:
@@ -528,7 +528,7 @@ def sign_certificate_file(
 
     try:
         cert = read_json(cert_path)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — wrap any read/parse failure as SigningError
         raise SigningError(f"failed to read certificate: {e}") from e
 
     signed = sign_certificate(cert, key)
@@ -570,7 +570,7 @@ def verify_signed_file(
 
     try:
         data = read_json(signed_path)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — any read/parse failure is a verify failure
         return False, f"failed to read signed file: {e}", None
 
     try:

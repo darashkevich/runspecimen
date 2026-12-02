@@ -217,7 +217,7 @@ def parse_eval_suite(data: dict[str, Any]) -> dict[str, Any]:
             # Validate only. Do not replace the serialized object with the
             # compiled index; a second parse and digest checks need the original.
             parse_fastpath_config(data["fastpath"], require_kind=False)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — wrap any fastpath parse error as EvalError
             raise EvalError(str(exc)) from exc
     return data
 

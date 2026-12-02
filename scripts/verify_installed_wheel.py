@@ -288,12 +288,12 @@ try:
             continue
         try:
             __import__(name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — record import failure type for diagnostics; continue walk
             lazy_errors[name] = type(exc).__name__
             continue
         mod = sys.modules.get(name)
         lazy_loaded[name] = None if mod is None else _origin(mod)
-except Exception as exc:
+except Exception as exc:  # noqa: BLE001 — record walk failure for diagnostics
     lazy_errors['<walk>'] = type(exc).__name__ + ':' + str(exc)
 
 def _stdlib_roots():
@@ -309,7 +309,7 @@ _STDLIB_ROOTS = _stdlib_roots()
 def _under_stdlib(path):
     try:
         resolved = Path(path).resolve()
-    except Exception:
+    except Exception:  # noqa: BLE001 — path resolution failure means not under stdlib
         return False
     for raw in globals().get('_STDLIB_EXCLUSIONS') or []:
         try:
@@ -334,7 +334,7 @@ def _load_module(modname):
         return mod
     try:
         return __import__(modname, fromlist=['*'])
-    except Exception:
+    except Exception:  # noqa: BLE001 — import failure returns None; caller decides
         return None
 
 def _module_is_interpreter_or_stdlib(mod):
@@ -392,7 +392,7 @@ def _object_file(obj):
     if path:
         try:
             return str(Path(path).resolve())
-        except Exception:
+        except Exception:  # noqa: BLE001 — fallback to unresolved path on resolve failure
             return str(path)
     code = getattr(obj, '__code__', None)
     if code is not None and getattr(code, 'co_filename', None):
@@ -439,7 +439,7 @@ for name, mod in list(sys.modules.items()):
         try:
             if Path(cached).is_file():
                 cached_bytecode.append({'name': name, 'cached': str(Path(cached).resolve())})
-        except Exception:
+        except Exception:  # noqa: BLE001 — fallback to unresolved cache path on resolve failure
             cached_bytecode.append({'name': name, 'cached': str(cached)})
 
 print(json.dumps({
@@ -1866,7 +1866,7 @@ def _stdlib_roots_from_origins(origins: dict[str, Any] | None) -> list[Path]:
                 value = _sysconfig.get_path(key)
                 if value:
                     roots.append(Path(value).resolve())
-        except Exception:
+        except Exception:  # noqa: BLE001 — sysconfig lookup failure is non-fatal
             pass
     return roots
 
@@ -3496,7 +3496,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         report = verify_launcher_install(wheel=args.wheel, launcher=args.launcher)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — top-level handler; wrap any failure as diagnostic report
         report = {
             "ok": False,
             "message": f"the installed-wheel check stopped: {exc}",

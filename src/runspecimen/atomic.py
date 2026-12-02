@@ -43,7 +43,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
                 os.close(dir_fd)
         except OSError:
             pass
-    except Exception:
+    except Exception:  # noqa: BLE001 — cleanup temp file on write failure; re-raises
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:

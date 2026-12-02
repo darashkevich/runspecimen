@@ -162,7 +162,7 @@ def open_regular_nofollow(path: Path, flags: int, mode: int = 0o644) -> int:
         opened = os.fstat(fd)
         if not statmod.S_ISREG(opened.st_mode):
             raise PathEscapeError(f"refusing to follow a symlink: {path}")
-    except Exception:
+    except Exception:  # noqa: BLE001 — close fd on fstat/validation failure; re-raises
         os.close(fd)
         raise
     return fd
