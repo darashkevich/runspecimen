@@ -86,12 +86,14 @@ The default isolation backend is `none`: it enforces timeouts, capture limits, a
 <details>
 <summary>Opt-in isolation backends</summary>
 
-RunSpecimen supports opt-in isolation on macOS (`sandbox-exec`) and Linux (`bwrap`):
+RunSpecimen supports opt-in isolation backends:
 
 - **sandbox-exec** (macOS): Confines writes to the workspace and denies network unless the contract sets `isolation.network` to true
 - **bwrap** (Linux): Same workspace and network restrictions using bubblewrap
+- **docker** / **podman**: Run the approved argv in a locally present image (no registry pull) and record the image digest in the event log
+- **microvm**: Hash a local image file, record the digest, and invoke an operator-supplied launcher
 
-If you declare an isolation backend that isn't installed, the run fails closed. The receipt field `isolation.residual` describes what the profile still allows. CPU and memory limits are not part of either backend.
+If you declare an isolation backend that isn't installed, or an image that is not present locally, the run fails closed. The receipt field `isolation.residual` describes what the profile still allows. Digests live in the scoped `isolation_image` approval/event record — not as a redesigned receipt schema. CPU and memory limits are not part of these backends. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
 </details>
 
 ## Why does approval require a terminal?

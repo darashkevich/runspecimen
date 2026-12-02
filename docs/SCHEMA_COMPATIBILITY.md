@@ -24,9 +24,12 @@ kinds/versions fail closed. They do not replace `verify`.
   required. Until then, unknown top-level or nested fields fail closed.
 - Optional on version 1, accepted by `0.2.0rc17` (and by `0.2.0rc15`+) and
   rejected by published `0.2.0rc12`: `isolation` (`backend` of `none`,
-  `sandbox-exec`, or `bwrap`, plus optional `network`) and `policy` (`id`,
-  `path`, `sha256` of a workspace-local JSON file). Absent `isolation` means
-  backend `none`.
+  `sandbox-exec`, `bwrap`, and — additively — `docker`, `podman`, or `microvm`,
+  plus optional `network` and, for image backends, required `image`) and
+  `policy` (`id`, `path`, `sha256` of a workspace-local JSON file). Absent
+  `isolation` means backend `none`. Image digests are recorded in the
+  approval/event-log `isolation_image` object; they are not a new
+  `certificate.json` top-level field. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
 
 ## Receipt schema versions (`certificate.json`)
 

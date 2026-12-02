@@ -1,9 +1,15 @@
 """Opt-in confinement backends.
 
-``none`` is the default and does not wrap the approved argv. ``sandbox-exec``
-and ``bwrap`` are used only when the contract names them and the tool is on
-PATH. A missing declared tool fails closed. These integrations confine writes
-(and, when asked, network). They are not an OS sandbox product.
+``none`` is the default and does not wrap the approved argv. ``sandbox-exec``,
+``bwrap``, ``docker``, ``podman``, and ``microvm`` are used only when the
+contract names them and the required tool is available. A missing declared
+tool or image fails closed. These integrations confine or relocate the
+approved payload. They are not an OS sandbox product.
+
+Container / microVM backends also resolve a local image digest into a
+clearly-scoped ``isolation_image`` record (see ``isolation_image.py``) for the
+event log. That record attests which image was selected; it does not redesign
+the core receipt schema.
 """
 
 from __future__ import annotations
@@ -16,8 +22,10 @@ from typing import Any
 from runspecimen.contract import IsolationSpec
 from runspecimen.errors import PreflightError
 from runspecimen.hashutil import sha256_file
+from runspecimen.isolation_image import image_attestation, requires_image
 
 _PLAN_IDENTITY_KEYS = ("backend", "enforced", "network", "tool", "tool_sha256")
+_OCI_BACKENDS = frozenset({"docker", "podman"})
 
 
 def discover_tool(backend: str) -> str | None:
@@ -28,6 +36,16 @@ def discover_tool(backend: str) -> str | None:
         return shutil.which("sandbox-exec")
     if backend == "bwrap":
         return shutil.which("bwrap")
+    if backend in _OCI_BACKENDS:
+        return shutil.which(backend)
+    if backend == "microvm":
+        env = os.environ.get("RS_MICROVM_LAUNCHER")
+        if isinstance(env, str) and env.strip():
+            candidate = Path(env.strip()).expanduser()
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+            return None
+        return shutil.which("runspecimen-microvm")
     return None
 
 
@@ -63,7 +81,9 @@ def host_capabilities() -> dict[str, Any]:
         "default_backend": "none",
         "claim": (
             "Default execution is not confined. Opt in with contract.isolation. "
-            "Resource limits are not an OS sandbox."
+            "Resource limits are not an OS sandbox. Container/microVM backends "
+            "record a local image digest into the event log; they do not claim "
+            "perfect isolation."
         ),
         "backends": {
             "none": {"available": True, "enforced": False},
@@ -75,6 +95,22 @@ def host_capabilities() -> dict[str, Any]:
                 "available": discover_tool("bwrap") is not None,
                 "platform": "linux",
             },
+            "docker": {
+                "available": discover_tool("docker") is not None,
+                "platform": "posix",
+                "image_digest": True,
+            },
+            "podman": {
+                "available": discover_tool("podman") is not None,
+                "platform": "posix",
+                "image_digest": True,
+            },
+            "microvm": {
+                "available": discover_tool("microvm") is not None,
+                "platform": "posix",
+                "image_digest": True,
+                "launcher": "runspecimen-microvm or RS_MICROVM_LAUNCHER",
+            },
         },
     }
 
@@ -82,6 +118,10 @@ def host_capabilities() -> dict[str, Any]:
 def effective_plan(spec: IsolationSpec) -> dict[str, Any]:
     """Return the receipt object for this host, or refuse a missing backend."""
     if spec.backend == "none":
+        if spec.image is not None:
+            raise PreflightError(
+                "isolation.image is only valid with backend docker, podman, or microvm"
+            )
         return {
             "backend": "none",
             "claim": "No isolation backend. The workload is not confined by RunSpecimen.",
@@ -94,6 +134,13 @@ def effective_plan(spec: IsolationSpec) -> dict[str, Any]:
             "tool": None,
             "tool_sha256": None,
         }
+
+    if requires_image(spec.backend) and (
+        not isinstance(spec.image, str) or not spec.image.strip()
+    ):
+        raise PreflightError(
+            f"isolation.image is required when backend is {spec.backend!r}"
+        )
 
     found = discover_tool(spec.backend)
     if found is None:
@@ -119,10 +166,30 @@ def effective_plan(spec: IsolationSpec) -> dict[str, Any]:
             "is bind-mounted read-write. Missing user namespaces or bwrap features fail "
             "the spawn. The approved program keeps whatever authority the mount allows."
         )
+    elif spec.backend in _OCI_BACKENDS:
+        claim = (
+            f"{spec.backend} container run of a locally present image; "
+            f"workspace bind-mounted; network {network}"
+        )
+        residual = (
+            "Not an OS sandbox. RunSpecimen invokes the container runtime against a "
+            "locally present image (no pull), bind-mounts the workspace, and records "
+            "the image digest in the event log. Container escape, runtime compromise, "
+            "and a hostile image remain the operator's risk."
+        )
+    elif spec.backend == "microvm":
+        claim = (
+            "microVM launcher run of a local image file; network " + network
+        )
+        residual = (
+            "Not an OS sandbox and not a TEE. RunSpecimen hashes the local image "
+            "file, records the digest in the event log, and invokes an "
+            "operator-supplied launcher. It does not configure a hypervisor itself."
+        )
     else:
         raise PreflightError(f"unknown isolation backend {spec.backend!r}")
 
-    return {
+    plan: dict[str, Any] = {
         "backend": spec.backend,
         "claim": claim,
         "enforced": True,
@@ -131,6 +198,9 @@ def effective_plan(spec: IsolationSpec) -> dict[str, Any]:
         "tool": finger["tool"],
         "tool_sha256": finger["tool_sha256"],
     }
+    if isinstance(spec.image, str) and spec.image.strip():
+        plan["image"] = spec.image.strip()
+    return plan
 
 
 def assert_tool_unchanged(plan: dict[str, Any]) -> str:
@@ -205,6 +275,7 @@ def confinement_argv(
     workspace: Path,
     cwd: Path,
     profile_path: Path,
+    image_record: dict[str, Any] | None = None,
 ) -> list[str]:
     """Wrap an approved argv. ``none`` returns the argv unchanged."""
     backend = plan.get("backend")
@@ -255,4 +326,62 @@ def confinement_argv(
         argv.extend(launch_argv)
         return argv
 
+    if backend in _OCI_BACKENDS:
+        if not isinstance(image_record, dict):
+            raise PreflightError(
+                f"isolation backend {backend!r} requires an isolation_image record"
+            )
+        pinned = image_record.get("pinned_ref")
+        if not isinstance(pinned, str) or not pinned:
+            raise PreflightError("isolation_image is missing pinned_ref")
+        argv = [
+            tool,
+            "run",
+            "--rm",
+            "--mount",
+            f"type=bind,source={workspace},target={workspace}",
+            "--workdir",
+            str(cwd.resolve()),
+        ]
+        if plan.get("network") == "denied":
+            argv.extend(["--network", "none"])
+        argv.append(pinned)
+        argv.extend(launch_argv)
+        return argv
+
+    if backend == "microvm":
+        if not isinstance(image_record, dict):
+            raise PreflightError(
+                "isolation backend 'microvm' requires an isolation_image record"
+            )
+        image_path = image_record.get("image")
+        digest = image_record.get("image_digest")
+        if not isinstance(image_path, str) or not image_path:
+            raise PreflightError("isolation_image is missing image path")
+        if not isinstance(digest, str) or not digest:
+            raise PreflightError("isolation_image is missing image_digest")
+        argv = [
+            tool,
+            "--image",
+            image_path,
+            "--digest",
+            digest,
+            "--workdir",
+            str(cwd.resolve()),
+            "--network",
+            "allow" if plan.get("network") == "allowed" else "deny",
+            "--",
+            *launch_argv,
+        ]
+        return argv
+
     raise PreflightError(f"unknown isolation backend {backend!r}")
+
+
+def resolve_isolation(
+    spec: IsolationSpec,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Return ``(plan, isolation_image_or_none)`` for the contract isolation spec."""
+    plan = effective_plan(spec)
+    record = image_attestation(spec)
+    return plan, record
