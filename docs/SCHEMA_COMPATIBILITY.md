@@ -7,17 +7,13 @@ authentication remains a shared-secret MAC and is not a schema version by itself
 Evidence-layer sidecar documents (task manifests, evidence reports, freshness
 reports, config bundles, decisions, snapshots, usage ledgers, coordination
 plans, eval suites/results, fastpath configs, reproduction receipts,
-human-presence receipts, MCP tool-pin receipts, and Eval Integrity Mode
-`eval_integrity_contract` / `grader_spec` / `eval_run_result` /
-`stability_report` / `benchmark_attestation`) use
+human-presence receipts, MCP tool-pin receipts, hybrid signature receipts,
+and Eval Integrity Mode `eval_integrity_contract` / `grader_spec` /
+`eval_run_result` / `stability_report` / `benchmark_attestation`) use
 `schema_kind` + `schema_version` + `artifact_digest` as defined in
-`docs/ADR-005-evidence-expansion.md` and `docs/EVAL_INTEGRITY.md`.
-Unsupported kinds/versions fail closed. They do not replace `verify` and do
-not rewrite receipt `certificate.json` fields.
-plans, eval suites/results, fastpath configs, hybrid signature receipts) use
-`schema_kind` + `schema_version` + `artifact_digest` as defined in
-`docs/ADR-005-evidence-expansion.md`. Unsupported kinds/versions fail closed.
-They do not replace `verify`.
+`docs/ADR-005-evidence-expansion.md`, `docs/EVAL_INTEGRITY.md`, and
+`docs/PQ_HYBRID_RECEIPTS.md`. Unsupported kinds/versions fail closed. They
+do not replace `verify` and do not rewrite receipt `certificate.json` fields.
 
 ## Contract versions
 
@@ -98,17 +94,16 @@ without the field. Legacy receipts without a bound approval fail verify.
 - Live `verify` still rehashes contract, source, runtime, and outputs when
   requested; a matching `schema_version` alone never means “green verified.”
 - `requirements`, `freshness`, `digest`, `diff`, `reproduce`,
-  `human-presence`, and `mcp-pin` are separate from `verify`. A
+  `human-presence`, `mcp-pin`, and `hybrid-sign` are separate from `verify`. A
   `reproduction_receipt` sidecar wraps an issued certificate; a
   `human_presence_receipt` sidecar binds a presence challenge to an existing
   approval; a `mcp_tool_pin_receipt` sidecar records pinned MCP tool-definition
-  hashes and call match/mismatch. None of these add top-level certificate
-  fields. See [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md),
-  [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md), and [MCP_PINNING.md](MCP_PINNING.md).
-- `requirements`, `freshness`, `digest`, and `diff` are separate from `verify`.
-  A `hybrid_signature_receipt` sidecar binds classical and/or optional PQ
-  signatures to an existing certificate under a named algorithm suite; it does
-  not add top-level certificate fields. See [PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
+  hashes and call match/mismatch; a `hybrid_signature_receipt` sidecar binds
+  classical and/or optional PQ signatures to an existing certificate under a
+  named algorithm suite. None of these add top-level certificate fields. See
+  [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md),
+  [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md), [MCP_PINNING.md](MCP_PINNING.md),
+  and [PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
 
 ## Compatibility matrix (engine ↔ schemas)
 
