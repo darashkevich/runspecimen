@@ -18,138 +18,39 @@ import base64
 import hashlib
 import hmac
 import os
-import secrets
-import sys
 import pwd
+import secrets
 import select
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from runspecimen.atomic import atomic_write_json, read_json
+from runspecimen.errors import PathEscapeError
 from runspecimen.hashutil import canonical_json_bytes
 from runspecimen.holder_protocol import LaunchRequest, ProtocolError, bind_execution
-from runspecimen.errors import PathEscapeError
 from runspecimen.paths import ensure_within, open_regular_nofollow
+
+from ._domains import (
+    PHONE_RECEIPT_OUTCOME,
+    POLICIES,
+    PROTOCOL,
+    _DEVICES,
+    _PHRASE,
+    _RESIDUALS,
+    bound_device_message,
+    bound_exact_run,
+    bound_phone_receipt,
+)
+from ._exceptions import HolderRefusal
+from ._protocol import _has_history, message_mac
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
-
-PROTOCOL = 1
-DEVICE_CHALLENGE_DOMAIN = "holder-device-p256-v1"
-EXACT_RUN_DOMAIN = "holder-exact-run-v1"
-PHONE_RECEIPT_DOMAIN = "holder-phone-receipt-v1"
-PHONE_RECEIPT_OUTCOME = "verified-consumed"
-
-
-def bound_device_message(
-    *,
-    holder_id: str,
-    generation: int,
-    role: str,
-    expiry: int,
-    nonce: str,
-    challenge: bytes,
-) -> bytes:
-    """Canonical bytes a device signature must cover.
-
-    Comparison of these bytes is not signature verification and not hardware
-    provenance. ``verify_native_p256`` is the verification step.
-    """
-
-    return canonical_json_bytes(
-        {
-            "challenge": base64.b64encode(challenge).decode("ascii"),
-            "domain": DEVICE_CHALLENGE_DOMAIN,
-            "expiry": int(expiry),
-            "generation": int(generation),
-            "holder_id": holder_id,
-            "nonce": nonce,
-            "role": role,
-        }
-    )
-
-
-def bound_phone_receipt(
-    *,
-    holder_id: str,
-    generation: int,
-    challenge_id: str,
-    challenge: str,
-    phone_fingerprint: str,
-    mac_public_key: str,
-) -> bytes:
-    """Canonical holder receipt. A caller verified flag is not this message."""
-
-    return canonical_json_bytes(
-        {
-            "challenge": challenge,
-            "challenge_id": challenge_id,
-            "domain": PHONE_RECEIPT_DOMAIN,
-            "generation": int(generation),
-            "holder_id": holder_id,
-            "mac_public_key": mac_public_key,
-            "outcome": PHONE_RECEIPT_OUTCOME,
-            "phone_fingerprint": phone_fingerprint,
-        }
-    )
-
-
-def bound_exact_run(
-    *,
-    holder_id: str,
-    payload_digest: str,
-    launch_argv: list[str],
-    nonce: str,
-    policy: str,
-    generation: int,
-    key_generation: int,
-    expiry: int,
-) -> bytes:
-    """Canonical bytes for one bounded run. This is not an enrollment challenge.
-
-    The signature covers policy, enrollment generation, key generation, and
-    expiry as well as the snapshot payload and launch. Reaching consume and
-    execute from this message is not a completed production run.
-    """
-
-    return canonical_json_bytes(
-        {
-            "domain": EXACT_RUN_DOMAIN,
-            "expiry": int(expiry),
-            "generation": int(generation),
-            "holder_id": holder_id,
-            "key_generation": int(key_generation),
-            "launch_argv": list(launch_argv),
-            "nonce": nonce,
-            "payload_digest": payload_digest,
-            "policy": policy,
-        }
-    )
-
-
-POLICIES = frozenset({"local", "companion", "dual"})
-_PHRASE = "APPROVE"
-_DEVICES = {
-    "local": frozenset({"mac"}),
-    "companion": frozenset({"phone"}),
-    "dual": frozenset({"mac", "phone"}),
-}
-_RESIDUALS = (
-    "The dynamic linker and system libraries are not part of the snapshot.",
-    "A system interpreter outside the workspace stays live; only its digest is bound.",
-    "Relative writes still use the live workspace cwd; only named workspace inputs are snapshotted.",
-    "Administrator or root can still defeat this holder.",
-    "Unprivileged tests do not prove installed protection.",
-    "A software test double is not hardware and is refused when installed_protection is set.",
-)
-
-
-class HolderRefusal(Exception):
-    """The holder will not change state or authorize a launch."""
 
 
 class ExecutionHolder:
@@ -3435,8 +3336,8 @@ class ExecutionHolder:
         """Spawn paused until supervision is armed. Never use preexec_fn."""
         if uid == 0:
             raise HolderRefusal("payload identity refuses uid 0")
-        supervise = Path(__file__).resolve().with_name("holder_supervise_exec.py")
-        drop = Path(__file__).resolve().with_name("holder_drop_exec.py")
+        supervise = Path(__file__).resolve().parent.parent / "holder_supervise_exec.py"
+        drop = Path(__file__).resolve().parent.parent / "holder_drop_exec.py"
         if not supervise.is_file() or not drop.is_file():
             raise HolderRefusal("holder exec helper is missing")
         if os.geteuid() != 0:
@@ -3809,196 +3710,3 @@ class ExecutionHolder:
         if unknown:
             raise HolderRefusal(f"{name} has unknown fields: {sorted(unknown)}")
 
-
-def message_mac(secret_hex: str, payload: dict[str, Any]) -> str:
-    try:
-        key = bytes.fromhex(secret_hex)
-    except ValueError as exc:
-        raise HolderRefusal("caller secret is not hex") from exc
-    return hmac.new(key, canonical_json_bytes(payload), hashlib.sha256).hexdigest()
-
-
-def seal(secret_hex: str, *, caller_id: str, body: dict[str, Any]) -> dict[str, Any]:
-    covered = {"protocol": PROTOCOL, "caller_id": caller_id, "body": body}
-    return {**covered, "mac": message_mac(secret_hex, covered)}
-
-
-def open_sealed(secret_hex: str, message: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(message, dict):
-        raise HolderRefusal("holder message is not an object")
-    if message.get("protocol") != PROTOCOL:
-        raise HolderRefusal("holder protocol downgrade or unknown version")
-    mac = message.get("mac")
-    covered = {
-        "protocol": message.get("protocol"),
-        "caller_id": message.get("caller_id"),
-        "body": message.get("body"),
-    }
-    if not isinstance(mac, str) or not hmac.compare_digest(mac, message_mac(secret_hex, covered)):
-        raise HolderRefusal("caller authentication failed")
-    body = message.get("body")
-    if not isinstance(body, dict):
-        raise HolderRefusal("holder body is missing")
-    return body
-
-
-def _has_history(root: Path) -> bool:
-    return any(
-        (root / name).exists()
-        for name in ("enrollment.json", "policy.json", "spent.json", "lease.json", "devices.json")
-    )
-
-
-def dispatch(holder: ExecutionHolder, body: dict[str, Any], *, caller_id: str) -> dict[str, Any]:
-    op = body.get("op")
-    # Ignore any client-supplied clock. Expiry uses time.time() in the holder.
-    clock = None
-    if op == "native-enroll":
-        raise HolderRefusal("native enrollment cannot be selected from wire input")
-    if op == "issue-device-challenge":
-        peer = body.get("_peer_uid")
-        if not isinstance(peer, int):
-            raise HolderRefusal("ipc peer is missing")
-        return holder.issue_device_challenge(str(body.get("role")), peer_uid=peer)
-    if op == "cancel-device-challenge":
-        peer = body.get("_peer_uid")
-        if not isinstance(peer, int):
-            raise HolderRefusal("ipc peer is missing")
-        return holder.cancel_device_challenge(str(body.get("role")), peer_uid=peer)
-    if op == "submit-device-signature":
-        peer = body.get("_peer_uid")
-        if not isinstance(peer, int):
-            raise HolderRefusal("ipc peer is missing")
-        return holder.submit_device_signature(body, peer_uid=peer)
-    if op == "prepare-phone-receipt":
-        peer = body.get("_peer_uid")
-        if not isinstance(peer, int):
-            raise HolderRefusal("ipc peer is missing")
-        return holder.prepare_phone_receipt(body, peer_uid=peer)
-    if op == "seal-phone-receipt":
-        peer = body.get("_peer_uid")
-        if not isinstance(peer, int):
-            raise HolderRefusal("ipc peer is missing")
-        return holder.seal_phone_receipt(body, peer_uid=peer)
-    if op == "session-generation":
-        return holder.session_generation()
-    if op == "issue-exact-run":
-        peer = body.get("_peer_uid")
-        if not isinstance(peer, int):
-            raise HolderRefusal("ipc peer is missing")
-        return holder.issue_exact_run(body, peer_uid=peer)
-    if op == "authorize-exact-run":
-        peer = body.get("_peer_uid")
-        if not isinstance(peer, int):
-            raise HolderRefusal("ipc peer is missing")
-        return holder.authorize_exact_run(body, peer_uid=peer)
-    if op == "execute-exact-run":
-        signatures = body.get("signatures")
-        if not isinstance(signatures, dict):
-            raise HolderRefusal("device signature verification failed")
-        peer_uid = body.get("_peer_uid")
-        peer_gid = body.get("_peer_gid")
-        human = holder.exact_run_execute_human(str(body.get("nonce")), signatures)
-        result = holder.execute(
-            token=str(body.get("nonce")),
-            human=human,
-            peer_uid=int(peer_uid) if isinstance(peer_uid, int) else None,
-            peer_gid=int(peer_gid) if isinstance(peer_gid, int) else None,
-        )
-        result = dict(result)
-        result["run_integration_complete"] = False
-        result["e2_closed"] = False
-        return result
-    if op == "enroll":
-        if caller_id != "bootstrap":
-            raise HolderRefusal("only the bootstrap caller can enroll")
-        human = body.get("human")
-        return holder.enroll(
-            str(body.get("new_caller_id")),
-            human if isinstance(human, dict) else {},
-            now=clock,
-        )
-    if caller_id == "bootstrap":
-        raise HolderRefusal("bootstrap caller cannot operate after enroll")
-    human = body.get("human")
-    human_dict = human if isinstance(human, dict) else {}
-    if op == "set-policy":
-        return holder.set_policy(human_dict, now=clock)
-    if op == "pair":
-        return holder.pair_device(str(body.get("device_id")), human_dict, now=clock)
-    if op == "replace-key":
-        return holder.replace_device_key(str(body.get("device_id")), human_dict, now=clock)
-    if op == "rotate":
-        return holder.rotate_caller(human_dict, now=clock)
-    if op == "revoke":
-        return holder.revoke_device(str(body.get("device_id")), human_dict, now=clock)
-    if op == "consume":
-        files = body.get("files")
-        if not isinstance(files, list):
-            raise HolderRefusal("consume files are missing")
-        pairs = [(str(item[0]), str(item[1])) for item in files if isinstance(item, list) and len(item) == 2]
-        if len(pairs) != len(files):
-            raise HolderRefusal("consume files are malformed")
-        binding = body.get("binding")
-        return holder.consume(
-            nonce=str(body.get("nonce")),
-            policy=str(body.get("policy")),
-            human=human_dict,
-            workspace=Path(str(body.get("workspace"))),
-            files=pairs,
-            binding=binding if isinstance(binding, dict) else None,
-            now=clock,
-        )
-    if op == "execute":
-        if "interpreter" in body or "interpreter_args" in body:
-            raise HolderRefusal("execute refuses caller-supplied interpreter overrides")
-        peer_uid = body.get("_peer_uid")
-        peer_gid = body.get("_peer_gid")
-        if "run_uid" in body or "run_gid" in body:
-            raise HolderRefusal("execute refuses caller-supplied payload identity")
-        return holder.execute(
-            token=str(body.get("token")),
-            human=human_dict,
-            now=clock,
-            peer_uid=int(peer_uid) if isinstance(peer_uid, int) else None,
-            peer_gid=int(peer_gid) if isinstance(peer_gid, int) else None,
-        )
-    if op == "cancel":
-        return holder.cancel_uncertain(str(body.get("token")), human_dict, now=clock)
-    if op == "note-absent":
-        return holder.note_child_absent(str(body.get("token")), human_dict, now=clock)
-    raise HolderRefusal("unknown holder operation")
-
-
-def handle_message(
-    holder: ExecutionHolder,
-    message: dict[str, Any],
-    *,
-    bootstrap_secret: str,
-    peer_uid: int | None = None,
-    peer_gid: int | None = None,
-) -> dict[str, Any]:
-    caller_id = message.get("caller_id") if isinstance(message, dict) else None
-    if not isinstance(caller_id, str):
-        raise HolderRefusal("caller id is missing")
-    secret = bootstrap_secret if caller_id == "bootstrap" else holder.caller_secret(caller_id)
-    body = open_sealed(secret, message)
-    if body.get("protocol") not in (None, PROTOCOL):
-        raise HolderRefusal("holder protocol downgrade or unknown version")
-    # Authenticated peer identity is stamped by the transport, never the client.
-    if peer_uid is not None:
-        body = dict(body)
-        body["_peer_uid"] = int(peer_uid)
-        if peer_gid is not None:
-            body["_peer_gid"] = int(peer_gid)
-    result = dispatch(holder, body, caller_id=caller_id)
-    if isinstance(result, dict) and isinstance(body.get("request_id"), str):
-        result = dict(result)
-        result["request_id"] = body["request_id"]
-    return seal(secret, caller_id="holder", body=result)
-
-
-def unlink_replay_history(root: Path) -> None:
-    """Test helper: remove only the replay file from an initialized holder."""
-    path = Path(root) / "spent.json"
-    os.unlink(path)
