@@ -1112,7 +1112,7 @@ def main(argv: list[str] | None = None) -> int:
                     data = read_json(signed_path)
                     verify_rejects_hmac_blob(data)
                     signed_cert = Ed25519SignedCertificate.from_dict(data)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 — CLI reports any parse failure as a user-facing error
                     _emit({
                         "ok": False,
                         "scheme": "ed25519",
@@ -1225,7 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     return 1
                 signed_cert = SignedCertificate.from_dict(data)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — CLI reports any parse failure as a user-facing error
                 result = {
                     "ok": False,
                     "scheme": "hmac",

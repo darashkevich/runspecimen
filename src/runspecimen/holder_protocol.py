@@ -165,7 +165,7 @@ def _open_source(src: Path) -> int:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ProtocolError(f"not a regular file: {src}")
-    except Exception:
+    except Exception:  # noqa: BLE001 — close fd on fstat/validation failure; re-raises
         os.close(fd)
         raise
     return fd
@@ -220,7 +220,7 @@ def _reuse(dest: Path, digest: str, mode: int) -> int:
         current = stat.S_IMODE(info.st_mode)
         if mode & 0o111 and (current & 0o111) != (mode & 0o111):
             os.fchmod(fd, mode)
-    except Exception:
+    except Exception:  # noqa: BLE001 — close fd on validation/fchmod failure; re-raises
         os.close(fd)
         raise
     return fd
@@ -274,7 +274,7 @@ def _store_fd(
     try:
         got, prefix = _stream_copy(src_fd, out, lead=lead, skip=skip)
         os.fsync(out)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — abort partial write and close fd
         _abort_partial(out, dest, exc)
     os.close(out)
     if got != digest:
@@ -310,7 +310,7 @@ def _store_rebind(
         os.lseek(src_fd, 0, os.SEEK_SET)
         digest, _prefix = _stream_copy(src_fd, out, lead=lead, skip=skip)
         os.fsync(out)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — abort partial write and close fd
         _abort_partial(out, tmp, exc)
     os.close(out)
     dest = dest_dir / digest
@@ -511,7 +511,7 @@ def bind_execution(request: LaunchRequest, snapshot_root: Path) -> BoundExecutio
             os.close(fd)
             outputs.append(str(dest))
         return BoundExecution(tuple(rewritten), str(cwd), tuple(outputs), tuple(by_original.values()))
-    except Exception:
+    except Exception:  # noqa: BLE001 — close all opened fds on binding failure; re-raises
         _close_open(by_original)
         raise
 
@@ -531,7 +531,7 @@ def write_durable_record(path: Path, record: Mapping[str, object]) -> None:
     try:
         _write_all(out, data)
         os.fsync(out)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — abort partial write and close fd
         _abort_partial(out, tmp, exc)
     os.close(out)
     os.replace(tmp, path)

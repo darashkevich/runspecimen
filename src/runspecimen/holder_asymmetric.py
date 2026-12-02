@@ -47,7 +47,7 @@ def sign_device_challenge(private_hex: str, message: bytes) -> str:
     nacl_signing, _bad = _nacl()
     try:
         key = nacl_signing.SigningKey(bytes.fromhex(private_hex))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — wrap hex decode or key parse failure as AsymmetricError
         raise AsymmetricError("device private key is invalid") from exc
     return key.sign(message).signature.hex()
 

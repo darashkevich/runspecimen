@@ -266,7 +266,7 @@ class EventLog:
                     fh.write(line)
                     fh.flush()
                     os.fsync(fh.fileno())
-            except Exception:
+            except Exception:  # noqa: BLE001 — cleanup fd if fdopen did not take ownership; re-raises
                 # Write, flush, or fsync failed. If os.fdopen succeeded, it owns
                 # the descriptor and will close it in __exit__. If os.fdopen did
                 # not complete (fd >= 0), we must close it ourselves to avoid a

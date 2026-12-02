@@ -766,7 +766,7 @@ try:
         "stream": stream.getvalue(),
         "collection_error": None,
     }
-except Exception as exc:
+except Exception as exc:  # noqa: BLE001 — top-level runner; capture any error as collection_error
     payload = {
         "tests": [],
         "tests_run": 0,
@@ -989,7 +989,7 @@ def _fingerprint_requirement_inputs(
     for rel in requirement.inputs:
         try:
             path = ensure_within(workspace, Path(rel), label=f"requirement.inputs:{rel}")
-        except Exception:
+        except Exception:  # noqa: BLE001 — confinement or resolution error treated as "missing"
             digests[rel] = "missing"
             continue
         if not path.is_file():
@@ -999,7 +999,7 @@ def _fingerprint_requirement_inputs(
     for rel in requirement.source_scope:
         try:
             path = ensure_within(workspace, Path(rel), label=f"requirement.source_scope:{rel}")
-        except Exception:
+        except Exception:  # noqa: BLE001 — confinement or resolution error treated as "missing"
             digests[f"scope:{rel}"] = "missing"
             continue
         if path.is_file():

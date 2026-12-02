@@ -414,12 +414,12 @@ class ExecutionHolder:
                         challenge=challenge,
                         holder_id=self.holder_id,
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 — transport call; wrap any failure as HolderRefusal
                     raise HolderRefusal("phone peer comparison failed") from exc
             else:
                 try:
                     signature = peer.sign(challenge)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 — peer.sign call; wrap any failure as HolderRefusal
                     raise HolderRefusal("phone peer comparison failed") from exc
                 self._pending_phone = {
                     "signature": signature,
@@ -437,7 +437,7 @@ class ExecutionHolder:
                 submission = phone_transport.collect_signature()
             except ObserveTransportError as exc:
                 raise HolderRefusal(str(exc)) from exc
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — transport call; wrap any failure as HolderRefusal
                 raise HolderRefusal("phone peer comparison failed") from exc
             if (
                 not isinstance(submission, dict)
