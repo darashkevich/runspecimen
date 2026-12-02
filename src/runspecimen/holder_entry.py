@@ -22,9 +22,17 @@ _BEFORE_IMPORT = (
     "holder_daemon.py",
     "holder_entry.py",
     "holder_runtime.py",
-    "execution_holder.py",
     "holder_asymmetric.py",
     "native_bridge.py",
+)
+
+# execution_holder is now a package; check these files within it.
+_EXECUTION_HOLDER_PACKAGE_FILES = (
+    "__init__.py",
+    "_holder.py",
+    "_protocol.py",
+    "_domains.py",
+    "_exceptions.py",
 )
 
 
@@ -62,6 +70,20 @@ def validate_before_import(module_root: Path) -> None:
     package = root / "runspecimen"
     for name in _BEFORE_IMPORT:
         path = package / name
+        if path.is_symlink() or not path.is_file():
+            raise SystemExit(f"runtime file is missing or a symlink: {path}")
+        st = os.lstat(path)
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            raise SystemExit(f"runtime file is group or world writable: {path}")
+    # execution_holder is a package directory
+    holder_pkg = package / "execution_holder"
+    if holder_pkg.is_symlink() or not holder_pkg.is_dir():
+        raise SystemExit(f"execution_holder package is missing or a symlink: {holder_pkg}")
+    st = os.lstat(holder_pkg)
+    if stat.S_IMODE(st.st_mode) & 0o022:
+        raise SystemExit(f"execution_holder package is group or world writable: {holder_pkg}")
+    for name in _EXECUTION_HOLDER_PACKAGE_FILES:
+        path = holder_pkg / name
         if path.is_symlink() or not path.is_file():
             raise SystemExit(f"runtime file is missing or a symlink: {path}")
         st = os.lstat(path)

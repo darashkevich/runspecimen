@@ -637,12 +637,15 @@ class TrustOrderTests(unittest.TestCase):
                 "holder_daemon.py",
                 "holder_entry.py",
                 "holder_runtime.py",
-                "execution_holder.py",
                 "holder_asymmetric.py",
                 "native_bridge.py",
             )
             for name in names:
                 (package / name).write_text("# fixture\n", encoding="utf-8")
+            holder_pkg = package / "execution_holder"
+            holder_pkg.mkdir()
+            for name in ("__init__.py", "_holder.py", "_protocol.py", "_domains.py", "_exceptions.py"):
+                (holder_pkg / name).write_text("# fixture\n", encoding="utf-8")
             validate_before_import(root)
             target = package / "holder_daemon.py"
             target.unlink()
