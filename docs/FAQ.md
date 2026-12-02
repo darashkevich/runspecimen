@@ -148,6 +148,15 @@ on the new host (`python3 scripts/refresh_showcase.py` for the example, or a
 full approve → run → postflight path). Also remember: contract hash is raw
 file bytes—line endings or whitespace edits change it.
 
+## What is a reproduction receipt?
+
+A scoped sidecar (`runspecimen reproduce …`) that wraps a verified certificate
+for an AI-found vulnerability PoC run. It proves that specific PoC ran under
+approved, bounded, unmodified conditions. It does **not** prove the
+vulnerability is real, exploitable in production, or that the code is safe.
+It does not change the certificate schema. See
+[REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md).
+
 ## Can I run two jobs in parallel?
 
 **Not in the same workspace.** One exclusive `fcntl` lease covers the whole

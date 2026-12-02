@@ -245,6 +245,122 @@ def register_expansion_parsers(sub: Any) -> None:
         help="Only materialize fixtures and print human APPROVE instructions",
     )
 
+    # reproduce (AI-found vuln PoC receipts; wraps existing certificate/verify)
+    p_repro = sub.add_parser(
+        "reproduce",
+        help=(
+            "Emit/verify a reproduction receipt for a PoC run "
+            "(wraps existing certificate; not proof the vuln is real)"
+        ),
+        description=(
+            "After the normal approve → preflight → run → postflight → verify "
+            "ceremony, wrap the verified certificate in a scoped "
+            "reproduction_receipt sidecar. Proves a specific PoC ran under "
+            "approved, bounded, unmodified conditions. Does not prove the "
+            "vulnerability is real, exploitable in production, or that the "
+            "code is safe. See docs/REPRODUCTION_RECEIPTS.md."
+        ),
+    )
+    repro_sub = p_repro.add_subparsers(dest="reproduce_command", required=True)
+
+    p_re_emit = repro_sub.add_parser(
+        "emit",
+        help="Verify the run, then write a reproduction_receipt sidecar",
+    )
+    _ws(p_re_emit)
+    p_re_emit.add_argument("--campaign-id", required=True)
+    p_re_emit.add_argument("--run-id", required=True)
+    p_re_emit.add_argument(
+        "--contract",
+        type=Path,
+        default=None,
+        help="Optional contract for live provenance re-check during emit",
+    )
+    p_re_emit.add_argument("--title", required=True, help="Short claim title")
+    p_re_emit.add_argument(
+        "--target-digest",
+        required=True,
+        help="Pinned SHA-256 of the vulnerable target (hex; optional sha256: prefix)",
+    )
+    p_re_emit.add_argument("--target-label", default=None, help="Human label for the target")
+    p_re_emit.add_argument("--advisory-id", default=None, help="Optional CVE/GHSA/advisory id")
+    p_re_emit.add_argument("--notes", default=None, help="Optional researcher notes")
+    p_re_emit.add_argument(
+        "--assert-exit-code",
+        type=int,
+        default=None,
+        help="Require certificate exit_code to equal this value",
+    )
+    p_re_emit.add_argument(
+        "--assert-run-result",
+        default=None,
+        help="Require certificate run_result to equal this value",
+    )
+    p_re_emit.add_argument(
+        "--signed-certificate",
+        type=Path,
+        default=None,
+        help="Optional path to an already-signed certificate blob (HMAC/Ed25519)",
+    )
+    p_re_emit.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output path (default: .runspecimen/runs/.../reproduction_receipt.json)",
+    )
+
+    p_re_verify = repro_sub.add_parser(
+        "verify",
+        help="Re-verify the bound run and check the reproduction sidecar",
+    )
+    _ws(p_re_verify)
+    p_re_verify.add_argument("--campaign-id", required=True)
+    p_re_verify.add_argument("--run-id", required=True)
+    p_re_verify.add_argument("--contract", type=Path, default=None)
+    p_re_verify.add_argument(
+        "--receipt",
+        type=Path,
+        default=None,
+        help="Path to reproduction_receipt.json (default: under the run state dir)",
+    )
+    p_re_verify.add_argument(
+        "--require-live-provenance",
+        action="store_true",
+        help="Require --contract and rehash live provenance",
+    )
+
+    p_re_show = repro_sub.add_parser(
+        "show",
+        help="Print a recorded reproduction receipt (not live verify)",
+    )
+    p_re_show.add_argument("--receipt", type=Path, required=True)
+
+    p_re_pack = repro_sub.add_parser(
+        "pack",
+        help="Export a portable pack a third party can verify offline",
+    )
+    _ws(p_re_pack)
+    p_re_pack.add_argument("--campaign-id", required=True)
+    p_re_pack.add_argument("--run-id", required=True)
+    p_re_pack.add_argument("--out", type=Path, required=True)
+    p_re_pack.add_argument("--contract", type=Path, default=None)
+    p_re_pack.add_argument(
+        "--no-outputs",
+        action="store_true",
+        help="Omit copying recorded output files into the pack",
+    )
+
+    p_re_vpack = repro_sub.add_parser(
+        "verify-pack",
+        help="Verify a portable reproduction pack (offline-friendly)",
+    )
+    p_re_vpack.add_argument("--pack", type=Path, required=True)
+    p_re_vpack.add_argument(
+        "--skip-live-provenance",
+        action="store_true",
+        help="Do not require live contract/source rehash even when contract.json is present",
+    )
+
 
 def _ws(p: argparse.ArgumentParser) -> None:
     p.add_argument(
@@ -280,6 +396,8 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         result = run_scenes(workspace=workspace, prepare_only=bool(args.prepare_only))
         _emit(result, args, kind="scenes")
         return 0 if result.get("ok") else 1
+    if cmd == "reproduce":
+        return _reproduce(args, workspace)
     return None
 
 
@@ -605,3 +723,74 @@ def _eval(args: argparse.Namespace, workspace: Path) -> int:
         drifted = bool(cmp.get("suite_digest_mismatch")) or bool(cmp.get("deltas"))
         return 1 if drifted else 0
     raise RunSpecimenError(f"unknown eval command: {args.eval_command}")
+
+
+def _reproduce(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.reproduce import (
+        emit_reproduction_receipt,
+        show_reproduction_receipt,
+        verify_reproduction_pack,
+        verify_reproduction_receipt,
+        write_reproduction_pack,
+    )
+
+    if args.reproduce_command == "show":
+        result = show_reproduction_receipt(args.receipt)
+        _emit(result, args, kind="reproduce")
+        return 0
+    if args.reproduce_command == "verify-pack":
+        result = verify_reproduction_pack(
+            pack_dir=args.pack,
+            require_live_provenance=not bool(args.skip_live_provenance),
+        )
+        _emit(result, args, kind="reproduce")
+        return 0 if result.get("ok") else 1
+
+    if args.reproduce_command == "emit":
+        contract = load_contract(args.contract) if args.contract is not None else None
+        result = emit_reproduction_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            title=args.title,
+            target_digest=args.target_digest,
+            contract=contract,
+            target_label=args.target_label,
+            advisory_id=args.advisory_id,
+            notes=args.notes,
+            assert_exit_code=args.assert_exit_code,
+            assert_run_result=args.assert_run_result,
+            signed_certificate=args.signed_certificate,
+            out_path=args.out,
+        )
+        _emit(result, args, kind="reproduce")
+        return 0 if result.get("ok") else 1
+
+    if args.reproduce_command == "verify":
+        contract = load_contract(args.contract) if args.contract is not None else None
+        if args.require_live_provenance and contract is None:
+            raise RunSpecimenError("--require-live-provenance needs --contract")
+        result = verify_reproduction_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            receipt_path=args.receipt,
+            contract=contract,
+            require_live_provenance=bool(args.require_live_provenance),
+        )
+        _emit(result, args, kind="reproduce")
+        return 0 if result.get("ok") else 1
+
+    if args.reproduce_command == "pack":
+        manifest = write_reproduction_pack(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            out_dir=args.out,
+            contract_path=args.contract,
+            include_outputs=not bool(args.no_outputs),
+        )
+        _emit(manifest, args, kind="reproduce")
+        return 0
+
+    raise RunSpecimenError(f"unknown reproduce command: {args.reproduce_command}")

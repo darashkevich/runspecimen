@@ -74,6 +74,24 @@ are bounded (`coordination`, `eval`). Opt-in exact-match fast path:
 `runspecimen eval complete --config … --input …` (see [FASTPATH.md](FASTPATH.md)).
 Local demo: `runspecimen scenes`.
 
+## Reproduction receipts (PoC evidence)
+
+After a verified run, wrap the existing certificate in a scoped
+`reproduction_receipt` sidecar for AI-found vulnerability PoCs:
+
+```bash
+runspecimen reproduce emit --workspace . --campaign-id CAMP --run-id RUN \
+  --contract contract.json \
+  --title "PoC title" --target-digest sha256:… [--advisory-id CVE-…]
+runspecimen reproduce pack --workspace . --campaign-id CAMP --run-id RUN \
+  --contract contract.json --out /tmp/repro-pack
+runspecimen reproduce verify-pack --pack /tmp/repro-pack
+```
+
+This proves a specific PoC ran under approved, bounded, unmodified conditions.
+It does **not** prove the vulnerability is real, exploitable in production, or
+that the code is safe. Details: [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md).
+
 ## Install
 
 Requirements: Python 3.9+, POSIX (`fcntl` leases), stdlib only.
