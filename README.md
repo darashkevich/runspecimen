@@ -45,8 +45,8 @@ One workspace, one exclusive lease, one approved run at a time.
 The receipt binds this workspace's contract, source hashes, resolved interpreter,
 and declared outputs. A second run cannot start until the first is complete.
 A successor run requires a valid predecessor certificate. Agents see the
-read-only dashboard and status — they cannot approve, settle, or bypass the
-TTY gate.
+read-only dashboard and status — they cannot approve, settle, or refuse
+through the app.
 
 <details>
 <summary>rc17 feature summary</summary>
