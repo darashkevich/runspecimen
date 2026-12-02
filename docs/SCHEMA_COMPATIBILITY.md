@@ -14,6 +14,10 @@ human-presence receipts, MCP tool-pin receipts, and Eval Integrity Mode
 `docs/ADR-005-evidence-expansion.md` and `docs/EVAL_INTEGRITY.md`.
 Unsupported kinds/versions fail closed. They do not replace `verify` and do
 not rewrite receipt `certificate.json` fields.
+plans, eval suites/results, fastpath configs, hybrid signature receipts) use
+`schema_kind` + `schema_version` + `artifact_digest` as defined in
+`docs/ADR-005-evidence-expansion.md`. Unsupported kinds/versions fail closed.
+They do not replace `verify`.
 
 ## Contract versions
 
@@ -101,6 +105,10 @@ without the field. Legacy receipts without a bound approval fail verify.
   hashes and call match/mismatch. None of these add top-level certificate
   fields. See [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md),
   [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md), and [MCP_PINNING.md](MCP_PINNING.md).
+- `requirements`, `freshness`, `digest`, and `diff` are separate from `verify`.
+  A `hybrid_signature_receipt` sidecar binds classical and/or optional PQ
+  signatures to an existing certificate under a named algorithm suite; it does
+  not add top-level certificate fields. See [PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
 
 ## Compatibility matrix (engine ↔ schemas)
 

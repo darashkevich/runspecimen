@@ -744,6 +744,133 @@ def register_expansion_parsers(sub: Any) -> None:
 
 
 
+    # hybrid-sign (PQ-agile hybrid signature receipts; additive sidecar)
+    p_hs = sub.add_parser(
+        "hybrid-sign",
+        help=(
+            "Sign/verify optional hybrid PQ signature receipts "
+            "(crypto-agility; not an OS sandbox; not unbreakable PQ)"
+        ),
+        description=(
+            "Emit or verify an additive hybrid_signature_receipt sidecar that "
+            "can carry classical (HMAC or Ed25519) and optional post-quantum "
+            "(ML-DSA-65) signatures under a named algorithm suite. Provides "
+            "crypto-agility and optional hybrid PQ signatures under approved, "
+            "bounded conditions. Does not prove the chosen PQ algorithm is "
+            "unbreakable; security depends on key management and the algorithms "
+            "selected. Missing PQ backends fail closed (no silent downgrade). "
+            "Does not redesign certificate.json. See docs/PQ_HYBRID_RECEIPTS.md."
+        ),
+    )
+    hs_sub = p_hs.add_subparsers(dest="hybrid_sign_command", required=True)
+
+    p_hs_suites = hs_sub.add_parser(
+        "suites",
+        help="List named algorithm suites and PQ provider availability",
+    )
+
+    p_hs_keygen = hs_sub.add_parser(
+        "keygen",
+        help="Generate classical and/or PQ keys for a named suite",
+    )
+    _ws(p_hs_keygen)
+    p_hs_keygen.add_argument(
+        "--suite",
+        required=True,
+        help="Named algorithm suite (see hybrid-sign suites)",
+    )
+    p_hs_keygen.add_argument("--classical-key-id", default=None)
+    p_hs_keygen.add_argument("--pq-key-id", default=None)
+    p_hs_keygen.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow software-mock PQ keys (test-only; never real ML-DSA)",
+    )
+
+    p_hs_sign = hs_sub.add_parser(
+        "sign",
+        help="Sign a certificate into a hybrid_signature_receipt sidecar",
+    )
+    _ws(p_hs_sign)
+    p_hs_sign.add_argument("--certificate", type=Path, required=True)
+    p_hs_sign.add_argument(
+        "--suite",
+        required=True,
+        help="Named algorithm suite",
+    )
+    p_hs_sign.add_argument(
+        "--mode",
+        choices=("classical", "pq", "hybrid"),
+        default="hybrid",
+        help="classical-only, pq-only, or hybrid (default: hybrid)",
+    )
+    p_hs_sign.add_argument("--classical-key-id", default=None)
+    p_hs_sign.add_argument("--pq-key-id", default=None)
+    p_hs_sign.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output path (default: under the run state dir)",
+    )
+    p_hs_sign.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow software-mock PQ signatures (test-only)",
+    )
+
+    p_hs_verify = hs_sub.add_parser(
+        "verify",
+        help="Verify a hybrid_signature_receipt (classical / pq / hybrid)",
+    )
+    _ws(p_hs_verify)
+    p_hs_verify.add_argument("--receipt", type=Path, required=True)
+    p_hs_verify.add_argument(
+        "--mode",
+        choices=("classical", "pq", "hybrid"),
+        default="hybrid",
+        help="Require classical-only, pq-only, or both (default: hybrid)",
+    )
+    p_hs_verify.add_argument(
+        "--classical-key-id",
+        default=None,
+        help="Workspace HMAC key id for classical HMAC verify",
+    )
+    p_hs_verify.add_argument(
+        "--ed25519-public-key",
+        type=Path,
+        default=None,
+        help="Trusted Ed25519 public key file (hex) for classical Ed25519",
+    )
+    p_hs_verify.add_argument(
+        "--pq-public-key",
+        type=Path,
+        default=None,
+        help="Trusted PQ public key JSON/hex for PQ verify",
+    )
+    p_hs_verify.add_argument(
+        "--pq-key-id",
+        default=None,
+        help="Workspace PQ key id (needed for software-mock verify)",
+    )
+    p_hs_verify.add_argument(
+        "--require-pq",
+        action="store_true",
+        help="Fail closed if PQ is not checked (default for mode=pq|hybrid)",
+    )
+    p_hs_verify.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow verifying software-test mock PQ (tests only)",
+    )
+
+    p_hs_show = hs_sub.add_parser(
+        "show",
+        help="Print a recorded hybrid signature receipt (not live verify)",
+    )
+    p_hs_show.add_argument("--receipt", type=Path, required=True)
+
+
+
 def _ws(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--workspace",
@@ -788,6 +915,8 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         return _attest(args, workspace)
     if cmd == "audit-pack":
         return _audit_pack(args, workspace)
+    if cmd == "hybrid-sign":
+        return _hybrid_sign(args, workspace)
     return None
 
 
@@ -1458,3 +1587,112 @@ def _audit_pack(args: argparse.Namespace, workspace: Path) -> int:
         _emit(result, args, kind="audit-pack")
         return 0 if result.get("ok") else 1
     raise RunSpecimenError(f"unknown audit-pack command: {args.audit_pack_command}")
+
+def _hybrid_sign(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.atomic import read_json
+    from runspecimen.hybrid_pq import (
+        HybridPQError,
+        emit_hybrid_receipt,
+        keygen_hybrid,
+        list_algorithm_suites,
+        load_pq_keypair,
+        load_pq_public_key,
+        show_hybrid_receipt,
+        verify_hybrid_receipt,
+    )
+    from runspecimen.signing import load_signing_key
+
+    if args.hybrid_sign_command == "suites":
+        rows = list_algorithm_suites()
+        _emit(
+            {
+                "ok": True,
+                "suites": rows,
+                "note": (
+                    "Named suites enable crypto-agility. Missing PQ backends "
+                    "fail closed; software-mock is test-only and never a real "
+                    "ML-DSA/SLH-DSA result."
+                ),
+            },
+            args,
+            kind="hybrid-sign",
+        )
+        return 0
+
+    if args.hybrid_sign_command == "show":
+        result = show_hybrid_receipt(args.receipt)
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    if args.hybrid_sign_command == "keygen":
+        result = keygen_hybrid(
+            workspace,
+            suite_name=args.suite,
+            classical_key_id=args.classical_key_id,
+            pq_key_id=args.pq_key_id,
+            allow_software_mock=bool(args.allow_software_mock),
+        )
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    if args.hybrid_sign_command == "sign":
+        cert = read_json(args.certificate)
+        result = emit_hybrid_receipt(
+            workspace=workspace,
+            certificate=cert,
+            suite_name=args.suite,
+            mode=args.mode,
+            classical_key_id=args.classical_key_id,
+            pq_key_id=args.pq_key_id,
+            output=args.out,
+            allow_software_mock=bool(args.allow_software_mock),
+        )
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    if args.hybrid_sign_command == "verify":
+        classical_key = None
+        if args.classical_key_id:
+            classical_key = load_signing_key(workspace, args.classical_key_id)
+        ed_pub = None
+        if args.ed25519_public_key is not None:
+            from runspecimen.pubkey import load_ed25519_public_key_file
+
+            ed_pub = load_ed25519_public_key_file(args.ed25519_public_key).hex()
+        pq_pub = None
+        pq_mock_key = None
+        if args.pq_public_key is not None:
+            meta = load_pq_public_key(args.pq_public_key)
+            pq_pub = meta["public_key_hex"]
+        if args.allow_software_mock and args.pq_public_key is None:
+            # Tests may load mock private key via --classical-key-id sibling;
+            # for CLI, require --pq-key-id through workspace when mock verify.
+            pass
+        # Optional: load mock private key from workspace when allowing mock.
+        mock_key_id = getattr(args, "pq_key_id", None)
+        if args.allow_software_mock and mock_key_id:
+            pq_mock_key = load_pq_keypair(workspace, mock_key_id)
+        elif args.allow_software_mock:
+            # Infer key id from receipt when present.
+            receipt_preview = read_json(args.receipt)
+            block = receipt_preview.get("pq_signature") or {}
+            kid = block.get("key_id")
+            if kid:
+                try:
+                    pq_mock_key = load_pq_keypair(workspace, str(kid))
+                except HybridPQError:
+                    pq_mock_key = None
+        result = verify_hybrid_receipt(
+            receipt_path=args.receipt,
+            mode=args.mode,
+            classical_hmac_key=classical_key,
+            classical_ed25519_public_key_hex=ed_pub,
+            pq_public_key_hex=pq_pub,
+            pq_mock_key=pq_mock_key,
+            allow_software_mock=bool(args.allow_software_mock),
+            require_pq=True if args.require_pq else None,
+        )
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    raise RunSpecimenError(f"unknown hybrid-sign command: {args.hybrid_sign_command}")

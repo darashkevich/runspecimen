@@ -615,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
         "mcp-pin",
         "attest",
         "audit-pack",
+        "hybrid-sign",
     }:
         # coordination validate/readiness may omit workspace; resolve when present
         ws = resolve_workspace(getattr(args, "workspace", Path.cwd()))

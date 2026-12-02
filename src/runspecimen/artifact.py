@@ -40,6 +40,7 @@ SCHEMA_KINDS = frozenset(
         "eval_run_result",
         "stability_report",
         "benchmark_attestation",
+        "hybrid_signature_receipt",
     }
 )
 

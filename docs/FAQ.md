@@ -220,6 +220,17 @@ requires an externally trusted public key (not a key embedded only in the
 receipt). See [ED25519_RECEIPTS.md](ED25519_RECEIPTS.md). Soft keys on disk are
 not absolute non-repudiation, and Ed25519 is not an OS sandbox.
 
+## What is a PQ-agile hybrid signature receipt?
+
+An opt-in sidecar (`runspecimen hybrid-sign …`) that can carry classical
+(HMAC or Ed25519) and optional post-quantum (ML-DSA-65) signatures under a
+named algorithm suite. It provides crypto-agility and optional hybrid PQ
+signatures under approved, bounded conditions. It does **not** prove the
+chosen PQ algorithm is unbreakable; security depends on key management and
+the algorithms selected. Missing PQ backends fail closed (no silent
+downgrade). It does not change the certificate schema and does not make
+RunSpecimen an OS sandbox. See [PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
+
 ## How do I integrate with my research script?
 
 Point `argv` at your interpreter and script (`shell=False`), put code and
