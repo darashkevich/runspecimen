@@ -26,11 +26,13 @@ They do not replace `verify`.
 - Optional on version 1, accepted by `0.2.0rc17` (and by `0.2.0rc15`+) and
   rejected by published `0.2.0rc12`: `isolation` (`backend` of `none`,
   `sandbox-exec`, `bwrap`, and — additively — `docker`, `podman`, or `microvm`,
-  plus optional `network` and, for image backends, required `image`) and
-  `policy` (`id`, `path`, `sha256` of a workspace-local JSON file). Absent
-  `isolation` means backend `none`. Image digests are recorded in the
-  approval/event-log `isolation_image` object; they are not a new
-  `certificate.json` top-level field. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
+  plus optional `network` and, for image backends, required `image`), optional
+  `tripwire` (canary bait + allowed-host ledger; requires `sandbox-exec` or
+  `bwrap`; see [TRIPWIRE.md](TRIPWIRE.md)), and `policy` (`id`, `path`,
+  `sha256` of a workspace-local JSON file). Absent `isolation` means backend
+  `none`. Image digests are recorded in the approval/event-log
+  `isolation_image` object; they are not a new `certificate.json` top-level
+  field. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
 
 ## Receipt schema versions (`certificate.json`)
 
@@ -46,7 +48,8 @@ They do not replace `verify`.
   `certificate_id` hash material. Legacy certificates omit it from both the
   document and the hash material.
 - New receipts may also include `isolation`, `policy`, `approver`, optional
-  `evidence_attestation`, and `confirm_channel`. Each key is part of
+  `evidence_attestation`, `confirm_channel`, and optional `tripwire` (exfiltration
+  tripwire attestation; see [TRIPWIRE.md](TRIPWIRE.md)). Each key is part of
   `certificate_id` only when it is present. Historical receipts that omit them
   still recompute `certificate_id`, but verify refuses `ok:true` unless the
   chain has a bound approval event (or holder receipt) consistent with

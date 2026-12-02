@@ -38,6 +38,7 @@ from runspecimen.paths import (
 from runspecimen.preflight import check_outputs_absent, check_predecessor
 from runspecimen.state import load_state, update_state
 from runspecimen.runtime import job_environment, runtime_matches, runtime_provenance
+from runspecimen.tripwire import TripwireSession, assert_tripwire_feasible
 
 # Process supervision timing constants
 SELECTOR_POLL_INTERVAL_SEC = 0.1
@@ -756,6 +757,7 @@ def _run_under_lease(
     isolation, policy, isolation_image = execution_constraints_with_image(
         contract, workspace
     )
+    assert_tripwire_feasible(contract)
     ts = time.time() if now is None else now
     if holder_receipt is None:
         ok, reason = approval_is_valid(
@@ -788,6 +790,18 @@ def _run_under_lease(
     log = EventLog.for_state_dir(state_dir)
     if isolation_image is not None:
         log.append("isolation_image", isolation_image_event(isolation_image))
+    tripwire = TripwireSession(
+        contract=contract,
+        workspace=workspace,
+        state_dir=state_dir,
+        isolation_plan=isolation,
+    )
+    try:
+        tripwire.start(log)
+    except Exception:
+        tripwire.abort()
+        raise
+    isolation = tripwire.isolation_plan
     run_start_body: dict[str, Any] = {
         "argv": list(contract.argv),
         "contract_hash": contract.contract_hash,
@@ -796,6 +810,7 @@ def _run_under_lease(
         "wall_timeout_sec": contract.caps.wall_timeout_sec,
         "isolation_backend": isolation.get("backend"),
         "isolation_enforced": isolation.get("enforced"),
+        "tripwire_enabled": bool(tripwire.enabled),
     }
     if isolation_image is not None:
         run_start_body["isolation_image_digest"] = isolation_image.get("image_digest")
@@ -932,6 +947,7 @@ def _run_under_lease(
             )
         except RunError as exc:
             raise PreflightError(str(exc)) from exc
+        job_env.update(tripwire.proxy_env())
         _check_termination_signal()
         from runspecimen.run_bind_exec import bind_argv
 
@@ -954,6 +970,7 @@ def _run_under_lease(
             **popen_kwargs,
         )
     except _RunInterrupted as exc:
+        tripwire.abort()
         update_state(
             state_dir, phase="failed", run_result="interrupted",
             error=f"run interrupted: {exc}", run_finished_at=utc_now_iso(),
@@ -961,6 +978,7 @@ def _run_under_lease(
         log.append("run_interrupted", {"signal": exc.signum, "error": str(exc)})
         raise
     except PreflightError as exc:
+        tripwire.abort()
         update_state(
             state_dir,
             phase="failed",
@@ -971,6 +989,7 @@ def _run_under_lease(
         log.append("run_failed", {"error": str(exc)})
         raise
     except OSError as exc:
+        tripwire.abort()
         update_state(
             state_dir,
             phase="failed",
@@ -992,21 +1011,34 @@ def _run_under_lease(
         except _CleanupUnconfirmed as pending:
             # Capture writes must not replace the retain path.
             pending.interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit, _RunInterrupted))
+            tripwire.abort()
             _best_effort_write_captures(state_dir, bytes(stdout.data), bytes(stderr.data))
             raise pending from exc
         result = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit, _RunInterrupted)) else "failed"
-        _write_terminal_state(
-            state_dir,
-            phase="failed",
-            run_result=result,
-            cleanup_confirmed=True,
-            cleanup_scope="process_group",
-            exit_code=proc.returncode,
-            error=f"run {result}: {type(exc).__name__}",
-            run_finished_at=utc_now_iso(),
-            stdout_truncated=stdout.truncated,
-            stderr_truncated=stderr.truncated,
-        )
+        try:
+            partial = tripwire.finalize(
+                log=log,
+                stdout=bytes(stdout.data),
+                stderr=bytes(stderr.data),
+                output_paths=contract.asserted_output_paths,
+            ) or {}
+        except Exception:  # noqa: BLE001
+            tripwire.abort()
+            partial = {}
+        terminal: dict[str, Any] = {
+            "phase": "failed",
+            "run_result": result,
+            "cleanup_confirmed": True,
+            "cleanup_scope": "process_group",
+            "exit_code": proc.returncode,
+            "error": f"run {result}: {type(exc).__name__}",
+            "run_finished_at": utc_now_iso(),
+            "stdout_truncated": stdout.truncated,
+            "stderr_truncated": stderr.truncated,
+        }
+        if partial:
+            terminal["tripwire"] = partial
+        _write_terminal_state(state_dir, **terminal)
         _best_effort_write_captures(state_dir, bytes(stdout.data), bytes(stderr.data))
         try:
             log.append(f"run_{result}", {"exit_code": proc.returncode, "error": type(exc).__name__})
@@ -1021,6 +1053,17 @@ def _run_under_lease(
     stderr_data, stderr_trunc = bytes(stderr.data), stderr.truncated
     exit_code = proc.returncode
     finished = utc_now_iso()
+    tripwire_attestation: dict[str, Any] = {}
+    try:
+        tripwire_attestation = tripwire.finalize(
+            log=log,
+            stdout=stdout_data,
+            stderr=stderr_data,
+            output_paths=contract.asserted_output_paths,
+        ) or {}
+    except Exception:  # noqa: BLE001
+        tripwire.abort()
+        tripwire_attestation = {}
     if timed_out:
         result = {
             "run_result": "timeout",
@@ -1031,18 +1074,20 @@ def _run_under_lease(
             "stdout_truncated": stdout_trunc,
             "stderr_truncated": stderr_trunc,
         }
-        _write_terminal_state(
-            state_dir,
-            phase="failed",
-            run_result="timeout",
-            cleanup_confirmed=True,
-            cleanup_scope="process_group",
-            exit_code=exit_code,
-            timed_out=True,
-            run_finished_at=finished,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
-        )
+        terminal_fields: dict[str, Any] = {
+            "phase": "failed",
+            "run_result": "timeout",
+            "cleanup_confirmed": True,
+            "cleanup_scope": "process_group",
+            "exit_code": exit_code,
+            "timed_out": True,
+            "run_finished_at": finished,
+            "stdout_truncated": stdout_trunc,
+            "stderr_truncated": stderr_trunc,
+        }
+        if tripwire_attestation:
+            terminal_fields["tripwire"] = tripwire_attestation
+        _write_terminal_state(state_dir, **terminal_fields)
         _best_effort_write_captures(state_dir, stdout_data, stderr_data)
         try:
             log.append("run_timeout", result)
@@ -1061,18 +1106,20 @@ def _run_under_lease(
         "stdout_truncated": stdout_trunc,
         "stderr_truncated": stderr_trunc,
     }
-    _write_terminal_state(
-        state_dir,
-        phase="completed",
-        run_result="completed",
-        cleanup_confirmed=True,
-        cleanup_scope="process_group",
-        exit_code=exit_code,
-        timed_out=False,
-        run_finished_at=finished,
-        stdout_truncated=stdout_trunc,
-        stderr_truncated=stderr_trunc,
-    )
+    terminal_fields = {
+        "phase": "completed",
+        "run_result": "completed",
+        "cleanup_confirmed": True,
+        "cleanup_scope": "process_group",
+        "exit_code": exit_code,
+        "timed_out": False,
+        "run_finished_at": finished,
+        "stdout_truncated": stdout_trunc,
+        "stderr_truncated": stderr_trunc,
+    }
+    if tripwire_attestation:
+        terminal_fields["tripwire"] = tripwire_attestation
+    _write_terminal_state(state_dir, **terminal_fields)
     _best_effort_write_captures(state_dir, stdout_data, stderr_data)
     try:
         log.append("run_completed", result)

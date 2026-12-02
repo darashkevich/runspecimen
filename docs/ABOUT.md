@@ -28,6 +28,7 @@ RunSpecimen records evidence. The default isolation backend is `none`: it does
 - Hash-chained append-only event log
 - Verifiable local certificates after successful postflight
 - Opt-in `sandbox-exec`, `bwrap`, `docker`, `podman`, or `microvm` when the contract names them and the tool is installed. A missing tool or local image fails closed. Image backends record a digest in the event log; they are not an OS sandbox. `0.2.0rc17` accepts the `isolation` field. Published `0.2.0rc12` does not.
+- Opt-in `tripwire` (canary bait + outbound host ledger) on top of `sandbox-exec` or `bwrap`. A clean tripwire does not prove nothing leaked. See [TRIPWIRE.md](TRIPWIRE.md).
 
 Wall timeout, process-group cleanup, and path-inside-workspace checks are
 orchestration controls. They confine a hostile program only when a receipt

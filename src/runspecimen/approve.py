@@ -15,6 +15,7 @@ from runspecimen.contract import Contract, check_contract_paths, load_contract
 from runspecimen.errors import ApprovalError, LeaseError, PathEscapeError
 from runspecimen.isolation import plans_match
 from runspecimen.isolation_image import image_records_match
+from runspecimen.tripwire import assert_tripwire_feasible
 from runspecimen.events import EventLog, utc_now_iso
 from runspecimen.hashutil import canonical_json_bytes, hash_source, sha256_bytes
 from runspecimen.lease import hold_workspace_lease
@@ -195,6 +196,7 @@ def _approve_under_lease(
     isolation, policy, isolation_image = execution_constraints_with_image(
         contract, workspace
     )
+    assert_tripwire_feasible(contract)
     approver = local_approver()
     policy_line = "none" if policy is None else f"{policy['id']} ({policy['sha256'][:12]})"
     manifest_line = "none"

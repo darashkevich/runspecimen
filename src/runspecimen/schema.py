@@ -33,6 +33,7 @@ CERTIFICATE_KNOWN_KEYS = frozenset(
         "runtime",
         "schema_version",
         "source_hash",
+        "tripwire",
     }
 )
 
@@ -96,7 +97,14 @@ def certificate_id_material(cert: dict[str, Any]) -> dict[str, Any]:
     # the hash so historical receipts that never recorded them still recompute
     # certificate_id; verify still refuses those receipts unless a bound
     # approval event or holder receipt is present.
-    for key in ("approver", "isolation", "policy", "evidence_attestation", "confirm_channel"):
+    for key in (
+        "approver",
+        "isolation",
+        "policy",
+        "evidence_attestation",
+        "confirm_channel",
+        "tripwire",
+    ):
         if key in cert:
             material[key] = cert[key]
     return material
