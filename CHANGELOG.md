@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-No unreleased changes.
+### Features
+
+- Opt-in container / microVM isolation adapters (`docker`, `podman`, `microvm`)
+  that resolve a local image digest (no registry pull), pin it across
+  approve/preflight/run, and record a scoped `isolation_image` event/approval
+  object for Eval Integrity Mode. Fail-closed and additive; core receipt
+  schema unchanged. See `docs/ISOLATION_IMAGE.md`.
 
 ## 0.2.0rc17 - 2026-12-02
 

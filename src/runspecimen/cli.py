@@ -678,10 +678,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "validate":
             contract = load_contract(args.contract)
             from runspecimen.contract import check_contract_paths
-            from runspecimen.policy import execution_constraints
+            from runspecimen.policy import execution_constraints_with_image
 
             check_contract_paths(contract, workspace)
-            isolation, policy = execution_constraints(contract, workspace)
+            isolation, policy, isolation_image = execution_constraints_with_image(
+                contract, workspace
+            )
             result = {
                 "ok": True,
                 "campaign_id": contract.campaign_id,
@@ -691,6 +693,8 @@ def main(argv: list[str] | None = None) -> int:
                 "isolation": isolation,
                 "policy": policy,
             }
+            if isolation_image is not None:
+                result["isolation_image"] = isolation_image
             _emit(result, args, kind="validate")
             return 0
         if args.command == "doctor":

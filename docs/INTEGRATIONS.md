@@ -25,7 +25,9 @@ auto-approve, type `APPROVE`, or settle remote-confirm.
 
 Honest claims only: orchestration, leases, provenance, receipts. Opt-in
 `sandbox-exec` / `bwrap` confine writes (and network, when the contract denies
-it). They are not an OS sandbox. Default `none` confines nothing.
+it). Opt-in `docker` / `podman` / `microvm` relocate the payload and record a
+local image digest in the event log. They are not an OS sandbox. Default
+`none` confines nothing. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
 
 ## Approve-safety checklist (all adapters)
 

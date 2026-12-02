@@ -14,7 +14,7 @@ from runspecimen.atomic import atomic_write_json, read_json_nofollow
 from runspecimen.contract import Contract, check_contract_paths, load_contract
 from runspecimen.errors import ApprovalError, LeaseError, PathEscapeError
 from runspecimen.isolation import plans_match
-from runspecimen.policy import execution_constraints
+from runspecimen.isolation_image import image_records_match
 from runspecimen.events import EventLog, utc_now_iso
 from runspecimen.hashutil import canonical_json_bytes, hash_source, sha256_bytes
 from runspecimen.lease import hold_workspace_lease
@@ -190,7 +190,11 @@ def _approve_under_lease(
         workspace, list(contract.source.roots), list(contract.source.excludes)
     )
     runtime = runtime_provenance(contract, workspace)
-    isolation, policy = execution_constraints(contract, workspace)
+    from runspecimen.policy import execution_constraints_with_image
+
+    isolation, policy, isolation_image = execution_constraints_with_image(
+        contract, workspace
+    )
     approver = local_approver()
     policy_line = "none" if policy is None else f"{policy['id']} ({policy['sha256'][:12]})"
     manifest_line = "none"
@@ -274,6 +278,7 @@ def _approve_under_lease(
         expected_source_hash=source_hash,
         expected_runtime=runtime,
         expected_isolation=isolation,
+        expected_isolation_image=isolation_image,
         expected_policy=policy,
         allow_ttl_refresh=True,
     )
@@ -289,6 +294,7 @@ def complete_approval_document(
     expected_source_hash: str | None = None,
     expected_runtime: dict | None = None,
     expected_isolation: dict | None = None,
+    expected_isolation_image: dict | None = None,
     expected_policy: dict | None = None,
     allow_ttl_refresh: bool = False,
 ) -> dict:
@@ -321,9 +327,18 @@ def complete_approval_document(
     if expected_source_hash is not None and expected_source_hash != source_hash:
         raise ApprovalError("approval aborted (source hash changed since confirm was armed)")
     runtime = expected_runtime if expected_runtime is not None else runtime_provenance(contract, workspace)
-    isolation, policy = execution_constraints(contract, workspace)
+    from runspecimen.policy import execution_constraints_with_image
+
+    isolation, policy, isolation_image = execution_constraints_with_image(
+        contract, workspace
+    )
     if expected_isolation is not None and not plans_match(expected_isolation, isolation):
         raise ApprovalError("approval aborted (isolation backend changed since the prompt)")
+    if expected_isolation_image is not None or isolation_image is not None:
+        if not image_records_match(expected_isolation_image, isolation_image):
+            raise ApprovalError(
+                "approval aborted (isolation image digest changed since the prompt)"
+            )
     if expected_policy is not None and expected_policy != policy:
         raise ApprovalError("approval aborted (policy binding changed since the prompt)")
     approver = local_approver()
@@ -348,6 +363,8 @@ def complete_approval_document(
         "approver": approver,
         "isolation": isolation,
     }
+    if isolation_image is not None:
+        doc["isolation_image"] = isolation_image
     if policy is not None:
         doc["policy"] = policy
     if contract.task_manifest is not None:
@@ -392,20 +409,21 @@ def complete_approval_document(
     atomic_write_json(approval_path(state_dir), doc)
     document_hash = approval_document_hash(doc)
     log = EventLog.for_state_dir(state_dir)
-    log.append(
-        "approval",
-        {
-            "approval_document_hash": document_hash,
-            "contract_hash": contract.contract_hash,
-            "source_hash": source_hash,
-            "runtime_id": runtime["runtime_id"],
-            "expires_at_unix": expires_at,
-            "confirm_channel": confirm_channel,
-            "confirm_evidence": evidence,
-            "approver": approver,
-            "isolation_backend": isolation.get("backend"),
-        },
-    )
+    approval_event: dict[str, Any] = {
+        "approval_document_hash": document_hash,
+        "contract_hash": contract.contract_hash,
+        "source_hash": source_hash,
+        "runtime_id": runtime["runtime_id"],
+        "expires_at_unix": expires_at,
+        "confirm_channel": confirm_channel,
+        "confirm_evidence": evidence,
+        "approver": approver,
+        "isolation_backend": isolation.get("backend"),
+    }
+    if isolation_image is not None:
+        approval_event["isolation_image_digest"] = isolation_image.get("image_digest")
+        approval_event["isolation_image"] = isolation_image.get("image")
+    log.append("approval", approval_event)
     update_state(
         state_dir,
         phase="approved",

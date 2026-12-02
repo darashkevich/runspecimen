@@ -76,11 +76,13 @@ Opt-in backends, only when the contract names them and the tool is on `PATH`:
 | --- | --- | --- |
 | `sandbox-exec` | Seatbelt profile: deny by default, allow the process to run and read the host, allow writes only under the workspace, deny network unless `isolation.network` is true | A complete OS sandbox. Mach lookup and host reads stay allowed so the approved program can start. Profile escape and a hostile approved payload remain. |
 | `bwrap` | Read-only host root, read-write bind of the workspace, network unshared unless `isolation.network` is true | A complete OS sandbox. The approved program keeps the authority of that mount. |
+| `docker` / `podman` | Local OCI image inspect (no pull), digest recorded in `isolation_image` event/approval, `run` with workspace bind-mount, network `none` unless allowed | Perfect isolation, supply-chain provenance, or a verified sandbox. Runtime compromise and container escape remain. |
+| `microvm` | Local image-file sha256, digest recorded in `isolation_image`, invoke operator launcher (`runspecimen-microvm` / `RS_MICROVM_LAUNCHER`) | A hypervisor product or TEE. RunSpecimen does not configure Firecracker itself. |
 
-A declared backend that is not installed fails closed before launch. Validate, approve, and preflight identify that tool by hashing the file. They do not execute it. If the file path or bytes change after approval, launch is refused and no receipt can say the backend was enforced. Resource
+A declared backend that is not installed fails closed before launch. Validate, approve, and preflight identify that tool by hashing the file. For `sandbox-exec` / `bwrap` they do not execute it. Image backends additionally inspect or hash the local image to record a digest (they never pull). If the tool path or bytes, or the image digest, change after approval, launch is refused and no receipt can say the backend was enforced. Resource
 limits (wall clock, capture bytes) are not an isolation backend. The macOS app
 sandbox on the GUI process does not confine a CLI the user runs in Terminal,
-and it does not replace the contract backend.
+and it does not replace the contract backend. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
 
 ## Receipt authentication vs signatures
 
