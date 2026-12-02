@@ -241,6 +241,12 @@ HMAC or Ed25519 signatures, or live provenance. `verify` checks receipt
 integrity, the event chain, and live provenance; it does not check HMAC or
 Ed25519 signatures. `verify-signature` does that, and requires its trust
 inputs (`--contract` for HMAC; `--public-key` or `--key-id` for Ed25519).
+Optional PQ-agile hybrid receipts (`runspecimen hybrid-sign …`) add a
+classical and/or PQ signature sidecar under a named algorithm suite; they
+provide crypto-agility and optional hybrid PQ signatures under approved,
+bounded conditions, do not prove the chosen PQ algorithm is unbreakable, and
+fail closed when a required PQ backend is missing. See
+[PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
 `digest --live` only compares output file bytes to `output_digests`. A diff
 that finds differences still exits 0.
 

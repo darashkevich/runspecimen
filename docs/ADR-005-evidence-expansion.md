@@ -67,6 +67,7 @@ All new artifacts share:
 | `coordination_plan` | Multi-repo readiness | Per-workspace approval preserved |
 | `eval_suite` / `eval_result` | Workflow regression | Fixture/config version binding |
 | `fastpath_config` | Opt-in exact-match skip of eval providers | Suite embed or sidecar; never an approval |
+| `hybrid_signature_receipt` | Opt-in classical + optional PQ hybrid signatures | Sidecar only; named algorithm suites; does not alter certificate schema (see `docs/PQ_HYBRID_RECEIPTS.md`) |
 
 ### Compatibility
 
