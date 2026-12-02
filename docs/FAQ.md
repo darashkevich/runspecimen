@@ -146,6 +146,17 @@ on the new host (`python3 scripts/refresh_showcase.py` for the example, or a
 full approve → run → postflight path). Also remember: contract hash is raw
 file bytes—line endings or whitespace edits change it.
 
+## What is a human-presence receipt?
+
+An opt-in sidecar (`runspecimen human-presence …`) captured at approval time
+after a real-terminal approve (or remote-human confirm). It proves a
+human-presence attestation was produced and verified under approved, bounded
+conditions (challenge nonce, method, verifying key material bound to that
+approval). It does **not** prove the specific human's identity, that they
+understood what they approved, or that no human was coerced. It does not
+change the certificate schema and does not make RunSpecimen an OS sandbox.
+See [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md).
+
 ## Can I run two jobs in parallel?
 
 **Not in the same workspace.** One exclusive `fcntl` lease covers the whole
