@@ -232,6 +232,34 @@ def register_expansion_parsers(sub: Any) -> None:
     _ws(p_e_complete)
     p_e_complete.add_argument("--config", type=Path, required=True)
     p_e_complete.add_argument("--input", required=True)
+    p_e_iva = eval_sub.add_parser(
+        "integrity-verify-attestation",
+        help="Verify a benchmark_attestation artifact_digest offline (Eval Integrity Mode)",
+    )
+    p_e_iva.add_argument("--attestation", type=Path, required=True)
+    p_e_iva.add_argument("--expected-contract-digest", default=None)
+    p_e_iva.add_argument("--expected-model-id", default=None)
+    p_e_iva.add_argument("--expected-dataset-digest", default=None)
+    p_e_iva.add_argument("--expected-grader-digest", default=None)
+    p_e_isa = eval_sub.add_parser(
+        "integrity-sign-attestation",
+        help="HMAC-sign a benchmark attestation (shared-secret MAC; not Ed25519)",
+    )
+    _ws(p_e_isa)
+    p_e_isa.add_argument("--attestation", type=Path, required=True)
+    p_e_isa.add_argument("--key-id", required=True)
+    p_e_isa.add_argument("--output", type=Path, default=None)
+    p_e_ivs = eval_sub.add_parser(
+        "integrity-verify-signed",
+        help="Verify an HMAC-signed benchmark attestation envelope",
+    )
+    _ws(p_e_ivs)
+    p_e_ivs.add_argument("--signed", type=Path, required=True)
+    p_e_ivs.add_argument("--key-id", required=True)
+    p_e_ivs.add_argument("--expected-contract-digest", default=None)
+    p_e_ivs.add_argument("--expected-model-id", default=None)
+    p_e_ivs.add_argument("--expected-dataset-digest", default=None)
+    p_e_ivs.add_argument("--expected-grader-digest", default=None)
 
     # scenes (ten-scene local demo harness)
     p_scenes = sub.add_parser(
@@ -604,4 +632,47 @@ def _eval(args: argparse.Namespace, workspace: Path) -> int:
         _emit(cmp, args, kind="eval")
         drifted = bool(cmp.get("suite_digest_mismatch")) or bool(cmp.get("deltas"))
         return 1 if drifted else 0
+    if args.eval_command == "integrity-verify-attestation":
+        from runspecimen.eval_integrity import verify_attestation_offline
+
+        attestation = read_json(args.attestation)
+        result = verify_attestation_offline(
+            attestation,
+            expected_contract_digest=args.expected_contract_digest,
+            expected_model_id=args.expected_model_id,
+            expected_dataset_digest=args.expected_dataset_digest,
+            expected_grader_digest=args.expected_grader_digest,
+        )
+        _emit(result, args, kind="eval-integrity")
+        return 0 if result.get("ok") else 1
+    if args.eval_command == "integrity-sign-attestation":
+        from runspecimen.atomic import atomic_write_json
+        from runspecimen.eval_integrity import sign_benchmark_attestation
+        from runspecimen.signing import load_signing_key
+
+        attestation = read_json(args.attestation)
+        key = load_signing_key(workspace, args.key_id)
+        signed = sign_benchmark_attestation(attestation, key)
+        output = args.output
+        if output is None:
+            output = Path(str(args.attestation) + ".signed.json")
+        atomic_write_json(output, signed)
+        _emit({"signed_path": str(output), "signed": signed}, args, kind="eval-integrity")
+        return 0
+    if args.eval_command == "integrity-verify-signed":
+        from runspecimen.eval_integrity import verify_signed_benchmark_attestation
+        from runspecimen.signing import load_signing_key
+
+        signed = read_json(args.signed)
+        key = load_signing_key(workspace, args.key_id)
+        result = verify_signed_benchmark_attestation(
+            signed,
+            key,
+            expected_contract_digest=args.expected_contract_digest,
+            expected_model_id=args.expected_model_id,
+            expected_dataset_digest=args.expected_dataset_digest,
+            expected_grader_digest=args.expected_grader_digest,
+        )
+        _emit(result, args, kind="eval-integrity")
+        return 0 if result.get("ok") else 1
     raise RunSpecimenError(f"unknown eval command: {args.eval_command}")

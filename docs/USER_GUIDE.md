@@ -71,6 +71,9 @@ default (`runspecimen snapshot …`). Usage imports keep unknown amounts unknown
 (`runspecimen usage import|summarize`). Cross-repo readiness and eval compare
 are bounded (`coordination`, `eval`). Opt-in exact-match fast path:
 `runspecimen eval complete --config … --input …` (see [FASTPATH.md](FASTPATH.md)).
+Eval Integrity Mode (runner≠grader, N-repeat stability, HMAC benchmark
+attestation) is documented in [EVAL_INTEGRITY.md](EVAL_INTEGRITY.md); CLI:
+`runspecimen eval integrity-verify-attestation|integrity-sign-attestation|integrity-verify-signed`.
 Local demo: `runspecimen scenes`.
 
 ## Install

@@ -64,6 +64,9 @@ protection and does not create a protected boundary.
 - Proof that a scientific or engineering claim is true
 - Equating HMAC shared-secret authentication with digital signatures or absolute
   non-repudiation
+- Proof that a model did not cheat inside an unconfined eval run. Eval Integrity
+  Mode (`docs/EVAL_INTEGRITY.md`) binds approval, digests, and stability into a
+  sidecar attestation; pair with container/microVM isolation for stronger bounds.
 
 ## Isolation (opt-in)
 

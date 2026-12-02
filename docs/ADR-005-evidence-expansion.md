@@ -67,6 +67,7 @@ All new artifacts share:
 | `coordination_plan` | Multi-repo readiness | Per-workspace approval preserved |
 | `eval_suite` / `eval_result` | Workflow regression | Fixture/config version binding |
 | `fastpath_config` | Opt-in exact-match skip of eval providers | Suite embed or sidecar; never an approval |
+| `eval_integrity_contract` / `eval_run_result` / `stability_report` / `benchmark_attestation` | Eval Integrity Mode (runner≠grader, N-repeat, signed attestation) | Sidecar only; see `docs/EVAL_INTEGRITY.md`. Does not alter receipt schema. |
 
 ### Compatibility
 
