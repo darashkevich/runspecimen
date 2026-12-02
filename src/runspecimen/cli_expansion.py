@@ -570,6 +570,87 @@ def register_expansion_parsers(sub: Any) -> None:
 
 
 
+    # attest (open attestation export)
+    p_attest = sub.add_parser(
+        "attest",
+        help="Emit in-toto Statement v1 in DSSE envelope with RunSpecimen predicate",
+        description=(
+            "Generate a standard in-toto attestation from a verified run receipt. "
+            "Verifiable with standard in-toto/DSSE tooling. Optionally anchor with "
+            "RFC 3161 timestamp and/or Rekor transparency-log entry. "
+            "If the signing key is accessible to the agent, the attestation is "
+            "self-description, not independent proof."
+        ),
+    )
+    attest_sub = p_attest.add_subparsers(dest="attest_command", required=True)
+
+    p_att_emit = attest_sub.add_parser(
+        "emit",
+        help="Generate attestation from a verified run",
+    )
+    _ws(p_att_emit)
+    p_att_emit.add_argument("--campaign-id", required=True)
+    p_att_emit.add_argument("--run-id", required=True)
+    p_att_emit.add_argument("--contract", type=Path, default=None)
+    p_att_emit.add_argument(
+        "--sign-key-id",
+        default=None,
+        help="Key ID for signing (HMAC or Ed25519)",
+    )
+    p_att_emit.add_argument(
+        "--sign-scheme",
+        choices=("hmac", "ed25519"),
+        default="ed25519",
+        help="Signing scheme (default: ed25519)",
+    )
+    p_att_emit.add_argument(
+        "--rfc3161-tsa-url",
+        default=None,
+        help="RFC 3161 TSA URL for timestamp anchoring (network required)",
+    )
+    p_att_emit.add_argument(
+        "--rekor",
+        action="store_true",
+        help="Submit to Rekor transparency log (network required)",
+    )
+    p_att_emit.add_argument(
+        "--rekor-url",
+        default="https://rekor.sigstore.dev",
+        help="Rekor server URL (default: public Sigstore)",
+    )
+    p_att_emit.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output path (default: state_dir/attestation.intoto.json)",
+    )
+
+    p_att_verify = attest_sub.add_parser(
+        "verify",
+        help="Verify an attestation's envelope and signature",
+    )
+    _ws(p_att_verify)
+    p_att_verify.add_argument("--attestation", type=Path, required=True)
+    p_att_verify.add_argument(
+        "--public-key",
+        type=Path,
+        default=None,
+        help="Ed25519 public key file for signature verification",
+    )
+    p_att_verify.add_argument(
+        "--key-id",
+        default=None,
+        help="HMAC key ID for signature verification",
+    )
+
+    p_att_show = attest_sub.add_parser(
+        "show",
+        help="Display attestation contents without verification",
+    )
+    p_att_show.add_argument("--attestation", type=Path, required=True)
+
+
+
 def _ws(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--workspace",
@@ -610,6 +691,8 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         return _human_presence(args, workspace)
     if cmd == "mcp-pin":
         return _mcp_pin(args, workspace)
+    if cmd == "attest":
+        return _attest(args, workspace)
     return None
 
 
@@ -1176,3 +1259,40 @@ def _mcp_pin(args: argparse.Namespace, workspace: Path) -> int:
     raise RunSpecimenError(f"unknown mcp-pin command: {args.mcp_pin_command}")
 
 
+
+def _attest(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.attest import (
+        attest_run,
+        load_attestation,
+        verify_attestation,
+    )
+
+    if args.attest_command == "emit":
+        result = attest_run(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            contract_path=args.contract,
+            sign_key_id=args.sign_key_id,
+            sign_scheme=args.sign_scheme,
+            rfc3161_tsa_url=args.rfc3161_tsa_url,
+            rekor=args.rekor,
+            rekor_url=args.rekor_url,
+            output_path=args.output,
+        )
+        _emit(result, args, kind="attest")
+        return 0 if result.get("ok") else 1
+    if args.attest_command == "verify":
+        result = verify_attestation(
+            attestation_path=args.attestation,
+            workspace=workspace,
+            public_key_path=args.public_key,
+            key_id=args.key_id,
+        )
+        _emit(result, args, kind="attest")
+        return 0 if result.get("ok") else 1
+    if args.attest_command == "show":
+        data = load_attestation(args.attestation)
+        _emit(data, args, kind="attest")
+        return 0
+    raise RunSpecimenError(f"unknown attest command: {args.attest_command}")
