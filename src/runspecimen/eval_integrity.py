@@ -10,7 +10,8 @@ This module enforces that:
 IMPORTANT LIMITATIONS (be honest):
 - The attestation proves the run was approved, bounded, and unmodified
 - It does NOT prove the model didn't cheat inside an unconfined run
-- Recommend pairing with container/microVM isolation for stronger guarantees
+- Competition-grade grader/results exclusion requires an independently
+  configured isolation layout; the shipped adapters do not promise that
 - Soft keys on disk are only as strong as filesystem custody
 """
 
@@ -30,7 +31,7 @@ from runspecimen.artifact import (
     verify_artifact_digest,
 )
 from runspecimen.atomic import atomic_write_json, read_json
-from runspecimen.certificate import load_certificate
+from runspecimen.certificate import load_certificate, verify_run_receipt
 from runspecimen.contract import (
     _object_without_duplicates,
     _reject_unknown,
@@ -40,7 +41,12 @@ from runspecimen.contract import (
     _require_sha256_hex,
     _require_str,
 )
-from runspecimen.errors import ContractError, RunSpecimenError, SigningError
+from runspecimen.errors import (
+    CertificateError,
+    ContractError,
+    RunSpecimenError,
+    SigningError,
+)
 from runspecimen.events import utc_now_iso
 from runspecimen.hashutil import canonical_json_bytes, sha256_bytes, sha256_file
 from runspecimen.paths import (
@@ -451,6 +457,57 @@ class StabilityReport:
     graded_result_digests: tuple[str, ...]
 
 
+def _assert_distinct_repeat_bindings(
+    graded_results: list[dict[str, Any]],
+    *,
+    expected_repeats: int | None = None,
+) -> None:
+    """Refuse duplicate/ambiguous N-repeat inputs before counting or signing.
+
+    Requires distinct ``repeat_index`` values, distinct ``run_result_digest``
+    bindings, and intact ``artifact_digest`` when present. Duplicate graded
+    dicts must not satisfy an N-repeat stability verdict.
+    """
+    indices: list[int] = []
+    run_digests: list[str] = []
+    for i, gr in enumerate(graded_results):
+        idx = gr.get("repeat_index")
+        if not isinstance(idx, int):
+            raise EvalIntegrityError(
+                f"graded_results[{i}] missing integer repeat_index"
+            )
+        indices.append(idx)
+        digest = gr.get("run_result_digest")
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise EvalIntegrityError(
+                f"graded_results[{i}] missing distinct run_result_digest binding"
+            )
+        run_digests.append(digest)
+        if "artifact_digest" in gr:
+            try:
+                verify_artifact_digest(gr)
+            except Exception as exc:
+                raise EvalIntegrityError(
+                    f"graded_results[{i}] artifact_digest integrity failed: {exc}"
+                ) from exc
+
+    if len(set(indices)) != len(indices):
+        raise EvalIntegrityError(
+            "duplicate repeat_index in graded results; refusing N-repeat count"
+        )
+    if len(set(run_digests)) != len(run_digests):
+        raise EvalIntegrityError(
+            "duplicate run_result_digest in graded results; refusing N-repeat count"
+        )
+    if expected_repeats is not None and len(graded_results) >= expected_repeats:
+        expected_indices = set(range(expected_repeats))
+        if not expected_indices.issubset(set(indices)):
+            raise EvalIntegrityError(
+                f"graded results must cover distinct expected repeat indices "
+                f"{sorted(expected_indices)}; got {sorted(indices)}"
+            )
+
+
 def compute_stability_report(
     *,
     contract: EvalIntegrityContract,
@@ -462,6 +519,9 @@ def compute_stability_report(
     
     for gr in graded_results:
         _assert_earned_pass(gr)
+    _assert_distinct_repeat_bindings(
+        graded_results, expected_repeats=contract.expected_repeats
+    )
     
     scores = [float(gr["score"]) for gr in graded_results]
     passes = [bool(gr["passed"]) for gr in graded_results]
@@ -840,11 +900,12 @@ def assert_results_not_written_by_runner(
 def load_predecessor_receipt(
     workspace: Path, *, campaign_id: str, run_id: str
 ) -> dict[str, Any]:
-    """Load a predecessor run's certificate.json (chained approval receipt).
+    """Load and verify a predecessor run's certificate (chained approval receipt).
 
     Eval Integrity Mode expects the runner and grader to be separate approved
-    RunSpecimen steps linked by predecessor. This helper only reads the
-    existing receipt; it does not alter certificate schema fields.
+    RunSpecimen steps linked by predecessor. Uses the real receipt verification
+    path (certificate_id recompute, event chain, approval binding, postflight
+    outcome). A stub certificate_id alone is refused.
     """
     workspace = resolve_workspace(workspace)
     validate_id(campaign_id)
@@ -856,10 +917,25 @@ def load_predecessor_receipt(
             f"predecessor receipt missing for {campaign_id}/{run_id}; "
             f"approve+postflight the runner step before grading"
         )
+    try:
+        verified = verify_run_receipt(
+            workspace=workspace,
+            campaign_id=campaign_id,
+            run_id=run_id,
+            require_live_provenance=False,
+        )
+    except CertificateError as exc:
+        raise EvalIntegrityError(
+            f"predecessor receipt for {campaign_id}/{run_id} failed verification: {exc}"
+        ) from exc
     certificate_id = cert.get("certificate_id")
     if not isinstance(certificate_id, str) or not certificate_id:
         raise EvalIntegrityError(
             f"predecessor receipt for {campaign_id}/{run_id} lacks certificate_id"
+        )
+    if verified.get("certificate_id") not in (None, certificate_id):
+        raise EvalIntegrityError(
+            f"predecessor verify result certificate_id mismatch for {campaign_id}/{run_id}"
         )
     return {
         "campaign_id": cert.get("campaign_id", campaign_id),
@@ -867,6 +943,8 @@ def load_predecessor_receipt(
         "certificate_id": certificate_id,
         "contract_hash": cert.get("contract_hash"),
         "schema_version": cert.get("schema_version"),
+        "run_result": cert.get("run_result"),
+        "verified": True,
     }
 
 
@@ -883,6 +961,14 @@ def prepare_grader_step(
     agent cannot have rewritten the grader or planted graded results during the
     runner step.
     """
+    if (
+        predecessor_campaign_id == contract.campaign_id
+        and predecessor_run_id == contract.run_id
+    ):
+        raise EvalIntegrityError(
+            "predecessor must be a distinct runner step "
+            "(campaign_id/run_id cannot match the grader contract identity)"
+        )
     predecessor = load_predecessor_receipt(
         workspace,
         campaign_id=predecessor_campaign_id,
@@ -1043,6 +1129,14 @@ def issue_signed_benchmark_attestation(
     (before writing graded results). Call this helper only after graded results
     exist. Does not execute the model or grader process.
     """
+    if (
+        predecessor_campaign_id == contract.campaign_id
+        and predecessor_run_id == contract.run_id
+    ):
+        raise EvalIntegrityError(
+            "predecessor must be a distinct runner step "
+            "(campaign_id/run_id cannot match the grader contract identity)"
+        )
     predecessor = load_predecessor_receipt(
         workspace,
         campaign_id=predecessor_campaign_id,
@@ -1055,6 +1149,9 @@ def issue_signed_benchmark_attestation(
         raise EvalIntegrityError("cannot issue attestation with no graded results")
     for gr in graded_results:
         _assert_earned_pass(gr)
+    _assert_distinct_repeat_bindings(
+        graded_results, expected_repeats=contract.expected_repeats
+    )
 
     report = compute_stability_report(contract=contract, graded_results=graded_results)
     write_stability_report(workspace, contract.campaign_id, contract.run_id, report)

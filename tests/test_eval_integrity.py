@@ -401,7 +401,7 @@ class TestDigestBoundAndTamperDetected(unittest.TestCase):
     ) -> dict:
         result = {
             "repeat_index": repeat_index,
-            "run_result_digest": "b" * 64,
+            "run_result_digest": f"{repeat_index:02d}" + ("b" * 62),
             "score": score,
             "passed": passed,
             "grader_output": {"details": "evaluation complete"},
@@ -500,7 +500,7 @@ class TestNRepeatStabilityVerdict(unittest.TestCase):
     def _make_graded(self, repeat_index: int, score: float, passed: bool) -> dict:
         result = {
             "repeat_index": repeat_index,
-            "run_result_digest": "d" * 64,
+            "run_result_digest": f"{repeat_index:02d}" + ("d" * 62),
             "score": score,
             "passed": passed,
             "grader_output": {"score": score},
@@ -613,7 +613,7 @@ class TestAttestationOfflineVerification(unittest.TestCase):
     def _make_graded(self, repeat_index: int) -> dict:
         result = {
             "repeat_index": repeat_index,
-            "run_result_digest": "g" * 64,
+            "run_result_digest": f"{repeat_index:02d}" + ("g" * 62),
             "score": 0.95,
             "passed": True,
             "grader_output": {"accuracy": 0.95},
@@ -814,7 +814,7 @@ class TestWriteAndLoadArtifacts(unittest.TestCase):
     def _make_graded(self, repeat_index: int) -> dict:
         result = {
             "repeat_index": repeat_index,
-            "run_result_digest": "i" * 64,
+            "run_result_digest": f"{repeat_index:02d}" + ("i" * 62),
             "score": 0.9,
             "passed": True,
             "grader_output": {"score": 0.9},
@@ -928,28 +928,45 @@ class TestPredecessorAndSigning(unittest.TestCase):
     """Predecessor receipt chaining + HMAC-signed attestation."""
 
     def setUp(self) -> None:
+        from tests.helpers import approve, base_contract, write_contract
+        from runspecimen.certificate import load_certificate
+        from runspecimen.postflight import postflight
+        from runspecimen.preflight import preflight
+        from runspecimen.run import run_contract
+
         self.tmpdir = tempfile.mkdtemp()
         self.workspace = Path(self.tmpdir)
+        (self.workspace / "work").mkdir()
+        (self.workspace / "outputs").mkdir()
         self.dataset_path = self.workspace / "dataset.jsonl"
         self.grader_path = self.workspace / "grader.py"
         self.dataset_path.write_text('{"x": 1}\n')
         self.grader_path.write_text("def grade():\n    return 1\n")
         self.contract = self._make_contract()
-        self.pred_campaign = "runner-campaign"
+        self.pred_campaign = "camp"
         self.pred_run = "runner-001"
-        self.pred_cert_id = "cert-" + ("a" * 60)
-        state_dir = run_state_dir(self.workspace, self.pred_campaign, self.pred_run)
-        state_dir.mkdir(parents=True)
-        atomic_write_json(
-            state_dir / "certificate.json",
-            {
-                "certificate_id": self.pred_cert_id,
-                "campaign_id": self.pred_campaign,
-                "run_id": self.pred_run,
-                "contract_hash": "b" * 64,
-                "schema_version": 2,
-            },
+        out = "outputs/runner-001.json"
+        (self.workspace / "work" / "job.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            f"Path({out!r}).write_text(json.dumps({{'status': 'ok'}}) + '\\n')\n",
+            encoding="utf-8",
         )
+        doc = base_contract(
+            campaign_id=self.pred_campaign,
+            run_id=self.pred_run,
+            outputs={"required": [out]},
+        )
+        doc["postflight"]["json_equals"] = [
+            {"path": out, "field": "status", "equals": "ok"}
+        ]
+        cpath = write_contract(self.workspace, "runner.json", doc)
+        approve(self.workspace, cpath)
+        preflight(contract_path=cpath, workspace=self.workspace)
+        run_contract(contract_path=cpath, workspace=self.workspace)
+        postflight(contract_path=cpath, workspace=self.workspace)
+        cert = load_certificate(run_state_dir(self.workspace, self.pred_campaign, self.pred_run))
+        assert cert is not None
+        self.pred_cert_id = cert["certificate_id"]
         self.key = SigningKey.generate(key_id="eval-integrity-test")
 
     def tearDown(self) -> None:
@@ -962,6 +979,28 @@ class TestPredecessorAndSigning(unittest.TestCase):
             self.workspace, campaign_id=self.pred_campaign, run_id=self.pred_run
         )
         self.assertEqual(pred["certificate_id"], self.pred_cert_id)
+        self.assertTrue(pred.get("verified"))
+
+    def test_stub_predecessor_fails_closed(self) -> None:
+        stub_campaign = "stub-camp"
+        stub_run = "stub-run"
+        state_dir = run_state_dir(self.workspace, stub_campaign, stub_run)
+        state_dir.mkdir(parents=True)
+        atomic_write_json(
+            state_dir / "certificate.json",
+            {
+                "certificate_id": "cert-" + ("a" * 60),
+                "campaign_id": stub_campaign,
+                "run_id": stub_run,
+                "contract_hash": "b" * 64,
+                "schema_version": 2,
+            },
+        )
+        with self.assertRaises(EvalIntegrityError) as ctx:
+            load_predecessor_receipt(
+                self.workspace, campaign_id=stub_campaign, run_id=stub_run
+            )
+        self.assertIn("verification", str(ctx.exception).lower())
 
     def test_missing_predecessor_fails(self) -> None:
         with self.assertRaises(EvalIntegrityError):
@@ -1120,7 +1159,7 @@ class TestPredecessorAndSigning(unittest.TestCase):
         return bind_artifact_digest(
             {
                 "repeat_index": repeat_index,
-                "run_result_digest": "d" * 64,
+                "run_result_digest": f"{repeat_index:02d}" + ("d" * 62),
                 "score": 1.0,
                 "passed": True,
                 "grader_output": {"score": 1.0},

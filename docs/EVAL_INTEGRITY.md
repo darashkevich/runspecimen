@@ -72,9 +72,12 @@ earned-pass checks, and a stability summary.
 
 It does **not** prove the model did not cheat inside an **unconfined** run
 (for example by reading labels, rewriting the grader in memory, or calling an
-external oracle). Pair Eval Integrity Mode with container/microVM isolation
-adapters that keep the grader and results out of the model’s reach when you
-need competition-grade guarantees.
+external oracle). Competition-grade grader/results exclusion requires an
+**independently configured** isolation layout (for example your own
+container/microVM harness that mounts the workspace read-only for the model
+and keeps grader/results out of that mount). The shipped OCI/microVM adapters
+bind the workspace without that exclusion, so they do not by themselves provide
+competition-grade separation.
 
 HMAC authentication of the attestation is a **shared-secret MAC**, not a
 digital signature and not non-repudiation. Soft keys on disk are only as strong
