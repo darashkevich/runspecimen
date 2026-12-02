@@ -170,4 +170,4 @@ demo that bypasses approval. It drives the same CLI ceremony documented above.
 - Read the [Threat model](THREAT_MODEL.md) for security boundaries
 - Run `runspecimen about` for a product summary
 - Run `runspecimen dashboard --workspace . --contract contract.json --open`
-  to see the read-only local dashboard (cannot approve or execute)
+  to see the read-only local dashboard (cannot approve or execute through the app)

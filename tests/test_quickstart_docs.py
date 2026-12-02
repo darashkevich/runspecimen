@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from tests.helpers import ROOT, SRC
+
 QUICKSTART = ROOT / "docs" / "QUICKSTART.md"
 DEMO_RC = ROOT / "scripts" / "demo_rc.sh"
 
@@ -63,11 +65,15 @@ class QuickstartDocTests(unittest.TestCase):
         self.assertIn("was blocked", text.lower())
 
     def test_quickstart_commands_match_quickstart_output(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
         completed = subprocess.run(
             [sys.executable, "-m", "runspecimen", "quickstart"],
             check=False,
             capture_output=True,
             text=True,
+            env=env,
+            cwd=str(ROOT),
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         quickstart_text = QUICKSTART.read_text(encoding="utf-8")
