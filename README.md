@@ -49,6 +49,7 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 - [Reproduction receipts](docs/REPRODUCTION_RECEIPTS.md) — PoC run evidence for AI-found vulns (wraps existing certificate; not proof the vuln is real)
 - [Human-presence receipts](docs/HUMAN_PRESENCE.md) — opt-in presence attestation at approval (not identity / not an OS sandbox)
 - [MCP tool pinning](docs/MCP_PINNING.md) — opt-in tool-definition pins + call receipts (not proof the MCP server is trustworthy)
+- [Eval Integrity Mode](docs/EVAL_INTEGRITY.md) — runner≠grader benchmark attestation (honest bounds)
 - [Ed25519 receipts (optional)](docs/ED25519_RECEIPTS.md) — offline public-key verify
 - [Phased roadmap](docs/ROADMAP_PHASED.md) — feature and UX pipeline
 - [ADR-003 iOS companion observation](docs/ADR-003-ios-companion-observation.md) — remote observe / attention (Accepted defaults: loopback HTTP OK; LAN TLS + Tailscale preferred)

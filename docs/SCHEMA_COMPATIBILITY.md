@@ -7,10 +7,13 @@ authentication remains a shared-secret MAC and is not a schema version by itself
 Evidence-layer sidecar documents (task manifests, evidence reports, freshness
 reports, config bundles, decisions, snapshots, usage ledgers, coordination
 plans, eval suites/results, fastpath configs, reproduction receipts,
-human-presence receipts, MCP tool-pin receipts) use
+human-presence receipts, MCP tool-pin receipts, and Eval Integrity Mode
+`eval_integrity_contract` / `grader_spec` / `eval_run_result` /
+`stability_report` / `benchmark_attestation`) use
 `schema_kind` + `schema_version` + `artifact_digest` as defined in
-`docs/ADR-005-evidence-expansion.md`. Unsupported kinds/versions fail closed.
-They do not replace `verify`.
+`docs/ADR-005-evidence-expansion.md` and `docs/EVAL_INTEGRITY.md`.
+Unsupported kinds/versions fail closed. They do not replace `verify` and do
+not rewrite receipt `certificate.json` fields.
 
 ## Contract versions
 
@@ -106,4 +109,5 @@ without the field. Legacy receipts without a bound approval fail verify.
 | 0.2.0-rc.10 and earlier | `version: 1` | Legacy (no `schema_version`) |
 | Phase 0+ (this roadmap) | `version: 1` | Legacy **or** `schema_version: 1` |
 | Evidence expansion (ADR-005) | `version: 1` + sidecar kinds | Receipt optional `evidence_attestation` |
+| Eval Integrity Mode | `version: 1` + integrity sidecars | Unchanged receipts; HMAC envelope is a separate signed attestation file |
 | 0.2.0rc15 approval binding | `version: 1` | `schema_version: 2` (current). Schema `1` and legacy still parse, then fail closed without a bound approval. |

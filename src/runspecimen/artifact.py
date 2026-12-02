@@ -34,6 +34,12 @@ SCHEMA_KINDS = frozenset(
         "reproduction_receipt",
         "human_presence_receipt",
         "mcp_tool_pin_receipt",
+        # Eval Integrity Mode schema kinds (additive; see docs/EVAL_INTEGRITY.md)
+        "eval_integrity_contract",
+        "grader_spec",
+        "eval_run_result",
+        "stability_report",
+        "benchmark_attestation",
     }
 )
 
