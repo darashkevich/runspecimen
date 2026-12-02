@@ -94,6 +94,18 @@ RunSpecimen supports opt-in isolation on macOS (`sandbox-exec`) and Linux (`bwra
 If you declare an isolation backend that isn't installed, the run fails closed. The receipt field `isolation.residual` describes what the profile still allows. CPU and memory limits are not part of either backend.
 </details>
 
+<details>
+<summary>Exfiltration tripwire (opt-in)</summary>
+
+Optional contract `tripwire` plants unique fake credentials and, when network
+is allowed through isolation, records outbound hosts via a local proxy. The
+receipt attests bait planted/read/seen and hosts contacted vs allowed. A clean
+tripwire only means bait was not seen on watched channels — it does **not**
+prove nothing leaked. On macOS the ledger only sees proxied traffic; tools that
+ignore proxy settings are blocked, not logged. The proxy does not decrypt HTTPS.
+See [TRIPWIRE.md](TRIPWIRE.md).
+</details>
+
 ## Why does approval require a terminal?
 
 Approval must happen in a real terminal where a human types `APPROVE`. This prevents scripts or AI agents from automatically approving commands without human oversight.

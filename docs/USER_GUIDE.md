@@ -228,6 +228,7 @@ Start from `examples/demo_contract.json`. Minimal surface (version 1):
 | `predecessor` | Gate on a prior run’s postflight / failure, or `null` |
 | `postflight.*` | Exit code, output existence/SHA, JSON field equality, source unchanged |
 | `isolation` | Optional. `backend`: `none` (default), `sandbox-exec`, or `bwrap`. `network: true` is refused when backend is `none` |
+| `tripwire` | Optional. Exfiltration tripwire: plant canary bait and (when network is allowed) record hosts via a local proxy. Requires `isolation.backend` of `sandbox-exec` or `bwrap`. See [TRIPWIRE.md](TRIPWIRE.md). Honest limit: clean ≠ proved no leak |
 | `policy` | Optional. `{id, path, sha256}` of a JSON file inside the workspace. Ceilings apply before approval |
 
 `runspecimen isolation` lists backends on this host. `runspecimen retain` copies
