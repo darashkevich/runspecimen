@@ -245,6 +245,119 @@ def register_expansion_parsers(sub: Any) -> None:
         help="Only materialize fixtures and print human APPROVE instructions",
     )
 
+    # human-presence (opt-in proof of human presence at approval time)
+    p_hp = sub.add_parser(
+        "human-presence",
+        help=(
+            "Emit/verify an opt-in human_presence_receipt sidecar "
+            "(not identity proof; not an OS sandbox)"
+        ),
+        description=(
+            "After a real-terminal approve (or remote-human confirm), optionally "
+            "capture a signed human-presence attestation bound to that approval. "
+            "Proves a presence attestation was produced and verified under "
+            "approved, bounded conditions. Does not prove the specific human's "
+            "identity, that they understood what they approved, or that no human "
+            "was coerced. Secure Enclave is a documented interface that fails "
+            "closed without a real helper (never fakes hardware). See "
+            "docs/HUMAN_PRESENCE.md."
+        ),
+    )
+    hp_sub = p_hp.add_subparsers(dest="human_presence_command", required=True)
+
+    p_hp_challenge = hp_sub.add_parser(
+        "challenge",
+        help="Write a time-bound challenge nonce bound to the live approval",
+    )
+    _ws(p_hp_challenge)
+    p_hp_challenge.add_argument("--campaign-id", required=True)
+    p_hp_challenge.add_argument("--run-id", required=True)
+    p_hp_challenge.add_argument(
+        "--method",
+        choices=("tty_challenge", "secure_enclave", "software_mock"),
+        default="tty_challenge",
+        help="Attestation method to bind into the challenge (default: tty_challenge)",
+    )
+    p_hp_challenge.add_argument(
+        "--ttl-sec",
+        type=int,
+        default=120,
+        help="Challenge lifetime in seconds (default: 120)",
+    )
+
+    p_hp_emit = hp_sub.add_parser(
+        "emit",
+        help="Complete attestation and write human_presence_receipt.json",
+    )
+    _ws(p_hp_emit)
+    p_hp_emit.add_argument("--campaign-id", required=True)
+    p_hp_emit.add_argument("--run-id", required=True)
+    p_hp_emit.add_argument(
+        "--method",
+        choices=("tty_challenge", "secure_enclave", "software_mock"),
+        default="tty_challenge",
+        help="Attestation method (default: tty_challenge)",
+    )
+    p_hp_emit.add_argument(
+        "--ttl-sec",
+        type=int,
+        default=120,
+        help="Challenge lifetime when creating a fresh challenge (default: 120)",
+    )
+    p_hp_emit.add_argument(
+        "--reuse-challenge",
+        action="store_true",
+        help="Reuse a pending challenge file instead of creating a new one",
+    )
+    p_hp_emit.add_argument(
+        "--helper",
+        type=Path,
+        default=None,
+        help="Optional Secure Enclave companion helper path (fail-closed if missing)",
+    )
+    p_hp_emit.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow software_mock method (test-only; never claims Secure Enclave)",
+    )
+    p_hp_emit.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output path (default: .runspecimen/runs/.../human_presence_receipt.json)",
+    )
+
+    p_hp_verify = hp_sub.add_parser(
+        "verify",
+        help="Verify the human-presence sidecar against the live approval",
+    )
+    _ws(p_hp_verify)
+    p_hp_verify.add_argument("--campaign-id", required=True)
+    p_hp_verify.add_argument("--run-id", required=True)
+    p_hp_verify.add_argument(
+        "--receipt",
+        type=Path,
+        default=None,
+        help="Path to human_presence_receipt.json (default: under the run state dir)",
+    )
+    p_hp_verify.add_argument(
+        "--verify-key",
+        type=Path,
+        default=None,
+        help="HMAC verifying key document (default: human_presence_<key_id>.hmac.key)",
+    )
+    p_hp_verify.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow verifying a software-test mock receipt (tests only)",
+    )
+
+    p_hp_show = hp_sub.add_parser(
+        "show",
+        help="Print a recorded human-presence receipt (not live verify)",
+    )
+    p_hp_show.add_argument("--receipt", type=Path, required=True)
+
 
 def _ws(p: argparse.ArgumentParser) -> None:
     p.add_argument(
@@ -280,6 +393,8 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         result = run_scenes(workspace=workspace, prepare_only=bool(args.prepare_only))
         _emit(result, args, kind="scenes")
         return 0 if result.get("ok") else 1
+    if cmd == "human-presence":
+        return _human_presence(args, workspace)
     return None
 
 
@@ -605,3 +720,69 @@ def _eval(args: argparse.Namespace, workspace: Path) -> int:
         drifted = bool(cmp.get("suite_digest_mismatch")) or bool(cmp.get("deltas"))
         return 1 if drifted else 0
     raise RunSpecimenError(f"unknown eval command: {args.eval_command}")
+
+
+def _human_presence(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.human_presence import (
+        build_challenge,
+        emit_human_presence_receipt,
+        show_human_presence_receipt,
+        verify_human_presence_receipt,
+    )
+
+    if args.human_presence_command == "show":
+        result = show_human_presence_receipt(args.receipt)
+        _emit(result, args, kind="human-presence")
+        return 0
+
+    if args.human_presence_command == "challenge":
+        if args.method == "software_mock":
+            raise RunSpecimenError(
+                "software_mock challenges are test-only; use the Python API with "
+                "allow_software_mock, not the public CLI challenge verb"
+            )
+        result = build_challenge(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            method=args.method,
+            ttl_sec=int(args.ttl_sec),
+        )
+        _emit(result, args, kind="human-presence")
+        return 0 if result.get("ok") else 1
+
+    if args.human_presence_command == "emit":
+        if args.method == "software_mock" and not bool(args.allow_software_mock):
+            raise RunSpecimenError(
+                "software_mock requires --allow-software-mock (test-only; "
+                "never a Secure Enclave result)"
+            )
+        result = emit_human_presence_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            method=args.method,
+            ttl_sec=int(args.ttl_sec),
+            helper_path=args.helper,
+            allow_software_mock=bool(args.allow_software_mock),
+            reuse_challenge=bool(args.reuse_challenge),
+            out_path=args.out,
+        )
+        _emit(result, args, kind="human-presence")
+        return 0 if result.get("ok") else 1
+
+    if args.human_presence_command == "verify":
+        result = verify_human_presence_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            receipt_path=args.receipt,
+            verify_key_path=args.verify_key,
+            allow_software_mock=bool(args.allow_software_mock),
+        )
+        _emit(result, args, kind="human-presence")
+        return 0 if result.get("ok") else 1
+
+    raise RunSpecimenError(
+        f"unknown human-presence command: {args.human_presence_command}"
+    )

@@ -67,6 +67,7 @@ All new artifacts share:
 | `coordination_plan` | Multi-repo readiness | Per-workspace approval preserved |
 | `eval_suite` / `eval_result` | Workflow regression | Fixture/config version binding |
 | `fastpath_config` | Opt-in exact-match skip of eval providers | Suite embed or sidecar; never an approval |
+| `human_presence_receipt` | Opt-in human-presence attestation at approval | Sidecar only; does not alter certificate schema (see `docs/HUMAN_PRESENCE.md`) |
 
 ### Compatibility
 

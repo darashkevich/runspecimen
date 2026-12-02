@@ -73,6 +73,24 @@ are bounded (`coordination`, `eval`). Opt-in exact-match fast path:
 `runspecimen eval complete --config … --input …` (see [FASTPATH.md](FASTPATH.md)).
 Local demo: `runspecimen scenes`.
 
+## Human-presence receipts (opt-in)
+
+After a real-terminal `approve`, optionally bind a presence attestation to that
+approval without changing `certificate.json`:
+
+```bash
+runspecimen human-presence emit --workspace . --campaign-id CAMP --run-id RUN \
+  --method tty_challenge
+runspecimen human-presence verify --workspace . --campaign-id CAMP --run-id RUN
+```
+
+This proves a human-presence attestation was produced and verified under
+approved, bounded conditions. It does **not** prove the specific human's
+identity, that they understood what they approved, or that no human was
+coerced. The Secure Enclave method is a documented interface that fails closed
+without a real helper (never fakes hardware). Details:
+[HUMAN_PRESENCE.md](HUMAN_PRESENCE.md).
+
 ## Install
 
 Requirements: Python 3.9+, POSIX (`fcntl` leases), stdlib only.
