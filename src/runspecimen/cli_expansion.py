@@ -649,6 +649,71 @@ def register_expansion_parsers(sub: Any) -> None:
     )
     p_att_show.add_argument("--attestation", type=Path, required=True)
 
+    # audit-pack (paid Audit Pack — supporting evidence, not certification)
+    p_audit = sub.add_parser(
+        "audit-pack",
+        help=(
+            "Build a verifiable Audit Pack archive with control-mapping report, "
+            "dependency closure, and SBOM/AIBOM export"
+        ),
+        description=(
+            "Bundles receipts, contract, policy, approvals, optional in-toto "
+            "attestation, dependency closure, SBOM/AIBOM, and an offline verifier "
+            "into one archive. Emits a control-mapping report framed as "
+            "supporting evidence for OWASP ASI01/ASI05, NIST agent-identity "
+            "tenets, and SOC 2 / ISO 42001 / EU AI Act Art. 12/14 deployer-side "
+            "questionnaires — never as a compliance claim. Not a certification "
+            "and not proof of workload correctness."
+        ),
+    )
+    audit_sub = p_audit.add_subparsers(dest="audit_pack_command", required=True)
+
+    p_audit_build = audit_sub.add_parser(
+        "build",
+        help="Build an Audit Pack outside the workspace",
+    )
+    _ws(p_audit_build)
+    p_audit_build.add_argument("--campaign-id", required=True)
+    p_audit_build.add_argument("--run-id", required=True)
+    p_audit_build.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Empty destination directory outside the workspace",
+    )
+    p_audit_build.add_argument("--contract", type=Path, default=None)
+    p_audit_build.add_argument(
+        "--chain",
+        action="store_true",
+        help="Include predecessor run packs under predecessors/",
+    )
+    p_audit_build.add_argument(
+        "--no-attestation",
+        action="store_true",
+        help="Do not emit/include an in-toto attestation in the pack",
+    )
+    p_audit_build.add_argument(
+        "--no-zip",
+        action="store_true",
+        help="Skip writing the companion .zip archive",
+    )
+    p_audit_build.add_argument(
+        "--require-complete-controls",
+        action="store_true",
+        help="Refuse to finish when any mapped control lacks backing evidence",
+    )
+
+    p_audit_verify = audit_sub.add_parser(
+        "verify",
+        help="Offline-verify an Audit Pack directory (no network)",
+    )
+    p_audit_verify.add_argument(
+        "--pack",
+        type=Path,
+        required=True,
+        help="Path to an Audit Pack directory",
+    )
+
 
 
 def _ws(p: argparse.ArgumentParser) -> None:
@@ -693,6 +758,8 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         return _mcp_pin(args, workspace)
     if cmd == "attest":
         return _attest(args, workspace)
+    if cmd == "audit-pack":
+        return _audit_pack(args, workspace)
     return None
 
 
@@ -1296,3 +1363,27 @@ def _attest(args: argparse.Namespace, workspace: Path) -> int:
         _emit(data, args, kind="attest")
         return 0
     raise RunSpecimenError(f"unknown attest command: {args.attest_command}")
+
+
+def _audit_pack(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.audit_pack import verify_audit_pack, write_audit_pack
+
+    if args.audit_pack_command == "build":
+        result = write_audit_pack(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            out_dir=args.out,
+            contract_path=args.contract,
+            include_chain=bool(args.chain),
+            include_attestation=not bool(args.no_attestation),
+            zip_archive=not bool(args.no_zip),
+            require_complete_controls=bool(args.require_complete_controls),
+        )
+        _emit(result, args, kind="audit-pack")
+        return 0 if result.get("ok") else 1
+    if args.audit_pack_command == "verify":
+        result = verify_audit_pack(args.pack)
+        _emit(result, args, kind="audit-pack")
+        return 0 if result.get("ok") else 1
+    raise RunSpecimenError(f"unknown audit-pack command: {args.audit_pack_command}")
