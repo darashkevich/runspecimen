@@ -559,13 +559,20 @@ def verify_reproduction_pack(
     if isinstance(contract_rel, str) and contract_rel:
         contract = load_contract(pack / contract_rel)
 
+    if require_live_provenance and contract is None:
+        raise ReproductionError(
+            "require_live_provenance is set but the pack has no contract entry; "
+            "refusing to weaken live provenance (pass require_live_provenance=False "
+            "/ --skip-live-provenance to opt out explicitly)"
+        )
+
     result = verify_reproduction_receipt(
         workspace=pack,
         campaign_id=campaign_id,
         run_id=run_id,
         receipt_path=receipt_path,
         contract=contract,
-        require_live_provenance=require_live_provenance and contract is not None,
+        require_live_provenance=require_live_provenance,
     )
     result["pack"] = str(pack)
     result["manifest_kind"] = "reproduction_pack"
