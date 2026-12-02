@@ -183,7 +183,7 @@ launcher runs only if a later command starts it.
 ## Residual risks
 
 The wall-clock timeout kills the launched process group, but detached or hostile
-process behavior is outside the security boundary. `0.2.0rc16` records cleanup
+process behavior is outside the security boundary. `0.2.0rc16` and later records cleanup
 as `cleanup_scope=process_group`: a descendant that called `setsid()`, SIGKILL
 of both the supervisor and the bind watchdog, or an unwritable state directory
 after the group is stopped can still leave work or a stale `phase=running`

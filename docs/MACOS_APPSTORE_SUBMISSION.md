@@ -1,7 +1,7 @@
 # Mac App Store submission — human-only steps
 
 This file is the ordered checklist for uploading **0.1.6 (16)** with bundled
-engine **0.2.0rc16**. It does not upload, sign with a Distribution identity,
+engine **0.2.0rc17**. It does not upload, sign with a Distribution identity,
 create profiles, accept agreements, or submit for review.
 
 In-repo packaging: [apps/macos/APP_STORE.md](../apps/macos/APP_STORE.md),
@@ -14,7 +14,7 @@ Never pass `-allowProvisioningUpdates`.
 | Item | Status on this branch |
 | --- | --- |
 | Marketing version / build | **0.1.6 (16)** in `project.yml`, `Info-mas.plist`, `Resources/Info.plist`, ASC metadata |
-| Bundled engine gate | freeze / `--mas` must match `src/runspecimen/__version__` = **0.2.0rc16** |
+| Bundled engine gate | freeze / `--mas` must match `src/runspecimen/__version__` = **0.2.0rc17** |
 | App Sandbox + Hardened Runtime | `Entitlements/RunSpecimen.mas.entitlements`; `ENABLE_HARDENED_RUNTIME=YES` |
 | Helper inherit sandbox | `Entitlements/RunSpecimen.helper.entitlements` (sandbox + inherit + PyInstaller JIT exceptions) |
 | Privacy manifest | `Resources/PrivacyInfo.xcprivacy` (`NSPrivacyTracking=false`, empty collected types, UserDefaults `CA92.1`, SystemBootTime `35F9.1`, FileTimestamp `C617.1` + `3B52.1`) |
@@ -71,7 +71,7 @@ fi
 cd apps/macos
 RS_FREEZE_PYTHON="$PREFIX/bin/python3.12" \
   ./Scripts/freeze_helper.sh --enable --require --verify
-Helpers/payload/runspecimen --version   # must contain 0.2.0rc16
+Helpers/payload/runspecimen --version   # must contain 0.2.0rc17
 ```
 
 ### 3. Archive and sign in Xcode with the existing identity
@@ -141,7 +141,7 @@ Create or reopen macOS version **0.1.6**. Paste from
 | Copyright | Copyright © 2026 Yahor Darashkevich. Apache-2.0. |
 | Build | select the uploaded **16** binary after processing |
 
-Confirm the selected build's engine is **0.2.0rc16** before attaching it.
+Confirm the selected build's engine is **0.2.0rc17** before attaching it.
 
 ### 7. Export compliance
 
@@ -164,7 +164,7 @@ uploaders, ads, accounts, or phone-home). Align Connect with
 
 ### 9. Screenshots
 
-Current Connect set (2880×1800, Store channel **0.1.6 (16)** / **0.2.0rc16**):
+Current Connect set (2880×1800, Store channel **0.1.6 (16)** / **0.2.0rc17**):
 
 1. [01-main.png](../apps/macos/asc-kit/screenshots/01-main.png) — Main Console with brand + Bundled Helpers + status (not Terminal.app)
 2. [02-doctor.png](../apps/macos/asc-kit/screenshots/02-doctor.png) — Doctor / native status JSON

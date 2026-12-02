@@ -4,6 +4,25 @@
 
 No unreleased changes.
 
+## 0.2.0rc17 - 2026-12-02
+
+### Features
+
+- Validate narrow MCP calls before launching the CLI (#89). MCP calls now validate against advertised tool properties before resolving or launching the CLI, returning readable errors for malformed params/name values. The canonical server also serves Antigravity.
+- Use the CLI Python interpreter in generated demo contracts (#90). `init-demo` now uses `sys.executable` so generated argv names the CLI interpreter explicitly, avoiding conflicts when another `python3` is on PATH.
+
+### Fixes
+
+- Keep Python 3.9 CI coverage on Ubuntu 24.04 (#91). Python 3.9 setup failed because ubuntu-latest now uses Ubuntu 26.04, for which setup-python has no 3.9 distribution. The 3.9 matrix entry now uses ubuntu-24.04; all eight release-check combinations and every existing test step remain unchanged.
+
+### Packaging/Docs
+
+- Pin Homebrew formula to PyPI 0.2.0rc16 sdist (#87).
+- Record published 0.2.0rc16, GHSA-8357-m9wf-gjh9 advisory, and updated manifest digests (#85, #86).
+- macOS App Store 0.1.6 upload checklist and 2880×1800 screenshots documentation (#88).
+
+Upgrade: `pip install --upgrade --pre runspecimen==0.2.0rc17`. Tag `v0.2.0-rc.17` is not yet pushed (this is a release candidate preparation).
+
 ## 0.2.0rc16 - 2026-11-01
 
 - SIGTERM, SIGHUP, and SIGINT during `runspecimen run` go through process-group cleanup and record an interrupted outcome. A detached supervisor keeps the contract process group bounded by `wall_timeout_sec` if the CLI is SIGKILLed, its group dies, or it is SIGSTOPped. The lease stays held until the group is confirmed empty; otherwise the run is recorded as `cleanup_pending`. `killpg` EPERM, failed `ps` probes, and unreadable `/proc` entries count as unknown membership, including the Darwin zombie-only case. Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) (affected `>=0.2.0rc3,<0.2.0rc16`).

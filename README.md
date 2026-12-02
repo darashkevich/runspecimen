@@ -2,13 +2,13 @@
 
 RunSpecimen is a local safety and evidence layer for AI-driven research and engineering commands.
 
-**Current package version (this branch):** `0.2.0rc16`  
-**Release:** [v0.2.0-rc.16](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.16) / PyPI `runspecimen==0.2.0rc16` (identical bytes; checksum-only, not SLSA-attested).  
-Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `v0.2.0-rc.12` through `v0.2.0-rc.15`. See [docs/RELEASE_IDENTITY.md](docs/RELEASE_IDENTITY.md).
+**Current package version (this branch):** `0.2.0rc17`  
+**Previous release:** [v0.2.0-rc.16](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.16) / PyPI `runspecimen==0.2.0rc16` (identical bytes; checksum-only, not SLSA-attested).  
+Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `v0.2.0-rc.12` through `v0.2.0-rc.16`. See [docs/RELEASE_IDENTITY.md](docs/RELEASE_IDENTITY.md).
 
-**Current version:** `0.2.0rc16`  
-**GitHub release:** [v0.2.0-rc.16](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.16)  
-**PyPI:** `runspecimen==0.2.0rc16`  
+**Current version:** `0.2.0rc17`  
+**GitHub release:** tag `v0.2.0-rc.17` has not been pushed (release candidate preparation)  
+**PyPI:** not published (release candidate preparation)  
 **Homebrew:** `brew install darashkevich/runspecimen/runspecimen` (tap still served `0.2.0rc15` on 2026-11-01)
 
 <details>
@@ -22,7 +22,7 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 
 ## What it does
 
-`0.2.0rc16` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, and process-group cleanup on SIGTERM/SIGHUP. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec` and `bwrap` are not an OS sandbox. Published `0.2.0rc12` rejects `isolation` and `policy`.
+`0.2.0rc17` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, and process-group cleanup on SIGTERM/SIGHUP. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec` and `bwrap` are not an OS sandbox. Published `0.2.0rc12` rejects `isolation` and `policy`.
 
 ## Requirements
 
@@ -59,13 +59,13 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 ### From PyPI
 
 ```bash
-python3 -m pip install --pre runspecimen==0.2.0rc16
+python3 -m pip install --pre runspecimen==0.2.0rc17
 runspecimen --version
 ```
 
-Pin the version. pip will not select an RC without `--pre` or `==0.2.0rc16`. The rc11 draft tag must stay unpublished.
+Pin the version. pip will not select an RC without `--pre` or `==0.2.0rc17`. The rc11 draft tag must stay unpublished.
 
-PyPI project: [runspecimen 0.2.0rc16](https://pypi.org/project/runspecimen/0.2.0rc16/)
+PyPI project: [runspecimen 0.2.0rc17](https://pypi.org/project/runspecimen/0.2.0rc17/) (not published until rc17 is released)
 
 ### From Homebrew
 
@@ -96,30 +96,32 @@ Details in [docs/FAQ.md](docs/FAQ.md#why-does-runspecimen---version-show-an-olde
 Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen). On 2026-11-01 it still pinned the `v0.2.0-rc.15` sdist (not `main`, not rc16).
 
 ```bash
-pip install --pre runspecimen==0.2.0rc16
+pip install --pre runspecimen==0.2.0rc17
 # or with pipx for isolated installs:
-pipx install --pip-args=--pre 'runspecimen==0.2.0rc16'
+pipx install --pip-args=--pre 'runspecimen==0.2.0rc17'
 
-runspecimen --version   # should show 0.2.0rc16
+runspecimen --version   # should show 0.2.0rc17
 ```
 
-Pin the version explicitly. pip will not select an RC without `--pre` or `==0.2.0rc16`.
+Pin the version explicitly. pip will not select an RC without `--pre` or `==0.2.0rc17`.
 
-PyPI project: [runspecimen 0.2.0rc16](https://pypi.org/project/runspecimen/0.2.0rc16/)
+PyPI project: [runspecimen 0.2.0rc17](https://pypi.org/project/runspecimen/0.2.0rc17/) (not published until rc17 is released)
 
 ### From GitHub release
 
+After rc17 is published:
+
 ```bash
-python3 -m pip install --pre https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.16/runspecimen-0.2.0rc16-py3-none-any.whl
+python3 -m pip install --pre https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/runspecimen-0.2.0rc17-py3-none-any.whl
 ```
 
 Or from source tarball:
 
 ```bash
-python3 -m pip install --pre https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.16/runspecimen-0.2.0rc16.tar.gz
+python3 -m pip install --pre https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/runspecimen-0.2.0rc17.tar.gz
 ```
 
-Verify checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.16/SHA256SUMS)
+After publication, verify checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/SHA256SUMS)
 
 ### From local clone
 
@@ -351,7 +353,7 @@ RunSpecimen stops agents from approving through the app. However:
   public-key trust anchor; a key embedded only in the receipt is never enough
   for `ok: true`. Soft keys on disk are not absolute non-repudiation.
 - Default `isolation.backend` is `none`: the workload is not confined. Published
-  `0.2.0rc16` accepts opt-in `sandbox-exec` and `bwrap` when the contract names
+  `0.2.0rc17` accepts opt-in `sandbox-exec` and `bwrap` when the contract names
   them and the tool is installed; a missing tool fails closed. Those backends
   can confine writes to the workspace and deny network. They are not an OS
   sandbox. Linux CI installs bubblewrap and runs a real `bwrap` spawn

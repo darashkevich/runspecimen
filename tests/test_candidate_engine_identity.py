@@ -28,9 +28,9 @@ def _copy_identity_tree(destination: Path) -> None:
 class CandidateEngineIdentityTests(unittest.TestCase):
     def test_repository_candidate_docs_match_version(self) -> None:
         release_check.check_candidate_engine_docs(ROOT)
-        self.assertEqual(release_check.load_python_version(ROOT), "0.2.0rc16")
+        self.assertEqual(release_check.load_python_version(ROOT), "0.2.0rc17")
         self.assertEqual(
-            release_check.plugin_version_for_python("0.2.0rc16"), "0.2.0-rc.16"
+            release_check.plugin_version_for_python("0.2.0rc17"), "0.2.0-rc.17"
         )
 
     def test_stale_current_candidate_doc_is_rejected(self) -> None:
@@ -40,8 +40,8 @@ class CandidateEngineIdentityTests(unittest.TestCase):
             target = root / "docs/RELEASE_IDENTITY.md"
             before = target.read_text(encoding="utf-8")
             after = before.replace(
+                "identifies as **`0.2.0rc17`** / **`0.2.0-rc.17`**",
                 "identifies as **`0.2.0rc16`** / **`0.2.0-rc.16`**",
-                "identifies as **`0.2.0rc15`** / **`0.2.0-rc.15`**",
             )
             self.assertNotEqual(before, after)
             target.write_text(after, encoding="utf-8")

@@ -19,6 +19,6 @@ privileged attacker from replacing an entire local history.
 - [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9)
   — SIGTERM/SIGHUP orphaning of an approved contract. Affected
   `>=0.2.0rc3,<0.2.0rc16`. Upgrade:
-  `pip install --upgrade --pre runspecimen==0.2.0rc16`. Residual limits:
+  `pip install --upgrade --pre runspecimen==0.2.0rc17`. Residual limits:
   a descendant that called `setsid()`; SIGKILL of both the supervisor and the
   bind watchdog; an unwritable state directory after the group is stopped.

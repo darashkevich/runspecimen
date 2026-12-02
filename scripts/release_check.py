@@ -28,8 +28,8 @@ from pathlib import Path, PurePosixPath
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_PYTHON_VERSION = "0.2.0rc16"
-EXPECTED_PLUGIN_VERSION = "0.2.0-rc.16"
+EXPECTED_PYTHON_VERSION = "0.2.0rc17"
+EXPECTED_PLUGIN_VERSION = "0.2.0-rc.17"
 # Current-candidate sentences that must name this tree's engine / plugin.
 # Published and historical rc15 pins (Homebrew, CHANGELOG, qafix packs) stay out.
 CANDIDATE_ENGINE_PINS = (

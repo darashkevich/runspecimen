@@ -1,6 +1,6 @@
 # Release candidate checklist
 
-Published engine bytes are **`0.2.0rc16`**. This tree's engine is **`0.2.0rc16`**. Tag **`v0.2.0-rc.16`** is on **`ae94701`**. Approved Mac App Store **historical 0.1.4 (9)** is `Removed from App Store` (EU trader status missing) and freezes rc14. The current local successor label is **0.1.6 (16)** and is not an upload. Earlier local labels **historical 0.1.5 (10)**, **(11)**, and **(12)** are not this candidate. Mac app sandbox versus payload: [apps/macos/docs/SECURITY_BOUNDARY.md](../apps/macos/docs/SECURITY_BOUNDARY.md). There is no `docs/SECURITY_BOUNDARY.md` at the repository root. Signal-cleanup advisory: [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9).
+Published engine bytes are **`0.2.0rc17`**. This tree's engine is **`0.2.0rc17`**. Tag **`v0.2.0-rc.17`** has not been pushed (release candidate preparation). Approved Mac App Store **historical 0.1.4 (9)** is `Removed from App Store` (EU trader status missing) and freezes rc14. The current local successor label is **0.1.6 (16)** and is not an upload. Earlier local labels **historical 0.1.5 (10)**, **(11)**, and **(12)** are not this candidate. Mac app sandbox versus payload: [apps/macos/docs/SECURITY_BOUNDARY.md](../apps/macos/docs/SECURITY_BOUNDARY.md). There is no `docs/SECURITY_BOUNDARY.md` at the repository root. Signal-cleanup advisory: [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9).
 
 - [x] One non-blocking workspace lease covers each lifecycle mutation.
 - [x] Approval requires a real stdin and stdout TTY.
@@ -44,7 +44,7 @@ a stable release and does not change the explicit limitations in the threat mode
 
 ## Stable 0.2.0 gate
 
-**Status: not met.** Published package remains **`0.2.0rc16`**. Do not retag,
+**Status: not met.** Published package remains **`0.2.0rc16`**; this tree is **`0.2.0rc17`** (release candidate preparation). Do not retag,
 promote, or claim an RC as stable. A release candidate is not a stable release.
 
 ### Honesty constraints (must stay true on the cut commit)
@@ -66,7 +66,7 @@ promote, or claim an RC as stable. A release candidate is not a stable release.
 
 ### Still required before tagging `v0.2.0`
 
-- [ ] Version / classifier bump from `0.2.0rc16` → `0.2.0` (package, plugins,
+- [ ] Version / classifier bump from `0.2.0rc17` → `0.2.0` (package, plugins,
       docs identity pins) on a dedicated PR.
 - [ ] CI green on the exact cut commit (Linux 3.9–3.14, macOS 3.11/3.14, macos-app).
 - [ ] Copy audit: USER_GUIDE, THREAT_MODEL, FAQ, SUBMISSION, site pins — no
