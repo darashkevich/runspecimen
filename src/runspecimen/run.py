@@ -24,8 +24,9 @@ from runspecimen.errors import LeaseError, PreflightError, RunError
 from runspecimen.events import EventLog, utc_now_iso
 from runspecimen.hashutil import hash_source
 from runspecimen.isolation import assert_tool_unchanged, confinement_argv, plans_match
+from runspecimen.isolation_image import assert_image_unchanged, event_body as isolation_image_event
 from runspecimen.lease import hold_workspace_lease
-from runspecimen.policy import execution_constraints
+from runspecimen.policy import execution_constraints_with_image
 from runspecimen.paths import (
     STDERR_FILENAME,
     STDOUT_FILENAME,
@@ -752,7 +753,9 @@ def _run_under_lease(
     if not cwd.is_dir():
         raise RunError(f"cwd does not exist or is not a directory: {contract.cwd}")
 
-    isolation, policy = execution_constraints(contract, workspace)
+    isolation, policy, isolation_image = execution_constraints_with_image(
+        contract, workspace
+    )
     ts = time.time() if now is None else now
     if holder_receipt is None:
         ok, reason = approval_is_valid(
@@ -768,6 +771,7 @@ def _run_under_lease(
                 "isolation backend does not match the approval "
                 f"(approved {approval.get('isolation')!r}, live {isolation!r})"
             )
+        assert_image_unchanged(approval.get("isolation_image"), isolation_image)
         if approval.get("policy") != policy:
             raise PreflightError("shared policy does not match the approval")
         # Source/runtime hashing and predecessor verification can outlast a short
@@ -782,18 +786,20 @@ def _run_under_lease(
 
     _check_termination_signal()
     log = EventLog.for_state_dir(state_dir)
-    log.append(
-        "run_start",
-        {
-            "argv": list(contract.argv),
-            "contract_hash": contract.contract_hash,
-            "source_hash": source_hash,
-            "runtime_id": runtime["runtime_id"],
-            "wall_timeout_sec": contract.caps.wall_timeout_sec,
-            "isolation_backend": isolation.get("backend"),
-            "isolation_enforced": isolation.get("enforced"),
-        },
-    )
+    if isolation_image is not None:
+        log.append("isolation_image", isolation_image_event(isolation_image))
+    run_start_body: dict[str, Any] = {
+        "argv": list(contract.argv),
+        "contract_hash": contract.contract_hash,
+        "source_hash": source_hash,
+        "runtime_id": runtime["runtime_id"],
+        "wall_timeout_sec": contract.caps.wall_timeout_sec,
+        "isolation_backend": isolation.get("backend"),
+        "isolation_enforced": isolation.get("enforced"),
+    }
+    if isolation_image is not None:
+        run_start_body["isolation_image_digest"] = isolation_image.get("image_digest")
+    log.append("run_start", run_start_body)
     running_fields: dict = {
         "phase": "running",
         "campaign_id": contract.campaign_id,
@@ -805,6 +811,8 @@ def _run_under_lease(
         "runtime": runtime,
         "isolation": isolation,
     }
+    if isolation_image is not None:
+        running_fields["isolation_image"] = isolation_image
     if policy is not None:
         running_fields["policy"] = policy
     if holder_receipt is not None:
@@ -912,6 +920,7 @@ def _run_under_lease(
             workspace=workspace,
             cwd=cwd,
             profile_path=state_dir / "isolation.sb",
+            image_record=isolation_image,
         )
         assert_tool_unchanged(isolation)
 

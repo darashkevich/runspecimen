@@ -161,6 +161,7 @@ class IsolationSpec:
 
     backend: str
     network: bool = False
+    image: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,18 +214,22 @@ class Contract:
         return tuple(sorted(paths))
 
 
-_ISOLATION_BACKENDS = frozenset({"none", "sandbox-exec", "bwrap"})
+_ISOLATION_BACKENDS = frozenset(
+    {"none", "sandbox-exec", "bwrap", "docker", "podman", "microvm"}
+)
+_IMAGE_BACKENDS = frozenset({"docker", "podman", "microvm"})
 
 
 def _parse_isolation(raw: Any) -> IsolationSpec:
     if raw is None:
-        return IsolationSpec(backend="none", network=False)
+        return IsolationSpec(backend="none", network=False, image=None)
     obj = _require_dict(raw, "isolation")
-    _reject_unknown(obj, {"backend", "network"}, "isolation")
+    _reject_unknown(obj, {"backend", "network", "image"}, "isolation")
     backend = obj.get("backend", "none")
     if not isinstance(backend, str) or backend not in _ISOLATION_BACKENDS:
         raise ContractError(
-            "isolation.backend must be one of: none, sandbox-exec, bwrap"
+            "isolation.backend must be one of: none, sandbox-exec, bwrap, "
+            "docker, podman, microvm"
         )
     if "network" in obj:
         network = _require_bool(obj.get("network"), "isolation.network")
@@ -235,7 +240,21 @@ def _parse_isolation(raw: Any) -> IsolationSpec:
             "isolation.network cannot be enabled when backend is none; "
             "none does not confine the network"
         )
-    return IsolationSpec(backend=backend, network=network)
+    image: str | None = None
+    if "image" in obj:
+        image = _require_str(obj.get("image"), "isolation.image")
+        if not image.strip():
+            raise ContractError("isolation.image must be a non-empty string")
+        image = image.strip()
+    if backend in _IMAGE_BACKENDS and image is None:
+        raise ContractError(
+            f"isolation.image is required when backend is {backend!r}"
+        )
+    if backend not in _IMAGE_BACKENDS and image is not None:
+        raise ContractError(
+            "isolation.image is only valid with backend docker, podman, or microvm"
+        )
+    return IsolationSpec(backend=backend, network=network, image=image)
 
 
 _EXECUTION_APPROVALS = frozenset({"local", "companion", "dual"})

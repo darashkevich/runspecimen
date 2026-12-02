@@ -16,9 +16,10 @@ mandatory postflight before a successor; tamper-evident hash-chained receipts.
 
 - An OS sandbox. The default `isolation.backend` is `none`: wall timeout,
   process-group cleanup, and path checks do not confine a hostile payload.
-  Opt-in `sandbox-exec` (macOS, when installed) and `bwrap` (Linux, when
-  installed) confine writes to the workspace and can deny network. The receipt
-  records the residual risk. A missing declared backend fails closed.
+  Opt-in `sandbox-exec` (macOS, when installed), `bwrap` (Linux, when
+  installed), and `docker` / `podman` / `microvm` (local image digest in the
+  event log; no pull) relocate or confine the payload. The receipt records the
+  residual risk. A missing declared backend or local image fails closed.
 - A job scheduler. No cron, watchers, fan-out, or parallel workers in one
   workspace lease domain.
 - Absolute non-repudiation or scientific proof. Receipts are locally
@@ -227,7 +228,7 @@ Start from `examples/demo_contract.json`. Minimal surface (version 1):
 | `approval.ttl_sec` | Approval expiry bound into the approval document and the latest chained `approval` event. A TTY re-approve while `phase=approved` (or `preflighted`) is a TTL refresh: it appends a new approval event and the latest event governs. Remote confirm cannot refresh. |
 | `predecessor` | Gate on a prior run’s postflight / failure, or `null` |
 | `postflight.*` | Exit code, output existence/SHA, JSON field equality, source unchanged |
-| `isolation` | Optional. `backend`: `none` (default), `sandbox-exec`, or `bwrap`. `network: true` is refused when backend is `none` |
+| `isolation` | Optional. `backend`: `none` (default), `sandbox-exec`, `bwrap`, `docker`, `podman`, or `microvm`. `network: true` is refused when backend is `none`. `image` is required for `docker` / `podman` / `microvm` and records a local digest into the event log (no pull); see [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md) |
 | `policy` | Optional. `{id, path, sha256}` of a JSON file inside the workspace. Ceilings apply before approval |
 
 `runspecimen isolation` lists backends on this host. `runspecimen retain` copies
@@ -460,7 +461,7 @@ Guarantee (2) is a separate Developer ID holder. It is not in the Store app, it 
 | Predecessor refused | Prior run not postflighted, failed/timed out, or receipt invalid. Fix predecessor first. |
 | Second `run` refused | Expected: a run ID cannot be reused after execution starts. New contract + new `run_id`. |
 | Outputs already exist at preflight | Delete or move asserted output paths before launch (they must start absent). |
-| Untrusted payload | Default backend `none` does not confine the process. Opt-in `sandbox-exec` or `bwrap` only when declared and installed; read `isolation.residual`. They are not an OS sandbox. Published `0.2.0rc12` has neither field; `0.2.0rc17` does. |
+| Untrusted payload | Default backend `none` does not confine the process. Opt-in `sandbox-exec`, `bwrap`, `docker`, `podman`, or `microvm` only when declared and installed; read `isolation.residual` and, for image backends, the `isolation_image` event. They are not an OS sandbox. Published `0.2.0rc12` has neither field; `0.2.0rc17` does. |
 
 ## Related docs
 

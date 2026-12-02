@@ -389,10 +389,17 @@ def _isolation_copy(contract: Contract) -> str:
             "Wall clock and capture limits are not an OS sandbox."
         )
     network = "network allowed" if contract.isolation.network else "network denied"
+    image = contract.isolation.image
+    image_bit = (
+        f" Image {image} is resolved locally and its digest is recorded in the event log."
+        if isinstance(image, str) and image
+        else ""
+    )
     return (
         f"This contract asks for isolation backend {backend} ({network}). "
         "That profile is applied only at run, and only if the tool is on PATH. "
         "The receipt records the residual risk. This page does not apply it, and it is not an OS sandbox."
+        + image_bit
     )
 
 
