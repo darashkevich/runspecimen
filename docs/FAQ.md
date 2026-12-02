@@ -22,9 +22,9 @@ the workspace evidence with matching host runtime expectations.
 
 ## Which build is current?
 
-**Current release:** CLI **0.2.0rc16**, plugin **0.2.0-rc.16** (the `plugin.json` spelling). This release includes evidence-expansion commands (ADR-005) that were not in rc14, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9).
+**Current release:** CLI **0.2.0rc17**, plugin **0.2.0-rc.17** (the `plugin.json` spelling). This release includes MCP call validation (#89), demo interpreter fixes (#90), evidence-expansion commands (ADR-005) from rc15, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) from rc16.
 
-**Previous release:** **0.2.0rc15** remains available but does not include that signal-cleanup fix. **0.2.0rc14** also remains available and does not include the evidence-expansion features.
+**Previous release:** **0.2.0rc16** remains available. **0.2.0rc15** does not include the signal-cleanup fix. **0.2.0rc14** does not include the evidence-expansion features.
 
 The Homebrew tap and the product site (`darashkevich/darashkevich.com` `sites/runspecimen/`) still served rc15 on 2026-11-01.
 
@@ -36,16 +36,16 @@ The Mac App Store package recorded in Connect on 2026-09-28 as **historical 0.1.
 
 ## What does GHSA-8357-m9wf-gjh9 change?
 
-Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) covers SIGTERM/SIGHUP orphaning of an approved contract. Affected versions are `>=0.2.0rc3,<0.2.0rc16`. Those builds started the contract in its own session and only handled SIGINT, so a closed terminal, `kill`, or a supervisor/CI cancel could leave the contract running and free the workspace lease.
+Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) covers SIGTERM/SIGHUP orphaning of an approved contract. Affected versions are `>=0.2.0rc3,<0.2.0rc16`. Those builds started the contract in its own session and only handled SIGINT, so a closed terminal, `kill`, or a supervisor/CI cancel could leave the contract running and free the workspace lease. Fixed in rc16 and later.
 
 **Upgrade:**
 
 ```bash
-python3 -m pip install --upgrade --pre runspecimen==0.2.0rc16
+python3 -m pip install --upgrade --pre runspecimen==0.2.0rc17
 runspecimen --version
 ```
 
-`0.2.0rc16` routes SIGTERM, SIGHUP, and SIGINT through process-group cleanup, records an interrupted outcome, and keeps a detached supervisor so `wall_timeout_sec` still bounds the group if the CLI is SIGKILLed, its group dies, or it is SIGSTOPped. The lease stays held until the group is confirmed empty; otherwise the run is recorded as `cleanup_pending`.
+`0.2.0rc16` and later routes SIGTERM, SIGHUP, and SIGINT through process-group cleanup, records an interrupted outcome, and keeps a detached supervisor so `wall_timeout_sec` still bounds the group if the CLI is SIGKILLed, its group dies, or it is SIGSTOPped. The lease stays held until the group is confirmed empty; otherwise the run is recorded as `cleanup_pending`.
 
 **Residual limits** (also stated as `cleanup_scope=process_group` in state):
 
@@ -186,8 +186,8 @@ assertions, use a fresh `run_id` per attempt, and chain steps with
 
 - Repository: https://github.com/darashkevich/runspecimen
 - Check installed CLI: `runspecimen --version` (engine package version, e.g.
-  `0.2.0rc16`, also the published PyPI pin)
-- Plugin version: `0.2.0-rc.16` (`.codex-plugin/plugin.json` and the other adapter manifests)
+  `0.2.0rc17`, also the published PyPI pin)
+- Plugin version: `0.2.0-rc.17` (`.codex-plugin/plugin.json` and the other adapter manifests)
 
 ## Why does `runspecimen --version` show an older build than Homebrew?
 
@@ -195,7 +195,7 @@ assertions, use a fresh `run_id` per attempt, and chain steps with
 dev install leaves a `~/.local/bin/runspecimen` shim that **shadows** Homebrew’s
 `/opt/homebrew/bin/runspecimen`, so `which runspecimen` and plugins that call
 the CLI can keep an obsolete build (for example rc11) while brew has
-`0.2.0rc15` (the tap still lagged published `0.2.0rc16` on 2026-11-01).
+`0.2.0rc15` (the tap still lagged published `0.2.0rc16` on 2026-11-01; tap update for rc17 pending).
 
 Check:
 

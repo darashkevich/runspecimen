@@ -5,8 +5,8 @@ does not authorize a merge, tag, notarization, install, or upload. An agent
 must not type `APPROVE`, pass `--human-invoked` or `-allowProvisioningUpdates`,
 or invoke biometrics.
 
-This is a **historical** qafix32 sheet. The current published engine is
-**`0.2.0rc16`** (see [RELEASE_IDENTITY.md](RELEASE_IDENTITY.md)). Do not treat
+This is a **historical** qafix32 sheet. The current engine is
+**`0.2.0rc17`** (see [RELEASE_IDENTITY.md](RELEASE_IDENTITY.md)). Do not treat
 this pack as the live install pin.
 
 Candidate pack: `artifacts/0.2.0rc15-2026-10-12-qafix32/`. Engine identity:
