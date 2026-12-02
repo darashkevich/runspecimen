@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.helpers import assert_paths_same
+
 from runspecimen._keyutil import keys_dir, _validate_keys_dir_security
 from runspecimen.errors import SigningError
 
@@ -30,7 +32,9 @@ class TestKeyutilSharedModule(unittest.TestCase):
             workspace = Path(ws)
             (workspace / ".runspecimen" / "keys").mkdir(parents=True)
             result = _validate_keys_dir_security(workspace)
-            self.assertEqual(result, workspace / ".runspecimen" / "keys")
+            # Compare by filesystem identity: macOS temp dirs may be reported
+            # as /var/... while Path.resolve() yields /private/var/...
+            assert_paths_same(self, result, workspace / ".runspecimen" / "keys")
 
     def test_validate_keys_dir_security_rejects_symlinked_control_plane(self):
         """Symlinked .runspecimen should be rejected."""
