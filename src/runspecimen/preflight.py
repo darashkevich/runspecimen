@@ -134,6 +134,10 @@ def _preflight_under_lease(
     if approval.get("policy") != policy:
         raise PreflightError("shared policy does not match the approval")
 
+    from runspecimen.mcp_pinning import assert_contract_pins_unchanged
+
+    assert_contract_pins_unchanged(contract, workspace)
+
     ts = time.time() if now is None else now
     ok, reason = approval_is_valid(
         approval, contract, source_hash, now=ts, state_dir=state_dir

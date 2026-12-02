@@ -73,6 +73,26 @@ are bounded (`coordination`, `eval`). Opt-in exact-match fast path:
 `runspecimen eval complete --config … --input …` (see [FASTPATH.md](FASTPATH.md)).
 Local demo: `runspecimen scenes`.
 
+## MCP tool-definition pinning (opt-in)
+
+Pin in-scope MCP tool definitions at approval / capture time, re-check on
+invoke, and emit a `mcp_tool_pin_receipt` sidecar:
+
+```bash
+# contract: { "mcp_tool_pinning": { "enabled": true } }
+# or capture explicitly:
+runspecimen mcp-pin capture --workspace . --campaign-id CAMP --run-id RUN \
+  --tools-json catalog.json
+runspecimen mcp-pin emit --workspace . --campaign-id CAMP --run-id RUN
+runspecimen mcp-pin verify --workspace . --campaign-id CAMP --run-id RUN
+```
+
+This detects and fails closed on changes to pinned definitions under approved,
+bounded conditions, and records tool calls. It does **not** prove the MCP
+server is trustworthy, that a pinned-but-malicious tool is safe, or that
+out-of-scope tools were not used elsewhere. Details:
+[MCP_PINNING.md](MCP_PINNING.md).
+
 ## Install
 
 Requirements: Python 3.9+, POSIX (`fcntl` leases), stdlib only.

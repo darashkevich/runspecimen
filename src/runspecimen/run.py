@@ -914,6 +914,10 @@ def _run_under_lease(
             profile_path=state_dir / "isolation.sb",
         )
         assert_tool_unchanged(isolation)
+        from runspecimen.mcp_pinning import assert_contract_pins_unchanged
+
+        # Same fail-closed abort posture as isolation tool drift.
+        assert_contract_pins_unchanged(contract, workspace)
 
         bound_runtime = approval.get("runtime") if isinstance(approval, dict) else runtime
         try:

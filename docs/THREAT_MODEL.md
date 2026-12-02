@@ -82,6 +82,17 @@ limits (wall clock, capture bytes) are not an isolation backend. The macOS app
 sandbox on the GUI process does not confine a CLI the user runs in Terminal,
 and it does not replace the contract backend.
 
+## MCP tool-definition pinning (opt-in)
+
+When `mcp_tool_pinning` is enabled (or pins are captured via `mcp-pin capture`),
+RunSpecimen hashes in-scope MCP tool definitions and server identity under the
+workspace lease, re-checks at preflight/run and on adapter `tools/call`, and
+refuses on drift. A `mcp_tool_pin_receipt` sidecar records pins and call
+outcomes. This detects rug-pull style definition changes under approved,
+bounded conditions. It does **not** prove the MCP server is trustworthy, that a
+pinned-but-malicious tool is safe, or that out-of-scope tools were not used
+elsewhere. See `docs/MCP_PINNING.md`.
+
 ## Receipt authentication vs signatures
 
 - **Hash-chained events + certificate_id** — integrity of recorded local evidence.
