@@ -1,9 +1,9 @@
 # Release identity
 
-Python/plugin cut currently public: **`0.2.0rc16`** / **`v0.2.0-rc.16`**.
+Python/plugin cut currently public: **`0.2.0rc17`** / **`v0.2.0-rc.17`**.
 This file records what shipped; it does not authorize App Store Connect changes.
 
-Candidate source on this branch identifies as **`0.2.0rc17`** / **`0.2.0-rc.17`**. That cut is a release candidate preparation; tag `v0.2.0-rc.17` has not been pushed. Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9). The live Homebrew tap and the product site still served rc15 on 2026-11-01.
+Candidate source on this branch identifies as **`0.2.0rc17`** / **`0.2.0-rc.17`**. Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9). The public Homebrew tap `darashkevich/homebrew-runspecimen` was still on `0.2.0rc16` as of 2026-12-02 (a tap bump is in flight in that separate repo). The product site (source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo) still served rc15 on 2026-11-01.
 
 App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from App Store` (EU trader status missing) and `downloadable=true` (build `51a18894-02e3-4846-86f5-29cc345567f0`, review item `APPROVED`). That release is unchanged. The current preparation target is **0.1.6 (16)**: Yahor authorized merging PR #75 on 2026-10-18 and confirmed Mac 0.1.5 withdrawn from review. This records preparation only; shipping is blocked until independent QA findings are closed.
 
@@ -11,13 +11,34 @@ App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from
 
 | Channel | Identity | Evidence |
 | --- | --- | --- |
-| GitHub Release | **`v0.2.0-rc.16`** (published prerelease) | https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.16 |
-| PyPI | **`0.2.0rc16`** (identical SHA-256 to GitHub) | https://pypi.org/project/runspecimen/0.2.0rc16/ |
-| Homebrew tap | **`0.2.0rc15`** (tap still lagged 2026-11-01) | https://github.com/darashkevich/homebrew-runspecimen · `brew tap darashkevich/runspecimen && brew install runspecimen` |
-| Product site | still `python3 -m pip install --pre runspecimen==0.2.0rc15` (lagged 2026-11-01) | https://runspecimen.darashkevich.com/ — source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo |
+| GitHub Release | **`v0.2.0-rc.17`** (published prerelease) | https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17 |
+| PyPI | **`0.2.0rc17`** (identical SHA-256 to GitHub) | https://pypi.org/project/runspecimen/0.2.0rc17/ |
+| Homebrew tap | **`0.2.0rc16`** (tap still lagged 2026-12-02; bump in flight) | https://github.com/darashkevich/homebrew-runspecimen · `brew tap darashkevich/runspecimen && brew install runspecimen` |
+| Product site | lagged (last known rc15 on 2026-11-01) | https://runspecimen.darashkevich.com/ — source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo |
 | Mac App Store | **Removed from App Store** (EU trader status missing) | Connect macOS **0.1.4 (9)** is public with engine **0.2.0rc14**. Builds 5–8 were rejected or superseded. |
 
-Install pin is required: `pip install --pre runspecimen==0.2.0rc16`. pip will not select an RC without `--pre` or an exact `==` pin.
+Install pin is required: `pip install --pre runspecimen==0.2.0rc17`. pip will not select an RC without `--pre` or an exact `==` pin.
+
+### rc17 identical bytes (checksum-only)
+
+| Artifact | SHA-256 (GitHub Release = PyPI) |
+| --- | --- |
+| `runspecimen-0.2.0rc17-py3-none-any.whl` | `112d4ba10adfce3dcd70a794a50b043b1cd19e503fca7a40c3a15d223361cae1` |
+| `runspecimen-0.2.0rc17.tar.gz` | `b2a18a0041757b5dbecc0924aea45049cfa3ade0dd612e0ab0912fd00bdafbfe` |
+| `runspecimen-plugin-0.2.0-rc.17.zip` | `28c8e2e64c5932ff85e2a8ebc33591c3b49c387e2aea2007e4d2afbe790419ed` (GitHub only) |
+
+`publish-pypi.yml` downloaded those GitHub assets and uploaded the wheel and sdist without rebuilding. Provenance is **checksum-only**: no SLSA attestation on the wheel.
+
+## Previous public cut
+
+| Channel | Identity | Evidence |
+| --- | --- | --- |
+| GitHub Release | **`v0.2.0-rc.16`** (published prerelease) | https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.16 |
+| PyPI | **`0.2.0rc16`** (identical SHA-256 to GitHub) | https://pypi.org/project/runspecimen/0.2.0rc16/ |
+| Homebrew tap / product site at publication | tap still pinned `0.2.0rc15` on 2026-11-01; tap bump to rc16 landed later | https://github.com/darashkevich/homebrew-runspecimen |
+| Mac App Store | **Removed from App Store** (EU trader status missing) | Connect macOS **0.1.4 (9)** is public with engine **0.2.0rc14**. Builds 5–8 were rejected or superseded. |
+
+Install pin is required: pip will not select an RC without `==0.2.0rc16`.
 
 ### rc16 identical bytes (checksum-only)
 
