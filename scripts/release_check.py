@@ -437,8 +437,8 @@ def inspect_sdist(path: Path, destination: Path) -> Path:
 # Optional extras may appear as Requires-Dist with an ``extra == "…"`` marker.
 # Hard (unconditional) dependencies remain forbidden so default installs stay
 # stdlib-only. Keep this list in sync with ``[project.optional-dependencies]``.
-VETTED_OPTIONAL_EXTRAS = frozenset({"ed25519", "signing"})
-_VETTED_OPTIONAL_REQUIREMENT_NAMES = frozenset({"pynacl"})
+VETTED_OPTIONAL_EXTRAS = frozenset({"ed25519", "signing", "pq"})
+_VETTED_OPTIONAL_REQUIREMENT_NAMES = frozenset({"pynacl", "dilithium-py"})
 _REQUIRES_DIST_RE = re.compile(r"^Requires-Dist:\s*(.+)$", re.MULTILINE)
 _EXTRA_MARKER_RE = re.compile(
     r"""extra\s*==\s*(?P<q>['"])(?P<extra>[A-Za-z0-9._-]+)(?P=q)"""

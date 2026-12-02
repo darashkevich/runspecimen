@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-No unreleased changes.
+### Features
+
+- Opt-in PQ-agile hybrid signature receipts (`schema_kind: hybrid_signature_receipt`):
+  `runspecimen hybrid-sign suites|keygen|sign|verify|show` can bind classical
+  (HMAC or Ed25519) and optional post-quantum (ML-DSA-65 via `runspecimen[pq]`)
+  signatures under a named algorithm suite without redesigning `certificate.json`.
+  Provides crypto-agility and optional hybrid PQ signatures under approved,
+  bounded conditions. Does **not** prove the chosen PQ algorithm is unbreakable;
+  security depends on key management and the algorithms selected. Missing PQ
+  backends fail closed (no silent downgrade). Software-mock PQ is test-only and
+  never reported as real ML-DSA/SLH-DSA. See `docs/PQ_HYBRID_RECEIPTS.md`.
 
 ## 0.2.0rc17 - 2026-12-02
 

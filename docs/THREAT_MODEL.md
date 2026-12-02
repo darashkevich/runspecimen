@@ -98,6 +98,11 @@ and it does not replace the contract backend.
 - **Ed25519** (optional extra, shipped) — offline public-key verification without
   sharing the private key; still depends on key custody and does not prove
   scientific truth. See `docs/ED25519_RECEIPTS.md`.
+- **PQ-agile hybrid receipts** (optional sidecar) — classical plus optional
+  ML-DSA-65 under a named suite; provides crypto-agility under approved,
+  bounded conditions. Does not prove the chosen PQ algorithm is unbreakable;
+  security depends on key management and the algorithms selected. Missing PQ
+  backends fail closed. See `docs/PQ_HYBRID_RECEIPTS.md`.
 
 ## Installed-wheel check
 
