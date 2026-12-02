@@ -31,6 +31,12 @@ SCHEMA_KINDS = frozenset(
         "fastpath_config",
         "evidence_attestation",
         "evidence_report_pointer",
+        # Eval Integrity Mode schema kinds (additive; see docs/EVAL_INTEGRITY.md)
+        "eval_integrity_contract",
+        "grader_spec",
+        "eval_run_result",
+        "stability_report",
+        "benchmark_attestation",
     }
 )
 
