@@ -20,6 +20,8 @@ include docs/SUBMISSION.md
 include docs/THREAT_MODEL.md
 include docs/USER_GUIDE.md
 include docs/ADR-005-evidence-expansion.md
+include docs/SPEC_AUDIT_PACK.md
+include docs/SPEC_INCIDENT_BUNDLE.md
 include docs/FASTPATH.md
 include examples/demo_contract.json
 include examples/showcase/README.md

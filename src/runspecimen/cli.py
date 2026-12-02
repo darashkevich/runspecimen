@@ -610,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
         "coordination",
         "eval",
         "scenes",
+        "attest",
+        "audit-pack",
     }:
         # coordination validate/readiness may omit workspace; resolve when present
         ws = resolve_workspace(getattr(args, "workspace", Path.cwd()))
