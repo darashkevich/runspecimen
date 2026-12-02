@@ -27,7 +27,10 @@ class TestKeyutilSharedModule(unittest.TestCase):
     def test_validate_keys_dir_security_accepts_normal_dirs(self):
         """Normal directories should pass security validation."""
         with tempfile.TemporaryDirectory() as ws:
-            workspace = Path(ws)
+            # Resolve workspace to handle macOS /var -> /private/var symlink;
+            # _validate_keys_dir_security() resolves internally, so compare
+            # against the resolved path (same fix as closed PR #100).
+            workspace = Path(ws).resolve()
             (workspace / ".runspecimen" / "keys").mkdir(parents=True)
             result = _validate_keys_dir_security(workspace)
             self.assertEqual(result, workspace / ".runspecimen" / "keys")
