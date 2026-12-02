@@ -1,6 +1,16 @@
 # RunSpecimen
 
-RunSpecimen is a local safety and evidence layer for AI-driven research and engineering commands.
+**This workspace. This lease. This certificate.**
+
+For a local unattended research or engineering campaign, execute exactly one
+human-approved, bounded step against approved provenance; refuse unsafe or
+out-of-order advancement; verify declared outcomes; emit a receipt that can
+be checked independently.
+
+RunSpecimen is a local safety and evidence layer. It is **not** an OS sandbox,
+job scheduler, or remote execution fabric. It does not prove scientific claims.
+See the [threat model](docs/THREAT_MODEL.md) for the trusted boundary and
+residual risks.
 
 **Current package version (this branch):** `0.2.0rc17`  
 **Previous release:** [v0.2.0-rc.16](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.16) / PyPI `runspecimen==0.2.0rc16` (identical bytes; checksum-only, not SLSA-attested).  
@@ -22,7 +32,27 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 
 ## What it does
 
+One workspace, one exclusive lease, one approved run at a time.
+
+| Step | Enforcement |
+| --- | --- |
+| **Approve** | Human TTY only — agents cannot approve through the app |
+| **Preflight** | Rechecks approval, provenance, predecessor, outputs, lease |
+| **Run** | Bounded execution with wall-clock timeout and process-group cleanup |
+| **Postflight** | Assert outcomes and issue a tamper-evident certificate |
+| **Verify** | Independently recalculate hashes and compare to the receipt |
+
+The receipt binds this workspace's contract, source hashes, resolved interpreter,
+and declared outputs. A second run cannot start until the first is complete.
+A successor run requires a valid predecessor certificate. Agents see the
+read-only dashboard and status — they cannot approve, settle, or refuse
+through the app.
+
+<details>
+<summary>rc17 feature summary</summary>
+
 `0.2.0rc17` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, and process-group cleanup on SIGTERM/SIGHUP. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec` and `bwrap` are not an OS sandbox. Published `0.2.0rc12` rejects `isolation` and `policy`.
+</details>
 
 ## Requirements
 
@@ -225,22 +255,28 @@ program running as you from adding a fake approval or running the job.
 
 ### Showcase receipt
 
+**This workspace. This lease. This certificate.**
+
 `examples/showcase/` holds a regeneratable postflight receipt with
-`outputs/result.json`. Live `verify` binds this machine's interpreter hash, so
-lead with a refresh (or treat the committed receipt as host-specific):
+`outputs/result.json`. The receipt binds **this machine's** interpreter hash —
+it is host-specific evidence, not a portable proof.
 
 ```bash
+# Regenerate the showcase receipt for this machine
 python3 scripts/refresh_showcase.py
+
+# Verify the receipt (recalculates hashes and compares)
 runspecimen verify --workspace examples/showcase \
   --contract examples/showcase/contract.json \
   --campaign-id showcase-campaign --run-id run-001
 ```
 
-`refresh_showcase.py` uses the library test hook `skip_tty_check`; that is not
-a production approval. Interactive TTY path: `scripts/demo_rc.sh`.
+`refresh_showcase.py` uses a library test hook (`skip_tty_check`); that is not
+a production approval. For a real TTY ceremony: `scripts/demo_rc.sh` or see
+[docs/QUICKSTART.md](docs/QUICKSTART.md).
 
-Any local `/.runspecimen/runs/demo-campaign/run-001` left from earlier RCs is
-**historical / pre-`runtime` certificate** and is **not** verifiable on rc2.
+Any local `/.runspecimen/runs/demo-campaign/run-001` from earlier RCs is
+**historical** and may not verify (pre-`runtime` certificate format).
 
 ## Contract surface (v1)
 
