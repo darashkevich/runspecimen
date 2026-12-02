@@ -8,6 +8,7 @@ from pathlib import Path
 
 from runspecimen._keyutil import keys_dir, _validate_keys_dir_security
 from runspecimen.errors import SigningError
+from tests.helpers import assert_paths_same
 
 
 class TestKeyutilSharedModule(unittest.TestCase):
@@ -22,7 +23,7 @@ class TestKeyutilSharedModule(unittest.TestCase):
         with tempfile.TemporaryDirectory() as ws:
             workspace = Path(ws)
             expected = workspace / ".runspecimen" / "keys"
-            self.assertEqual(keys_dir(workspace), expected)
+            assert_paths_same(self, keys_dir(workspace), expected)
 
     def test_validate_keys_dir_security_accepts_normal_dirs(self):
         """Normal directories should pass security validation."""
@@ -30,7 +31,8 @@ class TestKeyutilSharedModule(unittest.TestCase):
             workspace = Path(ws)
             (workspace / ".runspecimen" / "keys").mkdir(parents=True)
             result = _validate_keys_dir_security(workspace)
-            self.assertEqual(result, workspace / ".runspecimen" / "keys")
+            # resolve() on macOS maps /var -> /private/var; compare real paths.
+            assert_paths_same(self, result, workspace / ".runspecimen" / "keys")
 
     def test_validate_keys_dir_security_rejects_symlinked_control_plane(self):
         """Symlinked .runspecimen should be rejected."""
