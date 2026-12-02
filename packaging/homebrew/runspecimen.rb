@@ -1,4 +1,4 @@
-# Installs 0.2.0rc16 from the published PyPI sdist. Opt-in isolation, policy,
+# Installs 0.2.0rc17 from the published PyPI sdist. Opt-in isolation, policy,
 # retain, and evidence-expansion commands are in that sdist. Default backend
 # none does not confine the process.
 class Runspecimen < Formula
@@ -6,8 +6,8 @@ class Runspecimen < Formula
 
   desc "Human-approved bounded local runs with provenance receipts"
   homepage "https://runspecimen.darashkevich.com/"
-  url "https://files.pythonhosted.org/packages/73/b5/963b42b37a0a932e22496f7da4d3c289fef01b1a87d31f6914571ed3081d/runspecimen-0.2.0rc16.tar.gz"
-  sha256 "83625441d316816107087870525a88d20cd42b61c69e7e398ce95cdcc3fe31d4"
+  url "https://files.pythonhosted.org/packages/34/ce/607d540c30fd807efcbe0a27108899d882d1af75e9b7f1cd14b1b4c4e4c1/runspecimen-0.2.0rc17.tar.gz"
+  sha256 "b2a18a0041757b5dbecc0924aea45049cfa3ade0dd612e0ab0912fd00bdafbfe"
   license "Apache-2.0"
 
   depends_on "python@3.12"
@@ -17,6 +17,6 @@ class Runspecimen < Formula
   end
 
   test do
-    assert_match "0.2.0rc16", shell_output("#{bin}/runspecimen --version")
+    assert_match "0.2.0rc17", shell_output("#{bin}/runspecimen --version")
   end
 end
