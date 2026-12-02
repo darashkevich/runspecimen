@@ -151,6 +151,17 @@ you check afterwards that a receipt is authentic, when a signature is required
 and checked; it does not stop a program running as you from adding a fake
 approval or running the job.
 
+## What is MCP tool-definition pinning?
+
+Opt-in (`mcp_tool_pinning` / `runspecimen mcp-pin …`) capture of hashes for
+in-scope MCP tool definitions and server identity, re-checked at preflight/run
+and on each adapter `tools/call`. Mismatches fail closed and are recorded in a
+`mcp_tool_pin_receipt` sidecar. It detects definition drift under approved,
+bounded conditions and records tool calls. It does **not** prove the MCP server
+is trustworthy, that a pinned-but-malicious tool is safe, or that out-of-scope
+tools were not used elsewhere. It does not change `certificate.json`. See
+[MCP_PINNING.md](MCP_PINNING.md).
+
 ## Why does verify fail after I clone the repo?
 
 CLI `verify` rehashes **live** contract bytes, source, outputs, and **runtime**

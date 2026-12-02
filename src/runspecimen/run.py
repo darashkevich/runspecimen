@@ -938,6 +938,10 @@ def _run_under_lease(
             image_record=isolation_image,
         )
         assert_tool_unchanged(isolation)
+        from runspecimen.mcp_pinning import assert_contract_pins_unchanged
+
+        # Same fail-closed abort posture as isolation tool drift.
+        assert_contract_pins_unchanged(contract, workspace)
 
         bound_runtime = approval.get("runtime") if isinstance(approval, dict) else runtime
         try:

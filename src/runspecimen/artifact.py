@@ -33,6 +33,7 @@ SCHEMA_KINDS = frozenset(
         "evidence_report_pointer",
         "reproduction_receipt",
         "human_presence_receipt",
+        "mcp_tool_pin_receipt",
     }
 )
 

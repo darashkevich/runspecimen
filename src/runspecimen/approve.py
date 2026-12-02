@@ -426,6 +426,10 @@ def complete_approval_document(
         approval_event["isolation_image_digest"] = isolation_image.get("image_digest")
         approval_event["isolation_image"] = isolation_image.get("image")
     log.append("approval", approval_event)
+# Opt-in MCP tool-definition pin (sidecar only; not certificate.json).
+    from runspecimen.mcp_pinning import capture_pins_for_contract
+
+    capture_pins_for_contract(contract, workspace, hold_lease=False)
     update_state(
         state_dir,
         phase="approved",
