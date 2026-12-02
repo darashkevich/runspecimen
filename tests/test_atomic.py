@@ -1,0 +1,349 @@
+"""Unit tests for atomic file operations in atomic.py.
+
+Tests cover:
+- atomic_write_bytes/text/json with fsync durability
+- Symlink refusal (path traversal protection)
+- read_text_nofollow / read_json_nofollow behavior
+- Cleanup of temp files on failure
+- Directory creation on demand
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from runspecimen.atomic import (
+    atomic_write_bytes,
+    atomic_write_json,
+    atomic_write_text,
+    read_json,
+    read_json_nofollow,
+    read_text_nofollow,
+)
+from runspecimen.errors import PathEscapeError
+
+
+class TestAtomicWriteBytes(unittest.TestCase):
+    """Tests for atomic_write_bytes."""
+
+    def test_write_creates_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "test.bin"
+            data = b"hello world"
+            atomic_write_bytes(path, data)
+            self.assertTrue(path.exists())
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_write_overwrites_existing(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "test.bin"
+            path.write_bytes(b"old data")
+            atomic_write_bytes(path, b"new data")
+            self.assertEqual(path.read_bytes(), b"new data")
+
+    def test_write_creates_parent_directories(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "sub" / "dir" / "test.bin"
+            atomic_write_bytes(path, b"deep")
+            self.assertTrue(path.exists())
+            self.assertEqual(path.read_bytes(), b"deep")
+
+    def test_write_refuses_symlink_target(self):
+        """Writing through a symlink must be rejected."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            real_file = td_path / "real.bin"
+            real_file.write_bytes(b"real")
+            link = td_path / "link.bin"
+            link.symlink_to(real_file)
+
+            with self.assertRaises(PathEscapeError) as ctx:
+                atomic_write_bytes(link, b"attack")
+            self.assertIn("symlink", str(ctx.exception).lower())
+            self.assertEqual(real_file.read_bytes(), b"real")
+
+    def test_write_refuses_symlinked_parent_directory(self):
+        """Writing through a symlinked parent directory must be rejected."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            real_dir = td_path / "real_dir"
+            real_dir.mkdir()
+            link_dir = td_path / "link_dir"
+            link_dir.symlink_to(real_dir)
+
+            target = link_dir / "file.bin"
+            with self.assertRaises(PathEscapeError) as ctx:
+                atomic_write_bytes(target, b"attack")
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+    def test_write_cleans_up_temp_on_failure(self):
+        """Temp files must be removed if write fails."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # Make directory read-only to force write failure
+            ro_dir = td_path / "readonly"
+            ro_dir.mkdir()
+            target = ro_dir / "test.bin"
+
+            # First write to create the file
+            atomic_write_bytes(target, b"initial")
+
+            # Make parent read-only
+            ro_dir.chmod(0o444)
+            try:
+                # Try to write - should fail
+                try:
+                    atomic_write_bytes(target, b"fail")
+                except (PermissionError, OSError):
+                    pass
+
+                # Verify no leftover temp files
+                ro_dir.chmod(0o755)
+                files = list(ro_dir.iterdir())
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].name, "test.bin")
+            finally:
+                ro_dir.chmod(0o755)
+
+    def test_write_binary_data(self):
+        """Must handle arbitrary binary data including null bytes."""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "binary.bin"
+            data = bytes(range(256))
+            atomic_write_bytes(path, data)
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_write_empty_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "empty.bin"
+            atomic_write_bytes(path, b"")
+            self.assertTrue(path.exists())
+            self.assertEqual(path.read_bytes(), b"")
+
+    def test_concurrent_writes_do_not_corrupt(self):
+        """Concurrent atomic writes must not corrupt the final file."""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "concurrent.bin"
+            results = []
+
+            def writer(content: bytes):
+                try:
+                    atomic_write_bytes(path, content)
+                    results.append(("ok", content))
+                except Exception as e:
+                    results.append(("error", str(e)))
+
+            threads = [
+                threading.Thread(target=writer, args=(f"writer-{i}".encode(),))
+                for i in range(5)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            # File must exist and contain one complete write
+            self.assertTrue(path.exists())
+            content = path.read_bytes()
+            self.assertTrue(content.startswith(b"writer-"))
+
+
+class TestAtomicWriteText(unittest.TestCase):
+    """Tests for atomic_write_text."""
+
+    def test_write_text_utf8(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "test.txt"
+            atomic_write_text(path, "hello world")
+            self.assertEqual(path.read_text(encoding="utf-8"), "hello world")
+
+    def test_write_text_unicode(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "unicode.txt"
+            text = "Hello\u2026\u4e16\u754c"
+            atomic_write_text(path, text)
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_write_text_custom_encoding(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "latin1.txt"
+            text = "caf\u00e9"
+            atomic_write_text(path, text, encoding="latin-1")
+            self.assertEqual(path.read_bytes(), b"caf\xe9")
+
+
+class TestAtomicWriteJson(unittest.TestCase):
+    """Tests for atomic_write_json."""
+
+    def test_write_json_object(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "data.json"
+            obj = {"key": "value", "number": 42}
+            atomic_write_json(path, obj)
+
+            with path.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            self.assertEqual(loaded, obj)
+
+    def test_write_json_sorted_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "sorted.json"
+            obj = {"z": 1, "a": 2, "m": 3}
+            atomic_write_json(path, obj, sort_keys=True)
+
+            content = path.read_text(encoding="utf-8")
+            self.assertIn('"a":', content)
+            z_pos = content.index('"z":')
+            a_pos = content.index('"a":')
+            self.assertLess(a_pos, z_pos)
+
+    def test_write_json_unsorted_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "unsorted.json"
+            obj = {"z": 1, "a": 2}
+            atomic_write_json(path, obj, sort_keys=False)
+            self.assertTrue(path.exists())
+
+    def test_write_json_newline_terminated(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "newline.json"
+            atomic_write_json(path, {"k": "v"})
+            content = path.read_text(encoding="utf-8")
+            self.assertTrue(content.endswith("\n"))
+
+
+class TestReadTextNofollow(unittest.TestCase):
+    """Tests for read_text_nofollow."""
+
+    def test_read_regular_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "file.txt"
+            path.write_text("content", encoding="utf-8")
+            result = read_text_nofollow(path)
+            self.assertEqual(result, "content")
+
+    def test_read_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            real = td_path / "real.txt"
+            real.write_text("secret", encoding="utf-8")
+            link = td_path / "link.txt"
+            link.symlink_to(real)
+
+            with self.assertRaises(PathEscapeError) as ctx:
+                read_text_nofollow(link)
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+    def test_read_missing_file_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "missing.txt"
+            with self.assertRaises(FileNotFoundError):
+                read_text_nofollow(path)
+
+    def test_read_custom_encoding(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "latin1.txt"
+            path.write_bytes(b"caf\xe9")
+            result = read_text_nofollow(path, encoding="latin-1")
+            self.assertEqual(result, "caf\u00e9")
+
+    def test_read_unicode_content(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "unicode.txt"
+            text = "Hello\u2026\u4e16\u754c\n"
+            path.write_text(text, encoding="utf-8")
+            result = read_text_nofollow(path)
+            self.assertEqual(result, text)
+
+
+class TestReadJsonNofollow(unittest.TestCase):
+    """Tests for read_json_nofollow."""
+
+    def test_read_json_object(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "data.json"
+            obj = {"key": "value", "nested": {"a": 1}}
+            path.write_text(json.dumps(obj), encoding="utf-8")
+            result = read_json_nofollow(path)
+            self.assertEqual(result, obj)
+
+    def test_read_json_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            real = td_path / "real.json"
+            real.write_text('{"secret": true}', encoding="utf-8")
+            link = td_path / "link.json"
+            link.symlink_to(real)
+
+            with self.assertRaises(PathEscapeError) as ctx:
+                read_json_nofollow(link)
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+    def test_read_json_invalid_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "invalid.json"
+            path.write_text("not json", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                read_json_nofollow(path)
+
+
+class TestReadJson(unittest.TestCase):
+    """Tests for read_json (follows symlinks)."""
+
+    def test_read_json_object(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "data.json"
+            obj = {"key": "value"}
+            path.write_text(json.dumps(obj), encoding="utf-8")
+            result = read_json(path)
+            self.assertEqual(result, obj)
+
+    def test_read_json_follows_symlink(self):
+        """read_json (not nofollow) should follow symlinks."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            real = td_path / "real.json"
+            obj = {"data": "value"}
+            real.write_text(json.dumps(obj), encoding="utf-8")
+            link = td_path / "link.json"
+            link.symlink_to(real)
+            result = read_json(link)
+            self.assertEqual(result, obj)
+
+
+class TestAtomicWriteSymlinkEdgeCases(unittest.TestCase):
+    """Edge cases for symlink handling in atomic writes."""
+
+    def test_dangling_symlink_rejected(self):
+        """Dangling symlinks must also be rejected."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            link = td_path / "dangling"
+            link.symlink_to(td_path / "nonexistent")
+
+            with self.assertRaises(PathEscapeError) as ctx:
+                atomic_write_bytes(link, b"data")
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+    def test_symlink_in_deep_path(self):
+        """Symlinks in intermediate path components must be rejected."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            real_dir = td_path / "real"
+            real_dir.mkdir()
+            link_dir = td_path / "link"
+            link_dir.symlink_to(real_dir)
+
+            target = link_dir / "sub" / "file.bin"
+            with self.assertRaises(PathEscapeError) as ctx:
+                atomic_write_bytes(target, b"data")
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,6 +38,22 @@ from runspecimen.preflight import check_outputs_absent, check_predecessor
 from runspecimen.state import load_state, update_state
 from runspecimen.runtime import job_environment, runtime_matches, runtime_provenance
 
+# Process supervision timing constants
+SELECTOR_POLL_INTERVAL_SEC = 0.1
+"""Interval for polling I/O selectors and checking process state."""
+
+CLEANUP_RETRY_INTERVAL_SEC = 0.02
+"""Short interval between cleanup retry attempts for killed processes."""
+
+CLEANUP_BUDGET_SEC = 5
+"""Total time budget for confirming process group cleanup."""
+
+GROUP_PROBE_TIMEOUT_SEC = 0.2
+"""Timeout for probing process group membership via ps or /proc."""
+
+RETAIN_RETRY_INTERVAL_SEC = 0.1
+"""Interval between retry attempts in the cleanup-retain loop."""
+
 
 # Hooks for supervisor mode - set only in the detached supervisor process
 _external_interrupt: threading.Event | None = None
@@ -116,7 +132,7 @@ def _is_eperm(exc: BaseException) -> bool:
     return isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.EPERM
 
 
-def _kill_process_group(proc: subprocess.Popen[bytes], *, timeout: float = 0.2) -> None:
+def _kill_process_group(proc: subprocess.Popen[bytes], *, timeout: float = GROUP_PROBE_TIMEOUT_SEC) -> None:
     """Send SIGKILL to the process group.
 
     ``ESRCH`` is accepted. ``EPERM`` is not treated as proof of life or
@@ -191,7 +207,7 @@ def _leader_exited_unreaped(proc: subprocess.Popen) -> bool:
             else:
                 return info is not None
     try:
-        members = _live_group_members(proc.pid, 0.2)
+        members = _live_group_members(proc.pid, GROUP_PROBE_TIMEOUT_SEC)
     except _GroupMembershipUnknown:
         return False
     return proc.pid not in members
@@ -219,7 +235,7 @@ def _supervise_process(proc, stdout: _Capture, stderr: _Capture, deadline: float
             if remaining <= 0:
                 return True
             if selector.get_map():
-                for key, _ in selector.select(timeout=min(0.1, remaining)):
+                for key, _ in selector.select(timeout=min(SELECTOR_POLL_INTERVAL_SEC, remaining)):
                     try:
                         chunk = os.read(key.fd, 65536)
                     except BlockingIOError:
@@ -229,7 +245,7 @@ def _supervise_process(proc, stdout: _Capture, stderr: _Capture, deadline: float
                     else:
                         selector.unregister(key.fileobj)
             elif not exited:
-                time.sleep(min(0.1, remaining))
+                time.sleep(min(SELECTOR_POLL_INTERVAL_SEC, remaining))
             else:
                 break
         _check_termination_signal()
@@ -466,7 +482,7 @@ def _stop_process(proc: subprocess.Popen) -> None:
     if proc.pid is None:
         return
 
-    deadline = time.monotonic() + 5  # Existing cleanup budget
+    deadline = time.monotonic() + CLEANUP_BUDGET_SEC
 
     # Same verified-empty EPERM policy as the supervise path. ESRCH after
     # the leader exits still falls through to the per-pid SIGKILL loop.
@@ -489,7 +505,7 @@ def _stop_process(proc: subprocess.Popen) -> None:
                     raise _CleanupUnconfirmed(
                         proc, f"process-group stop denied/unconfirmed: {exc}"
                     ) from exc
-            time.sleep(min(0.02, remaining))
+            time.sleep(min(CLEANUP_RETRY_INTERVAL_SEC, remaining))
 
         if proc.returncode is None:
             proc.wait(timeout=max(0.01, deadline - time.monotonic()))
@@ -572,7 +588,7 @@ def _retain_cleanup(exc: _CleanupUnconfirmed, state_dir: Path) -> None:
         try:
             _stop_process(exc.proc)
         except _CleanupUnconfirmed:
-            time.sleep(0.1)
+            time.sleep(RETAIN_RETRY_INTERVAL_SEC)
             continue
         break
 
@@ -589,7 +605,7 @@ def _retain_cleanup(exc: _CleanupUnconfirmed, state_dir: Path) -> None:
             )
             break
         except OSError:
-            time.sleep(0.1)
+            time.sleep(RETAIN_RETRY_INTERVAL_SEC)
     if log is not None:
         try:
             log.append("cleanup_confirmed", {"exit_code": exc.proc.returncode})
