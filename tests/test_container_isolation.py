@@ -15,7 +15,14 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import SRC, RunSpecimenTestCase, approve, base_contract, write_contract
+from tests.helpers import (
+    SRC,
+    RunSpecimenTestCase,
+    approve,
+    assert_paths_same,
+    base_contract,
+    write_contract,
+)
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -164,7 +171,7 @@ class FakeDockerIsolationTests(RunSpecimenTestCase):
         pull_idx = argv.index("--pull")
         self.assertEqual(argv[pull_idx + 1], "never")
         self.assertIn("--cidfile", argv)
-        self.assertEqual(argv[argv.index("--cidfile") + 1], str(cidfile))
+        assert_paths_same(self, argv[argv.index("--cidfile") + 1], cidfile)
 
     def test_missing_local_image_fails_closed(self) -> None:
         bin_dir = self.ws.parent / f"docker-miss-{self.ws.name}"

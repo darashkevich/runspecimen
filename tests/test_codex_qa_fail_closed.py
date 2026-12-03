@@ -17,7 +17,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import SRC, RunSpecimenTestCase, base_contract, write_contract
+from tests.helpers import (
+    SRC,
+    RunSpecimenTestCase,
+    assert_paths_same,
+    base_contract,
+    write_contract,
+)
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -169,6 +175,7 @@ class TestOciPullNeverAndCidfile(RunSpecimenTestCase):
         self.assertIn("--pull", argv)
         self.assertEqual(argv[argv.index("--pull") + 1], "never")
         self.assertIn("--cidfile", argv)
+        assert_paths_same(self, argv[argv.index("--cidfile") + 1], cidfile)
 
     def test_stop_oci_unconfirmed_without_cidfile(self) -> None:
         plan = {"backend": "docker", "tool": "/bin/false"}

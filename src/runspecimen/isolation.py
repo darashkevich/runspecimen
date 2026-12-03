@@ -374,6 +374,9 @@ def confinement_argv(
                 f"isolation backend {backend!r} requires a cidfile path so "
                 "timeout cleanup can kill and confirm the container"
             )
+        # Resolve so docker/podman and tests see the same real path on macOS
+        # (/var vs /private/var TMPDIR aliases).
+        cidfile_resolved = Path(cidfile).expanduser().resolve()
         # Fail closed on a missing local image: never pull from a registry.
         argv = [
             tool,
@@ -382,7 +385,7 @@ def confinement_argv(
             "--pull",
             "never",
             "--cidfile",
-            str(cidfile),
+            str(cidfile_resolved),
             "--mount",
             f"type=bind,source={workspace},target={workspace}",
             "--workdir",
