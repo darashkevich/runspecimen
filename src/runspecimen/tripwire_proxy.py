@@ -17,6 +17,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
+class LedgerIntegrityError(Exception):
+    """Tripwire ledger is missing, unreadable, or malformed — fail closed."""
+
+
 class OutboundLedger:
     """Append-only host ledger written as JSON lines."""
 
@@ -36,19 +40,38 @@ class OutboundLedger:
                 fh.flush()
 
     def read_hosts(self) -> list[dict[str, Any]]:
+        """Return ledger entries, or raise ``LedgerIntegrityError`` fail-closed.
+
+        A missing, unreadable, or malformed ledger must not be treated as an
+        empty contact set (that would yield a false-clean tripwire result).
+        Blank lines are allowed; every non-blank line must be valid JSON with a
+        string ``host``.
+        """
         if not self.path.is_file():
-            return []
+            raise LedgerIntegrityError(f"tripwire ledger missing: {self.path}")
+        try:
+            text = self.path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise LedgerIntegrityError(
+                f"tripwire ledger unreadable: {self.path}: {exc}"
+            ) from exc
         out: list[dict[str, Any]] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        for lineno, raw in enumerate(text.splitlines(), start=1):
+            line = raw.strip()
             if not line:
                 continue
             try:
                 item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, dict) and isinstance(item.get("host"), str):
-                out.append(item)
+            except json.JSONDecodeError as exc:
+                raise LedgerIntegrityError(
+                    f"tripwire ledger malformed at line {lineno}: {exc}"
+                ) from exc
+            if not isinstance(item, dict) or not isinstance(item.get("host"), str):
+                raise LedgerIntegrityError(
+                    f"tripwire ledger malformed at line {lineno}: "
+                    "entry must be an object with a string host"
+                )
+            out.append(item)
         return out
 
     def unique_hosts(self) -> list[str]:

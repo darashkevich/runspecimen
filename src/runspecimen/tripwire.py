@@ -312,7 +312,13 @@ def build_attestation(
     clean = (
         enabled
         and not bait_seen_leaving
-        and (host_report is None or host_report.get("hosts_within_allowlist") is True)
+        and (
+            host_report is None
+            or (
+                host_report.get("hosts_within_allowlist") is True
+                and not host_report.get("ledger_error")
+            )
+        )
     )
     body: dict[str, Any] = {
         "enabled": enabled,
@@ -507,16 +513,35 @@ class TripwireSession:
         host_report: dict[str, Any] | None = None
         proxy_used = self.proxy is not None
         if self.proxy is not None:
-            contacted = self.proxy.ledger.unique_hosts()
-            host_report = compare_hosts(contacted, self.spec.allowed_hosts)
-            log.append(
-                "tripwire_hosts_ledger",
-                {
-                    "contacted_hosts": host_report["contacted_hosts"],
-                    "allowed_hosts": host_report["allowed_hosts"],
-                    "disallowed_hosts": host_report["disallowed_hosts"],
-                },
-            )
+            from runspecimen.tripwire_proxy import LedgerIntegrityError
+
+            try:
+                contacted = self.proxy.ledger.unique_hosts()
+                host_report = compare_hosts(contacted, self.spec.allowed_hosts)
+                log.append(
+                    "tripwire_hosts_ledger",
+                    {
+                        "contacted_hosts": host_report["contacted_hosts"],
+                        "allowed_hosts": host_report["allowed_hosts"],
+                        "disallowed_hosts": host_report["disallowed_hosts"],
+                    },
+                )
+            except LedgerIntegrityError as exc:
+                # Fail closed: missing/unreadable/malformed ledger must not
+                # look like a clean empty contact set.
+                host_report = {
+                    "contacted_hosts": [],
+                    "allowed_hosts": sorted(
+                        {h.lower() for h in self.spec.allowed_hosts}
+                    ),
+                    "disallowed_hosts": [],
+                    "hosts_within_allowlist": False,
+                    "ledger_error": str(exc),
+                }
+                log.append(
+                    "tripwire_hosts_ledger_error",
+                    {"error": str(exc), "hosts_within_allowlist": False},
+                )
             self.proxy.stop()
             self.proxy = None
 
