@@ -69,12 +69,21 @@ _cleanup_notification: Any = None
 
 
 class _CleanupUnconfirmed(RunError):
-    """Raised when process group cleanup cannot be confirmed."""
+    """Raised when process group and/or OCI container cleanup cannot be confirmed."""
 
-    def __init__(self, proc: subprocess.Popen, reason: str) -> None:
+    def __init__(
+        self,
+        proc: subprocess.Popen,
+        reason: str,
+        *,
+        isolation: dict[str, Any] | None = None,
+        oci_cidfile: Path | None = None,
+    ) -> None:
         super().__init__(reason)
         self.proc = proc
         self.interrupted = False
+        self.isolation = isolation
+        self.oci_cidfile = oci_cidfile
 
 
 class _GroupMembershipUnknown(OSError):
@@ -546,11 +555,16 @@ def _confirm_oci_cleanup(
         raise _CleanupUnconfirmed(
             proc,
             "oci cidfile was not captured; container cleanup unconfirmed",
+            isolation=isolation,
+            oci_cidfile=None,
         )
     confirmed, detail = stop_oci_container(isolation, oci_cidfile)
     if not confirmed:
         raise _CleanupUnconfirmed(
-            proc, f"oci container cleanup unconfirmed: {detail}"
+            proc,
+            f"oci container cleanup unconfirmed: {detail}",
+            isolation=isolation,
+            oci_cidfile=oci_cidfile,
         )
     return "process_group+oci_container"
 
@@ -580,9 +594,20 @@ def _retain_cleanup(exc: _CleanupUnconfirmed, state_dir: Path) -> None:
     This function blocks until cleanup succeeds, keeping the lease held.
     It never returns normally - after cleanup succeeds, it raises RunError.
     An unwritable state directory does not release the lease.
+
+    For OCI runs the loop must also reconfirm container removal; never write
+    ``cleanup_confirmed=True`` with ``cleanup_scope='process_group'`` while the
+    container is still unconfirmed.
     """
     result = "interrupted" if exc.interrupted else "failed"
     message = f"Cleanup unresolved; supervisor pid={os.getpid()}; lease retained. {exc}"
+    oci_pending = bool(
+        exc.isolation is not None
+        and is_oci_backend(str(exc.isolation.get("backend") or ""))
+    )
+    pending_scope = (
+        "process_group+oci_container_pending" if oci_pending else "process_group"
+    )
 
     recorded_pending = False
     log: EventLog | None = None
@@ -596,7 +621,7 @@ def _retain_cleanup(exc: _CleanupUnconfirmed, state_dir: Path) -> None:
                     phase="cleanup_pending",
                     run_result=result,
                     cleanup_confirmed=False,
-                    cleanup_scope="process_group",
+                    cleanup_scope=pending_scope,
                     supervisor_pid=os.getpid(),
                     process_group=exc.proc.pid,
                     error=message,
@@ -618,10 +643,18 @@ def _retain_cleanup(exc: _CleanupUnconfirmed, state_dir: Path) -> None:
     if _cleanup_notification is not None:
         _cleanup_notification(message)
 
+    cleanup_scope = "process_group"
     while True:
         record_pending()
         try:
             _stop_process(exc.proc)
+            if oci_pending:
+                assert exc.isolation is not None
+                cleanup_scope = _confirm_oci_cleanup(
+                    exc.proc, exc.isolation, exc.oci_cidfile
+                )
+            else:
+                cleanup_scope = "process_group"
         except _CleanupUnconfirmed:
             time.sleep(RETAIN_RETRY_INTERVAL_SEC)
             continue
@@ -634,7 +667,7 @@ def _retain_cleanup(exc: _CleanupUnconfirmed, state_dir: Path) -> None:
                 phase="failed",
                 run_result=result,
                 cleanup_confirmed=True,
-                cleanup_scope="process_group",
+                cleanup_scope=cleanup_scope,
                 run_finished_at=utc_now_iso(),
                 error="Cleanup confirmed after unresolved stop",
             )
@@ -643,7 +676,10 @@ def _retain_cleanup(exc: _CleanupUnconfirmed, state_dir: Path) -> None:
             time.sleep(RETAIN_RETRY_INTERVAL_SEC)
     if log is not None:
         try:
-            log.append("cleanup_confirmed", {"exit_code": exc.proc.returncode})
+            log.append(
+                "cleanup_confirmed",
+                {"exit_code": exc.proc.returncode, "cleanup_scope": cleanup_scope},
+            )
         except OSError:
             pass
     raise RunError("Run failed; deferred cleanup is now confirmed")
@@ -1063,6 +1099,12 @@ def _run_under_lease(
         except _CleanupUnconfirmed as pending:
             # Capture writes must not replace the retain path.
             pending.interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit, _RunInterrupted))
+            # Always carry OCI context into deferred cleanup so retain retries
+            # container confirmation, not only process-group stop.
+            if pending.isolation is None:
+                pending.isolation = isolation
+            if pending.oci_cidfile is None:
+                pending.oci_cidfile = oci_cidfile
             tripwire.abort()
             _best_effort_write_captures(state_dir, bytes(stdout.data), bytes(stderr.data))
             raise pending from exc
