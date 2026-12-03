@@ -91,9 +91,11 @@ runspecimen hybrid-sign show \
   --receipt .runspecimen/runs/CAMP/RUN/hybrid_signature_receipt.json
 ```
 
-`--mode classical` on a hybrid receipt checks the classical block and reports
-PQ as `present-not-checked` (not silently “PQ verified”). `--mode pq` or
-`--mode hybrid` (or `--require-pq`) fails closed when the PQ library is absent.
+`--mode classical` on a hybrid (PQ-including) suite receipt is refused:
+classical-only verification would report success without checking the PQ
+block. Use `--mode hybrid` or `--mode pq`. `--mode classical` remains valid
+only for classical-only suites. `--mode pq` or `--mode hybrid` (or
+`--require-pq`) also fails closed when the PQ library is absent.
 
 ## Sidecar shape
 
