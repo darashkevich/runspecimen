@@ -13,6 +13,8 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -41,11 +43,12 @@ from runspecimen.attest import (
 )
 from runspecimen.audit_pack import _OFFLINE_VERIFY_SCRIPT
 from runspecimen.contract import IsolationSpec, TripwireSpec, load_contract
-from runspecimen.errors import ContractError, PreflightError
+from runspecimen.errors import ContractError, PreflightError, RunError
 from runspecimen.eval_integrity import (
     EvalIntegrityError,
     _assert_distinct_repeat_bindings,
 )
+from runspecimen.events import EventLog
 from runspecimen.reproduce import ReproductionError, verify_reproduction_pack
 from runspecimen.hybrid_pq import (
     HybridPQError,
@@ -57,10 +60,16 @@ from runspecimen.hybrid_pq import (
 )
 from runspecimen.isolation import confinement_argv, effective_plan, stop_oci_container
 from runspecimen.isolation_image import image_attestation
-from runspecimen.paths import run_state_dir
+from runspecimen.paths import ensure_dir, run_state_dir
 from runspecimen.schema import certificate_id_material
 from runspecimen.signing import SigningKey, save_signing_key
-from runspecimen.tripwire import assert_tripwire_feasible
+from runspecimen.state import load_state
+from runspecimen.tripwire import (
+    TripwireSession,
+    assert_tripwire_feasible,
+    build_attestation,
+)
+from runspecimen.tripwire_proxy import LedgerIntegrityError, OutboundLedger, TripwireProxy
 
 
 _DIGEST = "sha256:" + ("a" * 64)
@@ -183,6 +192,298 @@ class TestOciPullNeverAndCidfile(RunSpecimenTestCase):
         self.assertFalse(ok)
         self.assertIn("missing", detail.lower())
 
+    def test_stop_oci_daemon_unreachable_is_unconfirmed(self) -> None:
+        """P1: non-zero inspect from a dead daemon must not report removed."""
+        bin_dir = self.ws.parent / f"docker-daemon-down-{self.ws.name}"
+        bin_dir.mkdir(exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+        tool = _plant_executable(
+            bin_dir / "docker",
+            "\n".join(
+                [
+                    "#!/bin/sh",
+                    'if [ "$1" = "rm" ]; then',
+                    '  echo "Cannot connect to the Docker daemon" >&2',
+                    "  exit 1",
+                    "fi",
+                    'if [ "$1" = "inspect" ]; then',
+                    '  echo "Cannot connect to the Docker daemon at '
+                    'unix:///var/run/docker.sock. Is the docker daemon running?" >&2',
+                    "  exit 1",
+                    "fi",
+                    "exit 2",
+                    "",
+                ]
+            ),
+        )
+        cidfile = self.ws / "oci.cid"
+        cidfile.write_text("deadbeefcafebabe\n", encoding="utf-8")
+        ok, detail = stop_oci_container(
+            {"backend": "docker", "tool": str(tool)}, cidfile
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("unconfirmed", detail.lower())
+        self.assertNotIn("removed", detail.lower())
+
+    def test_stop_oci_confirms_only_on_explicit_absence(self) -> None:
+        """P1: explicit No such container/object is the only confirm signal."""
+        bin_dir = self.ws.parent / f"docker-absent-{self.ws.name}"
+        bin_dir.mkdir(exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+        tool = _plant_executable(
+            bin_dir / "docker",
+            "\n".join(
+                [
+                    "#!/bin/sh",
+                    'if [ "$1" = "rm" ]; then exit 0; fi',
+                    'if [ "$1" = "inspect" ]; then',
+                    '  echo "Error: No such container: deadbeefcafebabe" >&2',
+                    "  exit 1",
+                    "fi",
+                    "exit 2",
+                    "",
+                ]
+            ),
+        )
+        cidfile = self.ws / "oci.cid"
+        cidfile.write_text("deadbeefcafebabe\n", encoding="utf-8")
+        ok, detail = stop_oci_container(
+            {"backend": "docker", "tool": str(tool)}, cidfile
+        )
+        self.assertTrue(ok, detail)
+        self.assertIn("removed", detail.lower())
+
+
+class TestRetainCleanupOciConfirm(unittest.TestCase):
+    def test_retain_cleanup_oci_daemon_unreachable_stays_unconfirmed(self) -> None:
+        """P1: deferred cleanup must not set cleanup_confirmed while OCI persists."""
+        from runspecimen import run as run_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            mode_file = bin_dir / "mode.txt"
+            mode_file.write_text("daemon_down\n", encoding="utf-8")
+            tool = _plant_executable(
+                bin_dir / "docker",
+                "\n".join(
+                    [
+                        "#!/bin/sh",
+                        f'MODE_FILE="{mode_file}"',
+                        'MODE=$(tr -d "\\n" < "$MODE_FILE")',
+                        'if [ "$1" = "rm" ]; then',
+                        '  if [ "$MODE" = "absent" ]; then exit 0; fi',
+                        '  echo "Cannot connect to the Docker daemon" >&2',
+                        "  exit 1",
+                        "fi",
+                        'if [ "$1" = "inspect" ]; then',
+                        '  if [ "$MODE" = "absent" ]; then',
+                        '    echo "Error: No such object: cid123" >&2',
+                        "    exit 1",
+                        "  fi",
+                        '  echo "Cannot connect to the Docker daemon" >&2',
+                        "  exit 1",
+                        "fi",
+                        "exit 2",
+                        "",
+                    ]
+                ),
+            )
+            state_dir = root / "state"
+            ensure_dir(state_dir)
+            cidfile = root / "oci.cid"
+            cidfile.write_text("cid123abcdef\n", encoding="utf-8")
+            isolation = {"backend": "docker", "tool": str(tool)}
+
+            class _Proc:
+                pid = 4242
+                returncode = -9
+
+            exc = run_mod._CleanupUnconfirmed(
+                _Proc(),  # type: ignore[arg-type]
+                "oci container cleanup unconfirmed: daemon down",
+                isolation=isolation,
+                oci_cidfile=cidfile,
+            )
+            errors: list[BaseException] = []
+
+            def _run_retain() -> None:
+                try:
+                    with mock.patch.object(run_mod, "_stop_process"):
+                        run_mod._retain_cleanup(exc, state_dir)
+                except BaseException as raised:  # noqa: BLE001 — capture for assertion
+                    errors.append(raised)
+
+            thread = threading.Thread(target=_run_retain, name="retain-oci", daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                state: dict = {}
+                while time.monotonic() < deadline:
+                    state = load_state(state_dir)
+                    if state.get("phase") == "cleanup_pending":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(state.get("phase"), "cleanup_pending", state)
+                self.assertFalse(state.get("cleanup_confirmed", True), state)
+                self.assertIn("oci", str(state.get("cleanup_scope") or ""))
+                # Remain unconfirmed across several retain retries.
+                time.sleep(max(0.35, run_mod.RETAIN_RETRY_INTERVAL_SEC * 3))
+                state = load_state(state_dir)
+                self.assertEqual(state.get("phase"), "cleanup_pending", state)
+                self.assertFalse(state.get("cleanup_confirmed", True), state)
+                self.assertTrue(thread.is_alive(), "retain loop should still be retrying")
+
+                mode_file.write_text("absent\n", encoding="utf-8")
+                confirm_deadline = time.monotonic() + 5.0
+                while time.monotonic() < confirm_deadline:
+                    state = load_state(state_dir)
+                    if state.get("cleanup_confirmed") is True:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(state.get("cleanup_confirmed"), state)
+                self.assertEqual(
+                    state.get("cleanup_scope"), "process_group+oci_container", state
+                )
+            finally:
+                mode_file.write_text("absent\n", encoding="utf-8")
+                thread.join(timeout=5.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], RunError)
+            self.assertIn("deferred cleanup is now confirmed", str(errors[0]).lower())
+
+
+class TestTripwireLedgerFailClosed(unittest.TestCase):
+    def test_missing_ledger_raises_integrity_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hosts.jsonl"
+            ledger = OutboundLedger(path)
+            path.unlink()
+            with self.assertRaises(LedgerIntegrityError) as ctx:
+                ledger.read_hosts()
+            self.assertIn("missing", str(ctx.exception).lower())
+
+    def test_malformed_ledger_raises_integrity_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hosts.jsonl"
+            ledger = OutboundLedger(path)
+            path.write_text(
+                '{"host":"ok.example","port":443,"method":"CONNECT"}\n'
+                "not-json\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(LedgerIntegrityError) as ctx:
+                ledger.unique_hosts()
+            self.assertIn("malformed", str(ctx.exception).lower())
+
+    def test_finalize_missing_ledger_is_not_clean(self) -> None:
+        """P2: deleted ledger must yield clean=False via real finalize path."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            state_dir = Path(tmp) / "state"
+            ensure_dir(state_dir)
+            path = write_contract(
+                ws,
+                "c.json",
+                base_contract(
+                    isolation={"backend": "bwrap", "network": True},
+                    tripwire={
+                        "enabled": True,
+                        "allowed_hosts": ["pypi.org"],
+                        "bait": ["env"],
+                    },
+                ),
+            )
+            from runspecimen.contract import load_contract
+
+            contract = load_contract(path)
+            session = TripwireSession(
+                contract=contract,
+                workspace=ws,
+                state_dir=state_dir,
+                isolation_plan={"backend": "bwrap", "network": "allowed"},
+            )
+            # Wire proxy ledger without plant_bait side effects.
+            session.bait = []
+            ledger_path = state_dir / "tripwire_hosts.jsonl"
+            proxy = TripwireProxy(ledger_path, forward=False)
+            session.proxy = proxy
+            ledger_path.unlink()
+            log = EventLog.for_state_dir(state_dir)
+            attestation = session.finalize(
+                log=log, stdout=b"", stderr=b"", output_paths=[]
+            )
+            self.assertFalse(attestation.get("clean"), attestation)
+            self.assertFalse(attestation.get("hosts_within_allowlist"), attestation)
+            self.assertIn("ledger_error", attestation)
+            self.assertIn("missing", str(attestation["ledger_error"]).lower())
+
+    def test_finalize_malformed_ledger_is_not_clean(self) -> None:
+        """P2: malformed ledger line must yield clean=False via finalize."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            state_dir = Path(tmp) / "state"
+            ensure_dir(state_dir)
+            path = write_contract(
+                ws,
+                "c.json",
+                base_contract(
+                    isolation={"backend": "bwrap", "network": True},
+                    tripwire={
+                        "enabled": True,
+                        "allowed_hosts": ["pypi.org"],
+                        "bait": ["env"],
+                    },
+                ),
+            )
+            from runspecimen.contract import load_contract
+
+            contract = load_contract(path)
+            session = TripwireSession(
+                contract=contract,
+                workspace=ws,
+                state_dir=state_dir,
+                isolation_plan={"backend": "bwrap", "network": "allowed"},
+            )
+            session.bait = []
+            ledger_path = state_dir / "tripwire_hosts.jsonl"
+            proxy = TripwireProxy(ledger_path, forward=False)
+            session.proxy = proxy
+            ledger_path.write_text("{not valid json}\n", encoding="utf-8")
+            log = EventLog.for_state_dir(state_dir)
+            attestation = session.finalize(
+                log=log, stdout=b"", stderr=b"", output_paths=[]
+            )
+            self.assertFalse(attestation.get("clean"), attestation)
+            self.assertFalse(attestation.get("hosts_within_allowlist"), attestation)
+            self.assertIn("malformed", str(attestation.get("ledger_error", "")).lower())
+
+    def test_build_attestation_ledger_error_forces_unclean(self) -> None:
+        report = {
+            "contacted_hosts": [],
+            "allowed_hosts": ["pypi.org"],
+            "disallowed_hosts": [],
+            "hosts_within_allowlist": False,
+            "ledger_error": "tripwire ledger missing",
+        }
+        att = build_attestation(
+            enabled=True,
+            bait_planted=[{"kind": "env", "path": ".env"}],
+            bait_read=False,
+            bait_seen_leaving=False,
+            bait_read_kinds=[],
+            bait_seen_kinds=[],
+            host_report=report,
+            proxy_used=True,
+            network="allowed",
+        )
+        self.assertFalse(att["clean"])
+        self.assertEqual(att["ledger_error"], "tripwire ledger missing")
+
 
 class TestTripwireBackendRefuse(unittest.TestCase):
     def test_docker_tripwire_refused_at_contract(self) -> None:
@@ -302,6 +603,31 @@ class TestHybridFailClosed(unittest.TestCase):
                 mock_provider=mock_pq,
             )
         self.assertIn("does not match suite", str(ctx.exception).lower())
+
+    def test_classical_mode_refuses_hybrid_suite_receipt(self) -> None:
+        """P3: classical-only verify of a PQ-including suite must refuse."""
+        hmac_key = SigningKey.generate(key_id="hy")
+        mock_pq = SoftwareMockPQProvider()
+        pq_key = mock_pq.generate_keypair("pq")
+        receipt = sign_hybrid_receipt(
+            certificate=self._cert(),
+            suite_name=SUITE_HYBRID_HMAC_MLDSA65_V1,
+            mode="hybrid",
+            classical_key=hmac_key,
+            pq_key=pq_key,
+            allow_software_mock=True,
+            mock_provider=mock_pq,
+        )
+        with self.assertRaises(HybridPQError) as ctx:
+            verify_hybrid_receipt(
+                receipt=receipt,
+                mode="classical",
+                classical_hmac_key=hmac_key,
+                allow_software_mock=True,
+                mock_provider=mock_pq,
+            )
+        self.assertIn("classical-only verify", str(ctx.exception).lower())
+        self.assertIn("refused", str(ctx.exception).lower())
 
 
 class TestEvalDistinctRepeats(unittest.TestCase):
