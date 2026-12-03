@@ -426,6 +426,26 @@ def confinement_argv(
     raise PreflightError(f"unknown isolation backend {backend!r}")
 
 
+def _oci_inspect_says_absent(inspect: Any) -> bool:
+    """True only when the runtime explicitly reports the container is gone.
+
+    A non-zero inspect exit is *not* enough: daemon unreachable / auth errors
+    also yield non-zero. Confirm removal only on an explicit
+    ``No such container`` / ``No such object`` result.
+    """
+    if getattr(inspect, "returncode", 1) == 0:
+        return False
+    text = (
+        f"{getattr(inspect, 'stderr', '') or ''}\n"
+        f"{getattr(inspect, 'stdout', '') or ''}"
+    ).lower()
+    return (
+        "no such container" in text
+        or "no such object" in text
+        or "no such image" in text  # some runtimes misuse this for missing IDs
+    )
+
+
 def stop_oci_container(
     plan: dict[str, Any],
     cidfile: Path,
@@ -434,10 +454,10 @@ def stop_oci_container(
 ) -> tuple[bool, str]:
     """Force-remove the container named in ``cidfile`` and confirm it is gone.
 
-    Returns ``(confirmed, detail)``. Confirmation requires either a successful
-    inspect that reports the container is absent, or an inspect failure after
-    ``rm -f`` that indicates the runtime no longer knows the ID. Do not treat
-    ``--rm`` alone as proof of termination.
+    Returns ``(confirmed, detail)``. Confirmation requires an inspect result that
+    explicitly says the container/object is absent — never a bare non-zero
+    exit (daemon down, permission errors, etc. must stay unconfirmed). Do not
+    treat ``--rm`` alone as proof of termination.
     """
     import subprocess
 
@@ -477,9 +497,11 @@ def stop_oci_container(
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"oci inspect after rm unconfirmed: {exc}"
 
-    if inspect.returncode != 0:
-        # Runtime no longer knows the ID → confirmed gone.
+    if _oci_inspect_says_absent(inspect):
         return True, f"container {cid[:12]} removed"
+    if inspect.returncode != 0:
+        err = (inspect.stderr or inspect.stdout or "").strip() or f"exit {inspect.returncode}"
+        return False, f"oci inspect unconfirmed (not an explicit absence): {err}"
     running = (inspect.stdout or "").strip().lower()
     if running in {"false", "0"}:
         # Still present but not running — attempt a second remove, then re-check.
@@ -499,8 +521,13 @@ def stop_oci_container(
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"oci re-rm/inspect unconfirmed: {exc}"
-        if inspect2.returncode != 0:
+        if _oci_inspect_says_absent(inspect2):
             return True, f"container {cid[:12]} removed after stopped"
+        if inspect2.returncode != 0:
+            err = (inspect2.stderr or inspect2.stdout or "").strip() or (
+                f"exit {inspect2.returncode}"
+            )
+            return False, f"oci re-inspect unconfirmed (not an explicit absence): {err}"
         return False, f"container {cid[:12]} still present after rm"
     return False, f"container {cid[:12]} still running after rm -f"
 
