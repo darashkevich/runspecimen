@@ -10,14 +10,6 @@ permissions:
 
 jobs:
   release-check:
-    # Same-repo PRs already run the macOS cells on push. Competing for
-    # macos-latest with the duplicate pull_request jobs leaves matrix cells
-    # queued with no runner until they are cancelled (empty steps), which
-    # fails the workflow. Fork PRs still get the full matrix.
-    if: >
-      matrix.os != 'macos-latest'
-      || github.event_name != 'pull_request'
-      || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -27,10 +19,6 @@ jobs:
           # setup-python provides Python 3.9 on Ubuntu 24.04, not 26.04.
           - os: ubuntu-24.04
             python: "3.9"
-          - os: macos-latest
-            python: "3.11"
-          - os: macos-latest
-            python: "3.14"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -40,7 +28,6 @@ jobs:
           python-version: ${{ matrix.python }}
       # HUMAN-ACCEPTANCE zsh sheet tests run on every release-check job.
       # Linux installs zsh here (a skip for missing zsh is not a pass).
-      # macOS jobs (including macos-latest / Python 3.11) already have zsh.
       - name: Install bubblewrap and zsh (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y bubblewrap zsh
@@ -54,6 +41,40 @@ jobs:
       - uses: actions/upload-artifact@v5
         with:
           name: runspecimen-${{ matrix.os }}-python-${{ matrix.python }}
+          path: ${{ runner.temp }}/runspecimen-release/
+          if-no-files-found: error
+
+  # Split from release-check so same-repo PRs can skip these without a
+  # matrix-context job if (invalid at workflow parse). Push still runs
+  # both; check display names stay release-check (macos-latest, …).
+  release-check-macos:
+    name: release-check (macos-latest, ${{ matrix.python }})
+    # Same-repo PRs already run these on push. Competing for macos-latest
+    # with duplicate pull_request jobs left cells queued with no runner
+    # until cancelled (empty steps), failing attempt-1. Fork PRs still run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      # macOS runners already have zsh for HUMAN-ACCEPTANCE sheets.
+      - run: python -m pip install --upgrade pip setuptools wheel
+      - name: iOS Release symbol gate fixtures
+        run: sh apps/ios/Scripts/verify_ios_release_symbols.sh
+      - name: Mac release identity and export defaults
+        run: python -m unittest tests.test_macos_release_identity tests.test_store_export_defaults tests.test_store_privacy_surface
+      - name: Offline release gate
+        run: python scripts/release_check.py --output-dir "${{ runner.temp }}/runspecimen-release"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: runspecimen-macos-latest-python-${{ matrix.python }}
           path: ${{ runner.temp }}/runspecimen-release/
           if-no-files-found: error
 
