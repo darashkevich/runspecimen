@@ -7,10 +7,11 @@ A **hybrid signature receipt** is an additive sidecar
 
 It does **not** redesign `certificate.json`, live `verify`, or the existing
 HMAC / Ed25519 signed-document formats. Classical-only receipts continue to
-verify on classical verifiers. Hybrid receipts verify classically where PQ
-support is absent **only when the verify mode does not require PQ**; requests
-that require PQ **fail closed** if the PQ backend is missing (no silent
-downgrade, no pretending a PQ signature was checked).
+verify on classical verifiers. Classical-only verify of a hybrid
+(PQ-including) suite receipt is **refused** — it would report success without
+checking the PQ block. Use `--mode hybrid` or `--mode pq` instead. Those modes
+also **fail closed** if the PQ backend is missing (no silent downgrade, no
+pretending a PQ signature was checked).
 
 RunSpecimen is tamper-evident provenance / attestation infrastructure. It is
 **not** an OS sandbox, a KMS, or a claim that any PQ algorithm is unbreakable.
