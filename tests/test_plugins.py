@@ -311,6 +311,24 @@ class McpAdapterTests(unittest.TestCase):
             "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
         })
         self.assertEqual(init["result"]["serverInfo"]["name"], "runspecimen")
+        import importlib.util
+        import re
+
+        version_match = re.search(
+            r'^__version__ = "([^"]+)"$',
+            (ROOT / "src/runspecimen/__init__.py").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(version_match)
+        rc_spec = importlib.util.spec_from_file_location(
+            "release_check_mcp_version",
+            ROOT / "scripts" / "release_check.py",
+        )
+        release_check = importlib.util.module_from_spec(rc_spec)
+        assert rc_spec is not None and rc_spec.loader is not None
+        rc_spec.loader.exec_module(release_check)
+        expected = release_check.plugin_version_for_python(version_match.group(1))
+        self.assertEqual(init["result"]["serverInfo"]["version"], expected)
         # New process per request (stdio ends); call tools/list alone is enough for allow-list.
         listed = self._rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = {tool["name"] for tool in listed["result"]["tools"]}

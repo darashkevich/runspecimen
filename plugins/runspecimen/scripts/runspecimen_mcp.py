@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,32 @@ from typing import Any
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "runspecimen"
-SERVER_VERSION = "0.2.0-rc.16"
+
+
+def _python_version_from_tree() -> str:
+    """Read ``src/runspecimen/__init__.__version__`` from this checkout."""
+    root = Path(__file__).resolve().parents[3]
+    init = root / "src" / "runspecimen" / "__init__.py"
+    match = re.search(
+        r'^__version__ = "([^"]+)"$',
+        init.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    if match is None:
+        raise RuntimeError(f"missing __version__ in {init}")
+    return match.group(1)
+
+
+def _plugin_version_for_python(version: str) -> str:
+    match = re.fullmatch(r"(\d+\.\d+\.\d+)rc(\d+)", version)
+    if match is not None:
+        return f"{match.group(1)}-rc.{match.group(2)}"
+    if re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return version
+    raise RuntimeError(f"unsupported python version for MCP spelling: {version}")
+
+
+SERVER_VERSION = _plugin_version_for_python(_python_version_from_tree())
 
 ALLOWED = frozenset({
     "about",
