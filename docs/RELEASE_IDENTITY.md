@@ -3,7 +3,7 @@
 Python/plugin cut currently public: **`0.2.0rc17`** / **`v0.2.0-rc.17`**.
 This file records what shipped; it does not authorize App Store Connect changes.
 
-Candidate source on this branch identifies as **`0.2.0rc17`** / **`0.2.0-rc.17`**. Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9). The public Homebrew tap `darashkevich/homebrew-runspecimen` was still on `0.2.0rc16` as of 2026-12-02 (a tap bump is in flight in that separate repo). The product site (source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo) still served rc15 on 2026-11-01.
+Candidate source on this branch identifies as **`0.2.0`** / **`0.2.0`**. Tag **`v0.2.0`** has not been pushed (stable cut preparation). Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9). The in-tree Homebrew formula still pins the published PyPI `0.2.0rc17` sdist until the post-publish checksum bump; the public tap may lag. The product site (source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo) still served rc15 on 2026-11-01.
 
 App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from App Store` (EU trader status missing) and `downloadable=true` (build `51a18894-02e3-4846-86f5-29cc345567f0`, review item `APPROVED`). That release is unchanged. The current preparation target is **0.1.6 (16)**: Yahor authorized merging PR #75 on 2026-10-18 and confirmed Mac 0.1.5 withdrawn from review. This records preparation only; shipping is blocked until independent QA findings are closed.
 
@@ -17,7 +17,7 @@ App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from
 | Product site | lagged (last known rc15 on 2026-11-01) | https://runspecimen.darashkevich.com/ — source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo |
 | Mac App Store | **Removed from App Store** (EU trader status missing) | Connect macOS **0.1.4 (9)** is public with engine **0.2.0rc14**. Builds 5–8 were rejected or superseded. |
 
-Install pin is required: `pip install --pre runspecimen==0.2.0rc17`. pip will not select an RC without `--pre` or an exact `==` pin.
+Last public install pin: `pip install --pre runspecimen==0.2.0rc17`. After `v0.2.0` is tagged and published, the stable pin is `pip install runspecimen==0.2.0` (no `--pre`).
 
 ### rc17 identical bytes (checksum-only)
 

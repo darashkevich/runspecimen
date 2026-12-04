@@ -24,15 +24,15 @@ final class CLIVersionGateTests: XCTestCase {
     }
 
     func testMinimumAccepted() {
-        for version in ["0.2.0rc17", "0.2.0-rc.17", "0.2.0"] {
+        for version in ["0.2.0", "0.2.1"] {
             guard case .ok = CLIVersionGate.evaluate(versionOutput: version) else {
                 XCTFail("\(version) should be accepted")
                 continue
             }
         }
-        for version in ["0.2.0rc9", "0.2.0rc16"] {
+        for version in ["0.2.0rc9", "0.2.0rc16", "0.2.0rc17", "0.2.0-rc.17"] {
             guard case .tooOld = CLIVersionGate.evaluate(versionOutput: version) else {
-                XCTFail("\(version) must not satisfy the rc17 floor")
+                XCTFail("\(version) must not satisfy the 0.2.0 floor")
                 continue
             }
         }
@@ -52,7 +52,7 @@ final class CLIVersionGateTests: XCTestCase {
         switch CLIVersionGate.evaluate(versionOutput: "runspecimen 0.2.0rc8") {
         case .tooOld(let found, let required, _):
             XCTAssertEqual(found.preNum, 8)
-            XCTAssertEqual(required.displayMinimum, "0.2.0rc17")
+            XCTAssertEqual(required.displayMinimum, "0.2.0")
         default:
             XCTFail("expected tooOld")
         }

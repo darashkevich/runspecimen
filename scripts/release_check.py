@@ -28,8 +28,8 @@ from pathlib import Path, PurePosixPath
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_PYTHON_VERSION = "0.2.0rc17"
-EXPECTED_PLUGIN_VERSION = "0.2.0-rc.17"
+EXPECTED_PYTHON_VERSION = "0.2.0"
+EXPECTED_PLUGIN_VERSION = "0.2.0"
 # Current-candidate sentences that must name this tree's engine / plugin.
 # Published and historical rc15 pins (Homebrew, CHANGELOG, qafix packs) stay out.
 CANDIDATE_ENGINE_PINS = (
@@ -47,7 +47,7 @@ CANDIDATE_ENGINE_PINS = (
         r"must match `src/runspecimen/__version__` \(\*\*`([^`]+)`\*\*\)",
         ("python",),
     ),
-    ("apps/macos/RELEASE_CHECKLIST.md", r"→ ([0-9.]+rc\d+) on a freeze of this branch", ("python",)),
+    ("apps/macos/RELEASE_CHECKLIST.md", r"→ ([0-9.]+(?:rc\d+)?) on a freeze of this branch", ("python",)),
     (
         "apps/macos/APP_STORE.md",
         r"must match\*\* `src/runspecimen/__version__`, now \*\*([^*]+)\*\*",
@@ -66,7 +66,7 @@ CANDIDATE_ENGINE_PINS = (
         r"\| Integrated candidate \| \*\*0\.1\.6 \(16\)\*\* .* published engine \*\*([^*]+)\*\*",
         ("python",),
     ),
-    ("apps/macos/asc-kit/metadata.md", r"\| Bundled engine \| ([0-9.]+rc\d+) source", ("python",)),
+    ("apps/macos/asc-kit/metadata.md", r"\| Bundled engine \| ([0-9.]+(?:rc\d+)?) source", ("python",)),
     ("docs/CANDIDATE_MANIFEST.md", r"\| Engine / package \| published `([^`]+)` \|", ("python",)),
     ("docs/CANDIDATE_MANIFEST.md", r"\| Plugin \| published `([^`]+)` \|", ("plugin",)),
 )
@@ -134,9 +134,11 @@ def _load_script_module(path: Path, name: str):
 
 def plugin_version_for_python(version: str) -> str:
     match = re.fullmatch(r"(\d+\.\d+\.\d+)rc(\d+)", version)
-    if match is None:
-        raise SystemExit(f"unsupported python version for plugin spelling: {version}")
-    return f"{match.group(1)}-rc.{match.group(2)}"
+    if match is not None:
+        return f"{match.group(1)}-rc.{match.group(2)}"
+    if re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return version
+    raise SystemExit(f"unsupported python version for plugin spelling: {version}")
 
 
 def load_python_version(root: Path | None = None) -> str:
