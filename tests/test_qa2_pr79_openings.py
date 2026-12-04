@@ -135,6 +135,9 @@ class QA2PR79OpeningsTests(unittest.TestCase):
             r"(?:    #.*\n)*"
             r"    if: github\.event_name != 'pull_request' \|\| "
             r"github\.event\.pull_request\.head\.repo\.full_name != github\.repository\n"
+            # Serialized behind macos-app so only one macos-latest runner is
+            # requested at a time (arm64 capacity cancels under parallel demand).
+            r"    needs: \[macos-app\]\n"
             r"    runs-on: macos-latest\n"
             r"    timeout-minutes: 15\n",
         )
