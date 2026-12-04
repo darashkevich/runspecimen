@@ -52,27 +52,29 @@ jobs:
           path: ${{ runner.temp }}/runspecimen-release/
           if-no-files-found: error
 
-  # macOS arm64 capacity cancels jobs that re-acquire a runner after ~15m in
-  # queue. Keep at most three macos-latest acquisitions per push:
-  # holder-swift → macos-app (smoke + iOS) → release-check-macos-311 (3.11+3.14).
-  # Same-repo PRs skip the chain (push covers it); fork PRs still run.
-  # Fixed check names stay stable for required status checks.
-  holder-swift:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - name: Isolated holder Swift tests (no live daemon)
-        run: bash apps/holder/Scripts/test_holder_isolated.sh
-
+  # One macos-latest acquisition per push. Re-acquiring a second runner is
+  # cancelled under arm64 capacity ("not acquired … after multiple attempts").
+  # Same-repo PRs skip (push covers macOS); fork PRs still run. Required check
+  # names for holder / iOS / macOS 3.11 / 3.14 are preserved via follow-up
+  # artifact-verify jobs. timeout-minutes stays 35 (unchanged from main).
   macos-app:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    needs: [holder-swift]
     runs-on: macos-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
+
+      - name: Isolated holder Swift tests (no live daemon)
+        run: |
+          bash apps/holder/Scripts/test_holder_isolated.sh
+          mkdir -p "$RUNNER_TEMP/holder-ok"
+          echo ok > "$RUNNER_TEMP/holder-ok/holder-swift.txt"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: holder-swift-ok-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/holder-ok/
+          if-no-files-found: error
+
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -86,7 +88,35 @@ jobs:
         run: |
           echo "RS_FREEZE_PYTHON=$RS_FREEZE_PYTHON"
           bash apps/macos/Scripts/smoke_macos.sh
-      # Continue on the same runner so ios-observe does not re-acquire macos-latest.
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --upgrade pip setuptools wheel
+      - name: iOS Release symbol gate fixtures
+        run: sh apps/ios/Scripts/verify_ios_release_symbols.sh
+      - name: Mac release identity and export defaults
+        run: python -m unittest tests.test_macos_release_identity tests.test_store_export_defaults tests.test_store_privacy_surface
+      - name: Offline release gate (3.11)
+        run: python scripts/release_check.py --output-dir "${{ runner.temp }}/runspecimen-release-311"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: runspecimen-macos-latest-python-3.11
+          path: ${{ runner.temp }}/runspecimen-release-311/
+          if-no-files-found: error
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip setuptools wheel
+      - name: Offline release gate (3.14)
+        run: python scripts/release_check.py --output-dir "${{ runner.temp }}/runspecimen-release-314"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: runspecimen-macos-latest-python-3.14
+          path: ${{ runner.temp }}/runspecimen-release-314/
+          if-no-files-found: error
+
       - name: Install xcodegen
         run: brew install xcodegen
       - name: Run iOS Observe tests
@@ -104,9 +134,56 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  holder-swift:
+    # Real holder suite runs first in macos-app. Keeps the required check name.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: [macos-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download holder-swift marker
+        uses: actions/download-artifact@v5
+        with:
+          name: holder-swift-ok-${{ github.run_id }}-${{ github.run_attempt }}
+          path: holder-ok
+      - name: Confirm holder-swift ran on macOS
+        run: test -f holder-ok/holder-swift.txt
+
+  release-check-macos-311:
+    name: release-check (macos-latest, 3.11)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: [macos-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download macOS 3.11 release-check artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: runspecimen-macos-latest-python-3.11
+          path: release-311
+      - name: Confirm 3.11 release-check artifact
+        run: |
+          test -d release-311
+          test -n "$(find release-311 -type f | head -1)"
+
+  release-check-macos-314:
+    name: release-check (macos-latest, 3.14)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: [macos-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download macOS 3.14 release-check artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: runspecimen-macos-latest-python-3.14
+          path: release-314
+      - name: Confirm 3.14 release-check artifact
+        run: |
+          test -d release-314
+          test -n "$(find release-314 -type f | head -1)"
+
   ios-observe-tests:
-    # Real iOS suite runs in macos-app (same runner). This job keeps the
-    # required check name and verifies the evidence artifact was produced.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     needs: [macos-app]
     runs-on: ubuntu-latest
@@ -121,64 +198,6 @@ jobs:
         run: |
           test -f ios-observe-evidence/test.log
           test -f ios-observe-evidence/environment.txt
-          ls -la ios-observe-evidence
-
-  release-check-macos-311:
-    name: release-check (macos-latest, 3.11)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    needs: [macos-app]
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-      # macOS runners already have zsh for HUMAN-ACCEPTANCE sheets.
-      - run: python -m pip install --upgrade pip setuptools wheel
-      - name: iOS Release symbol gate fixtures
-        run: sh apps/ios/Scripts/verify_ios_release_symbols.sh
-      - name: Mac release identity and export defaults
-        run: python -m unittest tests.test_macos_release_identity tests.test_store_export_defaults tests.test_store_privacy_surface
-      - name: Offline release gate (3.11)
-        run: python scripts/release_check.py --output-dir "${{ runner.temp }}/runspecimen-release-311"
-      - uses: actions/upload-artifact@v5
-        with:
-          name: runspecimen-macos-latest-python-3.11
-          path: ${{ runner.temp }}/runspecimen-release-311/
-          if-no-files-found: error
-      # Continue on the same runner for 3.14 so we do not re-acquire macos-latest.
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - run: python -m pip install --upgrade pip setuptools wheel
-      - name: Offline release gate (3.14)
-        run: python scripts/release_check.py --output-dir "${{ runner.temp }}/runspecimen-release-314"
-      - uses: actions/upload-artifact@v5
-        with:
-          name: runspecimen-macos-latest-python-3.14
-          path: ${{ runner.temp }}/runspecimen-release-314/
-          if-no-files-found: error
-
-  release-check-macos-314:
-    name: release-check (macos-latest, 3.14)
-    # Real 3.14 gate runs in release-check-macos-311 (same runner). This job
-    # keeps the required check name and verifies the 3.14 artifact.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    needs: [release-check-macos-311]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Download macOS 3.14 release-check artifact
-        uses: actions/download-artifact@v5
-        with:
-          name: runspecimen-macos-latest-python-3.14
-          path: release-314
-      - name: Confirm 3.14 release-check artifact
-        run: |
-          test -d release-314
-          test -n "$(find release-314 -type f | head -1)"
-          ls -la release-314
 
   ed25519:
     runs-on: ubuntu-latest
