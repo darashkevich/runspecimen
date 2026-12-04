@@ -77,11 +77,9 @@ runspecimen hybrid-sign sign --workspace . \
   --suite hybrid-hmac-mldsa65-v1 --mode hybrid \
   --classical-key-id team-hmac --pq-key-id team-pq
 
-# classical-only / pq-only / hybrid verify modes:
-runspecimen hybrid-sign verify --workspace . \
-  --receipt .runspecimen/runs/CAMP/RUN/hybrid_signature_receipt.json \
-  --mode classical --classical-key-id team-hmac
-
+# Hybrid suite receipts refuse classical-only verify (expected error):
+# runspecimen hybrid-sign verify ... --mode classical  → HybridPQError
+# Use hybrid (or pq) mode instead:
 runspecimen hybrid-sign verify --workspace . \
   --receipt .runspecimen/runs/CAMP/RUN/hybrid_signature_receipt.json \
   --mode hybrid --classical-key-id team-hmac \
