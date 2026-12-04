@@ -91,18 +91,18 @@ final class CLIVersionGateTests: XCTestCase {
     func testVersionProbeRejectsACaptureFailureThatPrintedAVersion() throws {
         let clean = BoundedProcessCapture.Output(
             exitCode: 0,
-            stdout: Data("runspecimen 0.2.0rc17\n".utf8),
+            stdout: Data("runspecimen 0.2.0\n".utf8),
             stderr: Data(),
             stdoutTruncated: false,
             stderrTruncated: false,
             timedOut: false,
             cancelled: false
         )
-        XCTAssertEqual(try CLIVersionGate.acceptedVersion(from: clean), "runspecimen 0.2.0rc17")
+        XCTAssertEqual(try CLIVersionGate.acceptedVersion(from: clean), "runspecimen 0.2.0")
 
         let failed = BoundedProcessCapture.Output(
             exitCode: 0,
-            stdout: Data("runspecimen 0.2.0rc17\n".utf8),
+            stdout: Data("runspecimen 0.2.0\n".utf8),
             stderr: Data("child said hi".utf8),
             stdoutTruncated: false,
             stderrTruncated: false,
@@ -114,7 +114,7 @@ final class CLIVersionGateTests: XCTestCase {
             let message = (error as? EngineReportError)?.message ?? ""
             XCTAssertTrue(message.contains("could not be read"))
             XCTAssertTrue(message.contains("child said hi"))
-            XCTAssertFalse(message == "runspecimen 0.2.0rc17")
+            XCTAssertFalse(message == "runspecimen 0.2.0")
         }
     }
 
