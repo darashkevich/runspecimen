@@ -86,12 +86,26 @@ The default isolation backend is `none`: it enforces timeouts, capture limits, a
 <details>
 <summary>Opt-in isolation backends</summary>
 
-RunSpecimen supports opt-in isolation on macOS (`sandbox-exec`) and Linux (`bwrap`):
+RunSpecimen supports opt-in isolation backends:
 
 - **sandbox-exec** (macOS): Confines writes to the workspace and denies network unless the contract sets `isolation.network` to true
 - **bwrap** (Linux): Same workspace and network restrictions using bubblewrap
+- **docker** / **podman**: Run the approved argv in a locally present image (no registry pull) and record the image digest in the event log
+- **microvm**: Hash a local image file, record the digest, and invoke an operator-supplied launcher
 
-If you declare an isolation backend that isn't installed, the run fails closed. The receipt field `isolation.residual` describes what the profile still allows. CPU and memory limits are not part of either backend.
+If you declare an isolation backend that isn't installed, or an image that is not present locally, the run fails closed. The receipt field `isolation.residual` describes what the profile still allows. Digests live in the scoped `isolation_image` approval/event record — not as a redesigned receipt schema. CPU and memory limits are not part of these backends. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
+</details>
+
+<details>
+<summary>Exfiltration tripwire (opt-in)</summary>
+
+Optional contract `tripwire` plants unique fake credentials and, when network
+is allowed through isolation, records outbound hosts via a local proxy. The
+receipt attests bait planted/read/seen and hosts contacted vs allowed. A clean
+tripwire only means bait was not seen on watched channels — it does **not**
+prove nothing leaked. On macOS the ledger only sees proxied traffic; tools that
+ignore proxy settings are blocked, not logged. The proxy does not decrypt HTTPS.
+See [TRIPWIRE.md](TRIPWIRE.md).
 </details>
 
 ## Why does approval require a terminal?
@@ -137,6 +151,17 @@ you check afterwards that a receipt is authentic, when a signature is required
 and checked; it does not stop a program running as you from adding a fake
 approval or running the job.
 
+## What is MCP tool-definition pinning?
+
+Opt-in (`mcp_tool_pinning` / `runspecimen mcp-pin …`) capture of hashes for
+in-scope MCP tool definitions and server identity, re-checked at preflight/run
+and on each adapter `tools/call`. Mismatches fail closed and are recorded in a
+`mcp_tool_pin_receipt` sidecar. It detects definition drift under approved,
+bounded conditions and records tool calls. It does **not** prove the MCP server
+is trustworthy, that a pinned-but-malicious tool is safe, or that out-of-scope
+tools were not used elsewhere. It does not change `certificate.json`. See
+[MCP_PINNING.md](MCP_PINNING.md).
+
 ## Why does verify fail after I clone the repo?
 
 CLI `verify` rehashes **live** contract bytes, source, outputs, and **runtime**
@@ -145,6 +170,26 @@ certificate that bound another host’s Python binary will fail until you refres
 on the new host (`python3 scripts/refresh_showcase.py` for the example, or a
 full approve → run → postflight path). Also remember: contract hash is raw
 file bytes—line endings or whitespace edits change it.
+
+## What is a reproduction receipt?
+
+A scoped sidecar (`runspecimen reproduce …`) that wraps a verified certificate
+for an AI-found vulnerability PoC run. It proves that specific PoC ran under
+approved, bounded, unmodified conditions. It does **not** prove the
+vulnerability is real, exploitable in production, or that the code is safe.
+It does not change the certificate schema. See
+[REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md).
+
+## What is a human-presence receipt?
+
+An opt-in sidecar (`runspecimen human-presence …`) captured at approval time
+after a real-terminal approve (or remote-human confirm). It proves a
+human-presence attestation was produced and verified under approved, bounded
+conditions (challenge nonce, method, verifying key material bound to that
+approval). It does **not** prove the specific human's identity, that they
+understood what they approved, or that no human was coerced. It does not
+change the certificate schema and does not make RunSpecimen an OS sandbox.
+See [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md).
 
 ## Can I run two jobs in parallel?
 
@@ -174,6 +219,17 @@ public-key verification without sharing the private key; trusted success still
 requires an externally trusted public key (not a key embedded only in the
 receipt). See [ED25519_RECEIPTS.md](ED25519_RECEIPTS.md). Soft keys on disk are
 not absolute non-repudiation, and Ed25519 is not an OS sandbox.
+
+## What is a PQ-agile hybrid signature receipt?
+
+An opt-in sidecar (`runspecimen hybrid-sign …`) that can carry classical
+(HMAC or Ed25519) and optional post-quantum (ML-DSA-65) signatures under a
+named algorithm suite. It provides crypto-agility and optional hybrid PQ
+signatures under approved, bounded conditions. It does **not** prove the
+chosen PQ algorithm is unbreakable; security depends on key management and
+the algorithms selected. Missing PQ backends fail closed (no silent
+downgrade). It does not change the certificate schema and does not make
+RunSpecimen an OS sandbox. See [PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
 
 ## How do I integrate with my research script?
 

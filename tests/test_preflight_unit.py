@@ -62,6 +62,7 @@ def _make_contract(
         ),
         runtime=None,
         isolation=IsolationSpec(backend="none", network=False),
+        tripwire=None,
         policy=None,
         task_manifest=None,
         path=Path("/tmp/test.json"),

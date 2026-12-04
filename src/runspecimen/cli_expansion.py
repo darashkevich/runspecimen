@@ -232,6 +232,34 @@ def register_expansion_parsers(sub: Any) -> None:
     _ws(p_e_complete)
     p_e_complete.add_argument("--config", type=Path, required=True)
     p_e_complete.add_argument("--input", required=True)
+    p_e_iva = eval_sub.add_parser(
+        "integrity-verify-attestation",
+        help="Verify a benchmark_attestation artifact_digest offline (Eval Integrity Mode)",
+    )
+    p_e_iva.add_argument("--attestation", type=Path, required=True)
+    p_e_iva.add_argument("--expected-contract-digest", default=None)
+    p_e_iva.add_argument("--expected-model-id", default=None)
+    p_e_iva.add_argument("--expected-dataset-digest", default=None)
+    p_e_iva.add_argument("--expected-grader-digest", default=None)
+    p_e_isa = eval_sub.add_parser(
+        "integrity-sign-attestation",
+        help="HMAC-sign a benchmark attestation (shared-secret MAC; not Ed25519)",
+    )
+    _ws(p_e_isa)
+    p_e_isa.add_argument("--attestation", type=Path, required=True)
+    p_e_isa.add_argument("--key-id", required=True)
+    p_e_isa.add_argument("--output", type=Path, default=None)
+    p_e_ivs = eval_sub.add_parser(
+        "integrity-verify-signed",
+        help="Verify an HMAC-signed benchmark attestation envelope",
+    )
+    _ws(p_e_ivs)
+    p_e_ivs.add_argument("--signed", type=Path, required=True)
+    p_e_ivs.add_argument("--key-id", required=True)
+    p_e_ivs.add_argument("--expected-contract-digest", default=None)
+    p_e_ivs.add_argument("--expected-model-id", default=None)
+    p_e_ivs.add_argument("--expected-dataset-digest", default=None)
+    p_e_ivs.add_argument("--expected-grader-digest", default=None)
 
     # scenes (ten-scene local demo harness)
     p_scenes = sub.add_parser(
@@ -244,6 +272,603 @@ def register_expansion_parsers(sub: Any) -> None:
         action="store_true",
         help="Only materialize fixtures and print human APPROVE instructions",
     )
+
+    # reproduce (AI-found vuln PoC receipts; wraps existing certificate/verify)
+    p_repro = sub.add_parser(
+        "reproduce",
+        help=(
+            "Emit/verify a reproduction receipt for a PoC run "
+            "(wraps existing certificate; not proof the vuln is real)"
+        ),
+        description=(
+            "After the normal approve → preflight → run → postflight → verify "
+            "ceremony, wrap the verified certificate in a scoped "
+            "reproduction_receipt sidecar. Proves a specific PoC ran under "
+            "approved, bounded, unmodified conditions. Does not prove the "
+            "vulnerability is real, exploitable in production, or that the "
+            "code is safe. See docs/REPRODUCTION_RECEIPTS.md."
+        ),
+    )
+    repro_sub = p_repro.add_subparsers(dest="reproduce_command", required=True)
+
+    p_re_emit = repro_sub.add_parser(
+        "emit",
+        help="Verify the run, then write a reproduction_receipt sidecar",
+    )
+    _ws(p_re_emit)
+    p_re_emit.add_argument("--campaign-id", required=True)
+    p_re_emit.add_argument("--run-id", required=True)
+    p_re_emit.add_argument(
+        "--contract",
+        type=Path,
+        default=None,
+        help="Optional contract for live provenance re-check during emit",
+    )
+    p_re_emit.add_argument("--title", required=True, help="Short claim title")
+    p_re_emit.add_argument(
+        "--target-digest",
+        required=True,
+        help="Pinned SHA-256 of the vulnerable target (hex; optional sha256: prefix)",
+    )
+    p_re_emit.add_argument("--target-label", default=None, help="Human label for the target")
+    p_re_emit.add_argument("--advisory-id", default=None, help="Optional CVE/GHSA/advisory id")
+    p_re_emit.add_argument("--notes", default=None, help="Optional researcher notes")
+    p_re_emit.add_argument(
+        "--assert-exit-code",
+        type=int,
+        default=None,
+        help="Require certificate exit_code to equal this value",
+    )
+    p_re_emit.add_argument(
+        "--assert-run-result",
+        default=None,
+        help="Require certificate run_result to equal this value",
+    )
+    p_re_emit.add_argument(
+        "--signed-certificate",
+        type=Path,
+        default=None,
+        help="Optional path to an already-signed certificate blob (HMAC/Ed25519)",
+    )
+    p_re_emit.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output path (default: .runspecimen/runs/.../reproduction_receipt.json)",
+    )
+
+    p_re_verify = repro_sub.add_parser(
+        "verify",
+        help="Re-verify the bound run and check the reproduction sidecar",
+    )
+    _ws(p_re_verify)
+    p_re_verify.add_argument("--campaign-id", required=True)
+    p_re_verify.add_argument("--run-id", required=True)
+    p_re_verify.add_argument("--contract", type=Path, default=None)
+    p_re_verify.add_argument(
+        "--receipt",
+        type=Path,
+        default=None,
+        help="Path to reproduction_receipt.json (default: under the run state dir)",
+    )
+    p_re_verify.add_argument(
+        "--require-live-provenance",
+        action="store_true",
+        help="Require --contract and rehash live provenance",
+    )
+
+    p_re_show = repro_sub.add_parser(
+        "show",
+        help="Print a recorded reproduction receipt (not live verify)",
+    )
+    p_re_show.add_argument("--receipt", type=Path, required=True)
+
+    p_re_pack = repro_sub.add_parser(
+        "pack",
+        help="Export a portable pack a third party can verify offline",
+    )
+    _ws(p_re_pack)
+    p_re_pack.add_argument("--campaign-id", required=True)
+    p_re_pack.add_argument("--run-id", required=True)
+    p_re_pack.add_argument("--out", type=Path, required=True)
+    p_re_pack.add_argument("--contract", type=Path, default=None)
+    p_re_pack.add_argument(
+        "--no-outputs",
+        action="store_true",
+        help="Omit copying recorded output files into the pack",
+    )
+
+    p_re_vpack = repro_sub.add_parser(
+        "verify-pack",
+        help="Verify a portable reproduction pack (offline-friendly)",
+    )
+    p_re_vpack.add_argument("--pack", type=Path, required=True)
+    p_re_vpack.add_argument(
+        "--skip-live-provenance",
+        action="store_true",
+        help="Do not require live contract/source rehash even when contract.json is present",
+    )
+
+
+    # human-presence (opt-in proof of human presence at approval time)
+    p_hp = sub.add_parser(
+        "human-presence",
+        help=(
+            "Emit/verify an opt-in human_presence_receipt sidecar "
+            "(not identity proof; not an OS sandbox)"
+        ),
+        description=(
+            "After a real-terminal approve (or remote-human confirm), optionally "
+            "capture a signed human-presence attestation bound to that approval. "
+            "Proves a presence attestation was produced and verified under "
+            "approved, bounded conditions. Does not prove the specific human's "
+            "identity, that they understood what they approved, or that no human "
+            "was coerced. Secure Enclave is a documented interface that fails "
+            "closed without a real helper (never fakes hardware). See "
+            "docs/HUMAN_PRESENCE.md."
+        ),
+    )
+    hp_sub = p_hp.add_subparsers(dest="human_presence_command", required=True)
+
+    p_hp_challenge = hp_sub.add_parser(
+        "challenge",
+        help="Write a time-bound challenge nonce bound to the live approval",
+    )
+    _ws(p_hp_challenge)
+    p_hp_challenge.add_argument("--campaign-id", required=True)
+    p_hp_challenge.add_argument("--run-id", required=True)
+    p_hp_challenge.add_argument(
+        "--method",
+        choices=("tty_challenge", "secure_enclave", "software_mock"),
+        default="tty_challenge",
+        help="Attestation method to bind into the challenge (default: tty_challenge)",
+    )
+    p_hp_challenge.add_argument(
+        "--ttl-sec",
+        type=int,
+        default=120,
+        help="Challenge lifetime in seconds (default: 120)",
+    )
+
+    p_hp_emit = hp_sub.add_parser(
+        "emit",
+        help="Complete attestation and write human_presence_receipt.json",
+    )
+    _ws(p_hp_emit)
+    p_hp_emit.add_argument("--campaign-id", required=True)
+    p_hp_emit.add_argument("--run-id", required=True)
+    p_hp_emit.add_argument(
+        "--method",
+        choices=("tty_challenge", "secure_enclave", "software_mock"),
+        default="tty_challenge",
+        help="Attestation method (default: tty_challenge)",
+    )
+    p_hp_emit.add_argument(
+        "--ttl-sec",
+        type=int,
+        default=120,
+        help="Challenge lifetime when creating a fresh challenge (default: 120)",
+    )
+    p_hp_emit.add_argument(
+        "--reuse-challenge",
+        action="store_true",
+        help="Reuse a pending challenge file instead of creating a new one",
+    )
+    p_hp_emit.add_argument(
+        "--helper",
+        type=Path,
+        default=None,
+        help="Optional Secure Enclave companion helper path (fail-closed if missing)",
+    )
+    p_hp_emit.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow software_mock method (test-only; never claims Secure Enclave)",
+    )
+    p_hp_emit.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output path (default: .runspecimen/runs/.../human_presence_receipt.json)",
+    )
+
+    p_hp_verify = hp_sub.add_parser(
+        "verify",
+        help="Verify the human-presence sidecar against the live approval",
+    )
+    _ws(p_hp_verify)
+    p_hp_verify.add_argument("--campaign-id", required=True)
+    p_hp_verify.add_argument("--run-id", required=True)
+    p_hp_verify.add_argument(
+        "--receipt",
+        type=Path,
+        default=None,
+        help="Path to human_presence_receipt.json (default: under the run state dir)",
+    )
+    p_hp_verify.add_argument(
+        "--verify-key",
+        type=Path,
+        default=None,
+        help="HMAC verifying key document (default: human_presence_<key_id>.hmac.key)",
+    )
+    p_hp_verify.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow verifying a software-test mock receipt (tests only)",
+    )
+
+    p_hp_show = hp_sub.add_parser(
+        "show",
+        help="Print a recorded human-presence receipt (not live verify)",
+    )
+    p_hp_show.add_argument("--receipt", type=Path, required=True)
+
+    # mcp-pin (tool-definition pinning + tool-call receipts; ADR-005 sidecar)
+    p_mcp = sub.add_parser(
+        "mcp-pin",
+        help=(
+            "Pin MCP tool definitions and emit tool-call receipts "
+            "(does not change certificate.json; not proof the server is safe)"
+        ),
+    )
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_pin_command", required=True)
+
+    p_cap = mcp_sub.add_parser(
+        "capture",
+        help="Capture and pin in-scope MCP tool definitions + server identity",
+    )
+    _ws(p_cap)
+    p_cap.add_argument("--campaign-id", required=True)
+    p_cap.add_argument("--run-id", required=True)
+    p_cap.add_argument("--contract", type=Path, default=None)
+    p_cap.add_argument(
+        "--adapter",
+        type=Path,
+        default=None,
+        help="Path to the narrow RunSpecimen MCP adapter script",
+    )
+    p_cap.add_argument(
+        "--tools-json",
+        type=Path,
+        default=None,
+        help="Offline catalog JSON {server, tools} (mutually exclusive with --adapter)",
+    )
+
+    p_assert = mcp_sub.add_parser(
+        "assert",
+        help="Re-hash the live catalog and refuse on drift from stored pins",
+    )
+    _ws(p_assert)
+    p_assert.add_argument("--campaign-id", required=True)
+    p_assert.add_argument("--run-id", required=True)
+    p_assert.add_argument("--adapter", type=Path, default=None)
+    p_assert.add_argument("--tools-json", type=Path, default=None)
+
+    p_check = mcp_sub.add_parser(
+        "check-call",
+        help="Verify one live tool definition at invocation time (fail closed)",
+    )
+    _ws(p_check)
+    p_check.add_argument("--campaign-id", required=True)
+    p_check.add_argument("--run-id", required=True)
+    p_check.add_argument("--tool", required=True)
+    p_check.add_argument(
+        "--definition-json",
+        type=Path,
+        required=True,
+        help="JSON file with the live tool definition (name/description/inputSchema)",
+    )
+    p_check.add_argument(
+        "--server-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file with live server identity",
+    )
+
+    p_emit = mcp_sub.add_parser(
+        "emit",
+        help="Write mcp_tool_pin_receipt sidecar from stored pins + call log",
+    )
+    _ws(p_emit)
+    p_emit.add_argument("--campaign-id", required=True)
+    p_emit.add_argument("--run-id", required=True)
+    p_emit.add_argument("--out", type=Path, default=None)
+
+    p_ver = mcp_sub.add_parser(
+        "verify",
+        help="Verify an mcp_tool_pin_receipt sidecar (not certificate verify)",
+    )
+    _ws(p_ver)
+    p_ver.add_argument("--campaign-id", required=True)
+    p_ver.add_argument("--run-id", required=True)
+    p_ver.add_argument("--receipt", type=Path, default=None)
+    p_ver.add_argument(
+        "--require-live-catalog",
+        action="store_true",
+        help="Also re-check the live adapter/tools-json catalog against pins",
+    )
+    p_ver.add_argument("--adapter", type=Path, default=None)
+    p_ver.add_argument("--tools-json", type=Path, default=None)
+
+    p_show = mcp_sub.add_parser(
+        "show",
+        help="Show a recorded mcp_tool_pin_receipt without live verification",
+    )
+    p_show.add_argument("--receipt", type=Path, required=True)
+
+
+
+    # attest (open attestation export)
+    p_attest = sub.add_parser(
+        "attest",
+        help="Emit in-toto Statement v1 in DSSE envelope with RunSpecimen predicate",
+        description=(
+            "Generate a standard in-toto attestation from a verified run receipt. "
+            "Verifiable with standard in-toto/DSSE tooling. Optionally anchor with "
+            "RFC 3161 timestamp and/or Rekor transparency-log entry. "
+            "If the signing key is accessible to the agent, the attestation is "
+            "self-description, not independent proof."
+        ),
+    )
+    attest_sub = p_attest.add_subparsers(dest="attest_command", required=True)
+
+    p_att_emit = attest_sub.add_parser(
+        "emit",
+        help="Generate attestation from a verified run",
+    )
+    _ws(p_att_emit)
+    p_att_emit.add_argument("--campaign-id", required=True)
+    p_att_emit.add_argument("--run-id", required=True)
+    p_att_emit.add_argument("--contract", type=Path, default=None)
+    p_att_emit.add_argument(
+        "--sign-key-id",
+        default=None,
+        help="Key ID for signing (HMAC or Ed25519)",
+    )
+    p_att_emit.add_argument(
+        "--sign-scheme",
+        choices=("hmac", "ed25519"),
+        default="ed25519",
+        help="Signing scheme (default: ed25519)",
+    )
+    p_att_emit.add_argument(
+        "--rfc3161-tsa-url",
+        default=None,
+        help="RFC 3161 TSA URL for timestamp anchoring (network required)",
+    )
+    p_att_emit.add_argument(
+        "--rekor",
+        action="store_true",
+        help="Submit to Rekor transparency log (network required)",
+    )
+    p_att_emit.add_argument(
+        "--rekor-url",
+        default="https://rekor.sigstore.dev",
+        help="Rekor server URL (default: public Sigstore)",
+    )
+    p_att_emit.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output path (default: state_dir/attestation.intoto.json)",
+    )
+
+    p_att_verify = attest_sub.add_parser(
+        "verify",
+        help="Verify an attestation's envelope and signature",
+    )
+    _ws(p_att_verify)
+    p_att_verify.add_argument("--attestation", type=Path, required=True)
+    p_att_verify.add_argument(
+        "--public-key",
+        type=Path,
+        default=None,
+        help="Ed25519 public key file for signature verification",
+    )
+    p_att_verify.add_argument(
+        "--key-id",
+        default=None,
+        help="HMAC key ID for signature verification",
+    )
+
+    p_att_show = attest_sub.add_parser(
+        "show",
+        help="Display attestation contents without verification",
+    )
+    p_att_show.add_argument("--attestation", type=Path, required=True)
+
+    # audit-pack (paid Audit Pack — supporting evidence, not certification)
+    p_audit = sub.add_parser(
+        "audit-pack",
+        help=(
+            "Build a verifiable Audit Pack archive with control-mapping report, "
+            "dependency closure, and SBOM/AIBOM export"
+        ),
+        description=(
+            "Bundles receipts, contract, policy, approvals, optional in-toto "
+            "attestation, dependency closure, SBOM/AIBOM, and an offline verifier "
+            "into one archive. Emits a control-mapping report framed as "
+            "supporting evidence for OWASP ASI01/ASI05, NIST agent-identity "
+            "tenets, and SOC 2 / ISO 42001 / EU AI Act Art. 12/14 deployer-side "
+            "questionnaires — never as a compliance claim. Not a certification "
+            "and not proof of workload correctness."
+        ),
+    )
+    audit_sub = p_audit.add_subparsers(dest="audit_pack_command", required=True)
+
+    p_audit_build = audit_sub.add_parser(
+        "build",
+        help="Build an Audit Pack outside the workspace",
+    )
+    _ws(p_audit_build)
+    p_audit_build.add_argument("--campaign-id", required=True)
+    p_audit_build.add_argument("--run-id", required=True)
+    p_audit_build.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Empty destination directory outside the workspace",
+    )
+    p_audit_build.add_argument("--contract", type=Path, default=None)
+    p_audit_build.add_argument(
+        "--chain",
+        action="store_true",
+        help="Include predecessor run packs under predecessors/",
+    )
+    p_audit_build.add_argument(
+        "--no-attestation",
+        action="store_true",
+        help="Do not emit/include an in-toto attestation in the pack",
+    )
+    p_audit_build.add_argument(
+        "--no-zip",
+        action="store_true",
+        help="Skip writing the companion .zip archive",
+    )
+    p_audit_build.add_argument(
+        "--require-complete-controls",
+        action="store_true",
+        help="Refuse to finish when any mapped control lacks backing evidence",
+    )
+
+    p_audit_verify = audit_sub.add_parser(
+        "verify",
+        help="Offline-verify an Audit Pack directory (no network)",
+    )
+    p_audit_verify.add_argument(
+        "--pack",
+        type=Path,
+        required=True,
+        help="Path to an Audit Pack directory",
+    )
+
+
+
+    # hybrid-sign (PQ-agile hybrid signature receipts; additive sidecar)
+    p_hs = sub.add_parser(
+        "hybrid-sign",
+        help=(
+            "Sign/verify optional hybrid PQ signature receipts "
+            "(crypto-agility; not an OS sandbox; not unbreakable PQ)"
+        ),
+        description=(
+            "Emit or verify an additive hybrid_signature_receipt sidecar that "
+            "can carry classical (HMAC or Ed25519) and optional post-quantum "
+            "(ML-DSA-65) signatures under a named algorithm suite. Provides "
+            "crypto-agility and optional hybrid PQ signatures under approved, "
+            "bounded conditions. Does not prove the chosen PQ algorithm is "
+            "unbreakable; security depends on key management and the algorithms "
+            "selected. Missing PQ backends fail closed (no silent downgrade). "
+            "Does not redesign certificate.json. See docs/PQ_HYBRID_RECEIPTS.md."
+        ),
+    )
+    hs_sub = p_hs.add_subparsers(dest="hybrid_sign_command", required=True)
+
+    p_hs_suites = hs_sub.add_parser(
+        "suites",
+        help="List named algorithm suites and PQ provider availability",
+    )
+
+    p_hs_keygen = hs_sub.add_parser(
+        "keygen",
+        help="Generate classical and/or PQ keys for a named suite",
+    )
+    _ws(p_hs_keygen)
+    p_hs_keygen.add_argument(
+        "--suite",
+        required=True,
+        help="Named algorithm suite (see hybrid-sign suites)",
+    )
+    p_hs_keygen.add_argument("--classical-key-id", default=None)
+    p_hs_keygen.add_argument("--pq-key-id", default=None)
+    p_hs_keygen.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow software-mock PQ keys (test-only; never real ML-DSA)",
+    )
+
+    p_hs_sign = hs_sub.add_parser(
+        "sign",
+        help="Sign a certificate into a hybrid_signature_receipt sidecar",
+    )
+    _ws(p_hs_sign)
+    p_hs_sign.add_argument("--certificate", type=Path, required=True)
+    p_hs_sign.add_argument(
+        "--suite",
+        required=True,
+        help="Named algorithm suite",
+    )
+    p_hs_sign.add_argument(
+        "--mode",
+        choices=("classical", "pq", "hybrid"),
+        default="hybrid",
+        help="classical-only, pq-only, or hybrid (default: hybrid)",
+    )
+    p_hs_sign.add_argument("--classical-key-id", default=None)
+    p_hs_sign.add_argument("--pq-key-id", default=None)
+    p_hs_sign.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output path (default: under the run state dir)",
+    )
+    p_hs_sign.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow software-mock PQ signatures (test-only)",
+    )
+
+    p_hs_verify = hs_sub.add_parser(
+        "verify",
+        help="Verify a hybrid_signature_receipt (classical / pq / hybrid)",
+    )
+    _ws(p_hs_verify)
+    p_hs_verify.add_argument("--receipt", type=Path, required=True)
+    p_hs_verify.add_argument(
+        "--mode",
+        choices=("classical", "pq", "hybrid"),
+        default="hybrid",
+        help="Require classical-only, pq-only, or both (default: hybrid)",
+    )
+    p_hs_verify.add_argument(
+        "--classical-key-id",
+        default=None,
+        help="Workspace HMAC key id for classical HMAC verify",
+    )
+    p_hs_verify.add_argument(
+        "--ed25519-public-key",
+        type=Path,
+        default=None,
+        help="Trusted Ed25519 public key file (hex) for classical Ed25519",
+    )
+    p_hs_verify.add_argument(
+        "--pq-public-key",
+        type=Path,
+        default=None,
+        help="Trusted PQ public key JSON/hex for PQ verify",
+    )
+    p_hs_verify.add_argument(
+        "--pq-key-id",
+        default=None,
+        help="Workspace PQ key id (needed for software-mock verify)",
+    )
+    p_hs_verify.add_argument(
+        "--require-pq",
+        action="store_true",
+        help="Fail closed if PQ is not checked (default for mode=pq|hybrid)",
+    )
+    p_hs_verify.add_argument(
+        "--allow-software-mock",
+        action="store_true",
+        help="Allow verifying software-test mock PQ (tests only)",
+    )
+
+    p_hs_show = hs_sub.add_parser(
+        "show",
+        help="Print a recorded hybrid signature receipt (not live verify)",
+    )
+    p_hs_show.add_argument("--receipt", type=Path, required=True)
+
 
 
 def _ws(p: argparse.ArgumentParser) -> None:
@@ -280,6 +905,18 @@ def handle_expansion(args: argparse.Namespace, workspace: Path) -> int | None:
         result = run_scenes(workspace=workspace, prepare_only=bool(args.prepare_only))
         _emit(result, args, kind="scenes")
         return 0 if result.get("ok") else 1
+    if cmd == "reproduce":
+        return _reproduce(args, workspace)
+    if cmd == "human-presence":
+        return _human_presence(args, workspace)
+    if cmd == "mcp-pin":
+        return _mcp_pin(args, workspace)
+    if cmd == "attest":
+        return _attest(args, workspace)
+    if cmd == "audit-pack":
+        return _audit_pack(args, workspace)
+    if cmd == "hybrid-sign":
+        return _hybrid_sign(args, workspace)
     return None
 
 
@@ -604,4 +1241,458 @@ def _eval(args: argparse.Namespace, workspace: Path) -> int:
         _emit(cmp, args, kind="eval")
         drifted = bool(cmp.get("suite_digest_mismatch")) or bool(cmp.get("deltas"))
         return 1 if drifted else 0
+    if args.eval_command == "integrity-verify-attestation":
+        from runspecimen.eval_integrity import verify_attestation_offline
+
+        attestation = read_json(args.attestation)
+        result = verify_attestation_offline(
+            attestation,
+            expected_contract_digest=args.expected_contract_digest,
+            expected_model_id=args.expected_model_id,
+            expected_dataset_digest=args.expected_dataset_digest,
+            expected_grader_digest=args.expected_grader_digest,
+        )
+        _emit(result, args, kind="eval-integrity")
+        return 0 if result.get("ok") else 1
+    if args.eval_command == "integrity-sign-attestation":
+        from runspecimen.atomic import atomic_write_json
+        from runspecimen.eval_integrity import sign_benchmark_attestation
+        from runspecimen.signing import load_signing_key
+
+        attestation = read_json(args.attestation)
+        key = load_signing_key(workspace, args.key_id)
+        signed = sign_benchmark_attestation(attestation, key)
+        output = args.output
+        if output is None:
+            output = Path(str(args.attestation) + ".signed.json")
+        atomic_write_json(output, signed)
+        _emit({"signed_path": str(output), "signed": signed}, args, kind="eval-integrity")
+        return 0
+    if args.eval_command == "integrity-verify-signed":
+        from runspecimen.eval_integrity import verify_signed_benchmark_attestation
+        from runspecimen.signing import load_signing_key
+
+        signed = read_json(args.signed)
+        key = load_signing_key(workspace, args.key_id)
+        result = verify_signed_benchmark_attestation(
+            signed,
+            key,
+            expected_contract_digest=args.expected_contract_digest,
+            expected_model_id=args.expected_model_id,
+            expected_dataset_digest=args.expected_dataset_digest,
+            expected_grader_digest=args.expected_grader_digest,
+        )
+        _emit(result, args, kind="eval-integrity")
+        return 0 if result.get("ok") else 1
     raise RunSpecimenError(f"unknown eval command: {args.eval_command}")
+
+
+def _reproduce(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.reproduce import (
+        emit_reproduction_receipt,
+        show_reproduction_receipt,
+        verify_reproduction_pack,
+        verify_reproduction_receipt,
+        write_reproduction_pack,
+    )
+
+    if args.reproduce_command == "show":
+        result = show_reproduction_receipt(args.receipt)
+        _emit(result, args, kind="reproduce")
+        return 0
+    if args.reproduce_command == "verify-pack":
+        result = verify_reproduction_pack(
+            pack_dir=args.pack,
+            require_live_provenance=not bool(args.skip_live_provenance),
+        )
+        _emit(result, args, kind="reproduce")
+        return 0 if result.get("ok") else 1
+
+    if args.reproduce_command == "emit":
+        contract = load_contract(args.contract) if args.contract is not None else None
+        result = emit_reproduction_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            title=args.title,
+            target_digest=args.target_digest,
+            contract=contract,
+            target_label=args.target_label,
+            advisory_id=args.advisory_id,
+            notes=args.notes,
+            assert_exit_code=args.assert_exit_code,
+            assert_run_result=args.assert_run_result,
+            signed_certificate=args.signed_certificate,
+            out_path=args.out,
+        )
+        _emit(result, args, kind="reproduce")
+        return 0 if result.get("ok") else 1
+
+    if args.reproduce_command == "verify":
+        contract = load_contract(args.contract) if args.contract is not None else None
+        if args.require_live_provenance and contract is None:
+            raise RunSpecimenError("--require-live-provenance needs --contract")
+        result = verify_reproduction_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            receipt_path=args.receipt,
+            contract=contract,
+            require_live_provenance=bool(args.require_live_provenance),
+        )
+        _emit(result, args, kind="reproduce")
+        return 0 if result.get("ok") else 1
+
+    if args.reproduce_command == "pack":
+        manifest = write_reproduction_pack(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            out_dir=args.out,
+            contract_path=args.contract,
+            include_outputs=not bool(args.no_outputs),
+        )
+        _emit(manifest, args, kind="reproduce")
+        return 0
+
+    raise RunSpecimenError(f"unknown reproduce command: {args.reproduce_command}")
+
+def _human_presence(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.human_presence import (
+        build_challenge,
+        emit_human_presence_receipt,
+        show_human_presence_receipt,
+        verify_human_presence_receipt,
+    )
+
+    if args.human_presence_command == "show":
+        result = show_human_presence_receipt(args.receipt)
+        _emit(result, args, kind="human-presence")
+        return 0
+
+    if args.human_presence_command == "challenge":
+        if args.method == "software_mock":
+            raise RunSpecimenError(
+                "software_mock challenges are test-only; use the Python API with "
+                "allow_software_mock, not the public CLI challenge verb"
+            )
+        result = build_challenge(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            method=args.method,
+            ttl_sec=int(args.ttl_sec),
+        )
+        _emit(result, args, kind="human-presence")
+        return 0 if result.get("ok") else 1
+
+    if args.human_presence_command == "emit":
+        if args.method == "software_mock" and not bool(args.allow_software_mock):
+            raise RunSpecimenError(
+                "software_mock requires --allow-software-mock (test-only; "
+                "never a Secure Enclave result)"
+            )
+        result = emit_human_presence_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            method=args.method,
+            ttl_sec=int(args.ttl_sec),
+            helper_path=args.helper,
+            allow_software_mock=bool(args.allow_software_mock),
+            reuse_challenge=bool(args.reuse_challenge),
+            out_path=args.out,
+        )
+        _emit(result, args, kind="human-presence")
+        return 0 if result.get("ok") else 1
+
+    if args.human_presence_command == "verify":
+        result = verify_human_presence_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            receipt_path=args.receipt,
+            verify_key_path=args.verify_key,
+            allow_software_mock=bool(args.allow_software_mock),
+        )
+        _emit(result, args, kind="human-presence")
+        return 0 if result.get("ok") else 1
+
+    raise RunSpecimenError(
+        f"unknown human-presence command: {args.human_presence_command}"
+    )
+
+def _mcp_pin(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.atomic import read_json
+    from runspecimen.mcp_pinning import (
+        assert_pins_unchanged,
+        capture_pins,
+        check_tool_call,
+        emit_mcp_tool_pin_receipt,
+        load_pin_document,
+        mcp_tool_pins_path,
+        resolve_catalog,
+        show_mcp_tool_pin_receipt,
+        verify_mcp_tool_pin_receipt,
+    )
+    from runspecimen.paths import run_state_dir
+
+    if args.mcp_pin_command == "show":
+        result = show_mcp_tool_pin_receipt(args.receipt)
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "capture":
+        contract_hash = None
+        if args.contract is not None:
+            contract = load_contract(args.contract)
+            if contract.campaign_id != args.campaign_id or contract.run_id != args.run_id:
+                raise RunSpecimenError(
+                    "contract campaign_id/run_id do not match --campaign-id/--run-id"
+                )
+            contract_hash = contract.contract_hash
+        result = capture_pins(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            contract_hash=contract_hash,
+            adapter=args.adapter,
+            tools_json=args.tools_json,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "assert":
+        state_dir = run_state_dir(workspace, args.campaign_id, args.run_id)
+        pins = load_pin_document(mcp_tool_pins_path(state_dir))
+        catalog = resolve_catalog(adapter=args.adapter, tools_json=args.tools_json)
+        assert_pins_unchanged(pins, catalog)
+        _emit(
+            {
+                "ok": True,
+                "campaign_id": args.campaign_id,
+                "run_id": args.run_id,
+                "toolset_hash": pins.get("toolset_hash"),
+                "server_identity_hash": pins.get("server_identity_hash"),
+            },
+            args,
+            kind="mcp-pin",
+        )
+        return 0
+
+    if args.mcp_pin_command == "check-call":
+        definition = read_json(args.definition_json)
+        if not isinstance(definition, dict):
+            raise RunSpecimenError("--definition-json must contain a JSON object")
+        server = None
+        if args.server_json is not None:
+            server = read_json(args.server_json)
+            if not isinstance(server, dict):
+                raise RunSpecimenError("--server-json must contain a JSON object")
+        result = check_tool_call(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            tool_name=args.tool,
+            live_definition=definition,
+            live_server=server,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "emit":
+        result = emit_mcp_tool_pin_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            out_path=args.out,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    if args.mcp_pin_command == "verify":
+        result = verify_mcp_tool_pin_receipt(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            receipt_path=args.receipt,
+            require_live_catalog=bool(args.require_live_catalog),
+            adapter=args.adapter,
+            tools_json=args.tools_json,
+        )
+        _emit(result, args, kind="mcp-pin")
+        return 0
+
+    raise RunSpecimenError(f"unknown mcp-pin command: {args.mcp_pin_command}")
+
+
+
+def _attest(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.attest import (
+        attest_run,
+        load_attestation,
+        verify_attestation,
+    )
+
+    if args.attest_command == "emit":
+        result = attest_run(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            contract_path=args.contract,
+            sign_key_id=args.sign_key_id,
+            sign_scheme=args.sign_scheme,
+            rfc3161_tsa_url=args.rfc3161_tsa_url,
+            rekor=args.rekor,
+            rekor_url=args.rekor_url,
+            output_path=args.output,
+        )
+        _emit(result, args, kind="attest")
+        return 0 if result.get("ok") else 1
+    if args.attest_command == "verify":
+        result = verify_attestation(
+            attestation_path=args.attestation,
+            workspace=workspace,
+            public_key_path=args.public_key,
+            key_id=args.key_id,
+        )
+        _emit(result, args, kind="attest")
+        return 0 if result.get("ok") else 1
+    if args.attest_command == "show":
+        data = load_attestation(args.attestation)
+        _emit(data, args, kind="attest")
+        return 0
+    raise RunSpecimenError(f"unknown attest command: {args.attest_command}")
+
+
+def _audit_pack(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.audit_pack import verify_audit_pack, write_audit_pack
+
+    if args.audit_pack_command == "build":
+        result = write_audit_pack(
+            workspace=workspace,
+            campaign_id=args.campaign_id,
+            run_id=args.run_id,
+            out_dir=args.out,
+            contract_path=args.contract,
+            include_chain=bool(args.chain),
+            include_attestation=not bool(args.no_attestation),
+            zip_archive=not bool(args.no_zip),
+            require_complete_controls=bool(args.require_complete_controls),
+        )
+        _emit(result, args, kind="audit-pack")
+        return 0 if result.get("ok") else 1
+    if args.audit_pack_command == "verify":
+        result = verify_audit_pack(args.pack)
+        _emit(result, args, kind="audit-pack")
+        return 0 if result.get("ok") else 1
+    raise RunSpecimenError(f"unknown audit-pack command: {args.audit_pack_command}")
+
+def _hybrid_sign(args: argparse.Namespace, workspace: Path) -> int:
+    from runspecimen.atomic import read_json
+    from runspecimen.hybrid_pq import (
+        HybridPQError,
+        emit_hybrid_receipt,
+        keygen_hybrid,
+        list_algorithm_suites,
+        load_pq_keypair,
+        load_pq_public_key,
+        show_hybrid_receipt,
+        verify_hybrid_receipt,
+    )
+    from runspecimen.signing import load_signing_key
+
+    if args.hybrid_sign_command == "suites":
+        rows = list_algorithm_suites()
+        _emit(
+            {
+                "ok": True,
+                "suites": rows,
+                "note": (
+                    "Named suites enable crypto-agility. Missing PQ backends "
+                    "fail closed; software-mock is test-only and never a real "
+                    "ML-DSA/SLH-DSA result."
+                ),
+            },
+            args,
+            kind="hybrid-sign",
+        )
+        return 0
+
+    if args.hybrid_sign_command == "show":
+        result = show_hybrid_receipt(args.receipt)
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    if args.hybrid_sign_command == "keygen":
+        result = keygen_hybrid(
+            workspace,
+            suite_name=args.suite,
+            classical_key_id=args.classical_key_id,
+            pq_key_id=args.pq_key_id,
+            allow_software_mock=bool(args.allow_software_mock),
+        )
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    if args.hybrid_sign_command == "sign":
+        cert = read_json(args.certificate)
+        result = emit_hybrid_receipt(
+            workspace=workspace,
+            certificate=cert,
+            suite_name=args.suite,
+            mode=args.mode,
+            classical_key_id=args.classical_key_id,
+            pq_key_id=args.pq_key_id,
+            output=args.out,
+            allow_software_mock=bool(args.allow_software_mock),
+        )
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    if args.hybrid_sign_command == "verify":
+        classical_key = None
+        if args.classical_key_id:
+            classical_key = load_signing_key(workspace, args.classical_key_id)
+        ed_pub = None
+        if args.ed25519_public_key is not None:
+            from runspecimen.pubkey import load_ed25519_public_key_file
+
+            ed_pub = load_ed25519_public_key_file(args.ed25519_public_key).hex()
+        pq_pub = None
+        pq_mock_key = None
+        if args.pq_public_key is not None:
+            meta = load_pq_public_key(args.pq_public_key)
+            pq_pub = meta["public_key_hex"]
+        if args.allow_software_mock and args.pq_public_key is None:
+            # Tests may load mock private key via --classical-key-id sibling;
+            # for CLI, require --pq-key-id through workspace when mock verify.
+            pass
+        # Optional: load mock private key from workspace when allowing mock.
+        mock_key_id = getattr(args, "pq_key_id", None)
+        if args.allow_software_mock and mock_key_id:
+            pq_mock_key = load_pq_keypair(workspace, mock_key_id)
+        elif args.allow_software_mock:
+            # Infer key id from receipt when present.
+            receipt_preview = read_json(args.receipt)
+            block = receipt_preview.get("pq_signature") or {}
+            kid = block.get("key_id")
+            if kid:
+                try:
+                    pq_mock_key = load_pq_keypair(workspace, str(kid))
+                except HybridPQError:
+                    pq_mock_key = None
+        result = verify_hybrid_receipt(
+            receipt_path=args.receipt,
+            mode=args.mode,
+            classical_hmac_key=classical_key,
+            classical_ed25519_public_key_hex=ed_pub,
+            pq_public_key_hex=pq_pub,
+            pq_mock_key=pq_mock_key,
+            allow_software_mock=bool(args.allow_software_mock),
+            require_pq=True if args.require_pq else None,
+        )
+        _emit(result, args, kind="hybrid-sign")
+        return 0 if result.get("ok") else 1
+
+    raise RunSpecimenError(f"unknown hybrid-sign command: {args.hybrid_sign_command}")

@@ -116,9 +116,11 @@ confinement.
 boundary accidentally; marketing UI sandbox as payload sandbox.
 
 **Status:** In `0.2.0rc17` (first shipped in rc15). `isolation.backend` is `none`
-(default, not confined), `sandbox-exec`, or `bwrap`. Missing tool fails closed.
-Receipt field `isolation` includes the residual. Not an OS sandbox. Published
-`0.2.0rc12` does not accept the field.
+(default, not confined), `sandbox-exec`, or `bwrap`, plus additive
+`docker` / `podman` / `microvm` image adapters that record a local digest in
+the event log (`docs/ISOLATION_IMAGE.md`). Missing tool or local image fails
+closed. Receipt field `isolation` includes the residual. Not an OS sandbox.
+Published `0.2.0rc12` does not accept the field.
 
 ---
 

@@ -22,10 +22,10 @@ from runspecimen.events import EventLog
 from runspecimen.hashutil import hash_source
 from runspecimen.isolation import plans_match
 from runspecimen.lease import hold_workspace_lease
-from runspecimen.policy import execution_constraints
 from runspecimen.paths import ensure_within, resolve_workspace, run_state_dir
 from runspecimen.state import load_state, update_state
 from runspecimen.runtime import runtime_matches, runtime_provenance
+from runspecimen.tripwire import assert_tripwire_feasible
 
 
 def check_predecessor(workspace: Path, contract: Contract) -> None:
@@ -128,11 +128,22 @@ def _preflight_under_lease(
     check_outputs_absent(workspace, contract)
     check_predecessor(workspace, contract)
 
-    isolation, policy = execution_constraints(contract, workspace)
+    from runspecimen.policy import execution_constraints_with_image
+    from runspecimen.isolation_image import assert_image_unchanged
+
+    isolation, policy, isolation_image = execution_constraints_with_image(
+        contract, workspace
+    )
     if not plans_match(approval.get("isolation"), isolation):
         raise PreflightError("isolation backend does not match the approval")
+    assert_image_unchanged(approval.get("isolation_image"), isolation_image)
     if approval.get("policy") != policy:
         raise PreflightError("shared policy does not match the approval")
+    assert_tripwire_feasible(contract)
+
+    from runspecimen.mcp_pinning import assert_contract_pins_unchanged
+
+    assert_contract_pins_unchanged(contract, workspace)
 
     ts = time.time() if now is None else now
     ok, reason = approval_is_valid(
@@ -152,6 +163,8 @@ def _preflight_under_lease(
         "isolation_backend": isolation.get("backend"),
         "isolation_enforced": isolation.get("enforced"),
     }
+    if isolation_image is not None:
+        result["isolation_image_digest"] = isolation_image.get("image_digest")
     log = EventLog.for_state_dir(state_dir)
     log.append("preflight_ok", result)
     update_state(

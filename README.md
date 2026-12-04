@@ -22,7 +22,7 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 
 ## What it does
 
-`0.2.0rc17` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, and process-group cleanup on SIGTERM/SIGHUP. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec` and `bwrap` are not an OS sandbox. Published `0.2.0rc12` rejects `isolation` and `policy`.
+`0.2.0rc17` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, and process-group cleanup on SIGTERM/SIGHUP. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec`, `bwrap`, `docker`, `podman`, and `microvm` are not an OS sandbox; image backends record a local digest in the event log ([docs/ISOLATION_IMAGE.md](docs/ISOLATION_IMAGE.md)). Published `0.2.0rc12` rejects `isolation` and `policy`.
 
 ## Requirements
 
@@ -43,12 +43,20 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 - [Submission](docs/SUBMISSION.md) — marketplace submission checklist (Cursor/Codex/Claude/Grok)
 - [Release identity](docs/RELEASE_IDENTITY.md) — live vs draft vs next tag; checksum-only vs attested
 - [Threat model](docs/THREAT_MODEL.md) — trusted boundary and residual risks
+- [Isolation image digests](docs/ISOLATION_IMAGE.md) — container/microVM adapters and event-log attestation
+- [Exfiltration tripwire](docs/TRIPWIRE.md) — canary bait + outbound host ledger (opt-in; honest limits)
 - [Schema compatibility](docs/SCHEMA_COMPATIBILITY.md) — contract/receipt versions
+- [Reproduction receipts](docs/REPRODUCTION_RECEIPTS.md) — PoC run evidence for AI-found vulns (wraps existing certificate; not proof the vuln is real)
+- [Human-presence receipts](docs/HUMAN_PRESENCE.md) — opt-in presence attestation at approval (not identity / not an OS sandbox)
+- [MCP tool pinning](docs/MCP_PINNING.md) — opt-in tool-definition pins + call receipts (not proof the MCP server is trustworthy)
+- [Eval Integrity Mode](docs/EVAL_INTEGRITY.md) — runner≠grader benchmark attestation (honest bounds)
+- [PQ-agile hybrid receipts (optional)](docs/PQ_HYBRID_RECEIPTS.md) — classical + optional PQ signatures (crypto-agility; not unbreakable PQ; not an OS sandbox)
 - [Ed25519 receipts (optional)](docs/ED25519_RECEIPTS.md) — offline public-key verify
 - [Phased roadmap](docs/ROADMAP_PHASED.md) — feature and UX pipeline
 - [ADR-003 iOS companion observation](docs/ADR-003-ios-companion-observation.md) — remote observe / attention (Accepted defaults: loopback HTTP OK; LAN TLS + Tailscale preferred)
 - [ADR-004 remote human confirm](docs/ADR-004-remote-human-confirm.md) — Mac-armed challenge + phone `APPROVE` (not TTY-equivalent; plugins cannot approve through the app)
 - [Incident bundle](docs/SPEC_INCIDENT_BUNDLE.md) — local Community evidence pack (`runspecimen bundle`); not a Veto vault
+- [Audit Pack](docs/SPEC_AUDIT_PACK.md) — paid Evidence Pack archive + control mapping (`runspecimen audit-pack`); supporting evidence, not certification
 - [Remote confirm card](docs/SPEC_REMOTE_CONFIRM_CARD.md) — one-card iOS UX, refuse+reason, `confirm_channel` on verify
 - [iOS Observe app](apps/ios/README.md) — `com.darashkevich.runspecimen.observe` (TestFlight/later)
 - [macOS companion helper](apps/macos-companion/README.md) — `com.darashkevich.runspecimen.companion` (not MAS packaging / PR #6)
@@ -355,11 +363,13 @@ RunSpecimen stops agents from approving through the app. However:
 - Default `isolation.backend` is `none`: the workload is not confined. Published
   `0.2.0rc17` accepts opt-in `sandbox-exec` and `bwrap` when the contract names
   them and the tool is installed; a missing tool fails closed. Those backends
-  can confine writes to the workspace and deny network. They are not an OS
-  sandbox. Linux CI installs bubblewrap and runs a real `bwrap` spawn
+  can confine writes to the workspace and deny network. Additive
+  `docker` / `podman` / `microvm` backends record a local image digest in the
+  event log (no registry pull); see `docs/ISOLATION_IMAGE.md`. They are not an
+  OS sandbox. Linux CI installs bubblewrap and runs a real `bwrap` spawn
   regression when the tool is present; macOS does not execute `bwrap`.
   CPU, memory, and
-  child-process limits are not part of either backend. Published `0.2.0rc12`
+  child-process limits are not part of these backends. Published `0.2.0rc12`
   rejects the `isolation` field. Optional Ed25519 is not an OS sandbox. A
   companion app’s UI sandbox (if any) does not imply payload confinement.
 

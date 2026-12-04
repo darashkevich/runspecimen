@@ -2,7 +2,40 @@
 
 ## Unreleased
 
-No unreleased changes.
+### Features
+
+- Opt-in container / microVM isolation adapters (`docker`, `podman`, `microvm`)
+  that resolve a local image digest (no registry pull), pin it across
+  approve/preflight/run, and record a scoped `isolation_image` event/approval
+  object for Eval Integrity Mode. Fail-closed and additive; core receipt
+  schema unchanged. See `docs/ISOLATION_IMAGE.md`.
+- Opt-in exfiltration tripwire receipt: plant unique canary bait (fake `.env`,
+  AWS profile stub, SSH key stub), record bait reads and marker leaks
+  (including base64/URL encodings) in the hash-chained event log, and when
+  `isolation.network` is true run a loopback HTTP/CONNECT proxy that ledgers
+  outbound hosts vs `tripwire.allowed_hosts`. Additive optional `tripwire`
+  receipt field. Requires `sandbox-exec` or `bwrap`. Honest limits documented
+  in `docs/TRIPWIRE.md` (clean ≠ proved no leak; proxy does not decrypt HTTPS;
+  macOS non-proxy tools are blocked not logged; `sandbox-exec` deprecated by
+  Apple).
+- Opt-in human-presence receipts (`schema_kind: human_presence_receipt`): after
+  a real-terminal approve, `runspecimen human-presence challenge|emit|verify|show`
+  can bind a time-bound presence challenge (TTY nonce echo, or a documented
+  Secure Enclave interface that fails closed without a real helper) into an
+  additive sidecar. Proves a presence attestation was produced and verified
+  under approved, bounded conditions. Does **not** prove the specific human's
+  identity, understanding, or freedom from coercion. Does not redesign
+  `certificate.json`. See `docs/HUMAN_PRESENCE.md`.
+- Opt-in MCP tool-definition pinning + tool-call receipts (`schema_kind: mcp_tool_pin_receipt`). Capture hashes of in-scope MCP tool definitions and server identity under the workspace lease, re-check at preflight/run and on adapter `tools/call`, fail closed on mismatch, and emit a sidecar receipt. Does not change `certificate.json`. Honest limits: does not prove the MCP server is trustworthy, that a pinned-but-malicious tool is safe, or that out-of-scope tools were not used elsewhere. See `docs/MCP_PINNING.md`.
+- Opt-in PQ-agile hybrid signature receipts (`schema_kind: hybrid_signature_receipt`):
+  `runspecimen hybrid-sign suites|keygen|sign|verify|show` can bind classical
+  (HMAC or Ed25519) and optional post-quantum (ML-DSA-65 via `runspecimen[pq]`)
+  signatures under a named algorithm suite without redesigning `certificate.json`.
+  Provides crypto-agility and optional hybrid PQ signatures under approved,
+  bounded conditions. Does **not** prove the chosen PQ algorithm is unbreakable;
+  security depends on key management and the algorithms selected. Missing PQ
+  backends fail closed (no silent downgrade). Software-mock PQ is test-only and
+  never reported as real ML-DSA/SLH-DSA. See `docs/PQ_HYBRID_RECEIPTS.md`.
 
 ## 0.2.0rc17 - 2026-12-02
 

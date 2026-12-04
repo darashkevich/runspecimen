@@ -4,10 +4,14 @@ include CHANGELOG.md
 include SECURITY.md
 include docs/ABOUT.md
 include docs/ED25519_RECEIPTS.md
+include docs/EVAL_INTEGRITY.md
+include docs/PQ_HYBRID_RECEIPTS.md
 include docs/FAQ.md
 include docs/HOLDER_NATIVE_BRIDGE.md
 include docs/HOLDER_GATE_LEDGER.md
 include docs/INTEGRATIONS.md
+include docs/ISOLATION_IMAGE.md
+include docs/MCP_PINNING.md
 include docs/MARKET_AND_DISTRIBUTION.md
 include docs/NEXT_CHANGES.md
 include docs/PRODUCT_PLAN.md
@@ -20,7 +24,12 @@ include docs/SUBMISSION.md
 include docs/THREAT_MODEL.md
 include docs/USER_GUIDE.md
 include docs/ADR-005-evidence-expansion.md
+include docs/SPEC_AUDIT_PACK.md
+include docs/SPEC_INCIDENT_BUNDLE.md
 include docs/FASTPATH.md
+include docs/TRIPWIRE.md
+include docs/REPRODUCTION_RECEIPTS.md
+include docs/HUMAN_PRESENCE.md
 include examples/demo_contract.json
 include examples/showcase/README.md
 include examples/showcase/contract.json

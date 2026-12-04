@@ -16,9 +16,10 @@ mandatory postflight before a successor; tamper-evident hash-chained receipts.
 
 - An OS sandbox. The default `isolation.backend` is `none`: wall timeout,
   process-group cleanup, and path checks do not confine a hostile payload.
-  Opt-in `sandbox-exec` (macOS, when installed) and `bwrap` (Linux, when
-  installed) confine writes to the workspace and can deny network. The receipt
-  records the residual risk. A missing declared backend fails closed.
+  Opt-in `sandbox-exec` (macOS, when installed), `bwrap` (Linux, when
+  installed), and `docker` / `podman` / `microvm` (local image digest in the
+  event log; no pull) relocate or confine the payload. The receipt records the
+  residual risk. A missing declared backend or local image fails closed.
 - A job scheduler. No cron, watchers, fan-out, or parallel workers in one
   workspace lease domain.
 - Absolute non-repudiation or scientific proof. Receipts are locally
@@ -71,7 +72,66 @@ default (`runspecimen snapshot …`). Usage imports keep unknown amounts unknown
 (`runspecimen usage import|summarize`). Cross-repo readiness and eval compare
 are bounded (`coordination`, `eval`). Opt-in exact-match fast path:
 `runspecimen eval complete --config … --input …` (see [FASTPATH.md](FASTPATH.md)).
+Eval Integrity Mode (runner≠grader, N-repeat stability, HMAC benchmark
+attestation) is documented in [EVAL_INTEGRITY.md](EVAL_INTEGRITY.md); CLI:
+`runspecimen eval integrity-verify-attestation|integrity-sign-attestation|integrity-verify-signed`.
 Local demo: `runspecimen scenes`.
+
+## Reproduction receipts (PoC evidence)
+
+After a verified run, wrap the existing certificate in a scoped
+`reproduction_receipt` sidecar for AI-found vulnerability PoCs:
+
+```bash
+runspecimen reproduce emit --workspace . --campaign-id CAMP --run-id RUN \
+  --contract contract.json \
+  --title "PoC title" --target-digest sha256:… [--advisory-id CVE-…]
+runspecimen reproduce pack --workspace . --campaign-id CAMP --run-id RUN \
+  --contract contract.json --out /tmp/repro-pack
+runspecimen reproduce verify-pack --pack /tmp/repro-pack
+```
+
+This proves a specific PoC ran under approved, bounded, unmodified conditions.
+It does **not** prove the vulnerability is real, exploitable in production, or
+that the code is safe. Details: [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md).
+
+## Human-presence receipts (opt-in)
+
+After a real-terminal `approve`, optionally bind a presence attestation to that
+approval without changing `certificate.json`:
+
+```bash
+runspecimen human-presence emit --workspace . --campaign-id CAMP --run-id RUN \
+  --method tty_challenge
+runspecimen human-presence verify --workspace . --campaign-id CAMP --run-id RUN
+```
+
+This proves a human-presence attestation was produced and verified under
+approved, bounded conditions. It does **not** prove the specific human's
+identity, that they understood what they approved, or that no human was
+coerced. The Secure Enclave method is a documented interface that fails closed
+without a real helper (never fakes hardware). Details:
+[HUMAN_PRESENCE.md](HUMAN_PRESENCE.md).
+
+## MCP tool-definition pinning (opt-in)
+
+Pin in-scope MCP tool definitions at approval / capture time, re-check on
+invoke, and emit a `mcp_tool_pin_receipt` sidecar:
+
+```bash
+# contract: { "mcp_tool_pinning": { "enabled": true } }
+# or capture explicitly:
+runspecimen mcp-pin capture --workspace . --campaign-id CAMP --run-id RUN \
+  --tools-json catalog.json
+runspecimen mcp-pin emit --workspace . --campaign-id CAMP --run-id RUN
+runspecimen mcp-pin verify --workspace . --campaign-id CAMP --run-id RUN
+```
+
+This detects and fails closed on changes to pinned definitions under approved,
+bounded conditions, and records tool calls. It does **not** prove the MCP
+server is trustworthy, that a pinned-but-malicious tool is safe, or that
+out-of-scope tools were not used elsewhere. Details:
+[MCP_PINNING.md](MCP_PINNING.md).
 
 ## Install
 
@@ -227,7 +287,8 @@ Start from `examples/demo_contract.json`. Minimal surface (version 1):
 | `approval.ttl_sec` | Approval expiry bound into the approval document and the latest chained `approval` event. A TTY re-approve while `phase=approved` (or `preflighted`) is a TTL refresh: it appends a new approval event and the latest event governs. Remote confirm cannot refresh. |
 | `predecessor` | Gate on a prior run’s postflight / failure, or `null` |
 | `postflight.*` | Exit code, output existence/SHA, JSON field equality, source unchanged |
-| `isolation` | Optional. `backend`: `none` (default), `sandbox-exec`, or `bwrap`. `network: true` is refused when backend is `none` |
+| `isolation` | Optional. `backend`: `none` (default), `sandbox-exec`, `bwrap`, `docker`, `podman`, or `microvm`. `network: true` is refused when backend is `none`. `image` is required for `docker` / `podman` / `microvm` and records a local digest into the event log (no pull); see [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md) |
+| `tripwire` | Optional. Exfiltration tripwire: plant canary bait and (when network is allowed) record hosts via a local proxy. Requires `isolation.backend` of `sandbox-exec` or `bwrap`. See [TRIPWIRE.md](TRIPWIRE.md). Honest limit: clean ≠ proved no leak |
 | `policy` | Optional. `{id, path, sha256}` of a JSON file inside the workspace. Ceilings apply before approval |
 
 `runspecimen isolation` lists backends on this host. `runspecimen retain` copies
@@ -241,6 +302,12 @@ HMAC or Ed25519 signatures, or live provenance. `verify` checks receipt
 integrity, the event chain, and live provenance; it does not check HMAC or
 Ed25519 signatures. `verify-signature` does that, and requires its trust
 inputs (`--contract` for HMAC; `--public-key` or `--key-id` for Ed25519).
+Optional PQ-agile hybrid receipts (`runspecimen hybrid-sign …`) add a
+classical and/or PQ signature sidecar under a named algorithm suite; they
+provide crypto-agility and optional hybrid PQ signatures under approved,
+bounded conditions, do not prove the chosen PQ algorithm is unbreakable, and
+fail closed when a required PQ backend is missing. See
+[PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
 `digest --live` only compares output file bytes to `output_digests`. A diff
 that finds differences still exits 0.
 
@@ -460,7 +527,7 @@ Guarantee (2) is a separate Developer ID holder. It is not in the Store app, it 
 | Predecessor refused | Prior run not postflighted, failed/timed out, or receipt invalid. Fix predecessor first. |
 | Second `run` refused | Expected: a run ID cannot be reused after execution starts. New contract + new `run_id`. |
 | Outputs already exist at preflight | Delete or move asserted output paths before launch (they must start absent). |
-| Untrusted payload | Default backend `none` does not confine the process. Opt-in `sandbox-exec` or `bwrap` only when declared and installed; read `isolation.residual`. They are not an OS sandbox. Published `0.2.0rc12` has neither field; `0.2.0rc17` does. |
+| Untrusted payload | Default backend `none` does not confine the process. Opt-in `sandbox-exec`, `bwrap`, `docker`, `podman`, or `microvm` only when declared and installed; read `isolation.residual` and, for image backends, the `isolation_image` event. They are not an OS sandbox. Published `0.2.0rc12` has neither field; `0.2.0rc17` does. |
 
 ## Related docs
 

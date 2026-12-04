@@ -6,9 +6,14 @@ authentication remains a shared-secret MAC and is not a schema version by itself
 
 Evidence-layer sidecar documents (task manifests, evidence reports, freshness
 reports, config bundles, decisions, snapshots, usage ledgers, coordination
-plans, eval suites/results, fastpath configs) use `schema_kind` + `schema_version` +
-`artifact_digest` as defined in `docs/ADR-005-evidence-expansion.md`. Unsupported
-kinds/versions fail closed. They do not replace `verify`.
+plans, eval suites/results, fastpath configs, reproduction receipts,
+human-presence receipts, MCP tool-pin receipts, hybrid signature receipts,
+and Eval Integrity Mode `eval_integrity_contract` / `grader_spec` /
+`eval_run_result` / `stability_report` / `benchmark_attestation`) use
+`schema_kind` + `schema_version` + `artifact_digest` as defined in
+`docs/ADR-005-evidence-expansion.md`, `docs/EVAL_INTEGRITY.md`, and
+`docs/PQ_HYBRID_RECEIPTS.md`. Unsupported kinds/versions fail closed. They
+do not replace `verify` and do not rewrite receipt `certificate.json` fields.
 
 ## Contract versions
 
@@ -24,9 +29,14 @@ kinds/versions fail closed. They do not replace `verify`.
   required. Until then, unknown top-level or nested fields fail closed.
 - Optional on version 1, accepted by `0.2.0rc17` (and by `0.2.0rc15`+) and
   rejected by published `0.2.0rc12`: `isolation` (`backend` of `none`,
-  `sandbox-exec`, or `bwrap`, plus optional `network`) and `policy` (`id`,
-  `path`, `sha256` of a workspace-local JSON file). Absent `isolation` means
-  backend `none`.
+  `sandbox-exec`, `bwrap`, and — additively — `docker`, `podman`, or `microvm`,
+  plus optional `network` and, for image backends, required `image`), optional
+  `tripwire` (canary bait + allowed-host ledger; requires `sandbox-exec` or
+  `bwrap`; see [TRIPWIRE.md](TRIPWIRE.md)), and `policy` (`id`, `path`,
+  `sha256` of a workspace-local JSON file). Absent `isolation` means backend
+  `none`. Image digests are recorded in the approval/event-log
+  `isolation_image` object; they are not a new `certificate.json` top-level
+  field. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
 
 ## Receipt schema versions (`certificate.json`)
 
@@ -42,7 +52,8 @@ kinds/versions fail closed. They do not replace `verify`.
   `certificate_id` hash material. Legacy certificates omit it from both the
   document and the hash material.
 - New receipts may also include `isolation`, `policy`, `approver`, optional
-  `evidence_attestation`, and `confirm_channel`. Each key is part of
+  `evidence_attestation`, `confirm_channel`, and optional `tripwire` (exfiltration
+  tripwire attestation; see [TRIPWIRE.md](TRIPWIRE.md)). Each key is part of
   `certificate_id` only when it is present. Historical receipts that omit them
   still recompute `certificate_id`, but verify refuses `ok:true` unless the
   chain has a bound approval event (or holder receipt) consistent with
@@ -82,7 +93,24 @@ without the field. Legacy receipts without a bound approval fail verify.
   replace schema validation and does not provide non-repudiation.
 - Live `verify` still rehashes contract, source, runtime, and outputs when
   requested; a matching `schema_version` alone never means “green verified.”
-- `requirements`, `freshness`, `digest`, and `diff` are separate from `verify`.
+- `requirements`, `freshness`, `digest`, `diff`, `reproduce`,
+  `human-presence`, `mcp-pin`, and `hybrid-sign` are separate from `verify`. A
+  `reproduction_receipt` sidecar wraps an issued certificate; a
+  `human_presence_receipt` sidecar binds a presence challenge to an existing
+  approval; a `mcp_tool_pin_receipt` sidecar records pinned MCP tool-definition
+  hashes and call match/mismatch; a `hybrid_signature_receipt` sidecar binds
+  classical and/or optional PQ signatures to an existing certificate under a
+  named algorithm suite. None of these add top-level certificate fields. See
+  [REPRODUCTION_RECEIPTS.md](REPRODUCTION_RECEIPTS.md),
+  [HUMAN_PRESENCE.md](HUMAN_PRESENCE.md), [MCP_PINNING.md](MCP_PINNING.md),
+  and [PQ_HYBRID_RECEIPTS.md](PQ_HYBRID_RECEIPTS.md).
+- **Tripwire is the intentional certificate-field exception** (not a sidecar):
+  when enabled, a `tripwire` object is bound into `certificate.json` /
+  `certificate_id` so the canary/ledger claim is tamper-evident with the core
+  receipt. Historical non-tripwire receipts omit the field and still verify.
+  Full attestation also lives at `tripwire_attestation.json` under the run
+  state directory. See [TRIPWIRE.md](TRIPWIRE.md) and
+  [ADR-006-tripwire-certificate-field.md](ADR-006-tripwire-certificate-field.md).
 
 ## Compatibility matrix (engine ↔ schemas)
 
@@ -91,4 +119,5 @@ without the field. Legacy receipts without a bound approval fail verify.
 | 0.2.0-rc.10 and earlier | `version: 1` | Legacy (no `schema_version`) |
 | Phase 0+ (this roadmap) | `version: 1` | Legacy **or** `schema_version: 1` |
 | Evidence expansion (ADR-005) | `version: 1` + sidecar kinds | Receipt optional `evidence_attestation` |
+| Eval Integrity Mode | `version: 1` + integrity sidecars | Unchanged receipts; HMAC envelope is a separate signed attestation file |
 | 0.2.0rc15 approval binding | `version: 1` | `schema_version: 2` (current). Schema `1` and legacy still parse, then fail closed without a bound approval. |
