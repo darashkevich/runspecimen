@@ -624,6 +624,7 @@ def tripwire_receipt_fields(attestation: dict[str, Any] | None) -> dict[str, Any
         "allowed_hosts",
         "disallowed_hosts",
         "hosts_within_allowlist",
+        "ledger_error",
         "bait_kinds",
         "bait_read_kinds",
         "bait_seen_kinds",

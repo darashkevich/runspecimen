@@ -21,6 +21,11 @@ class LedgerIntegrityError(Exception):
     """Tripwire ledger is missing, unreadable, or malformed — fail closed."""
 
 
+# Start marker written when the proxy begins listening. Distinguishes "proxy
+# ran, no outbound contacts" from a truncated/zero-byte ledger.
+LEDGER_START_EVENT = "ledger_start"
+
+
 class OutboundLedger:
     """Append-only host ledger written as JSON lines."""
 
@@ -31,6 +36,15 @@ class OutboundLedger:
         if not self.path.exists():
             self.path.write_text("", encoding="utf-8")
 
+    def mark_started(self) -> None:
+        """Write the ledger_start header so an empty file is never 'clean'."""
+        entry = {"event": LEDGER_START_EVENT, "v": 1}
+        line = json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n"
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+
     def record(self, *, host: str, port: int, method: str) -> None:
         entry = {"host": host.lower(), "port": int(port), "method": method}
         line = json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n"
@@ -40,12 +54,12 @@ class OutboundLedger:
                 fh.flush()
 
     def read_hosts(self) -> list[dict[str, Any]]:
-        """Return ledger entries, or raise ``LedgerIntegrityError`` fail-closed.
+        """Return host contact entries, or raise ``LedgerIntegrityError``.
 
-        A missing, unreadable, or malformed ledger must not be treated as an
-        empty contact set (that would yield a false-clean tripwire result).
-        Blank lines are allowed; every non-blank line must be valid JSON with a
-        string ``host``.
+        A missing, unreadable, empty, or malformed ledger must not be treated
+        as an empty contact set (that would yield a false-clean tripwire).
+        A valid ledger always contains a ``ledger_start`` header written when
+        the proxy starts; host lines may follow. Blank lines are allowed.
         """
         if not self.path.is_file():
             raise LedgerIntegrityError(f"tripwire ledger missing: {self.path}")
@@ -55,7 +69,16 @@ class OutboundLedger:
             raise LedgerIntegrityError(
                 f"tripwire ledger unreadable: {self.path}: {exc}"
             ) from exc
+        except UnicodeError as exc:
+            raise LedgerIntegrityError(
+                f"tripwire ledger not valid UTF-8: {self.path}: {exc}"
+            ) from exc
+        if not text.strip():
+            raise LedgerIntegrityError(
+                f"tripwire ledger empty (no start record): {self.path}"
+            )
         out: list[dict[str, Any]] = []
+        saw_start = False
         for lineno, raw in enumerate(text.splitlines(), start=1):
             line = raw.strip()
             if not line:
@@ -66,12 +89,24 @@ class OutboundLedger:
                 raise LedgerIntegrityError(
                     f"tripwire ledger malformed at line {lineno}: {exc}"
                 ) from exc
-            if not isinstance(item, dict) or not isinstance(item.get("host"), str):
+            if not isinstance(item, dict):
+                raise LedgerIntegrityError(
+                    f"tripwire ledger malformed at line {lineno}: "
+                    "entry must be a JSON object"
+                )
+            if item.get("event") == LEDGER_START_EVENT:
+                saw_start = True
+                continue
+            if not isinstance(item.get("host"), str):
                 raise LedgerIntegrityError(
                     f"tripwire ledger malformed at line {lineno}: "
                     "entry must be an object with a string host"
                 )
             out.append(item)
+        if not saw_start:
+            raise LedgerIntegrityError(
+                f"tripwire ledger missing start record: {self.path}"
+            )
         return out
 
     def unique_hosts(self) -> list[str]:
@@ -241,6 +276,10 @@ class TripwireProxy:
     def start(self) -> int:
         if self._httpd is not None:
             return self.port
+
+        # Header first so a later empty/truncated file cannot look like
+        # "proxy ran with zero contacts".
+        self.ledger.mark_started()
 
         ledger = self.ledger
         forward = self.forward

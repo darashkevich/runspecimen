@@ -66,8 +66,17 @@ Additive optional `tripwire` on `certificate.json` (bound into
 | `bait_read` | At least one bait showed a read signal |
 | `bait_seen_leaving` | A marker appeared in captures or required outputs |
 | `contacted_hosts` / `allowed_hosts` / `disallowed_hosts` | Proxy ledger vs allow-list (when proxy used) |
-| `clean` | No marker seen leaving, and no disallowed host |
+| `hosts_within_allowlist` | Contacted hosts ⊆ allow-list (false on ledger integrity failure) |
+| `ledger_error` | Present when the proxy ledger is missing/empty/malformed; cert stays issued with `clean=false` |
+| `clean` | No marker seen leaving, hosts within allow-list, and no `ledger_error` |
 | `claim` / `residual` | Honest scope text |
+
+When the proxy starts it writes a `ledger_start` header. A present-but-empty
+(or zero-byte) ledger is therefore an integrity failure, not “no traffic”.
+No-traffic after a successful proxy start is a ledger that contains only the
+start header (and yields `hosts_within_allowlist=true` when the allow-list
+check runs). Ledger failures mark the certificate not clean; they do not refuse
+certificate issuance (same posture as `bait_seen_leaving`).
 
 Historical receipts omit `tripwire`. Do not rewrite an issued certificate to
 add it.
