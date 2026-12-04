@@ -439,11 +439,7 @@ def _oci_inspect_says_absent(inspect: Any) -> bool:
         f"{getattr(inspect, 'stderr', '') or ''}\n"
         f"{getattr(inspect, 'stdout', '') or ''}"
     ).lower()
-    return (
-        "no such container" in text
-        or "no such object" in text
-        or "no such image" in text  # some runtimes misuse this for missing IDs
-    )
+    return "no such container" in text or "no such object" in text
 
 
 def stop_oci_container(
