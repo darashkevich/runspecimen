@@ -129,18 +129,23 @@ class QA2PR79OpeningsTests(unittest.TestCase):
         self.assertNotRegex(before_test, r"simctl\s+list\s+devices")
         self.assertIn('select_ios_simulator.py" --create', script)
         self.assertIn('select_ios_simulator.py" --create', commands)
+        # iOS suite runs as trailing steps on macos-app (same runner) so CI
+        # does not re-acquire macos-latest under arm64 capacity cancels. The
+        # ios-observe-tests job keeps the required check name and verifies
+        # the evidence artifact on ubuntu.
+        self.assertIn("Run iOS Observe tests", workflow)
+        self.assertIn("bash apps/ios/Scripts/test_ios_observe.sh", workflow)
         self.assertRegex(
             workflow,
             r"(?m)^  ios-observe-tests:\n"
             r"(?:    #.*\n)*"
             r"    if: github\.event_name != 'pull_request' \|\| "
             r"github\.event\.pull_request\.head\.repo\.full_name != github\.repository\n"
-            # Serialized behind macos-app so only one macos-latest runner is
-            # requested at a time (arm64 capacity cancels under parallel demand).
             r"    needs: \[macos-app\]\n"
-            r"    runs-on: macos-latest\n"
+            r"    runs-on: ubuntu-latest\n"
             r"    timeout-minutes: 15\n",
         )
+        self.assertIn("ios-observe-evidence-${{ github.run_id }}-${{ github.run_attempt }}", workflow)
 
     def test_launch_fault_workflow_labels_load_as_smoke(self) -> None:
         workflow = _read(".github/workflows/launch-fault-stress.yml")
