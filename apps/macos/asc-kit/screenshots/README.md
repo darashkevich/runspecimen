@@ -1,6 +1,10 @@
 # RunSpecimen 0.1.6 (16) — Mac App Store screenshots
 
-Captured **2026-11-03** from the real running **MAS/Store-channel** app. These five PNGs replace the prior local-channel set. Each is **2880 × 1800 (16:10), RGB, sRGB IEC61966-2.1, with no alpha**, verified with `sips` and PNG IHDR inspection.
+Captured **2026-11-03** from the real running **MAS/Store-channel** app with
+bundled engine **0.2.0rc16** (captured on rc16 — not a stable `0.2.0` freeze).
+These five PNGs replace the prior local-channel set. Each is **2880 × 1800
+(16:10), RGB, sRGB IEC61966-2.1, with no alpha**, verified with `sips` and PNG
+IHDR inspection.
 
 | File | What it shows | Dimensions |
 | --- | --- | --- |

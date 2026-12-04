@@ -104,6 +104,7 @@ class PluginManifestTests(unittest.TestCase):
             "rs_mcp_antigravity_test",
         )
         self.assertEqual(canonical.ALLOWED, antigravity_mcp.ALLOWED)
+        self.assertEqual(canonical.SERVER_VERSION, antigravity_mcp.SERVER_VERSION)
         self.assertNotIn("approve", antigravity_mcp.ALLOWED)
         self.assertEqual(
             [tool["name"] for tool in canonical.TOOLS],

@@ -148,7 +148,7 @@ See NOTARIZATION.md.
 | Ad-hoc `.app` + Prefer Bundled (`--from-src`) | Works (local/CI) |
 | App icon wired (`AppIcon.icns` / iconset / 1024) | Done |
 | Security boundary docs + tests | Done |
-| `./Scripts/build_app.sh --mas` frozen helper fail-closed | Done; must report **0.2.0rc16** |
+| `./Scripts/build_app.sh --mas` frozen helper fail-closed | Done; must report **`0.2.0`** (tree `__version__`) |
 | PrivacyInfo + MAS entitlements | Done |
 | `RunSpecimen.xcodeproj` + `archive_mas.sh` | Done (Xcode 27; nested helper sandbox+inherit) |
 | Nested helper signing (`sign_nested_helper.sh`) | Done — identity-aware; ad-hoc only when no certs |

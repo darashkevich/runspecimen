@@ -40,7 +40,7 @@ CANDIDATE_ENGINE_PINS = (
         r"Candidate source on this branch identifies as \*\*`([^`]+)`\*\* / \*\*`([^`]+)`\*\*",
         ("python", "plugin"),
     ),
-    ("docs/RELEASE_CHECKLIST.md", r"Published engine bytes are \*\*`([^`]+)`\*\*", ("python",)),
+    ("docs/RELEASE_CHECKLIST.md", r"Prepared engine identity is \*\*`([^`]+)`\*\*", ("python",)),
     ("docs/RELEASE_CHECKLIST.md", r"This tree's engine is \*\*`([^`]+)`\*\*", ("python",)),
     (
         "apps/macos/RELEASE_CHECKLIST.md",
@@ -58,17 +58,17 @@ CANDIDATE_ENGINE_PINS = (
     ("apps/macos/asc-kit/README.md", r"Source engine on this branch: \*\*([^*]+)\*\*", ("python",)),
     (
         "apps/macos/asc-kit/STATUS.md",
-        r"This integrated branch is \*\*0\.1\.6 \(16\)\*\* / published engine \*\*([^*]+)\*\*",
+        r"This integrated branch is \*\*0\.1\.6 \(16\)\*\* / prepared engine \*\*([^*]+)\*\*",
         ("python",),
     ),
     (
         "apps/macos/asc-kit/STATUS.md",
-        r"\| Integrated candidate \| \*\*0\.1\.6 \(16\)\*\* .* published engine \*\*([^*]+)\*\*",
+        r"\| Integrated candidate \| \*\*0\.1\.6 \(16\)\*\* .* prepared engine \*\*([^*]+)\*\*",
         ("python",),
     ),
     ("apps/macos/asc-kit/metadata.md", r"\| Bundled engine \| ([0-9.]+(?:rc\d+)?) source", ("python",)),
-    ("docs/CANDIDATE_MANIFEST.md", r"\| Engine / package \| published `([^`]+)` \|", ("python",)),
-    ("docs/CANDIDATE_MANIFEST.md", r"\| Plugin \| published `([^`]+)` \|", ("plugin",)),
+    ("docs/CANDIDATE_MANIFEST.md", r"\| Engine / package \| prepared `([^`]+)` \|", ("python",)),
+    ("docs/CANDIDATE_MANIFEST.md", r"\| Plugin \| prepared `([^`]+)` \|", ("plugin",)),
 )
 # Fixed metadata clock for release archives. Wall-clock gzip, tar, and zip
 # timestamps otherwise change the archive bytes on every build. 2020-01-01 UTC

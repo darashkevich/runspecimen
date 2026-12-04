@@ -28,8 +28,8 @@ class Published020DocsTests(unittest.TestCase):
 
     def test_candidate_manifest_020_preparation(self) -> None:
         text = (ROOT / "docs/CANDIDATE_MANIFEST.md").read_text(encoding="utf-8")
-        self.assertIn("| Engine / package | published `0.2.0` |", text)
-        self.assertIn("| Plugin | published `0.2.0` |", text)
+        self.assertIn("| Engine / package | prepared `0.2.0` |", text)
+        self.assertIn("| Plugin | prepared `0.2.0` |", text)
         # Historical rc16 digests still present for reference
         self.assertIn("59044b56fbe3fa798a5ebb8ead3f0460141c96c98e8d0861aafd4a83ede8e9cc", text)
         self.assertIn("83625441d316816107087870525a88d20cd42b61c69e7e398ce95cdcc3fe31d4", text)
@@ -52,8 +52,9 @@ class Published020DocsTests(unittest.TestCase):
 
     def test_release_checklist_020_preparation(self) -> None:
         text = (ROOT / "docs/RELEASE_CHECKLIST.md").read_text(encoding="utf-8")
-        self.assertIn("Published engine bytes are **`0.2.0`**", text)
+        self.assertIn("Prepared engine identity is **`0.2.0`**", text)
         self.assertIn("This tree's engine is **`0.2.0`**", text)
+        self.assertIn("pending publish", text)
         self.assertIn("post-publish", text)
         self.assertIn("checksum bump", text)
 

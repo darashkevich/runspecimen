@@ -184,13 +184,18 @@ Confirm with `which -a runspecimen`, then rename the obsolete shim
 
 ### From GitHub release
 
+After `v0.2.0` is tagged and published (this tree is cut preparation only):
+
 ```bash
 python3 -m pip install https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0-py3-none-any.whl
 
 runspecimen --version
 ```
 
-Checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.16/SHA256SUMS)
+Checksums: published with the GitHub Release as `SHA256SUMS` beside the wheel/sdist
+(same post-publish pattern as the Homebrew formula digest — do not invent
+checksums in this prep tree). Until then, use the last public RC assets under
+`v0.2.0-rc.17` / see [RELEASE_IDENTITY.md](RELEASE_IDENTITY.md).
 
 ### From source clone
 

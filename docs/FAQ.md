@@ -22,9 +22,9 @@ the workspace evidence with matching host runtime expectations.
 
 ## Which build is current?
 
-**Current release:** CLI **0.2.0**, plugin **0.2.0** (the `plugin.json` spelling). This cut includes the #114 evidence surfaces (container isolation, Eval Integrity, reproduction receipts, tripwire, human presence, MCP pinning, PQ hybrid, attest/audit-pack), MCP call validation (#89), demo interpreter fixes (#90), evidence-expansion commands (ADR-005) from rc15, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) from rc16. Tag `v0.2.0` is not yet pushed.
+**Prepared cut (pending publish):** CLI **0.2.0**, plugin **0.2.0** (the `plugin.json` spelling). This cut includes the #114 evidence surfaces (container isolation, Eval Integrity, reproduction receipts, tripwire, human presence, MCP pinning, PQ hybrid, attest/audit-pack), MCP call validation (#89), demo interpreter fixes (#90), evidence-expansion commands (ADR-005) from rc15, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) from rc16. Tag `v0.2.0` is not yet pushed.
 
-**Previous release:** **0.2.0rc16** remains available. **0.2.0rc15** does not include the signal-cleanup fix. **0.2.0rc14** does not include the evidence-expansion features.
+**Previous / last public:** **0.2.0rc17** remains the last published cut until stable `0.2.0` ships. **0.2.0rc16** introduced the signal-cleanup fix. **0.2.0rc15** does not include that fix. **0.2.0rc14** does not include the evidence-expansion features.
 
 The Homebrew tap and the product site (`darashkevich/darashkevich.com` `sites/runspecimen/`) still served rc15 on 2026-11-01.
 

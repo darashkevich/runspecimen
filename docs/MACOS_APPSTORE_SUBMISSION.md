@@ -55,7 +55,7 @@ Confirm the existing Mac App Store profile `RunSpecimen MAS` for
 (`~/Library/Developer/Xcode/UserData/Provisioning Profiles/`).
 Do not create or regenerate it from this repo.
 
-### 2. Freeze the rc16 helper with the private MAS Python
+### 2. Freeze the helper with the private MAS Python (must match `__version__`)
 
 A stock Homebrew/setup-python runtime imports DiskSpace APIs and is refused.
 `apps/macos/Scripts/build_mas_python.sh` **refuses an existing prefix** (`[[ ! -e "$PREFIX" ]]`).
@@ -133,7 +133,7 @@ Create or reopen macOS version **0.1.6**. Paste from
 | Subtitle | Local evidence control surface |
 | Category | Developer Tools |
 | Description | (full text in metadata.md) |
-| What's New | (0.1.6 / rc16 text in metadata.md) |
+| What's New | (0.1.6 text in metadata.md; screenshots were captured on rc16) |
 | Keywords | runspecimen,evidence,approval,local,cli,developer,receipt,preflight,control |
 | Support URL | https://runspecimen.darashkevich.com/support/ |
 | Privacy Policy URL | https://runspecimen.darashkevich.com/privacy/ |
@@ -164,7 +164,7 @@ uploaders, ads, accounts, or phone-home). Align Connect with
 
 ### 9. Screenshots
 
-Current Connect set (2880×1800, Store channel **0.1.6 (16)** / **0.2.0**):
+Current Connect set (2880×1800, Store channel **0.1.6 (16)** / bundled engine **captured on rc16** — not a claim that stable `0.2.0` was frozen for those PNGs):
 
 1. [01-main.png](../apps/macos/asc-kit/screenshots/01-main.png) — Main Console with brand + Bundled Helpers + status (not Terminal.app)
 2. [02-doctor.png](../apps/macos/asc-kit/screenshots/02-doctor.png) — Doctor / native status JSON
