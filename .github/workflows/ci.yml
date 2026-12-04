@@ -10,6 +10,14 @@ permissions:
 
 jobs:
   release-check:
+    # Same-repo PRs already run the macOS cells on push. Competing for
+    # macos-latest with the duplicate pull_request jobs leaves matrix cells
+    # queued with no runner until they are cancelled (empty steps), which
+    # fails the workflow. Fork PRs still get the full matrix.
+    if: >
+      matrix.os != 'macos-latest'
+      || github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +58,9 @@ jobs:
           if-no-files-found: error
 
   macos-app:
+    # Same-repo PRs already cover this on push; skipping the duplicate frees
+    # macos-latest capacity for push release-check cells (see release-check).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-latest
     timeout-minutes: 35
     steps:
@@ -69,6 +80,8 @@ jobs:
           bash apps/macos/Scripts/smoke_macos.sh
 
   holder-swift:
+    # Same-repo PRs already cover this on push; see macos-app / release-check.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
