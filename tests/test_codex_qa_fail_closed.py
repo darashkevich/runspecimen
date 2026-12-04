@@ -253,6 +253,35 @@ class TestOciPullNeverAndCidfile(RunSpecimenTestCase):
         self.assertTrue(ok, detail)
         self.assertIn("removed", detail.lower())
 
+    def test_stop_oci_no_such_image_stays_unconfirmed(self) -> None:
+        """Re-QA #2: 'no such image' must not confirm container removal."""
+        bin_dir = self.ws.parent / f"docker-no-image-{self.ws.name}"
+        bin_dir.mkdir(exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+        tool = _plant_executable(
+            bin_dir / "docker",
+            "\n".join(
+                [
+                    "#!/bin/sh",
+                    'if [ "$1" = "rm" ]; then exit 0; fi',
+                    'if [ "$1" = "inspect" ]; then',
+                    '  echo "Error: No such image: deadbeefcafebabe" >&2',
+                    "  exit 1",
+                    "fi",
+                    "exit 2",
+                    "",
+                ]
+            ),
+        )
+        cidfile = self.ws / "oci.cid"
+        cidfile.write_text("deadbeefcafebabe\n", encoding="utf-8")
+        ok, detail = stop_oci_container(
+            {"backend": "docker", "tool": str(tool)}, cidfile
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("unconfirmed", detail.lower())
+        self.assertNotIn("removed", detail.lower())
+
 
 class TestRetainCleanupOciConfirm(unittest.TestCase):
     def test_retain_cleanup_oci_daemon_unreachable_stays_unconfirmed(self) -> None:
@@ -365,18 +394,50 @@ class TestTripwireLedgerFailClosed(unittest.TestCase):
                 ledger.read_hosts()
             self.assertIn("missing", str(ctx.exception).lower())
 
+    def test_empty_ledger_without_start_raises_integrity_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hosts.jsonl"
+            ledger = OutboundLedger(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), "")
+            with self.assertRaises(LedgerIntegrityError) as ctx:
+                ledger.read_hosts()
+            self.assertIn("empty", str(ctx.exception).lower())
+
+    def test_proxy_start_header_allows_zero_contact_clean_hosts(self) -> None:
+        """Start header alone means no traffic — not an integrity failure."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "hosts.jsonl"
+            proxy = TripwireProxy(ledger_path, forward=False)
+            proxy.start()
+            try:
+                self.assertEqual(proxy.ledger.unique_hosts(), [])
+                text = ledger_path.read_text(encoding="utf-8")
+                self.assertIn("ledger_start", text)
+            finally:
+                proxy.stop()
+
     def test_malformed_ledger_raises_integrity_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "hosts.jsonl"
             ledger = OutboundLedger(path)
-            path.write_text(
-                '{"host":"ok.example","port":443,"method":"CONNECT"}\n'
-                "not-json\n",
-                encoding="utf-8",
-            )
+            ledger.mark_started()
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    '{"host":"ok.example","port":443,"method":"CONNECT"}\n'
+                    "not-json\n"
+                )
             with self.assertRaises(LedgerIntegrityError) as ctx:
                 ledger.unique_hosts()
             self.assertIn("malformed", str(ctx.exception).lower())
+
+    def test_non_utf8_ledger_raises_integrity_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hosts.jsonl"
+            ledger = OutboundLedger(path)
+            path.write_bytes(b'{"event":"ledger_start","v":1}\n\xff\xfe\n')
+            with self.assertRaises(LedgerIntegrityError) as ctx:
+                ledger.read_hosts()
+            self.assertIn("utf-8", str(ctx.exception).lower())
 
     def test_finalize_missing_ledger_is_not_clean(self) -> None:
         """P2: deleted ledger must yield clean=False via real finalize path."""
@@ -420,6 +481,53 @@ class TestTripwireLedgerFailClosed(unittest.TestCase):
             self.assertFalse(attestation.get("hosts_within_allowlist"), attestation)
             self.assertIn("ledger_error", attestation)
             self.assertIn("missing", str(attestation["ledger_error"]).lower())
+            from runspecimen.tripwire import tripwire_receipt_fields
+
+            receipt = tripwire_receipt_fields(attestation)
+            assert receipt is not None
+            self.assertIn("ledger_error", receipt)
+            self.assertFalse(receipt["clean"])
+            self.assertFalse(receipt["hosts_within_allowlist"])
+
+    def test_finalize_empty_ledger_is_not_clean(self) -> None:
+        """Zero-byte ledger after proxy wiring is integrity failure, not clean."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            state_dir = Path(tmp) / "state"
+            ensure_dir(state_dir)
+            path = write_contract(
+                ws,
+                "c.json",
+                base_contract(
+                    isolation={"backend": "bwrap", "network": True},
+                    tripwire={
+                        "enabled": True,
+                        "allowed_hosts": ["pypi.org"],
+                        "bait": ["env"],
+                    },
+                ),
+            )
+            from runspecimen.contract import load_contract
+
+            contract = load_contract(path)
+            session = TripwireSession(
+                contract=contract,
+                workspace=ws,
+                state_dir=state_dir,
+                isolation_plan={"backend": "bwrap", "network": "allowed"},
+            )
+            session.bait = []
+            ledger_path = state_dir / "tripwire_hosts.jsonl"
+            proxy = TripwireProxy(ledger_path, forward=False)
+            session.proxy = proxy
+            ledger_path.write_text("", encoding="utf-8")
+            log = EventLog.for_state_dir(state_dir)
+            attestation = session.finalize(
+                log=log, stdout=b"", stderr=b"", output_paths=[]
+            )
+            self.assertFalse(attestation.get("clean"), attestation)
+            self.assertIn("empty", str(attestation.get("ledger_error", "")).lower())
 
     def test_finalize_malformed_ledger_is_not_clean(self) -> None:
         """P2: malformed ledger line must yield clean=False via finalize."""
@@ -452,8 +560,10 @@ class TestTripwireLedgerFailClosed(unittest.TestCase):
             session.bait = []
             ledger_path = state_dir / "tripwire_hosts.jsonl"
             proxy = TripwireProxy(ledger_path, forward=False)
+            proxy.ledger.mark_started()
             session.proxy = proxy
-            ledger_path.write_text("{not valid json}\n", encoding="utf-8")
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write("{not valid json}\n")
             log = EventLog.for_state_dir(state_dir)
             attestation = session.finalize(
                 log=log, stdout=b"", stderr=b"", output_paths=[]
@@ -716,60 +826,241 @@ class TestAuditPackTripwireParity(unittest.TestCase):
             "runtime": {"runtime_id": "c" * 64},
             "source_hash": "d" * 64,
             "schema_version": 2,
-            "tripwire": {"clean": True, "bait_planted": True},
+            "tripwire": {
+                "clean": False,
+                "bait_planted": True,
+                "hosts_within_allowlist": False,
+                "ledger_error": "tripwire ledger empty (no start record)",
+            },
         }
         offline = ns["_certificate_id_material"](cert)
         installed = certificate_id_material(cert)
         self.assertEqual(offline, installed)
         self.assertIn("tripwire", offline)
+        self.assertEqual(
+            offline["tripwire"]["ledger_error"],
+            "tripwire ledger empty (no start record)",
+        )
         # Tamper tripwire → digests diverge from a material without tripwire.
         without = {k: v for k, v in offline.items() if k != "tripwire"}
         self.assertNotEqual(offline, without)
-
-
-class TestRemoteConfirmImageArm(unittest.TestCase):
-    def test_pending_records_isolation_image(self) -> None:
-        # Structural check: arm pending keys include isolation_image, and
-        # settle rechecks image before consuming the challenge.
-        from runspecimen import remote_confirm
-
-        src = Path(remote_confirm.__file__).read_text(encoding="utf-8")
-        self.assertIn('"isolation_image": isolation_image', src)
-        self.assertIn("expected_isolation_image=", src)
-        settle = src[src.find("def settle_remote_confirm") :]
-        consume_idx = settle.find('pending["consumed"] = True')
-        image_check_idx = settle.find("image_records_match(")
-        self.assertGreater(image_check_idx, 0)
-        self.assertLess(image_check_idx, consume_idx)
-        self.assertIn(
-            "isolation image digest changed since the challenge was armed",
-            settle,
+        # Tampering ledger_error alone must change certificate_id material.
+        tampered = json.loads(json.dumps(cert))
+        tampered["tripwire"]["ledger_error"] = "other"
+        self.assertNotEqual(
+            certificate_id_material(cert), certificate_id_material(tampered)
         )
 
 
-class TestMcpPinBeforeHolder(unittest.TestCase):
+class TestRemoteConfirmImageArm(RunSpecimenTestCase):
+    def test_pending_records_isolation_image(self) -> None:
+        """Arm stores isolation_image; settle refuses before consume on digest drift."""
+        from tests.helpers import NullWriter, PhraseReader
+        from runspecimen.errors import ApprovalError
+        from runspecimen.remote_confirm import (
+            arm_remote_confirm,
+            load_pending,
+            read_local_challenge_for_display,
+            settle_remote_confirm,
+        )
+
+        bin_dir = self.ws.parent / f"docker-arm-{self.ws.name}"
+        bin_dir.mkdir(exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+        digest_file = bin_dir / "digest.txt"
+        digest_file.write_text(_DIGEST + "\n", encoding="utf-8")
+        _plant_executable(
+            bin_dir / "docker",
+            "\n".join(
+                [
+                    "#!/bin/sh",
+                    f'DIGEST_FILE="{digest_file}"',
+                    'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then',
+                    '  DIGEST=$(tr -d "\\n" < "$DIGEST_FILE")',
+                    '  printf \'{"Id":"%s","RepoDigests":["example/app@%s"]}\\n\' '
+                    '"$DIGEST" "$DIGEST"',
+                    "  exit 0",
+                    "fi",
+                    'echo "unexpected docker argv: $*" >&2',
+                    "exit 2",
+                    "",
+                ]
+            ),
+        )
+        previous = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + previous
+        self.addCleanup(lambda: os.environ.__setitem__("PATH", previous))
+
+        contract_path = write_contract(
+            self.ws,
+            "contract.json",
+            base_contract(
+                isolation={
+                    "backend": "docker",
+                    "network": False,
+                    "image": "example/app:tag",
+                }
+            ),
+        )
+        arm_remote_confirm(
+            contract_path=contract_path,
+            workspace=self.ws,
+            stdin=PhraseReader(""),
+            stdout=NullWriter(),
+            skip_tty_check=True,
+            ttl_sec=120,
+        )
+        state_dir = run_state_dir(self.ws, "camp", "run-a")
+        pending = load_pending(state_dir)
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertIn("isolation_image", pending)
+        self.assertEqual(pending["isolation_image"]["image_digest"], _DIGEST)
+        challenge = read_local_challenge_for_display(state_dir)
+        self.assertIsNotNone(challenge)
+
+        digest_file.write_text("sha256:" + ("b" * 64) + "\n", encoding="utf-8")
+        with self.assertRaises(ApprovalError) as ctx:
+            settle_remote_confirm(
+                contract_path=contract_path,
+                workspace=self.ws,
+                challenge=challenge or "",
+                phrase="APPROVE",
+            )
+        self.assertIn("isolation image digest changed", str(ctx.exception).lower())
+        pending_after = load_pending(state_dir)
+        self.assertIsNotNone(pending_after)
+        assert pending_after is not None
+        self.assertFalse(
+            pending_after.get("consumed", False),
+            "image mismatch must not consume the challenge",
+        )
+
+
+class TestMcpPinBeforeHolder(RunSpecimenTestCase):
     def test_pin_check_precedes_holder_execute(self) -> None:
-        from runspecimen import run as run_mod
+        """Pin failure on the held path must refuse before execute_held_execution."""
+        from runspecimen.errors import PreflightError
+        from runspecimen.run import run_contract
 
-        src = Path(run_mod.__file__).read_text(encoding="utf-8")
-        pin_idx = src.find("assert_contract_pins_unchanged(contract, workspace)")
-        holder_idx = src.find("execute_held_execution(")
-        self.assertGreater(pin_idx, 0)
-        self.assertGreater(holder_idx, 0)
-        self.assertLess(pin_idx, holder_idx)
+        catalog = {
+            "server": {
+                "name": "fixture-mcp",
+                "version": "0.0.1",
+                "protocol_version": "2024-11-05",
+            },
+            "tools": [
+                {
+                    "name": "validate",
+                    "description": "Validate a contract.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"workspace": {"type": "string"}},
+                        "required": ["workspace"],
+                        "additionalProperties": False,
+                    },
+                }
+            ],
+        }
+        catalog_path = self.ws / "catalog.json"
+        catalog_path.write_text(json.dumps(catalog) + "\n", encoding="utf-8")
+        path = write_contract(
+            self.ws,
+            "c.json",
+            base_contract(
+                execution_approval="local",
+                mcp_tool_pinning={
+                    "enabled": True,
+                    "tools_json": str(catalog_path),
+                },
+            ),
+        )
+        from runspecimen.mcp_pinning import capture_pins_for_contract
+        from runspecimen.contract import load_contract
+
+        contract = load_contract(path)
+        capture_pins_for_contract(contract, self.ws, hold_lease=False)
+        # Rug-pull the catalog after pin capture.
+        catalog["tools"][0]["description"] = "Validate a contract. (rug-pulled)"
+        catalog_path.write_text(json.dumps(catalog) + "\n", encoding="utf-8")
+
+        order: list[str] = []
+        fake_receipt = {
+            "holder_id": "holder-test",
+            "payload_digest": "e" * 64,
+            "policy": "local",
+            "snapshot_root": str(self.ws),
+            "residuals": [],
+            "installed_protection": False,
+        }
+
+        def authorize(_contract, _workspace, _holder):
+            order.append("authorize")
+            return dict(fake_receipt)
+
+        def execute(*_a, **_k):
+            order.append("execute")
+            raise AssertionError("execute_held_execution must not run after pin failure")
+
+        class _Holder:
+            expect_installed = False
+
+        with mock.patch(
+            "runspecimen.holder_adapter.authorize_held_execution", side_effect=authorize
+        ), mock.patch(
+            "runspecimen.holder_adapter.execute_held_execution", side_effect=execute
+        ):
+            with self.assertRaises(PreflightError) as ctx:
+                run_contract(
+                    contract_path=path,
+                    workspace=self.ws,
+                    holder=_Holder(),
+                )
+        self.assertIn("MCP tool definitions changed", str(ctx.exception))
+        self.assertEqual(order, ["authorize"])
+        self.assertNotIn("execute", order)
 
 
-class TestTripwireFinalizeFailClosed(unittest.TestCase):
+class TestTripwireFinalizeFailClosed(RunSpecimenTestCase):
     def test_run_py_does_not_swallow_finalize_on_success_path(self) -> None:
-        from runspecimen import run as run_mod
+        """Success-path finalize failure must fail the run (not complete cleanly)."""
+        from tests.helpers import approve
+        from runspecimen.errors import RunError
+        from runspecimen.preflight import preflight
+        from runspecimen.run import run_contract
+        from runspecimen.state import load_state
+        from runspecimen.tripwire import TripwireSession
 
-        src = Path(run_mod.__file__).read_text(encoding="utf-8")
-        # Success-path finalize must raise RunError rather than assign {}.
+        path = write_contract(self.ws, "c.json", base_contract())
+        approve(self.ws, path)
+        preflight(contract_path=path, workspace=self.ws)
+
+        class ForcedTripwire(TripwireSession):
+            @property
+            def enabled(self) -> bool:  # type: ignore[override]
+                return True
+
+            def start(self, log):  # type: ignore[no-untyped-def]
+                self.bait = []
+                self._active = True
+                return {}
+
+            def finalize(self, **_kwargs):  # type: ignore[no-untyped-def]
+                raise RuntimeError("synthetic finalize failure")
+
+            def abort(self) -> None:
+                self._active = False
+
+        with mock.patch("runspecimen.run.TripwireSession", ForcedTripwire):
+            with self.assertRaises(RunError) as ctx:
+                run_contract(contract_path=path, workspace=self.ws)
         self.assertIn(
             "tripwire finalize failed; refusing successful certificate path",
-            src,
+            str(ctx.exception),
         )
-        self.assertNotIn("tripwire_attestation = {}", src)
+        state = load_state(run_state_dir(self.ws, "camp", "run-a"))
+        self.assertEqual(state.get("phase"), "failed")
+        self.assertIn("tripwire finalize failed", str(state.get("error") or "").lower())
 
 
 if __name__ == "__main__":
