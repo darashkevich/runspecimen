@@ -5,6 +5,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Cancel superseded runs on the same ref+event so intermediate pushes do not
+# keep macos-latest jobs queued (capacity cancels: "not acquired … after
+# multiple attempts"). Keep event_name in the key so push and pull_request
+# for the same branch do not cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -44,13 +52,23 @@ jobs:
           path: ${{ runner.temp }}/runspecimen-release/
           if-no-files-found: error
 
-  # Split from release-check so same-repo PRs can skip these without a
-  # matrix-context job if (invalid at workflow parse). Fixed job names keep
-  # required-check display names when skipped (matrix name would stay
-  # unexpanded). Push still runs both; fork PRs still run.
+  # macOS jobs are serialized (needs) so this workflow asks for at most one
+  # macos-latest runner at a time. Parallel demand was cancelled by GitHub
+  # under arm64 capacity constraints. Same-repo PRs skip the chain (push
+  # already covers it); fork PRs still run. Fixed names keep required checks.
+  holder-swift:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Isolated holder Swift tests (no live daemon)
+        run: bash apps/holder/Scripts/test_holder_isolated.sh
+
   release-check-macos-311:
     name: release-check (macos-latest, 3.11)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: [holder-swift]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -75,6 +93,7 @@ jobs:
   release-check-macos-314:
     name: release-check (macos-latest, 3.14)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: [release-check-macos-311]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -96,9 +115,8 @@ jobs:
           if-no-files-found: error
 
   macos-app:
-    # Same-repo PRs already cover this on push; skipping the duplicate frees
-    # macos-latest capacity for push release-check cells (see release-check).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: [release-check-macos-314]
     runs-on: macos-latest
     timeout-minutes: 35
     steps:
@@ -117,38 +135,9 @@ jobs:
           echo "RS_FREEZE_PYTHON=$RS_FREEZE_PYTHON"
           bash apps/macos/Scripts/smoke_macos.sh
 
-  holder-swift:
-    # Same-repo PRs already cover this on push; see macos-app / release-check.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - name: Isolated holder Swift tests (no live daemon)
-        run: bash apps/holder/Scripts/test_holder_isolated.sh
-
-  ed25519:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Install the local package with the ed25519 extra
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install '.[ed25519]'
-      - name: Run Ed25519 tests with PyNaCl present
-        run: |
-          unset PYTHONPATH
-          python -m unittest tests.test_ed25519 -v
-
   ios-observe-tests:
-    # Same-repo PRs already run this suite on push. The duplicate
-    # pull_request job (124571864334) queued behind other macos-latest
-    # runners and then spent 15m in simctl/xcodebuild dest + UI tests.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: [macos-app]
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -169,6 +158,23 @@ jobs:
             ${{ runner.temp }}/ios-observe-results/failure-diagnostics
           if-no-files-found: warn
           retention-days: 7
+
+  ed25519:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the local package with the ed25519 extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install '.[ed25519]'
+      - name: Run Ed25519 tests with PyNaCl present
+        run: |
+          unset PYTHONPATH
+          python -m unittest tests.test_ed25519 -v
 
   dsh-plugin:
     runs-on: ubuntu-latest
