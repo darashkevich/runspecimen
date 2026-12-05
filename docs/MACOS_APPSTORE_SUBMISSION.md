@@ -1,7 +1,7 @@
 # Mac App Store submission — human-only steps
 
 This file is the ordered checklist for uploading **0.1.6 (16)** with bundled
-engine **0.2.0rc17**. It does not upload, sign with a Distribution identity,
+engine **0.2.0**. It does not upload, sign with a Distribution identity,
 create profiles, accept agreements, or submit for review.
 
 In-repo packaging: [apps/macos/APP_STORE.md](../apps/macos/APP_STORE.md),
@@ -14,7 +14,7 @@ Never pass `-allowProvisioningUpdates`.
 | Item | Status on this branch |
 | --- | --- |
 | Marketing version / build | **0.1.6 (16)** in `project.yml`, `Info-mas.plist`, `Resources/Info.plist`, ASC metadata |
-| Bundled engine gate | freeze / `--mas` must match `src/runspecimen/__version__` = **0.2.0rc17** |
+| Bundled engine gate | freeze / `--mas` must match `src/runspecimen/__version__` = **0.2.0** |
 | App Sandbox + Hardened Runtime | `Entitlements/RunSpecimen.mas.entitlements`; `ENABLE_HARDENED_RUNTIME=YES` |
 | Helper inherit sandbox | `Entitlements/RunSpecimen.helper.entitlements` (sandbox + inherit + PyInstaller JIT exceptions) |
 | Privacy manifest | `Resources/PrivacyInfo.xcprivacy` (`NSPrivacyTracking=false`, empty collected types, UserDefaults `CA92.1`, SystemBootTime `35F9.1`, FileTimestamp `C617.1` + `3B52.1`) |
@@ -55,7 +55,7 @@ Confirm the existing Mac App Store profile `RunSpecimen MAS` for
 (`~/Library/Developer/Xcode/UserData/Provisioning Profiles/`).
 Do not create or regenerate it from this repo.
 
-### 2. Freeze the rc16 helper with the private MAS Python
+### 2. Freeze the helper with the private MAS Python (must match `__version__`)
 
 A stock Homebrew/setup-python runtime imports DiskSpace APIs and is refused.
 `apps/macos/Scripts/build_mas_python.sh` **refuses an existing prefix** (`[[ ! -e "$PREFIX" ]]`).
@@ -71,7 +71,7 @@ fi
 cd apps/macos
 RS_FREEZE_PYTHON="$PREFIX/bin/python3.12" \
   ./Scripts/freeze_helper.sh --enable --require --verify
-Helpers/payload/runspecimen --version   # must contain 0.2.0rc17
+Helpers/payload/runspecimen --version   # must contain 0.2.0
 ```
 
 ### 3. Archive and sign in Xcode with the existing identity
@@ -133,7 +133,7 @@ Create or reopen macOS version **0.1.6**. Paste from
 | Subtitle | Local evidence control surface |
 | Category | Developer Tools |
 | Description | (full text in metadata.md) |
-| What's New | (0.1.6 / rc16 text in metadata.md) |
+| What's New | (0.1.6 text in metadata.md; screenshots were captured on rc16) |
 | Keywords | runspecimen,evidence,approval,local,cli,developer,receipt,preflight,control |
 | Support URL | https://runspecimen.darashkevich.com/support/ |
 | Privacy Policy URL | https://runspecimen.darashkevich.com/privacy/ |
@@ -141,7 +141,7 @@ Create or reopen macOS version **0.1.6**. Paste from
 | Copyright | Copyright © 2026 Yahor Darashkevich. Apache-2.0. |
 | Build | select the uploaded **16** binary after processing |
 
-Confirm the selected build's engine is **0.2.0rc17** before attaching it.
+Confirm the selected build's engine is **0.2.0** before attaching it.
 
 ### 7. Export compliance
 
@@ -164,7 +164,7 @@ uploaders, ads, accounts, or phone-home). Align Connect with
 
 ### 9. Screenshots
 
-Current Connect set (2880×1800, Store channel **0.1.6 (16)** / **0.2.0rc17**):
+Current Connect set (2880×1800, Store channel **0.1.6 (16)** / bundled engine **captured on rc16** — not a claim that stable `0.2.0` was frozen for those PNGs):
 
 1. [01-main.png](../apps/macos/asc-kit/screenshots/01-main.png) — Main Console with brand + Bundled Helpers + status (not Terminal.app)
 2. [02-doctor.png](../apps/macos/asc-kit/screenshots/02-doctor.png) — Doctor / native status JSON

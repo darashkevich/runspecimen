@@ -70,13 +70,13 @@ def parse(text: str):
         return (maj, minor, patch, 0, int(m.group(4)))
     return (maj, minor, patch, 1, 0)
 
-minimum = (0, 2, 0, 0, 9)
-assert parse("runspecimen 0.2.0rc9") == minimum
-assert parse("0.2.0-rc.9") == minimum
-assert parse("0.2.0") == (0, 2, 0, 1, 0)
-assert parse("0.2.0rc9") >= minimum
-assert parse("0.2.0rc8") < minimum
-assert parse("0.2.0") > minimum
+minimum = (0, 2, 0, 1, 0)  # final 0.2.0 floor (matches CLIVersionGate.swift)
+assert parse("runspecimen 0.2.0") == minimum
+assert parse("0.2.0") == minimum
+assert parse("0.2.0rc17") == (0, 2, 0, 0, 17)
+assert parse("0.2.0rc17") < minimum
+assert parse("0.2.0-rc.17") < minimum
+assert parse("0.2.1") > minimum
 assert parse("not-a-version") is None
 print("CLIVersionGate Python parity OK")
 PY
@@ -146,7 +146,7 @@ pre = m.group(4)
 pre_kind = 0 if pre is not None else 1
 pre_num = int(pre) if pre is not None else 0
 found = (maj, minor, patch, pre_kind, pre_num)
-minimum = (0, 2, 0, 0, 9)
+minimum = (0, 2, 0, 1, 0)  # final 0.2.0
 assert found >= minimum, f"helper CLI too old: {found} < {minimum}"
 print("Bundled helper version gate OK")
 PY
@@ -240,7 +240,7 @@ pre = m.group(4)
 pre_kind = 0 if pre is not None else 1
 pre_num = int(pre) if pre is not None else 0
 found = (maj, minor, patch, pre_kind, pre_num)
-minimum = (0, 2, 0, 0, 9)
+minimum = (0, 2, 0, 1, 0)  # final 0.2.0
 assert found >= minimum, f"CLI too old: {found} < {minimum}"
 print("CLI version gate OK")
 PY

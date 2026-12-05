@@ -28,8 +28,8 @@ from pathlib import Path, PurePosixPath
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_PYTHON_VERSION = "0.2.0rc17"
-EXPECTED_PLUGIN_VERSION = "0.2.0-rc.17"
+EXPECTED_PYTHON_VERSION = "0.2.0"
+EXPECTED_PLUGIN_VERSION = "0.2.0"
 # Current-candidate sentences that must name this tree's engine / plugin.
 # Published and historical rc15 pins (Homebrew, CHANGELOG, qafix packs) stay out.
 CANDIDATE_ENGINE_PINS = (
@@ -40,14 +40,14 @@ CANDIDATE_ENGINE_PINS = (
         r"Candidate source on this branch identifies as \*\*`([^`]+)`\*\* / \*\*`([^`]+)`\*\*",
         ("python", "plugin"),
     ),
-    ("docs/RELEASE_CHECKLIST.md", r"Published engine bytes are \*\*`([^`]+)`\*\*", ("python",)),
+    ("docs/RELEASE_CHECKLIST.md", r"Prepared engine identity is \*\*`([^`]+)`\*\*", ("python",)),
     ("docs/RELEASE_CHECKLIST.md", r"This tree's engine is \*\*`([^`]+)`\*\*", ("python",)),
     (
         "apps/macos/RELEASE_CHECKLIST.md",
         r"must match `src/runspecimen/__version__` \(\*\*`([^`]+)`\*\*\)",
         ("python",),
     ),
-    ("apps/macos/RELEASE_CHECKLIST.md", r"→ ([0-9.]+rc\d+) on a freeze of this branch", ("python",)),
+    ("apps/macos/RELEASE_CHECKLIST.md", r"→ ([0-9.]+(?:rc\d+)?) on a freeze of this branch", ("python",)),
     (
         "apps/macos/APP_STORE.md",
         r"must match\*\* `src/runspecimen/__version__`, now \*\*([^*]+)\*\*",
@@ -58,17 +58,17 @@ CANDIDATE_ENGINE_PINS = (
     ("apps/macos/asc-kit/README.md", r"Source engine on this branch: \*\*([^*]+)\*\*", ("python",)),
     (
         "apps/macos/asc-kit/STATUS.md",
-        r"This integrated branch is \*\*0\.1\.6 \(16\)\*\* / published engine \*\*([^*]+)\*\*",
+        r"This integrated branch is \*\*0\.1\.6 \(16\)\*\* / prepared engine \*\*([^*]+)\*\*",
         ("python",),
     ),
     (
         "apps/macos/asc-kit/STATUS.md",
-        r"\| Integrated candidate \| \*\*0\.1\.6 \(16\)\*\* .* published engine \*\*([^*]+)\*\*",
+        r"\| Integrated candidate \| \*\*0\.1\.6 \(16\)\*\* .* prepared engine \*\*([^*]+)\*\*",
         ("python",),
     ),
-    ("apps/macos/asc-kit/metadata.md", r"\| Bundled engine \| ([0-9.]+rc\d+) source", ("python",)),
-    ("docs/CANDIDATE_MANIFEST.md", r"\| Engine / package \| published `([^`]+)` \|", ("python",)),
-    ("docs/CANDIDATE_MANIFEST.md", r"\| Plugin \| published `([^`]+)` \|", ("plugin",)),
+    ("apps/macos/asc-kit/metadata.md", r"\| Bundled engine \| ([0-9.]+(?:rc\d+)?) source", ("python",)),
+    ("docs/CANDIDATE_MANIFEST.md", r"\| Engine / package \| prepared `([^`]+)` \|", ("python",)),
+    ("docs/CANDIDATE_MANIFEST.md", r"\| Plugin \| prepared `([^`]+)` \|", ("plugin",)),
 )
 # Fixed metadata clock for release archives. Wall-clock gzip, tar, and zip
 # timestamps otherwise change the archive bytes on every build. 2020-01-01 UTC
@@ -134,9 +134,11 @@ def _load_script_module(path: Path, name: str):
 
 def plugin_version_for_python(version: str) -> str:
     match = re.fullmatch(r"(\d+\.\d+\.\d+)rc(\d+)", version)
-    if match is None:
-        raise SystemExit(f"unsupported python version for plugin spelling: {version}")
-    return f"{match.group(1)}-rc.{match.group(2)}"
+    if match is not None:
+        return f"{match.group(1)}-rc.{match.group(2)}"
+    if re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return version
+    raise SystemExit(f"unsupported python version for plugin spelling: {version}")
 
 
 def load_python_version(root: Path | None = None) -> str:
@@ -516,7 +518,14 @@ def inspect_wheel(path: Path) -> None:
 
 def build_plugin(source: Path, output: Path) -> None:
     plugin = source / "plugins/runspecimen"
-    files = sorted(path for path in plugin.rglob("*") if path.is_file())
+    files = sorted(
+        path
+        for path in plugin.rglob("*")
+        if path.is_file()
+        and not FORBIDDEN_PARTS.intersection(path.relative_to(plugin).parts)
+        and path.suffix not in {".pyc", ".pyo"}
+        and path.name != ".DS_Store"
+    )
     entries = [(f"runspecimen/{path.relative_to(plugin).as_posix()}", path) for path in files]
     entries.append(("runspecimen/LICENSE", source / "LICENSE"))
     safe_members([name for name, _ in entries])

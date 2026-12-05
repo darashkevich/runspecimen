@@ -1,6 +1,7 @@
-# Installs 0.2.0rc17 from the published PyPI sdist. Opt-in isolation, policy,
-# retain, and evidence-expansion commands are in that sdist. Default backend
-# none does not confine the process.
+# Installs published PyPI 0.2.0rc17 sdist until the post-publish 0.2.0 digest
+# bump (do not invent checksums in the stable prep PR). Opt-in isolation,
+# policy, retain, and evidence-expansion commands are in that sdist. Default
+# backend none does not confine the process.
 class Runspecimen < Formula
   include Language::Python::Virtualenv
 

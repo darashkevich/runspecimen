@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import re
 import subprocess
 import sys
+import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 
@@ -14,12 +18,64 @@ PLUGIN = ROOT / "plugins" / "runspecimen"
 ADAPTER = PLUGIN / "scripts" / "runspecimen_adapter.py"
 GATE = PLUGIN / "scripts" / "block_approve_gate.py"
 MCP = PLUGIN / "scripts" / "runspecimen_mcp.py"
+ANTIGRAVITY_MCP = PLUGIN / "antigravity" / "scripts" / "runspecimen_mcp.py"
 IDE_ACTIONS = PLUGIN / "jetbrains" / "scripts" / "ide_actions.py"
+
+
+def _load_release_check():
+    spec = importlib.util.spec_from_file_location(
+        "release_check_plugins",
+        ROOT / "scripts" / "release_check.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _python_version() -> str:
+    match = re.search(
+        r'^__version__ = "([^"]+)"$',
+        (ROOT / "src" / "runspecimen" / "__init__.py").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert match is not None
+    return match.group(1)
+
+
+def _mcp_initialize(script: Path) -> dict:
+    completed = subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "packaged-plugin-test", "version": "0"},
+                },
+            }
+        )
+        + "\n",
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            f"MCP adapter exit {completed.returncode}\n"
+            f"stdout={completed.stdout!r}\nstderr={completed.stderr!r}"
+        )
+    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    assert lines, f"empty MCP stdout; stderr={completed.stderr!r}"
+    return json.loads(lines[0])
 
 
 class PluginManifestTests(unittest.TestCase):
     def test_host_manifests_share_version_and_name(self) -> None:
-        expected = "0.2.0-rc.17"
+        expected = "0.2.0"
         manifests = {
             "codex": PLUGIN / ".codex-plugin" / "plugin.json",
             "cursor": PLUGIN / ".cursor-plugin" / "plugin.json",
@@ -38,9 +94,9 @@ class PluginManifestTests(unittest.TestCase):
         junie = json.loads((ROOT / ".junie-extension" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual(cursor["plugins"][0]["source"], "plugins/runspecimen")
         self.assertEqual(claude["plugins"][0]["source"], "./plugins/runspecimen")
-        self.assertEqual(claude["plugins"][0]["version"], "0.2.0-rc.17")
+        self.assertEqual(claude["plugins"][0]["version"], "0.2.0")
         self.assertEqual(junie["extensions"][0]["source"], "./plugins/runspecimen")
-        self.assertEqual(junie["extensions"][0]["version"], "0.2.0-rc.17")
+        self.assertEqual(junie["extensions"][0]["version"], "0.2.0")
 
     def test_claude_hooks_and_mcp_present(self) -> None:
         hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8"))
@@ -104,6 +160,7 @@ class PluginManifestTests(unittest.TestCase):
             "rs_mcp_antigravity_test",
         )
         self.assertEqual(canonical.ALLOWED, antigravity_mcp.ALLOWED)
+        self.assertEqual(canonical.SERVER_VERSION, antigravity_mcp.SERVER_VERSION)
         self.assertNotIn("approve", antigravity_mcp.ALLOWED)
         self.assertEqual(
             [tool["name"] for tool in canonical.TOOLS],
@@ -311,6 +368,24 @@ class McpAdapterTests(unittest.TestCase):
             "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
         })
         self.assertEqual(init["result"]["serverInfo"]["name"], "runspecimen")
+        import importlib.util
+        import re
+
+        version_match = re.search(
+            r'^__version__ = "([^"]+)"$',
+            (ROOT / "src/runspecimen/__init__.py").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(version_match)
+        rc_spec = importlib.util.spec_from_file_location(
+            "release_check_mcp_version",
+            ROOT / "scripts" / "release_check.py",
+        )
+        release_check = importlib.util.module_from_spec(rc_spec)
+        assert rc_spec is not None and rc_spec.loader is not None
+        rc_spec.loader.exec_module(release_check)
+        expected = release_check.plugin_version_for_python(version_match.group(1))
+        self.assertEqual(init["result"]["serverInfo"]["version"], expected)
         # New process per request (stdio ends); call tools/list alone is enough for allow-list.
         listed = self._rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = {tool["name"] for tool in listed["result"]["tools"]}
@@ -675,6 +750,67 @@ class PluginApproveBoundaryExtras(unittest.TestCase):
                 residual = text.lower().replace("http://127.0.0.1", "")
                 self.assertNotIn(url, residual, path.name)
 
+
+class PackagedMcpAdapterTests(unittest.TestCase):
+    """MCP must start from the plugin ZIP without the git checkout tree."""
+
+    def _extract_plugin_outside_checkout(self) -> tuple[Path, Path, Path]:
+        release_check = _load_release_check()
+        staging = Path(tempfile.mkdtemp(prefix="rs-plugin-zip-"))
+        zip_path = staging / "runspecimen-plugin.zip"
+        extract_root = staging / "extracted"
+        extract_root.mkdir()
+        release_check.build_plugin(ROOT, zip_path)
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(extract_root)
+        plugin_root = extract_root / "runspecimen"
+        self.assertTrue(plugin_root.is_dir(), plugin_root)
+        # Prove the extracted tree cannot see the checkout's src/.
+        self.assertFalse((plugin_root / "src" / "runspecimen" / "__init__.py").exists())
+        self.assertFalse((extract_root / "src").exists())
+        canonical = plugin_root / "scripts" / "runspecimen_mcp.py"
+        antigravity = plugin_root / "antigravity" / "scripts" / "runspecimen_mcp.py"
+        self.assertTrue(canonical.is_file(), canonical)
+        self.assertTrue(antigravity.is_file(), antigravity)
+        return staging, canonical, antigravity
+
+    def test_packaged_mcp_initialize_reports_package_version(self) -> None:
+        py_version = _python_version()
+        release_check = _load_release_check()
+        expected = release_check.plugin_version_for_python(py_version)
+        staging, canonical, antigravity = self._extract_plugin_outside_checkout()
+        try:
+            for script in (canonical, antigravity):
+                with self.subTest(script=script.name, parent=script.parent.name):
+                    response = _mcp_initialize(script)
+                    server = response["result"]["serverInfo"]
+                    self.assertEqual(server["name"], "runspecimen")
+                    self.assertEqual(server["version"], expected)
+                    # Stable cuts keep python and plugin spellings identical.
+                    self.assertEqual(server["version"], py_version)
+        finally:
+            import shutil
+
+            shutil.rmtree(staging, ignore_errors=True)
+
+    def test_mcp_server_version_comes_from_plugin_manifest(self) -> None:
+        text = MCP.read_text(encoding="utf-8")
+        self.assertIn("_server_version_from_plugin_manifest", text)
+        self.assertNotIn('parents[3]', text)
+        self.assertNotIn("src/runspecimen/__init__.py", text)
+        manifest = json.loads(
+            (PLUGIN / ".cursor-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+        release_check = _load_release_check()
+        expected = release_check.plugin_version_for_python(_python_version())
+        self.assertEqual(manifest["version"], expected)
+        response = _mcp_initialize(MCP)
+        self.assertEqual(response["result"]["serverInfo"]["version"], expected)
+        response_agy = _mcp_initialize(ANTIGRAVITY_MCP)
+        self.assertEqual(
+            response_agy["result"]["serverInfo"]["version"],
+            expected,
+        )
 
 
 if __name__ == "__main__":

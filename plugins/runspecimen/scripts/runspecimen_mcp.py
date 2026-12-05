@@ -24,7 +24,37 @@ from typing import Any
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "runspecimen"
-SERVER_VERSION = "0.2.0-rc.16"
+
+
+def _server_version_from_plugin_manifest() -> str:
+    """Read the plugin spelling shipped inside the plugin tree / ZIP.
+
+    ``release_check.build_plugin`` zips only ``plugins/runspecimen`` (+ LICENSE),
+    so this must not reach outside the plugin root for ``src/runspecimen``.
+    Manifest ``version`` fields are kept equal to
+    ``plugin_version_for_python(__version__)`` by ``release_check.check_versions``.
+    """
+    plugin_root = Path(__file__).resolve().parents[1]
+    for relative in (
+        ".cursor-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        "gemini-extension.json",
+    ):
+        path = plugin_root / relative
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        version = data.get("version")
+        if isinstance(version, str) and version.strip():
+            return version.split("+", 1)[0]
+    raise RuntimeError(
+        f"missing plugin manifest version under {plugin_root} "
+        "(expected .cursor-plugin/plugin.json or sibling)"
+    )
+
+
+SERVER_VERSION = _server_version_from_plugin_manifest()
 
 ALLOWED = frozenset({
     "about",

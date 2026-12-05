@@ -27,7 +27,7 @@ do not replace `verify` and do not rewrite receipt `certificate.json` fields.
 - Forward compatibility: new optional fields may be added under the same
   version only when older engines that reject unknown fields are no longer
   required. Until then, unknown top-level or nested fields fail closed.
-- Optional on version 1, accepted by `0.2.0rc17` (and by `0.2.0rc15`+) and
+- Optional on version 1, accepted by `0.2.0` (and by `0.2.0rc15`+) and
   rejected by published `0.2.0rc12`: `isolation` (`backend` of `none`,
   `sandbox-exec`, `bwrap`, and — additively — `docker`, `podman`, or `microvm`,
   plus optional `network` and, for image backends, required `image`), optional
