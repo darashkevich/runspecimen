@@ -129,31 +129,15 @@ class QA2PR79OpeningsTests(unittest.TestCase):
         self.assertNotRegex(before_test, r"simctl\s+list\s+devices")
         self.assertIn('select_ios_simulator.py" --create', script)
         self.assertIn('select_ios_simulator.py" --create', commands)
-        # All macOS work (including iOS Observe) runs inside macos-app on a
-        # single macos-latest acquisition; ios-observe-tests verifies the
-        # evidence artifact so the required check name stays green.
-        self.assertIn("Run iOS Observe tests", workflow)
-        self.assertIn("bash apps/ios/Scripts/test_ios_observe.sh", workflow)
-        self.assertRegex(
-            workflow,
-            r"(?m)^  macos-app:\n"
-            r"(?:    #.*\n)*"
-            r"    if: github\.event_name != 'pull_request' \|\| "
-            r"github\.event\.pull_request\.head\.repo\.full_name != github\.repository\n"
-            r"    runs-on: macos-latest\n"
-            r"    timeout-minutes: 35\n",
-        )
         self.assertRegex(
             workflow,
             r"(?m)^  ios-observe-tests:\n"
             r"(?:    #.*\n)*"
             r"    if: github\.event_name != 'pull_request' \|\| "
             r"github\.event\.pull_request\.head\.repo\.full_name != github\.repository\n"
-            r"    needs: \[macos-app\]\n"
-            r"    runs-on: ubuntu-latest\n"
+            r"    runs-on: macos-latest\n"
             r"    timeout-minutes: 15\n",
         )
-        self.assertIn("ios-observe-evidence-${{ github.run_id }}-${{ github.run_attempt }}", workflow)
 
     def test_launch_fault_workflow_labels_load_as_smoke(self) -> None:
         workflow = _read(".github/workflows/launch-fault-stress.yml")
