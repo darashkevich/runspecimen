@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -27,30 +26,35 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "runspecimen"
 
 
-def _python_version_from_tree() -> str:
-    """Read ``src/runspecimen/__init__.__version__`` from this checkout."""
-    root = Path(__file__).resolve().parents[3]
-    init = root / "src" / "runspecimen" / "__init__.py"
-    match = re.search(
-        r'^__version__ = "([^"]+)"$',
-        init.read_text(encoding="utf-8"),
-        re.MULTILINE,
+def _server_version_from_plugin_manifest() -> str:
+    """Read the plugin spelling shipped inside the plugin tree / ZIP.
+
+    ``release_check.build_plugin`` zips only ``plugins/runspecimen`` (+ LICENSE),
+    so this must not reach outside the plugin root for ``src/runspecimen``.
+    Manifest ``version`` fields are kept equal to
+    ``plugin_version_for_python(__version__)`` by ``release_check.check_versions``.
+    """
+    plugin_root = Path(__file__).resolve().parents[1]
+    for relative in (
+        ".cursor-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        "gemini-extension.json",
+    ):
+        path = plugin_root / relative
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        version = data.get("version")
+        if isinstance(version, str) and version.strip():
+            return version.split("+", 1)[0]
+    raise RuntimeError(
+        f"missing plugin manifest version under {plugin_root} "
+        "(expected .cursor-plugin/plugin.json or sibling)"
     )
-    if match is None:
-        raise RuntimeError(f"missing __version__ in {init}")
-    return match.group(1)
 
 
-def _plugin_version_for_python(version: str) -> str:
-    match = re.fullmatch(r"(\d+\.\d+\.\d+)rc(\d+)", version)
-    if match is not None:
-        return f"{match.group(1)}-rc.{match.group(2)}"
-    if re.fullmatch(r"\d+\.\d+\.\d+", version):
-        return version
-    raise RuntimeError(f"unsupported python version for MCP spelling: {version}")
-
-
-SERVER_VERSION = _plugin_version_for_python(_python_version_from_tree())
+SERVER_VERSION = _server_version_from_plugin_manifest()
 
 ALLOWED = frozenset({
     "about",

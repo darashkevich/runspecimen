@@ -518,7 +518,14 @@ def inspect_wheel(path: Path) -> None:
 
 def build_plugin(source: Path, output: Path) -> None:
     plugin = source / "plugins/runspecimen"
-    files = sorted(path for path in plugin.rglob("*") if path.is_file())
+    files = sorted(
+        path
+        for path in plugin.rglob("*")
+        if path.is_file()
+        and not FORBIDDEN_PARTS.intersection(path.relative_to(plugin).parts)
+        and path.suffix not in {".pyc", ".pyo"}
+        and path.name != ".DS_Store"
+    )
     entries = [(f"runspecimen/{path.relative_to(plugin).as_posix()}", path) for path in files]
     entries.append(("runspecimen/LICENSE", source / "LICENSE"))
     safe_members([name for name, _ in entries])
