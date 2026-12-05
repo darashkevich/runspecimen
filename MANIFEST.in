@@ -3,6 +3,7 @@ include NOTICE
 include CHANGELOG.md
 include SECURITY.md
 include docs/ABOUT.md
+include docs/ATTEST.md
 include docs/ED25519_RECEIPTS.md
 include docs/EVAL_INTEGRITY.md
 include docs/PQ_HYBRID_RECEIPTS.md

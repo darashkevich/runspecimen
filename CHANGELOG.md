@@ -2,13 +2,32 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-04
+
+Stable cut preparation on this branch. Tag `v0.2.0` has not been pushed; do not
+treat this tree as published until the GitHub Release and PyPI upload land.
+Homebrew in-tree formula still pins the published `0.2.0rc17` sdist until the
+post-publish checksum bump.
+
 ### Features
 
 - Opt-in container / microVM isolation adapters (`docker`, `podman`, `microvm`)
   that resolve a local image digest (no registry pull), pin it across
   approve/preflight/run, and record a scoped `isolation_image` event/approval
   object for Eval Integrity Mode. Fail-closed and additive; core receipt
-  schema unchanged. See `docs/ISOLATION_IMAGE.md`.
+  schema unchanged. Default `isolation.backend` remains `none` (unconfined).
+  Image backends are not an OS sandbox. See `docs/ISOLATION_IMAGE.md`.
+- Eval Integrity Mode: runner≠grader ceremony, N-repeat stability, and
+  HMAC-authenticated benchmark attestation sidecars
+  (`benchmark_attestation` / signed envelope). Does not redesign
+  `certificate.json`. Honest limits in `docs/EVAL_INTEGRITY.md` (HMAC is a
+  shared-secret MAC, not Ed25519; green attestation is not scientific proof).
+- Reproduction receipts (`schema_kind: reproduction_receipt`): wrap a verified
+  certificate for AI-found vulnerability PoCs (`runspecimen reproduce
+  emit|pack|verify-pack`). Proves a specific PoC ran under approved, bounded,
+  unmodified conditions. Does **not** prove the vulnerability is real,
+  exploitable in production, or that the code is safe. See
+  `docs/REPRODUCTION_RECEIPTS.md`.
 - Opt-in exfiltration tripwire receipt: plant unique canary bait (fake `.env`,
   AWS profile stub, SSH key stub), record bait reads and marker leaks
   (including base64/URL encodings) in the hash-chained event log, and when
@@ -26,16 +45,42 @@
   under approved, bounded conditions. Does **not** prove the specific human's
   identity, understanding, or freedom from coercion. Does not redesign
   `certificate.json`. See `docs/HUMAN_PRESENCE.md`.
-- Opt-in MCP tool-definition pinning + tool-call receipts (`schema_kind: mcp_tool_pin_receipt`). Capture hashes of in-scope MCP tool definitions and server identity under the workspace lease, re-check at preflight/run and on adapter `tools/call`, fail closed on mismatch, and emit a sidecar receipt. Does not change `certificate.json`. Honest limits: does not prove the MCP server is trustworthy, that a pinned-but-malicious tool is safe, or that out-of-scope tools were not used elsewhere. See `docs/MCP_PINNING.md`.
-- Opt-in PQ-agile hybrid signature receipts (`schema_kind: hybrid_signature_receipt`):
+- Opt-in MCP tool-definition pinning + tool-call receipts
+  (`schema_kind: mcp_tool_pin_receipt`). Capture hashes of in-scope MCP tool
+  definitions and server identity under the workspace lease, re-check at
+  preflight/run and on adapter `tools/call`, fail closed on mismatch, and emit
+  a sidecar receipt. Does not change `certificate.json`. Honest limits: does
+  not prove the MCP server is trustworthy, that a pinned-but-malicious tool is
+  safe, or that out-of-scope tools were not used elsewhere. See
+  `docs/MCP_PINNING.md`.
+- Opt-in PQ-agile hybrid signature receipts
+  (`schema_kind: hybrid_signature_receipt`):
   `runspecimen hybrid-sign suites|keygen|sign|verify|show` can bind classical
   (HMAC or Ed25519) and optional post-quantum (ML-DSA-65 via `runspecimen[pq]`)
-  signatures under a named algorithm suite without redesigning `certificate.json`.
-  Provides crypto-agility and optional hybrid PQ signatures under approved,
-  bounded conditions. Does **not** prove the chosen PQ algorithm is unbreakable;
-  security depends on key management and the algorithms selected. Missing PQ
-  backends fail closed (no silent downgrade). Software-mock PQ is test-only and
-  never reported as real ML-DSA/SLH-DSA. See `docs/PQ_HYBRID_RECEIPTS.md`.
+  signatures under a named algorithm suite without redesigning
+  `certificate.json`. Classical-only verify of a hybrid (PQ-including) suite
+  receipt is **refused** — it would report success without checking the PQ
+  block; use `--mode hybrid` or `--mode pq` instead. Missing PQ backends fail
+  closed (no silent downgrade). Software-mock PQ is test-only and never
+  reported as real ML-DSA/SLH-DSA. Does **not** prove the chosen PQ algorithm
+  is unbreakable. See `docs/PQ_HYBRID_RECEIPTS.md`.
+- Open attestation export and Audit Pack: `runspecimen attest emit|verify|show`
+  packages a verified run as an in-toto Statement v1 in a DSSE envelope
+  (optional RFC 3161 / Rekor anchoring). `runspecimen audit-pack build|verify`
+  bundles receipts, optional attestation, dependency closure, SBOM/AIBOM, and
+  control-mapping report as supporting evidence — never a compliance claim or
+  certification. If the signing key is reachable by the same user/agent, the
+  attestation is self-description. See `docs/ATTEST.md` and
+  `docs/SPEC_AUDIT_PACK.md`.
+
+### Packaging/Docs
+
+- Bump package / plugin identity from `0.2.0rc17` / `0.2.0-rc.17` to `0.2.0` /
+  `0.2.0`. Homebrew formula URL and sha256 stay on published `0.2.0rc17` until
+  the post-publish digest bump.
+
+Upgrade (after publish): `pip install --upgrade runspecimen==0.2.0`. Tag
+`v0.2.0` is not yet pushed (this is stable cut preparation).
 
 ## 0.2.0rc17 - 2026-12-02
 

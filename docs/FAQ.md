@@ -22,9 +22,9 @@ the workspace evidence with matching host runtime expectations.
 
 ## Which build is current?
 
-**Current release:** CLI **0.2.0rc17**, plugin **0.2.0-rc.17** (the `plugin.json` spelling). This release includes MCP call validation (#89), demo interpreter fixes (#90), evidence-expansion commands (ADR-005) from rc15, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) from rc16.
+**Prepared cut (pending publish):** CLI **0.2.0**, plugin **0.2.0** (the `plugin.json` spelling). This cut includes the #114 evidence surfaces (container isolation, Eval Integrity, reproduction receipts, tripwire, human presence, MCP pinning, PQ hybrid, attest/audit-pack), MCP call validation (#89), demo interpreter fixes (#90), evidence-expansion commands (ADR-005) from rc15, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) from rc16. Tag `v0.2.0` is not yet pushed.
 
-**Previous release:** **0.2.0rc16** remains available. **0.2.0rc15** does not include the signal-cleanup fix. **0.2.0rc14** does not include the evidence-expansion features.
+**Previous / last public:** **0.2.0rc17** remains the last published cut until stable `0.2.0` ships. **0.2.0rc16** introduced the signal-cleanup fix. **0.2.0rc15** does not include that fix. **0.2.0rc14** does not include the evidence-expansion features.
 
 The Homebrew tap and the product site (`darashkevich/darashkevich.com` `sites/runspecimen/`) still served rc15 on 2026-11-01.
 
@@ -41,7 +41,7 @@ Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/secur
 **Upgrade:**
 
 ```bash
-python3 -m pip install --upgrade --pre runspecimen==0.2.0rc17
+python3 -m pip install --upgrade runspecimen==0.2.0
 runspecimen --version
 ```
 
@@ -242,8 +242,8 @@ assertions, use a fresh `run_id` per attempt, and chain steps with
 
 - Repository: https://github.com/darashkevich/runspecimen
 - Check installed CLI: `runspecimen --version` (engine package version, e.g.
-  `0.2.0rc17`, also the published PyPI pin)
-- Plugin version: `0.2.0-rc.17` (`.codex-plugin/plugin.json` and the other adapter manifests)
+  `0.2.0`; last public PyPI pin remains `0.2.0rc17` until the stable cut is published)
+- Plugin version: `0.2.0` (`.codex-plugin/plugin.json` and the other adapter manifests)
 
 ## Why does `runspecimen --version` show an older build than Homebrew?
 

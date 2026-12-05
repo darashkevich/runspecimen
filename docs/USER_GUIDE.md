@@ -1,8 +1,8 @@
 # RunSpecimen user guide
 
 Practical how-to for the local CLI. This guide matches the installed
-`runspecimen` commands and current release-candidate limits
-(`0.2.0rc17`, release candidate preparation). For a short product overview see
+`runspecimen` commands and current stable-cut limits
+(`0.2.0`, stable cut preparation; tag not pushed). For a short product overview see
 [ABOUT.md](ABOUT.md); for product intent see
 [PRODUCT_PLAN.md](PRODUCT_PLAN.md); for short Q&A see [FAQ.md](FAQ.md).
 
@@ -41,7 +41,7 @@ running as you from adding a fake approval or running the job.
 
 ## Requirements, evidence, and freshness (ADR-005)
 
-These commands ship in `0.2.0rc17` (they first shipped in rc15 and were not in rc14). They are separate from `verify`:
+These commands ship in `0.2.0` (they first shipped in rc15 and were not in rc14). They are separate from `verify`:
 
 ```bash
 runspecimen requirements validate --manifest task_manifest.json
@@ -133,6 +133,22 @@ server is trustworthy, that a pinned-but-malicious tool is safe, or that
 out-of-scope tools were not used elsewhere. Details:
 [MCP_PINNING.md](MCP_PINNING.md).
 
+## Open attestation and Audit Pack
+
+After a verified run, optionally export an in-toto/DSSE attestation and/or build
+an Audit Pack archive:
+
+```bash
+runspecimen attest emit --workspace . --campaign-id CAMP --run-id RUN
+runspecimen audit-pack build --workspace . --campaign-id CAMP --run-id RUN \
+  --out /tmp/rs-audit-pack
+```
+
+If the signing key is reachable by the same user/agent, the attestation is
+self-description, not independent proof. Audit Pack control mappings are
+supporting evidence — never a compliance claim. Details: [ATTEST.md](ATTEST.md)
+and [SPEC_AUDIT_PACK.md](SPEC_AUDIT_PACK.md).
+
 ## Install
 
 Requirements: Python 3.9+, POSIX (`fcntl` leases), stdlib only.
@@ -140,13 +156,13 @@ Requirements: Python 3.9+, POSIX (`fcntl` leases), stdlib only.
 ### From PyPI
 
 ```bash
-python3 -m pip install --pre runspecimen==0.2.0rc17
+python3 -m pip install runspecimen==0.2.0
 runspecimen --version
 ```
 
-Pin the version. pip will not select an RC without `--pre` or `==0.2.0rc17`.
+Pin the version. Until `v0.2.0` is published, install from this tree or keep using `pip install --pre runspecimen==0.2.0rc17`.
 
-Project page: [runspecimen 0.2.0rc17 on PyPI](https://pypi.org/project/runspecimen/0.2.0rc17/) (not published until rc17 is released)
+Project page: [runspecimen 0.2.0 on PyPI](https://pypi.org/project/runspecimen/0.2.0/) (not published until the stable cut is released)
 
 ### From Homebrew
 
@@ -168,13 +184,18 @@ Confirm with `which -a runspecimen`, then rename the obsolete shim
 
 ### From GitHub release
 
+After `v0.2.0` is tagged and published (this tree is cut preparation only):
+
 ```bash
-python3 -m pip install --pre https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/runspecimen-0.2.0rc17-py3-none-any.whl
+python3 -m pip install https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0-py3-none-any.whl
 
 runspecimen --version
 ```
 
-Checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.16/SHA256SUMS)
+Checksums: published with the GitHub Release as `SHA256SUMS` beside the wheel/sdist
+(same post-publish pattern as the Homebrew formula digest — do not invent
+checksums in this prep tree). Until then, use the last public RC assets under
+`v0.2.0-rc.17` / see [RELEASE_IDENTITY.md](RELEASE_IDENTITY.md).
 
 ### From source clone
 
@@ -311,7 +332,7 @@ fail closed when a required PQ backend is missing. See
 `digest --live` only compares output file bytes to `output_digests`. A diff
 that finds differences still exits 0.
 
-These commands and fields ship in `0.2.0rc17` (they first shipped in rc15). Published `0.2.0rc12`
+These commands and fields ship in `0.2.0` (they first shipped in rc15). Published `0.2.0rc12`
 rejects `isolation` and `policy` as unknown and does not provide `digest`,
 `diff`, or `retain`.
 
@@ -527,7 +548,7 @@ Guarantee (2) is a separate Developer ID holder. It is not in the Store app, it 
 | Predecessor refused | Prior run not postflighted, failed/timed out, or receipt invalid. Fix predecessor first. |
 | Second `run` refused | Expected: a run ID cannot be reused after execution starts. New contract + new `run_id`. |
 | Outputs already exist at preflight | Delete or move asserted output paths before launch (they must start absent). |
-| Untrusted payload | Default backend `none` does not confine the process. Opt-in `sandbox-exec`, `bwrap`, `docker`, `podman`, or `microvm` only when declared and installed; read `isolation.residual` and, for image backends, the `isolation_image` event. They are not an OS sandbox. Published `0.2.0rc12` has neither field; `0.2.0rc17` does. |
+| Untrusted payload | Default backend `none` does not confine the process. Opt-in `sandbox-exec`, `bwrap`, `docker`, `podman`, or `microvm` only when declared and installed; read `isolation.residual` and, for image backends, the `isolation_image` event. They are not an OS sandbox. Published `0.2.0rc12` has neither field; `0.2.0` does. |
 
 ## Related docs
 
