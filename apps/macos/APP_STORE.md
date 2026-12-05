@@ -276,7 +276,7 @@ Older 1280×800 captures, including the **STALE** About shot (**historical 0.1.3
 ## Remaining Yahor-only blockers
 
 1. App Store Connect **historical 0.1.4 (9)** is **Removed from App Store** (EU trader status missing). Builds 5–8 were rejected or superseded.
-2. Product site still pinned public GitHub + PyPI `0.2.0rc15` on 2026-11-01 (site source is not in this repo). PyPI is `0.2.0rc16`. The Mac App Store binary is historical 0.1.4 (9) with engine `0.2.0rc14`. Human upload steps: [docs/MACOS_APPSTORE_SUBMISSION.md](../../docs/MACOS_APPSTORE_SUBMISSION.md).
+2. Product site still pinned public GitHub + PyPI `0.2.0rc15` on 2026-11-01 (site source is not in this repo). PyPI is `0.2.0rc17`. The Mac App Store binary is historical 0.1.4 (9) with engine `0.2.0rc14`. Human upload steps: [docs/MACOS_APPSTORE_SUBMISSION.md](../../docs/MACOS_APPSTORE_SUBMISSION.md).
 3. Screenshots / privacy URL already in Connect.
 
 Do **not** use Developer ID notarization as a Mac App Store validation stand-in.

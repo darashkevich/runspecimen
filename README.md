@@ -363,9 +363,10 @@ RunSpecimen stops agents from approving through the app. However:
   `docs/ED25519_RECEIPTS.md`). Trusted Ed25519 verify requires an external
   public-key trust anchor; a key embedded only in the receipt is never enough
   for `ok: true`. Soft keys on disk are not absolute non-repudiation.
-- Default `isolation.backend` is `none`: the workload is not confined. Published
-  `0.2.0` accepts opt-in `sandbox-exec` and `bwrap` when the contract names
-  them and the tool is installed; a missing tool fails closed. Those backends
+- Default `isolation.backend` is `none`: the workload is not confined. The
+  prepared `0.2.0` candidate accepts opt-in `sandbox-exec` and `bwrap` when the
+  contract names them and the tool is installed; a missing tool fails closed.
+  Those backends
   can confine writes to the workspace and deny network. Additive
   `docker` / `podman` / `microvm` backends record a local image digest in the
   event log (no registry pull); see `docs/ISOLATION_IMAGE.md`. They are not an
