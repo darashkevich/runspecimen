@@ -11,6 +11,11 @@ POSIX_ONLY_REASON = "POSIX-only; not yet supported on Windows"
 posix_only = unittest.skipIf(sys.platform == "win32", POSIX_ONLY_REASON)
 
 
+def posix_only_reason(reason: str):
+    """Skip on Windows with an explicit reason (per-test marker)."""
+    return unittest.skipIf(sys.platform == "win32", reason)
+
+
 def posix_only_module(reason: str = POSIX_ONLY_REASON) -> None:
     """Mark every TestCase in the calling module as skipped on Windows.
 

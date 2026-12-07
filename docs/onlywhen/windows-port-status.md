@@ -13,10 +13,17 @@ on the discovery branch) for the full inventory and phase plan.
   all route through `filelock`.
 - Symlink refusal preserved on POSIX (`O_NOFOLLOW` / `lstat`); Windows also
   refuses reparse points/junctions (fail closed).
+- **Lease unlink semantics differ:** POSIX `fcntl` locks the inode, so
+  unlinking a held `execution.lock` lets another process create and lock a new
+  inode at the same path (documented in `test_same_user_unlink_replaces_the_held_lease`).
+  Windows `LockFileEx` keeps the open file unlinkable (`PermissionError` /
+  WinError 32) until release — stricter path retention, not weaker exclusivity.
 - POSIX-only features fail at **use** time with a clear
   `… is not yet supported on Windows` error instead of failing at import:
   signal/`killpg`/`setsid` process supervision, AF_UNIX holder sockets, and
-  POSIX uid/mode permission checks.
+  POSIX uid/mode permission checks. The `run` path (including digest/status
+  flows that call `run_contract`) stays gated until Job Object supervision
+  (phase 2).
 - Non-required `windows-engine` CI job on `windows-latest` (Python 3.12) runs
   locking tests plus a platform-neutral subset; POSIX-only tests carry a skip
   marker. Existing Ubuntu/macOS jobs are unchanged.
