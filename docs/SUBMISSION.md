@@ -4,16 +4,22 @@ This document lists the manual actions required to publish RunSpecimen to
 various distribution channels. Each section describes what must be done
 by a human with appropriate credentials.
 
-## Prepared / pending publish
+## Current release
 
-Tree identity (this branch): **`0.2.0`** / **`0.2.0`** — prepared, **pending publish**.
-Tag **`v0.2.0`** has not been pushed. See [RELEASE_IDENTITY.md](RELEASE_IDENTITY.md).
+Tree identity (this branch): **`0.2.0`** / **`0.2.0`** — **published 2026-12-07**.
+Tag **`v0.2.0`** on `daf0fa3`; GitHub Release and PyPI are the same bytes (checksum-only). See [RELEASE_IDENTITY.md](RELEASE_IDENTITY.md).
 
-**Last public cut:** [v0.2.0-rc.17](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17) / PyPI `runspecimen==0.2.0rc17`. GitHub Release assets and PyPI are the same bytes (checksum-only; not SLSA-attested).
+- Release URL: https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0
+- Wheel: https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0-py3-none-any.whl
+- Source: https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0.tar.gz
+- Plugin archive: https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-plugin-0.2.0.zip
+- Checksums: https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/SHA256SUMS
 
-**Do not publish** the existing draft [v0.2.0-rc.11](https://github.com/darashkevich/runspecimen/releases/tag/untagged-784a2101f44640f11122) (annotated tag peels to `ecc1709`). Do not move that tag. Do not move `v0.2.0-rc.12` through `v0.2.0-rc.17`. Do not invent Homebrew/PyPI checksums before the stable cut ships.
+**Previous pre-release:** [v0.2.0-rc.17](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17) / PyPI `runspecimen==0.2.0rc17`. GitHub Release assets and PyPI are the same bytes (checksum-only; not SLSA-attested).
 
-Last public URLs:
+**Do not publish** the existing draft [v0.2.0-rc.11](https://github.com/darashkevich/runspecimen/releases/tag/untagged-784a2101f44640f11122) (annotated tag peels to `ecc1709`). Do not move that tag. Do not move `v0.2.0-rc.12` through `v0.2.0-rc.17`.
+
+Previous pre-release URLs:
 
 - Release URL: https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17
 - Wheel: https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/runspecimen-0.2.0rc17-py3-none-any.whl
@@ -322,9 +328,9 @@ listing later; filesystem skills/rules are the supported path today.
 
 ## 3. PyPI (Python Package Index)
 
-**Status:** Last public package is **`0.2.0rc17`** (identical bytes to the GitHub Release). This tree prepares **`0.2.0`** (pending publish). **`0.2.0rc11` draft must stay unpublished.**
+**Status:** Current package is **`0.2.0`** (published 2026-12-07; identical bytes to the GitHub Release). Previous pre-release **`0.2.0rc17`**. **`0.2.0rc11` draft must stay unpublished.**
 
-**Registry URL (last public):** https://pypi.org/project/runspecimen/0.2.0rc17/
+**Registry URL:** https://pypi.org/project/runspecimen/0.2.0/
 
 ### Last public package
 
@@ -406,7 +412,7 @@ Details: `docs/MACOS_APPSTORE_SUBMISSION.md`, `apps/macos/asc-kit/STATUS.md`, `a
 
 ## 4. Website (runspecimen.darashkevich.com)
 
-**Status:** Live (hexaflake mark + site pin lagged at published `0.2.0rc15` on 2026-11-01; last public PyPI is `0.2.0rc17`; stable `0.2.0` pending publish). Marketplace links stay pending until listings are accepted. The site source is not in this repo.
+**Status:** Live (hexaflake mark; site pins stable `0.2.0` with release checksums since 2026-12-07). Marketplace links stay pending until listings are accepted. The site source is not in this repo.
 
 **Earlier content check, not repeated on 2026-10-06:** Site mentions "Public marketplace availability is not yet confirmed."
 
@@ -436,8 +442,8 @@ listings are confirmed live (not pending review).
 | Meta Muse Code | ❌ | skill + MCP + beta hooks | not submitted | local skill/MCP install |
 | JetBrains Junie / Marketplace | PR open | JetBrains review | not merged | https://github.com/JetBrains/junie-extensions/pull/16 |
 | Windsurf / Open VSX | ❌ | skill/rule pack ready | - | - |
-| PyPI | ✅ | stable `0.2.0` pending | `0.2.0rc17` (same bytes as GitHub) | [runspecimen 0.2.0rc17](https://pypi.org/project/runspecimen/0.2.0rc17/) |
-| Homebrew tap | ✅ | post-publish digest bump | in-tree formula still pins published `0.2.0rc17` sdist | [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen) |
+| PyPI | ✅ | stable `0.2.0` published 2026-12-07 | `0.2.0` (same bytes as GitHub) | [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/) |
+| Homebrew tap | ✅ | bumped 2026-12-07 | tap and in-tree formula pin published `0.2.0` sdist | [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen) |
 | Mac App Store | historical upload | — | **Removed from App Store** (EU trader status missing); **historical 0.1.4 (9)** is not live | [MACOS_APPSTORE_SUBMISSION.md](MACOS_APPSTORE_SUBMISSION.md) |
 
 **Important:** Do not claim a listing is "public" or "available" until:
@@ -460,6 +466,6 @@ After each channel goes live, verify:
 7. **Muse Code:** `muse skills list` shows runspecimen; MCP optional; hooks beta
 8. **Junie:** `/extensions` shows `runspecimen` after marketplace add
 9. **Windsurf:** `@runspecimen` skill resolves; rule appears under Customizations
-10. **PyPI:** after publish, `pip install runspecimen==0.2.0` works; until then `pip install --pre runspecimen==0.2.0rc17`
-11. **Homebrew:** bump the tap with the real `0.2.0` sdist digest after publish (do not invent checksums)
-12. **Website:** Update `darashkevich/darashkevich.com` `sites/runspecimen/` with verified live links and the stable pin (source is not in this repo)
+10. **PyPI:** `pip install runspecimen==0.2.0` works (verified 2026-12-07)
+11. **Homebrew:** tap pins the published `0.2.0` sdist (`5d43b550a94c…`)
+12. **Website:** `darashkevich/darashkevich.com` `sites/runspecimen/` shows the stable `0.2.0` pin and release checksums (deployed 2026-12-07; source is not in this repo)

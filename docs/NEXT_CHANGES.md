@@ -211,4 +211,4 @@ Per `PRODUCT_PLAN.md`: generic observability, shell firewall, hosted remote exec
 
 ## Stable 0.2.0
 
-See **Stable 0.2.0 gate** in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md). Gate is **not met** while the published package is still the prior RC until `v0.2.0` is tagged; this tree is `0.2.0`.
+See **Stable 0.2.0 gate** in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md). Gate **met**: `v0.2.0` was tagged and published on 2026-12-07; this tree is `0.2.0`.

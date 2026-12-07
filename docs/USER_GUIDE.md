@@ -2,7 +2,7 @@
 
 Practical how-to for the local CLI. This guide matches the installed
 `runspecimen` commands and current stable-cut limits
-(`0.2.0`, stable cut preparation; tag not pushed). For a short product overview see
+(`0.2.0`, stable release published 2026-12-07). For a short product overview see
 [ABOUT.md](ABOUT.md); for product intent see
 [PRODUCT_PLAN.md](PRODUCT_PLAN.md); for short Q&A see [FAQ.md](FAQ.md).
 
@@ -160,9 +160,9 @@ python3 -m pip install runspecimen==0.2.0
 runspecimen --version
 ```
 
-Pin the version. Until `v0.2.0` is published, install from this tree or keep using `pip install --pre runspecimen==0.2.0rc17`.
+Pin the version. `0.2.0` is stable, so pip needs no `--pre`.
 
-Project page: [runspecimen 0.2.0 on PyPI](https://pypi.org/project/runspecimen/0.2.0/) (not published until the stable cut is released)
+Project page: [runspecimen 0.2.0 on PyPI](https://pypi.org/project/runspecimen/0.2.0/)
 
 ### From Homebrew
 
@@ -174,7 +174,7 @@ runspecimen --version
 
 Or: `brew install darashkevich/runspecimen/runspecimen`.
 
-Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen). On 2026-11-01 the tap still installed the published `v0.2.0-rc.15` sdist, not rc16. Default backend `none` does not confine the process.
+Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen). Since 2026-12-07 the tap installs the published `0.2.0` sdist. Default backend `none` does not confine the process.
 
 **PATH shadowing:** if `~/.local/bin/runspecimen` (old pip / `bootstrap_dev`
 shim) sits ahead of Homebrew on `PATH`, you will keep seeing an older version.
@@ -184,7 +184,7 @@ Confirm with `which -a runspecimen`, then rename the obsolete shim
 
 ### From GitHub release
 
-After `v0.2.0` is tagged and published (this tree is cut preparation only):
+From the `v0.2.0` GitHub Release assets:
 
 ```bash
 python3 -m pip install https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0-py3-none-any.whl
@@ -193,9 +193,8 @@ runspecimen --version
 ```
 
 Checksums: published with the GitHub Release as `SHA256SUMS` beside the wheel/sdist
-(same post-publish pattern as the Homebrew formula digest — do not invent
-checksums in this prep tree). Until then, use the last public RC assets under
-`v0.2.0-rc.17` / see [RELEASE_IDENTITY.md](RELEASE_IDENTITY.md).
+(wheel `d4a14e0e6e79430929818a02d6b0bcedb55a49318ddc24934f4fe1c10a7bb353`, sdist `5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15`; same bytes on PyPI). See
+[RELEASE_IDENTITY.md](RELEASE_IDENTITY.md).
 
 ### From source clone
 

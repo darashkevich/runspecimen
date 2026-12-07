@@ -3,13 +3,14 @@
 RunSpecimen is a local safety and evidence layer for AI-driven research and engineering commands.
 
 **Current package version (this branch):** `0.2.0`  
+**Latest release:** [v0.2.0](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0) / PyPI `runspecimen==0.2.0` (published 2026-12-07; identical bytes; checksum-only, not SLSA-attested).  
 **Previous release:** [v0.2.0-rc.17](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17) / PyPI `runspecimen==0.2.0rc17` (identical bytes; checksum-only, not SLSA-attested).  
 Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `v0.2.0-rc.12` through `v0.2.0-rc.17`. See [docs/RELEASE_IDENTITY.md](docs/RELEASE_IDENTITY.md).
 
 **Current version:** `0.2.0`  
-**GitHub release:** tag `v0.2.0` has not been pushed (stable cut preparation)  
-**PyPI:** not published (stable cut preparation)  
-**Homebrew:** in-tree formula still pins published PyPI `0.2.0rc17` sdist until the post-publish checksum bump; `brew install darashkevich/runspecimen/runspecimen` (tap may lag; historically served `0.2.0rc15` on 2026-11-01)
+**GitHub release:** [v0.2.0](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0) (published 2026-12-07)  
+**PyPI:** [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/)  
+**Homebrew:** `brew install darashkevich/runspecimen/runspecimen` (tap and in-tree formula pin the published PyPI `0.2.0` sdist)
 
 <details>
 <summary>Release identity details</summary>
@@ -72,19 +73,19 @@ python3 -m pip install runspecimen==0.2.0
 runspecimen --version
 ```
 
-Pin the version. Until `v0.2.0` is published, install from this tree or keep using the last public RC (`pip install --pre runspecimen==0.2.0rc17`). The rc11 draft tag must stay unpublished.
+Pin the version. `0.2.0` is the current stable release, so pip needs no `--pre`.
 
-PyPI project: [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/) (not published until the stable cut is released)
+PyPI project: [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/)
 
 ### From Homebrew
 
 ```bash
 brew tap darashkevich/runspecimen
 brew install runspecimen
-runspecimen --version   # tap still showed 0.2.0rc15 on 2026-11-01
+runspecimen --version   # 0.2.0
 ```
 
-Or as a one-liner: `brew install darashkevich/runspecimen/runspecimen`. The tap is a separate repo and still lagged rc16 on 2026-11-01.
+Or as a one-liner: `brew install darashkevich/runspecimen/runspecimen`. The tap is a separate repo; it pins the published `0.2.0` sdist.
 
 Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen).
 
@@ -102,7 +103,7 @@ runspecimen --version
 Details in [docs/FAQ.md](docs/FAQ.md#why-does-runspecimen---version-show-an-older-build-than-homebrew).
 </details>
 
-Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen). On 2026-11-01 it still pinned the `v0.2.0-rc.15` sdist (not `main`, not rc16).
+Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen). It pins the published `0.2.0` sdist from PyPI (not `main`).
 
 ```bash
 pip install runspecimen==0.2.0
@@ -112,13 +113,13 @@ pipx install 'runspecimen==0.2.0'
 runspecimen --version   # should show 0.2.0
 ```
 
-Pin the version explicitly. Until publish, use the last public RC with `--pre` / `==0.2.0rc17`.
+Pin the version explicitly.
 
-PyPI project: [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/) (not published until the stable cut is released)
+PyPI project: [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/)
 
 ### From GitHub release
 
-After `v0.2.0` is published:
+From the `v0.2.0` GitHub Release assets:
 
 ```bash
 python3 -m pip install https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0-py3-none-any.whl
@@ -130,9 +131,9 @@ Or from source tarball:
 python3 -m pip install https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0.tar.gz
 ```
 
-After publication, verify checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/SHA256SUMS)
+Verify checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/SHA256SUMS) (wheel `d4a14e0e6e79430929818a02d6b0bcedb55a49318ddc24934f4fe1c10a7bb353`, sdist `5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15`).
 
-Last public RC remains installable as `v0.2.0-rc.17` / `0.2.0rc17`.
+Earlier pre-releases remain listed under [GitHub Releases](https://github.com/darashkevich/runspecimen/releases).
 
 ### From local clone
 
