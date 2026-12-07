@@ -1,0 +1,49 @@
+# OnlyWhen — discovery / design pass
+
+**OnlyWhen** (capital O and W) is the planned consumer product built on the
+**RunSpecimen** engine (`0.2.0`, released 2026-12-07). This folder holds a
+docs-only discovery and design pass for planning. It authorizes **no** product
+code changes, approvals, merges, releases, deployments, signing, provisioning,
+purchases, or outreach.
+
+Tagline: **AI proposes. You decide.**
+
+## Precedence
+
+1. [`handoff/OnlyWhen-Handoff.md`](handoff/OnlyWhen-Handoff.md) — current product
+   decisions and UX. **Takes precedence** over older briefs in `handoff/`.
+2. This discovery pass — current-repo architecture, ADRs, threat model, fixtures,
+   and M0/M1 tickets grounded in the **0.2.0 final** tree.
+3. Older rc notes inside `handoff/RunSpecimen-Public-Agent-Research-and-Build-Plan.md`
+   and `handoff/agent-permissions-brief.md` are **stale** for version identity
+   (they mention rc15/rc16). Treat engine identity as **0.2.0**.
+
+## Document index
+
+| Document | Purpose |
+|---|---|
+| [`architecture.md`](architecture.md) | Current repo map: engine, Mac app + helper, iOS Observe, stable CLI/trust/receipt identifiers |
+| [`approval-invariants.md`](approval-invariants.md) | Human-only Terminal authorization; dashboard read-only; separate authorize / execute / Outcome Check |
+| [`threat-model.md`](threat-model.md) | OnlyWhen-scoped threat model on top of `docs/THREAT_MODEL.md` |
+| [`agentgate-docker-comparison.md`](agentgate-docker-comparison.md) | Gateway vs isolation: a gateway alone does not isolate an unrestricted host agent |
+| [`acceptance-fixtures.md`](acceptance-fixtures.md) | Synthetic CSV → budget edit → rehearsal → approval → bounded run → Outcome Check |
+| [`tickets-m0-m1.md`](tickets-m0-m1.md) | Ordered M0/M1 build tickets with acceptance tests |
+| [`adrs/`](adrs/) | Architecture Decision Records OW-001 … OW-004 |
+| [`fixtures/`](fixtures/) | Synthetic statement / budget sample files for the first flow |
+| [`handoff/`](handoff/) | Original design handoff pack (planning context only) |
+
+## ADR recommendations (summary)
+
+| ADR | Recommendation |
+|---|---|
+| [OW-001 Mac app runtime](adrs/OW-001-mac-app-runtime.md) | **Evolve `apps/macos`** into the OnlyWhen Mac shell; keep the RunSpecimen engine and CLI boundary |
+| [OW-002 Windows support](adrs/OW-002-windows-support.md) | **Defer a full Windows engine port** behind Mac M0–M1; inventory is large (fcntl, signals, AF_UNIX, O_NOFOLLOW). Target a phased POSIX-abstraction + Job Objects path; honest multi-milestone effort |
+| [OW-003 iPhone app](adrs/OW-003-iphone-companion.md) | **Extend `apps/ios` Observe** into an OnlyWhen-branded companion; stay observe / optional Mac-armed confirm only; ship via TestFlight then App Store |
+| [OW-004 Installers](adrs/OW-004-installers.md) | Plan **Developer ID–signed notarized `.dmg`** (Mac), **signed `.exe` installer** (Windows, after port), **TestFlight** (iPhone). No signing or publishing in this pass |
+
+## Non-claims
+
+- No universal device-security, market-exclusivity, or “first of its kind” claims.
+- No live banking, payments, trades, or real subscription cancellations in the first flow.
+- Agents never type `APPROVE` and never pass `--human-invoked`.
+- RunSpecimen remains an orchestration / evidence layer, not an OS sandbox.

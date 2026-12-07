@@ -6,6 +6,9 @@ RunSpecimen stays the engine; its CLI, package, trust and receipt identifiers st
 These files are **planning and design context only**. They authorize no code changes, approvals, merges,
 releases, deployments, purchases or outreach. All figures and processing states in them are fictional/synthetic.
 
+**Current discovery / design pass** (architecture map, invariants, threat model, ADRs, fixtures, M0/M1
+tickets), grounded in engine **0.2.0** final: see the parent [`docs/onlywhen/README.md`](../README.md).
+
 ## Precedence and staleness
 
 - **`OnlyWhen-Handoff.md` takes precedence** over the older briefs in this folder.
