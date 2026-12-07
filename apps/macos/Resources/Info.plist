@@ -23,7 +23,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.6</string>
 	<key>CFBundleVersion</key>
-	<string>16</string>
+	<string>17</string>
 	<!-- mas | developer-id | local — set by build_app.sh; MAS builds fail closed without Helpers -->
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>

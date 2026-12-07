@@ -1,4 +1,4 @@
-"""Mac App Store preparation locks for the 0.1.6 (16) / 0.2.0 cut."""
+"""Mac App Store preparation locks for the 0.1.6 (17) / 0.2.0 cut."""
 from pathlib import Path
 import plistlib
 import re
@@ -11,7 +11,7 @@ MACOS = ROOT / "apps/macos"
 class MacosAppStoreReadinessTests(unittest.TestCase):
     def test_submission_doc_lists_human_only_steps(self) -> None:
         text = (ROOT / "docs/MACOS_APPSTORE_SUBMISSION.md").read_text(encoding="utf-8")
-        self.assertIn("0.1.6 (16)", text)
+        self.assertIn("0.1.6 (17)", text)
         self.assertIn("0.2.0", text)
         self.assertIn("Never pass `-allowProvisioningUpdates`", text)
         self.assertIn("Export compliance", text)
@@ -95,16 +95,16 @@ class MacosAppStoreReadinessTests(unittest.TestCase):
         self.assertFalse(info_mas["ITSAppUsesNonExemptEncryption"])
         self.assertFalse(info_local["ITSAppUsesNonExemptEncryption"])
         self.assertEqual(info_mas["CFBundleShortVersionString"], "0.1.6")
-        self.assertEqual(str(info_mas["CFBundleVersion"]), "16")
+        self.assertEqual(str(info_mas["CFBundleVersion"]), "17")
         project = (MACOS / "project.yml").read_text(encoding="utf-8")
         self.assertIn("ENABLE_HARDENED_RUNTIME: YES", project)
         self.assertIn('CFBundleShortVersionString: "0.1.6"', project)
-        self.assertIn('CFBundleVersion: "16"', project)
+        self.assertIn('CFBundleVersion: "17"', project)
 
-    def test_asc_metadata_is_current_for_rc16(self) -> None:
+    def test_asc_metadata_is_current(self) -> None:
         metadata = (MACOS / "asc-kit/metadata.md").read_text(encoding="utf-8")
         self.assertIn("| Short version | 0.1.6 |", metadata)
-        self.assertIn("| Build | 16 |", metadata)
+        self.assertIn("| Build | 17 |", metadata)
         self.assertIn("| Bundled engine | 0.2.0 source", metadata)
         self.assertIn("## What's New (0.1.6)", metadata)
         self.assertIn("GHSA-8357-m9wf-gjh9", metadata)
