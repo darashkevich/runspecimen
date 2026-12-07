@@ -138,5 +138,105 @@ class TestFileLock(unittest.TestCase):
             self.assertNotEqual(order[0], order[2])
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows reparse / LockFileEx behavior")
+class TestFileLockWindows(unittest.TestCase):
+    """Review fixes for fail-closed reparse checks and blocking LockFileEx errors."""
+
+    def test_dangling_reparse_point_refused_without_exists_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rs-filelock-dangling-") as raw:
+            root = Path(raw)
+            link = root / "dangling"
+            missing_target = root / "does-not-exist"
+            try:
+                link.symlink_to(missing_target)
+            except OSError as exc:
+                raise unittest.SkipTest(f"symlink creation unavailable: {exc}") from exc
+            self.assertFalse(link.exists(), "dangling reparse must not pass exists()")
+            with self.assertRaises(PathEscapeError):
+                assert_lock_target_safe(link, allow_missing=False)
+            with self.assertRaises(PathEscapeError):
+                # Create path must still refuse a dangling reparse at the name.
+                assert_lock_target_safe(link, allow_missing=True)
+            with self.assertRaises(PathEscapeError):
+                open_regular_nofollow(link, os.O_RDWR | os.O_CREAT, 0o644)
+
+    def test_missing_path_allowed_only_for_create(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rs-filelock-missing-") as raw:
+            missing = Path(raw) / "absent.lock"
+            with self.assertRaises(PathEscapeError):
+                assert_lock_target_safe(missing, allow_missing=False)
+            assert_lock_target_safe(missing, allow_missing=True)
+            fd = open_regular_nofollow(missing, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                flock(fd, LOCK_EX | LOCK_NB)
+                flock(fd, LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def test_invalid_attributes_fail_closed(self) -> None:
+        import runspecimen.filelock as filelock
+
+        path = Path(tempfile.gettempdir()) / "rs-filelock-attr-probe"
+        real_get = filelock._GetFileAttributesW
+
+        def boom(_name: str) -> int:
+            # ACCESS_DENIED — not a missing-file case.
+            ctypes_mod = __import__("ctypes")
+            ctypes_mod.set_last_error(5)
+            return filelock._INVALID_FILE_ATTRIBUTES
+
+        try:
+            filelock._GetFileAttributesW = boom  # type: ignore[assignment]
+            with self.assertRaises(PathEscapeError) as ctx:
+                assert_lock_target_safe(path, allow_missing=True)
+            self.assertIn("Win32 error 5", str(ctx.exception))
+        finally:
+            filelock._GetFileAttributesW = real_get  # type: ignore[assignment]
+
+    def test_lock_violation_blocking_raises_oserror_not_blockingio(self) -> None:
+        import runspecimen.filelock as filelock
+
+        with tempfile.TemporaryDirectory(prefix="rs-filelock-blockerr-") as raw:
+            path = Path(raw) / "lock"
+            fd = open_regular_nofollow(path, os.O_RDWR | os.O_CREAT, 0o644)
+            real_lock = filelock._LockFileEx
+
+            def fail_lock(*_args, **_kwargs):
+                ctypes_mod = __import__("ctypes")
+                ctypes_mod.set_last_error(33)  # ERROR_LOCK_VIOLATION
+                return 0
+
+            try:
+                filelock._LockFileEx = fail_lock  # type: ignore[assignment]
+                with self.assertRaises(OSError) as ctx:
+                    flock(fd, LOCK_EX)  # blocking
+                self.assertNotIsInstance(ctx.exception, BlockingIOError)
+                self.assertEqual(ctx.exception.errno, 33)
+            finally:
+                filelock._LockFileEx = real_lock  # type: ignore[assignment]
+                os.close(fd)
+
+    def test_lock_violation_nonblocking_raises_blockingio(self) -> None:
+        import runspecimen.filelock as filelock
+
+        with tempfile.TemporaryDirectory(prefix="rs-filelock-nberr-") as raw:
+            path = Path(raw) / "lock"
+            fd = open_regular_nofollow(path, os.O_RDWR | os.O_CREAT, 0o644)
+            real_lock = filelock._LockFileEx
+
+            def fail_lock(*_args, **_kwargs):
+                ctypes_mod = __import__("ctypes")
+                ctypes_mod.set_last_error(33)
+                return 0
+
+            try:
+                filelock._LockFileEx = fail_lock  # type: ignore[assignment]
+                with self.assertRaises(BlockingIOError):
+                    flock(fd, LOCK_EX | LOCK_NB)
+            finally:
+                filelock._LockFileEx = real_lock  # type: ignore[assignment]
+                os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()

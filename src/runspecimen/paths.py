@@ -155,7 +155,11 @@ def open_regular_nofollow(path: Path, flags: int, mode: int = 0o644) -> int:
     else:
         if statmod.S_ISLNK(info.st_mode) or not statmod.S_ISREG(info.st_mode):
             raise PathEscapeError(f"refusing to follow a symlink: {path}")
-        assert_lock_target_safe(path)
+        assert_lock_target_safe(path, allow_missing=False)
+    if info is None and (open_flags & os.O_CREAT):
+        # True absence is allowed for create; dangling reparse points are not
+        # (GetFileAttributesW still sees FILE_ATTRIBUTE_REPARSE_POINT).
+        assert_lock_target_safe(path, allow_missing=True)
     try:
         fd = os.open(str(path), open_flags, mode)
     except OSError as exc:

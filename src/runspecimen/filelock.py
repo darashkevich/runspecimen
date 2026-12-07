@@ -39,6 +39,10 @@ if sys.platform == "win32":  # pragma: no cover - exercised on windows-engine CI
 
     _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
     _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+    _ERROR_FILE_NOT_FOUND = 2
+    _ERROR_PATH_NOT_FOUND = 3
+    _ERROR_LOCK_VIOLATION = 33
+    _ERROR_IO_PENDING = 997
 
     class _OVERLAPPED(ctypes.Structure):
         _fields_ = [
@@ -100,8 +104,9 @@ if sys.platform == "win32":  # pragma: no cover - exercised on windows-engine CI
         if ok:
             return
         err = ctypes.get_last_error()
-        # ERROR_LOCK_VIOLATION=33, ERROR_IO_PENDING=997 — treat as would-block.
-        if nonblocking or err in {33, 997}:
+        # ERROR_LOCK_VIOLATION / ERROR_IO_PENDING map to would-block only for
+        # non-blocking acquires; blocking mode keeps a hard OSError.
+        if nonblocking and err in {_ERROR_LOCK_VIOLATION, _ERROR_IO_PENDING}:
             raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
         raise OSError(err, f"LockFileEx failed with Win32 error {err}")
 
@@ -122,11 +127,27 @@ if sys.platform == "win32":  # pragma: no cover - exercised on windows-engine CI
         nonblocking = bool(operation & LOCK_NB)
         _lock_win(fd, exclusive=exclusive, nonblocking=nonblocking)
 
-    def _is_reparse_point(path: Path) -> bool:
+    def _assert_not_reparse_point(path: Path, *, allow_missing: bool) -> None:
+        """Fail closed on reparse points and unreadable attributes.
+
+        ``GetFileAttributesW`` does not follow reparse points for the
+        ``FILE_ATTRIBUTE_REPARSE_POINT`` bit, so dangling symlinks/junctions
+        are still detected. ``INVALID_FILE_ATTRIBUTES`` is unsafe unless the
+        Win32 error is file/path-not-found and the caller is creating the file.
+        """
         attrs = _GetFileAttributesW(str(path))
         if attrs == _INVALID_FILE_ATTRIBUTES:
-            return False
-        return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+            err = ctypes.get_last_error()
+            if allow_missing and err in {_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND}:
+                return
+            raise PathEscapeError(
+                f"refusing lock target; cannot read attributes for {path} "
+                f"(Win32 error {err})"
+            )
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PathEscapeError(
+                f"refusing to follow a Windows reparse point (symlink/junction): {path}"
+            )
 
 else:
     import fcntl
@@ -140,14 +161,19 @@ else:
         """POSIX ``fcntl.flock`` — behavior unchanged from direct fcntl use."""
         fcntl.flock(fd, operation)
 
-    def _is_reparse_point(path: Path) -> bool:
-        return False
+    def _assert_not_reparse_point(path: Path, *, allow_missing: bool) -> None:
+        return
 
 
-def assert_lock_target_safe(path: Path) -> None:
+def assert_lock_target_safe(path: Path, *, allow_missing: bool = False) -> None:
     """Refuse symlinks (all platforms) and Windows reparse points/junctions.
 
     Fail closed: a target that cannot be proven regular is refused.
+
+    On Windows, attributes are always queried (no ``exists()`` gate, which
+    would follow reparse points and miss dangling ones). Pass
+    ``allow_missing=True`` only for create paths (``O_CREAT`` / ``O_EXCL``);
+    then ``ERROR_FILE_NOT_FOUND`` / ``ERROR_PATH_NOT_FOUND`` are allowed.
     """
     path = Path(path)
     try:
@@ -155,7 +181,5 @@ def assert_lock_target_safe(path: Path) -> None:
             raise PathEscapeError(f"refusing to follow a symlink: {path}")
     except OSError as exc:
         raise PathEscapeError(f"refusing to follow a symlink: {path}") from exc
-    if sys.platform == "win32" and path.exists() and _is_reparse_point(path):
-        raise PathEscapeError(
-            f"refusing to follow a Windows reparse point (symlink/junction): {path}"
-        )
+    if sys.platform == "win32":
+        _assert_not_reparse_point(path, allow_missing=allow_missing)
