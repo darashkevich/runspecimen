@@ -1,6 +1,6 @@
 # Mac App Store submission — human-only steps
 
-This file is the ordered checklist for uploading **0.1.6 (16)** with bundled
+This file is the ordered checklist for uploading **0.1.6 (17)** with bundled
 engine **0.2.0**. It does not upload, sign with a Distribution identity,
 create profiles, accept agreements, or submit for review.
 
@@ -13,7 +13,7 @@ Never pass `-allowProvisioningUpdates`.
 
 | Item | Status on this branch |
 | --- | --- |
-| Marketing version / build | **0.1.6 (16)** in `project.yml`, `Info-mas.plist`, `Resources/Info.plist`, ASC metadata |
+| Marketing version / build | **0.1.6 (17)** in `project.yml`, `Info-mas.plist`, `Resources/Info.plist`, ASC metadata |
 | Bundled engine gate | freeze / `--mas` must match `src/runspecimen/__version__` = **0.2.0** |
 | App Sandbox + Hardened Runtime | `Entitlements/RunSpecimen.mas.entitlements`; `ENABLE_HARDENED_RUNTIME=YES` |
 | Helper inherit sandbox | `Entitlements/RunSpecimen.helper.entitlements` (sandbox + inherit + PyInstaller JIT exceptions) |
