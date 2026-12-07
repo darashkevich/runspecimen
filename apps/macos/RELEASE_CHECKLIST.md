@@ -132,12 +132,14 @@ Only if you also want a direct-download build. Not required for MAS.
 
 ```bash
 ./Scripts/check_signing_identity.sh
-cp Config/signing.env.example Config/signing.env   # fill secrets locally
-./Scripts/build_app.sh --frozen-helper             # or --mas then re-stamp channel
+cp -n Config/signing.env.example Config/signing.env
+set -a && source Config/signing.env && set +a
+./Scripts/build_app.sh --frozen-helper
 ./Scripts/sign_and_notarize.sh all
+./Scripts/make_dmg.sh release
 ```
 
-See NOTARIZATION.md.
+See NOTARIZATION.md (pasteable steps have no `#` comment lines).
 
 ---
 
