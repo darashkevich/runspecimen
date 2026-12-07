@@ -139,7 +139,7 @@ Create or reopen macOS version **0.1.6**. Paste from
 | Privacy Policy URL | https://runspecimen.darashkevich.com/privacy/ |
 | Marketing URL | https://runspecimen.darashkevich.com/ |
 | Copyright | Copyright © 2026 Yahor Darashkevich. Apache-2.0. |
-| Build | select the uploaded **16** binary after processing |
+| Build | select the uploaded **17** binary after processing |
 
 Confirm the selected build's engine is **0.2.0** before attaching it.
 
