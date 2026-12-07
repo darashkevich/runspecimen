@@ -137,10 +137,13 @@ def open_regular_nofollow(path: Path, flags: int, mode: int = 0o644) -> int:
     ``O_NOFOLLOW`` is added where the platform provides it. An existing path
     must already be a regular file (``lstat``), and the opened fd is checked
     again with ``fstat``. A missing path is created only when ``O_CREAT`` is
-    set. Symlinks are refused.
+    set. Symlinks are refused. On Windows, reparse points/junctions are also
+    refused (fail closed).
     """
     import errno
     import stat as statmod
+
+    from runspecimen.filelock import assert_lock_target_safe
 
     open_flags = flags
     if hasattr(os, "O_NOFOLLOW"):
@@ -152,6 +155,7 @@ def open_regular_nofollow(path: Path, flags: int, mode: int = 0o644) -> int:
     else:
         if statmod.S_ISLNK(info.st_mode) or not statmod.S_ISREG(info.st_mode):
             raise PathEscapeError(f"refusing to follow a symlink: {path}")
+        assert_lock_target_safe(path)
     try:
         fd = os.open(str(path), open_flags, mode)
     except OSError as exc:

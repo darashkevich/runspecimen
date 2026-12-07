@@ -60,3 +60,6 @@ class QA2PR76OpeningsTests(unittest.TestCase):
         self.assertIn("AvailableCapacity(?:ForImportantUsage", gate)
         self.assertIn("unreviewed required-reason code", gate)
         self.assertIn("test_qa2_objc_imports_and_unknown_reason_are_rejected", tests)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macos / holder')

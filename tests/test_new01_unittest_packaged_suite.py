@@ -214,3 +214,6 @@ class New01PackagedUnittestSuiteTests(RunSpecimenTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+from tests.platform_markers import posix_only_module
+posix_only_module('packaged suite / lifecycle')

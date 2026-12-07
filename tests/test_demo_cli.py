@@ -71,3 +71,6 @@ class TestDemoCLI(RunSpecimenTestCase):
         self.assertEqual(code, 130)
         self.assertIn("inspect status", error.getvalue())
         self.assertNotIn("no approval was recorded", error.getvalue())
+
+from tests.platform_markers import posix_only_module
+posix_only_module('CLI lifecycle')

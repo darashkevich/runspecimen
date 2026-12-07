@@ -156,3 +156,6 @@ class TestIncidentBundle(RunSpecimenTestCase):
         self.assertTrue((dest / "manifest.json").is_file())
         self.assertTrue((dest / "certificate.json").is_file())
         self.assertIn("incident_bundle", sink.getvalue())
+
+from tests.platform_markers import posix_only_module
+posix_only_module('process supervision / lifecycle')

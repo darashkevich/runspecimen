@@ -102,3 +102,6 @@ class TestQafix10P3Copy(unittest.TestCase):
             if UNQUALIFIED_APPROVE.search(text):
                 hits.append(f"{rel}: unqualified cannot approve")
         self.assertEqual(hits, [])
+
+from tests.platform_markers import posix_only_module
+posix_only_module('process supervision')

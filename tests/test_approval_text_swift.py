@@ -17,3 +17,6 @@ class ApprovalTextTests(unittest.TestCase):
             shutil.copyfile(ROOT/'tests/fixtures/approval_text_probe.swift', main)
             subprocess.run(['swiftc',str(ROOT/'apps/macos/Sources/RunSpecimenCore/RSBA2Package.swift'),str(main),'-o',str(directory/'probe')],check=True,capture_output=True,text=True)
             subprocess.run([str(directory/'probe')],check=True,capture_output=True,text=True)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macOS Swift CryptoKit')

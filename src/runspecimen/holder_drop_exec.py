@@ -20,6 +20,9 @@ def _die(message: str, code: int = 2) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Stdlib-only gate: this helper may exec before a full package import path exists.
+    if sys.platform == "win32":
+        _die("holder privilege drop (setuid/setgid) is not yet supported on Windows")
     parser = argparse.ArgumentParser(prog="holder-drop-exec")
     parser.add_argument("--uid", type=int, required=True)
     parser.add_argument("--gid", type=int, required=True)
