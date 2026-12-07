@@ -22,11 +22,11 @@ the workspace evidence with matching host runtime expectations.
 
 ## Which build is current?
 
-**Prepared cut (pending publish):** CLI **0.2.0**, plugin **0.2.0** (the `plugin.json` spelling). This cut includes the #114 evidence surfaces (container isolation, Eval Integrity, reproduction receipts, tripwire, human presence, MCP pinning, PQ hybrid, attest/audit-pack), MCP call validation (#89), demo interpreter fixes (#90), evidence-expansion commands (ADR-005) from rc15, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) from rc16. Tag `v0.2.0` is not yet pushed.
+**Current release:** CLI **0.2.0**, plugin **0.2.0** (the `plugin.json` spelling). This cut includes the #114 evidence surfaces (container isolation, Eval Integrity, reproduction receipts, tripwire, human presence, MCP pinning, PQ hybrid, attest/audit-pack), MCP call validation (#89), demo interpreter fixes (#90), evidence-expansion commands (ADR-005) from rc15, and the SIGTERM/SIGHUP cleanup fix in [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9) from rc16. Published 2026-12-07 as GitHub Release `v0.2.0` and PyPI `0.2.0` (identical bytes, checksum-only).
 
-**Previous / last public:** **0.2.0rc17** remains the last published cut until stable `0.2.0` ships. **0.2.0rc16** introduced the signal-cleanup fix. **0.2.0rc15** does not include that fix. **0.2.0rc14** does not include the evidence-expansion features.
+**Previous:** **0.2.0rc17** was the last pre-release before stable `0.2.0`. **0.2.0rc16** introduced the signal-cleanup fix. **0.2.0rc15** does not include that fix. **0.2.0rc14** does not include the evidence-expansion features.
 
-The Homebrew tap and the product site (`darashkevich/darashkevich.com` `sites/runspecimen/`) still served rc15 on 2026-11-01.
+The Homebrew tap and the product site (`darashkevich/darashkevich.com` `sites/runspecimen/`) were updated to `0.2.0` on 2026-12-07.
 
 <details>
 <summary>Mac App Store details</summary>
@@ -251,7 +251,7 @@ assertions, use a fresh `run_id` per attempt, and chain steps with
 dev install leaves a `~/.local/bin/runspecimen` shim that **shadows** Homebrew’s
 `/opt/homebrew/bin/runspecimen`, so `which runspecimen` and plugins that call
 the CLI can keep an obsolete build (for example rc11) while brew has
-`0.2.0rc15` (the tap still lagged published `0.2.0rc16` on 2026-11-01; tap update for rc17 pending).
+an older tap build (the tap pins `0.2.0` since 2026-12-07).
 
 Check:
 

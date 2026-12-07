@@ -255,12 +255,14 @@ class DistributionArtifactTests(unittest.TestCase):
         text = (ROOT / "packaging" / "homebrew" / "runspecimen.rb").read_text(encoding="utf-8")
         identity = (ROOT / "docs" / "RELEASE_IDENTITY.md").read_text(encoding="utf-8")
         self.assertIn(
-            "https://files.pythonhosted.org/packages/34/ce/607d540c30fd807efcbe0a27108899d882d1af75e9b7f1cd14b1b4c4e4c1/runspecimen-0.2.0rc17.tar.gz",
+            "https://files.pythonhosted.org/packages/ac/9a/02522618b1c5fd4e603a4d78b7835c37e0ab85a178c117f329bd148d8331/runspecimen-0.2.0.tar.gz",
             text,
         )
-        self.assertIn("b2a18a0041757b5dbecc0924aea45049cfa3ade0dd612e0ab0912fd00bdafbfe", text)
+        self.assertIn("5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15", text)
+        self.assertIn("5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15", identity)
         self.assertIn("b2a18a0041757b5dbecc0924aea45049cfa3ade0dd612e0ab0912fd00bdafbfe", identity)
-        self.assertIn('assert_match "0.2.0rc17"', text)
+        self.assertIn('assert_match "0.2.0"', text)
+        self.assertNotIn("0.2.0rc17", text)
         self.assertNotIn("resource ", text)
         self.assertNotIn("0.2.0rc16", text)
         self.assertIn("83625441d316816107087870525a88d20cd42b61c69e7e398ce95cdcc3fe31d4", identity)

@@ -1,6 +1,6 @@
 # Release candidate checklist
 
-Prepared engine identity is **`0.2.0`**. This tree's engine is **`0.2.0`** (pending publish). Tag **`v0.2.0`** has not been pushed (stable cut preparation). Approved Mac App Store **historical 0.1.4 (9)** is `Removed from App Store` (EU trader status missing) and freezes rc14. The current local successor label is **0.1.6 (16)** and is not an upload. Earlier local labels **historical 0.1.5 (10)**, **(11)**, and **(12)** are not this candidate. Mac app sandbox versus payload: [apps/macos/docs/SECURITY_BOUNDARY.md](../apps/macos/docs/SECURITY_BOUNDARY.md). There is no `docs/SECURITY_BOUNDARY.md` at the repository root. Signal-cleanup advisory: [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9).
+Prepared engine identity is **`0.2.0`**. This tree's engine is **`0.2.0`** (published 2026-12-07). Tag **`v0.2.0`** is pushed on `daf0fa3`. Approved Mac App Store **historical 0.1.4 (9)** is `Removed from App Store` (EU trader status missing) and freezes rc14. The current local successor label is **0.1.6 (16)** and is not an upload. Earlier local labels **historical 0.1.5 (10)**, **(11)**, and **(12)** are not this candidate. Mac app sandbox versus payload: [apps/macos/docs/SECURITY_BOUNDARY.md](../apps/macos/docs/SECURITY_BOUNDARY.md). There is no `docs/SECURITY_BOUNDARY.md` at the repository root. Signal-cleanup advisory: [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9).
 
 - [x] One non-blocking workspace lease covers each lifecycle mutation.
 - [x] Approval requires a real stdin and stdout TTY.
@@ -33,12 +33,12 @@ Prepared engine identity is **`0.2.0`**. This tree's engine is **`0.2.0`** (pend
   `v0.2.0-rc.12` through `v0.2.0-rc.16`.
   - Release URL: https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17
 
-Published `0.2.0rc17` remains the last public cut until `v0.2.0` is tagged and
-published. This tree prepares stable `0.2.0`. A green suite or CI run is not
-the publish gate. The product site (`darashkevich/darashkevich.com`
-`sites/runspecimen/`) and the Homebrew tap may lag; the in-tree Homebrew
-formula still pins the published `0.2.0rc17` sdist until the post-publish
-checksum bump.
+Stable `0.2.0` is published (GitHub Release `v0.2.0` = PyPI `0.2.0`, checksum-only);
+`0.2.0rc17` was the last pre-release. A green suite or CI run is not the
+publish gate. The product site (`darashkevich/darashkevich.com`
+`sites/runspecimen/`) and the Homebrew tap were updated on 2026-12-07; the
+in-tree Homebrew formula pins the published `0.2.0` sdist after the
+post-publish checksum bump.
 
 Run `python3 scripts/release_check.py` before tagging. A stable release does
 not change the explicit limitations in the threat model.
@@ -46,7 +46,7 @@ not change the explicit limitations in the threat model.
 
 ## Stable 0.2.0 gate
 
-**Status: cut preparation in progress.** This tree is **`0.2.0`**. Do not tag,
+**Status: published 2026-12-07** (tag `v0.2.0`, GitHub Release, PyPI, Homebrew tap, site). Historical gate text follows. This tree is **`0.2.0`**. Do not tag,
 promote, or publish until CI is green on the cut commit and the honesty
 constraints below remain true. This PR does not tag or publish.
 
@@ -75,10 +75,10 @@ constraints below remain true. This PR does not tag or publish.
 
 - [x] Version / classifier bump from `0.2.0rc17` → `0.2.0` (package, plugins,
       docs identity pins) on a dedicated PR.
-- [ ] CI green on the exact cut commit (Linux 3.9–3.14, macOS 3.11/3.14, macos-app).
+- [x] CI green on the exact cut commit (Linux 3.9–3.14, macOS 3.11/3.14, macos-app) — `daf0fa3`.
 - [x] Copy audit: USER_GUIDE, THREAT_MODEL, FAQ, SUBMISSION, site pins — no
       “unreleased” language for shipped isolation; no overclaim of sandboxing.
-- [ ] `python3 scripts/release_check.py` passes on the cut commit.
+- [x] `python3 scripts/release_check.py` passes on the cut commit (`daf0fa3`, macOS, CPython 3.9.6: 1407 tests, 42 skipped, 0 failed; 2026-12-07).
 
 ### Publish order (only after the gate above is honestly checked)
 

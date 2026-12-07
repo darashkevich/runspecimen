@@ -2,7 +2,7 @@
 
 This matrix describes the Mac candidate on this branch. It is not the Mac App Store binary Apple already has.
 
-This tree prepares engine **`0.2.0`** (pending publish). Last public engine
+This tree's engine is **`0.2.0`** (published 2026-12-07). Previous pre-release engine
 **`0.2.0rc17`** includes the evidence-expansion commands and the SIGTERM/SIGHUP
 cleanup fix (first in rc16). The Store freeze **`0.2.0rc14`** does not include
 the evidence-expansion commands. The submitted package **historical 0.1.4 (9)**

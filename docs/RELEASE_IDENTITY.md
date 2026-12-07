@@ -1,9 +1,9 @@
 # Release identity
 
-Python/plugin cut currently public: **`0.2.0rc17`** / **`v0.2.0-rc.17`**.
+Python/plugin cut currently public: **`0.2.0`** / **`v0.2.0`** (stable, published 2026-12-07).
 This file records what shipped; it does not authorize App Store Connect changes.
 
-Candidate source on this branch identifies as **`0.2.0`** / **`0.2.0`**. Tag **`v0.2.0`** has not been pushed (stable cut preparation). Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9). The in-tree Homebrew formula still pins the published PyPI `0.2.0rc17` sdist until the post-publish checksum bump; the public tap may lag. The product site (source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo) still served rc15 on 2026-11-01.
+Candidate source on this branch identifies as **`0.2.0`** / **`0.2.0`**. Tag **`v0.2.0`** (annotated) points at main `daf0fa32603f32ea89410f58c646a4bede7ee5f3` (merge of #115). Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9). The in-tree Homebrew formula and the public tap pin the published PyPI `0.2.0` sdist. The product site (source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo) serves `0.2.0` with the checksums below since 2026-12-07.
 
 App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from App Store` (EU trader status missing) and `downloadable=true` (build `51a18894-02e3-4846-86f5-29cc345567f0`, review item `APPROVED`). That release is unchanged. The current preparation target is **0.1.6 (16)**: Yahor authorized merging PR #75 on 2026-10-18 and confirmed Mac 0.1.5 withdrawn from review. This records preparation only; shipping is blocked until independent QA findings are closed.
 
@@ -11,13 +11,30 @@ App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from
 
 | Channel | Identity | Evidence |
 | --- | --- | --- |
-| GitHub Release | **`v0.2.0-rc.17`** (published prerelease) | https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17 |
-| PyPI | **`0.2.0rc17`** (identical SHA-256 to GitHub) | https://pypi.org/project/runspecimen/0.2.0rc17/ |
-| Homebrew tap | **`0.2.0rc16`** (tap still lagged 2026-12-02; bump in flight) | https://github.com/darashkevich/homebrew-runspecimen · `brew tap darashkevich/runspecimen && brew install runspecimen` |
-| Product site | lagged (last known rc15 on 2026-11-01) | https://runspecimen.darashkevich.com/ — source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo |
+| GitHub Release | **`v0.2.0`** (published, latest, not a prerelease) | https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0 |
+| PyPI | **`0.2.0`** (identical SHA-256 to GitHub) | https://pypi.org/project/runspecimen/0.2.0/ |
+| Homebrew tap | **`0.2.0`** (bumped 2026-12-07, darashkevich/homebrew-runspecimen#2) | https://github.com/darashkevich/homebrew-runspecimen · `brew tap darashkevich/runspecimen && brew install runspecimen` |
+| Product site | **`0.2.0`** (deployed 2026-12-07) | https://runspecimen.darashkevich.com/ — source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo |
 | Mac App Store | **Removed from App Store** (EU trader status missing) | Connect macOS **0.1.4 (9)** is public with engine **0.2.0rc14**. Builds 5–8 were rejected or superseded. |
 
-Last public install pin: `pip install --pre runspecimen==0.2.0rc17`. After `v0.2.0` is tagged and published, the stable pin is `pip install runspecimen==0.2.0` (no `--pre`).
+Install pin: `pip install runspecimen==0.2.0` (no `--pre`).
+
+### 0.2.0 identical bytes (checksum-only)
+
+| Artifact | SHA-256 (GitHub Release = PyPI) |
+| --- | --- |
+| `runspecimen-0.2.0-py3-none-any.whl` | `d4a14e0e6e79430929818a02d6b0bcedb55a49318ddc24934f4fe1c10a7bb353` |
+| `runspecimen-0.2.0.tar.gz` | `5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15` |
+| `runspecimen-plugin-0.2.0.zip` | `9cef7d0c2de75d013d29c0a79babbd15b6543f69cb3c059bb08b8ba717233e10` (GitHub only) |
+
+`publish-pypi.yml` (run 47883647850) downloaded those GitHub assets and uploaded the wheel and sdist without rebuilding. Provenance is **checksum-only**: no SLSA attestation on the wheel. The wheel is the exact file the maintainer installed and checked on macOS before publish (terminal approval lifecycle plus protected-policy and unknown-field refusals). The sdist and plugin ZIP come from `scripts/release_check.py --output-dir` on a clean `daf0fa3` checkout (1407 tests, 42 skipped, 0 failed). The wheel was built separately from that same checkout, so it also carries `NOTICE` under `dist-info/licenses/`; package contents match the release-check wheel file for file.
+
+## Previous public cut (0.2.0rc17)
+
+| Channel | Identity | Evidence |
+| --- | --- | --- |
+| GitHub Release | **`v0.2.0-rc.17`** (published prerelease) | https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17 |
+| PyPI | **`0.2.0rc17`** (identical SHA-256 to GitHub) | https://pypi.org/project/runspecimen/0.2.0rc17/ |
 
 ### rc17 identical bytes (checksum-only)
 

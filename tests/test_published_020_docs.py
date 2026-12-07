@@ -11,8 +11,9 @@ class Published020DocsTests(unittest.TestCase):
         self.assertIn("pip install runspecimen==0.2.0", text)
         self.assertIn("https://pypi.org/project/runspecimen/0.2.0/", text)
         self.assertIn("v0.2.0-rc.17", text)  # Previous release reference stays
-        self.assertIn("historically served `0.2.0rc15` on 2026-11-01", text)
-        self.assertIn("post-publish checksum bump", text)
+        self.assertIn("https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0", text)
+        self.assertIn("tap and in-tree formula pin the published PyPI `0.2.0` sdist", text)
+        self.assertNotIn("not published until the stable cut is released", text)
 
     def test_faq_names_advisory_and_residuals(self) -> None:
         text = (ROOT / "docs/FAQ.md").read_text(encoding="utf-8")
@@ -42,7 +43,7 @@ class Published020DocsTests(unittest.TestCase):
     def test_changelog_and_security_record_the_cut(self) -> None:
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
-        self.assertIn("## 0.2.0 - 2026-12-04", changelog)
+        self.assertIn("## 0.2.0 - 2026-12-07", changelog)
         self.assertIn("## 0.2.0rc17 - 2026-12-02", changelog)
         self.assertIn("classical-only verify of a hybrid", changelog.lower())
         self.assertIn("docs/ATTEST.md", changelog)
@@ -54,9 +55,10 @@ class Published020DocsTests(unittest.TestCase):
         text = (ROOT / "docs/RELEASE_CHECKLIST.md").read_text(encoding="utf-8")
         self.assertIn("Prepared engine identity is **`0.2.0`**", text)
         self.assertIn("This tree's engine is **`0.2.0`**", text)
-        self.assertIn("pending publish", text)
+        self.assertIn("published 2026-12-07", text)
         self.assertIn("post-publish", text)
         self.assertIn("checksum bump", text)
+        self.assertNotIn("pending publish", text)
 
     def test_attest_doc_exists(self) -> None:
         text = (ROOT / "docs/ATTEST.md").read_text(encoding="utf-8")
@@ -99,8 +101,18 @@ class Published020DocsTests(unittest.TestCase):
         self.assertNotIn("unpublished 0.2.0rc15", text)
         self.assertIn("They are\nnot unpublished.", lead)
 
-    def test_homebrew_formula_keeps_published_rc17_sdist(self) -> None:
+    def test_homebrew_formula_pins_published_020_sdist(self) -> None:
         text = (ROOT / "packaging/homebrew/runspecimen.rb").read_text(encoding="utf-8")
-        self.assertIn("runspecimen-0.2.0rc17.tar.gz", text)
-        self.assertIn("b2a18a0041757b5dbecc0924aea45049cfa3ade0dd612e0ab0912fd00bdafbfe", text)
-        self.assertIn('assert_match "0.2.0rc17"', text)
+        self.assertIn("runspecimen-0.2.0.tar.gz", text)
+        self.assertIn("5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15", text)
+        self.assertIn('assert_match "0.2.0"', text)
+        self.assertNotIn("rc17", text)
+
+    def test_release_identity_records_020_checksums(self) -> None:
+        text = (ROOT / "docs/RELEASE_IDENTITY.md").read_text(encoding="utf-8")
+        for digest in (
+            "d4a14e0e6e79430929818a02d6b0bcedb55a49318ddc24934f4fe1c10a7bb353",
+            "5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15",
+            "9cef7d0c2de75d013d29c0a79babbd15b6543f69cb3c059bb08b8ba717233e10",
+        ):
+            self.assertIn(digest, text)

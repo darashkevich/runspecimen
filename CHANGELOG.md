@@ -2,12 +2,14 @@
 
 ## Unreleased
 
-## 0.2.0 - 2026-12-04
+- Post-publish: Homebrew formula (in-tree and tap) pins the published `0.2.0`
+  sdist; release identity docs record the `0.2.0` checksums.
 
-Stable cut preparation on this branch. Tag `v0.2.0` has not been pushed; do not
-treat this tree as published until the GitHub Release and PyPI upload land.
-Homebrew in-tree formula still pins the published `0.2.0rc17` sdist until the
-post-publish checksum bump.
+## 0.2.0 - 2026-12-07
+
+First stable release: GitHub Release `v0.2.0` and PyPI `0.2.0` (identical
+bytes, checksum-only), tagged on `daf0fa3`. Cut prepared 2026-12-04, published
+2026-12-07.
 
 ### Features
 
@@ -79,8 +81,7 @@ post-publish checksum bump.
   `0.2.0`. Homebrew formula URL and sha256 stay on published `0.2.0rc17` until
   the post-publish digest bump.
 
-Upgrade (after publish): `pip install --upgrade runspecimen==0.2.0`. Tag
-`v0.2.0` is not yet pushed (this is stable cut preparation).
+Upgrade: `pip install --upgrade runspecimen==0.2.0`.
 
 ## 0.2.0rc17 - 2026-12-02
 
