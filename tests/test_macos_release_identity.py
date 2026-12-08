@@ -107,3 +107,6 @@ class MacReleaseIdentityTests(unittest.TestCase):
             status.write_text(status.read_text() + "\nThe integrated candidate is 0.1.5.\n")
             with self.assertRaisesRegex(ValueError, "STATUS.md"):
                 identity.check(root)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macOS')

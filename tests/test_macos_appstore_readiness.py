@@ -164,3 +164,6 @@ class MacosAppStoreReadinessTests(unittest.TestCase):
         local_readme = (shots / "archive/2026-11-02-local-channel/README.md").read_text(encoding="utf-8")
         self.assertIn("/tmp demo paths", local_readme)
         self.assertIn("PNGs were not edited", local_readme)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macOS')

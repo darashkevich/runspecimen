@@ -815,3 +815,6 @@ class PackagedMcpAdapterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+from tests.platform_markers import posix_only_module
+posix_only_module('plugin / lifecycle')

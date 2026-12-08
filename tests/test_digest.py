@@ -18,6 +18,9 @@ from runspecimen.digest import diff_summaries, summarize_receipt
 from runspecimen.postflight import postflight
 from runspecimen.preflight import preflight
 from runspecimen.run import run_contract
+from tests.platform_markers import posix_only_reason
+
+_RUN_PATH_POSIX = posix_only_reason("run path needs process supervision (phase 2)")
 
 
 class DigestTests(RunSpecimenTestCase):
@@ -37,6 +40,7 @@ class DigestTests(RunSpecimenTestCase):
         postflight(contract_path=path, workspace=self.ws)
         return path
 
+    @_RUN_PATH_POSIX
     def test_digest_is_not_verify_and_live_sees_a_changed_file(self) -> None:
         self._finish("run-a")
         buf = io.StringIO()
@@ -89,6 +93,7 @@ class DigestTests(RunSpecimenTestCase):
         drifted = json.loads(buf.getvalue())
         self.assertEqual(drifted["live_outputs"][0]["status"], "differs")
 
+    @_RUN_PATH_POSIX
     def test_diff_reports_two_receipts_without_failing(self) -> None:
         self._finish("run-a")
         self._finish("run-b")

@@ -88,3 +88,6 @@ class CandidateEngineIdentityTests(unittest.TestCase):
                 target.write_text(stale, encoding="utf-8")
                 with self.assertRaisesRegex(SystemExit, changed.split("/")[-1]):
                     release_check.check_candidate_engine_docs(root)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('release/macos identity gates')

@@ -134,3 +134,39 @@ jobs:
           cache-dependency-path: plugins/runspecimen/dsh/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npm test
+
+  # Phase 1 Windows engine spike (OW-002). Not required for merge.
+  # Locks + platform-neutral pure-logic tests only; process supervision,
+  # AF_UNIX holder, ACLs, isolation, UI, and installer remain later phases.
+  windows-engine:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the local package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+      - name: Import package and pure-logic modules
+        run: |
+          python -c "import runspecimen, runspecimen.lease, runspecimen.events, runspecimen.filelock, runspecimen.cli; print('import-ok', runspecimen.__version__)"
+      - name: Locking and platform-neutral tests
+        run: |
+          python -m unittest `
+            tests.test_filelock `
+            tests.test_lease `
+            tests.test_events_unit `
+            tests.test_digest `
+            tests.test_hashutil_unit `
+            tests.test_schema_compat `
+            tests.test_contract_parser_adversarial `
+            tests.test_atomic `
+            tests.test_keyutil `
+            tests.test_hash_status `
+            -v
+      - name: POSIX-only discover sample (expect skips, not import failures)
+        run: |
+          python -m unittest tests.test_run_supervisor tests.test_execution_holder tests.test_holder_daemon_accept -v

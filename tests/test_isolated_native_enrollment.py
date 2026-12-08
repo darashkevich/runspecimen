@@ -344,3 +344,6 @@ class IsolatedEnrollmentTests(unittest.TestCase):
         )
         self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
         return result
+
+from tests.platform_markers import posix_only_module
+posix_only_module('holder native enrollment')
