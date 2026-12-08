@@ -49,6 +49,16 @@ jobs:
           path: ${{ runner.temp }}/runspecimen-release/
           if-no-files-found: error
 
+  macos-xcodegen-sync:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Assert committed pbxproj matches XcodeGen
+        run: bash apps/macos/Scripts/check_xcodeproj_sync.sh
+
   macos-app:
     runs-on: macos-latest
     timeout-minutes: 35
