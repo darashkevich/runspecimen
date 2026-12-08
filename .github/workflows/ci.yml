@@ -54,8 +54,24 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - name: Install xcodegen
-        run: brew install xcodegen
+      - name: Install pinned XcodeGen 2.46.0
+        run: |
+          set -euo pipefail
+          # Pin matches the pbxproj regenerate gate (not Homebrew latest).
+          URL="https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip"
+          EXPECTED_SHA256="4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+          DEST="${RUNNER_TEMP}/xcodegen-2.46.0"
+          mkdir -p "$DEST"
+          curl -fsSL -o "$DEST/xcodegen.zip" "$URL"
+          ACTUAL_SHA256="$(shasum -a 256 "$DEST/xcodegen.zip" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "ERROR: XcodeGen 2.46.0 zip sha256 mismatch" >&2
+            echo "  expected: $EXPECTED_SHA256" >&2
+            echo "  actual:   $ACTUAL_SHA256" >&2
+            exit 1
+          fi
+          unzip -q "$DEST/xcodegen.zip" -d "$DEST"
+          echo "$DEST/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Assert committed pbxproj matches XcodeGen
         run: bash apps/macos/Scripts/check_xcodeproj_sync.sh
 

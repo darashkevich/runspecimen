@@ -10,9 +10,25 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   cat <<EOF >&2
 check_xcodeproj_sync: xcodegen is required.
 
-Install:
-  brew install xcodegen
+Install the pinned release (2.46.0), for example:
+  https://github.com/yonaskolb/XcodeGen/releases/tag/2.46.0
 EOF
+  exit 1
+fi
+
+EXPECTED_VERSION="${RS_XCODEGEN_EXPECTED_VERSION:-2.46.0}"
+VERSION_LINE="$(xcodegen --version 2>/dev/null || true)"
+# xcodegen prints "Version: X.Y.Z". Accept that form or a bare version string.
+REPORTED_VERSION="$(
+  printf '%s\n' "$VERSION_LINE" | sed -nE 's/^[[:space:]]*(Version:[[:space:]]*)?([0-9]+(\.[0-9]+)*)[[:space:]]*$/\2/p' | head -1
+)"
+if [[ -z "$REPORTED_VERSION" ]]; then
+  echo "check_xcodeproj_sync: could not parse xcodegen --version ($VERSION_LINE)" >&2
+  exit 1
+fi
+if [[ "$REPORTED_VERSION" != "$EXPECTED_VERSION" ]]; then
+  echo "check_xcodeproj_sync: XcodeGen $EXPECTED_VERSION required, found $REPORTED_VERSION" >&2
+  echo "Override only intentionally via RS_XCODEGEN_EXPECTED_VERSION (default 2.46.0)." >&2
   exit 1
 fi
 
@@ -29,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 
 cp "$PBX" "$BEFORE"
-echo "==> XcodeGen $(xcodegen --version 2>/dev/null || true)"
+echo "==> XcodeGen $REPORTED_VERSION"
 xcodegen generate --spec "$ROOT/project.yml"
 cp "$PBX" "$AFTER"
 
