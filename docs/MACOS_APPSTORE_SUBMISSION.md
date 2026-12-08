@@ -1,6 +1,6 @@
 # Mac App Store submission — human-only steps
 
-This file is the ordered checklist for uploading **0.1.6 (17)** with bundled
+This file is the ordered checklist for uploading **0.2.0 (17)** with bundled
 engine **0.2.0**. It does not upload, sign with a Distribution identity,
 create profiles, accept agreements, or submit for review.
 
@@ -13,7 +13,7 @@ Never pass `-allowProvisioningUpdates`.
 
 | Item | Status on this branch |
 | --- | --- |
-| Marketing version / build | **0.1.6 (17)** in `project.yml`, `Info-mas.plist`, `Resources/Info.plist`, ASC metadata |
+| Marketing version / build | **0.2.0 (17)** in `project.yml`, `Info-mas.plist`, `Resources/Info.plist`, ASC metadata |
 | Bundled engine gate | freeze / `--mas` must match `src/runspecimen/__version__` = **0.2.0** |
 | App Sandbox + Hardened Runtime | `Entitlements/RunSpecimen.mas.entitlements`; `ENABLE_HARDENED_RUNTIME=YES` |
 | Helper inherit sandbox | `Entitlements/RunSpecimen.helper.entitlements` (sandbox + inherit + PyInstaller JIT exceptions) |
@@ -124,7 +124,7 @@ Do not upload from CI. Do not upload the unsigned archive.
 
 ### 6. App Store Connect version record
 
-Create or reopen macOS version **0.1.6**. Paste from
+Create or reopen macOS version **0.2.0**. Paste from
 [apps/macos/asc-kit/metadata.md](../apps/macos/asc-kit/metadata.md):
 
 | Field | Value |
@@ -133,7 +133,7 @@ Create or reopen macOS version **0.1.6**. Paste from
 | Subtitle | Local evidence control surface |
 | Category | Developer Tools |
 | Description | (full text in metadata.md) |
-| What's New | (0.1.6 text in metadata.md; screenshots were captured on rc16) |
+| What's New | (0.2.0 text in metadata.md; screenshots were captured on rc16) |
 | Keywords | runspecimen,evidence,approval,local,cli,developer,receipt,preflight,control |
 | Support URL | https://runspecimen.darashkevich.com/support/ |
 | Privacy Policy URL | https://runspecimen.darashkevich.com/privacy/ |
@@ -164,7 +164,7 @@ uploaders, ads, accounts, or phone-home). Align Connect with
 
 ### 9. Screenshots
 
-Current Connect set (2880×1800, Store channel **0.1.6 (16)** / bundled engine **captured on rc16** — not a claim that stable `0.2.0` was frozen for those PNGs):
+Current Connect set (2880×1800, Store channel **historical 0.1.6 (16)** / bundled engine **captured on rc16** — not a claim that stable `0.2.0` was frozen for those PNGs):
 
 1. [01-main.png](../apps/macos/asc-kit/screenshots/01-main.png) — Main Console with brand + Bundled Helpers + status (not Terminal.app)
 2. [02-doctor.png](../apps/macos/asc-kit/screenshots/02-doctor.png) — Doctor / native status JSON

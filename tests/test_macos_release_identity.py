@@ -49,7 +49,7 @@ class MacReleaseIdentityTests(unittest.TestCase):
             overview = root / "README.md"
             overview.write_text(
                 overview.read_text().replace(
-                    "local label on this branch is **0.1.6 (17)**",
+                    "local label on this branch is **0.2.0 (17)**",
                     "local label on this branch is **0.1.5 (15)**",
                 )
             )

@@ -31,7 +31,7 @@ The Homebrew tap and the product site (`darashkevich/darashkevich.com` `sites/ru
 <details>
 <summary>Mac App Store details</summary>
 
-The Mac App Store package recorded in Connect on 2026-09-28 as **historical 0.1.4 (9)** `Removed from App Store` (EU trader status missing) freezes engine **0.2.0rc14**. The Store app is guarantee (1) only and does not include the Developer ID holder. This branch's local label is **0.1.6 (17)** and is not an upload.
+The Mac App Store package recorded in Connect on 2026-09-28 as **historical 0.1.4 (9)** `Removed from App Store` (EU trader status missing) freezes engine **0.2.0rc14**. The Store app is guarantee (1) only and does not include the Developer ID holder. This branch's local label is **0.2.0 (17)** and is not an upload.
 </details>
 
 ## What does GHSA-8357-m9wf-gjh9 change?
