@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import platform
 import sys
 import webbrowser
 from pathlib import Path
@@ -24,7 +22,6 @@ from runspecimen.preflight import preflight
 from runspecimen.run import run_contract
 from runspecimen.status import status_for
 from runspecimen.runtime import runtime_provenance
-from runspecimen.lease import Lease
 from runspecimen.recovery import abandon_run, check_recovery_status
 from runspecimen.atomic import atomic_write_json, read_json
 from runspecimen.signing import (
@@ -33,8 +30,6 @@ from runspecimen.signing import (
     load_signing_key,
     save_signing_key,
     sign_certificate,
-    sign_certificate_file,
-    verify_signed_file,
 )
 
 
