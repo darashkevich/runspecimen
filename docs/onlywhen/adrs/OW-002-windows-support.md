@@ -1,6 +1,7 @@
 # ADR OW-002 — Windows support and engine port
 
-**Status:** Proposed (discovery)  
+**Status:** Accepted by Yahor 2026-12-09  
+
 **Date:** 2026-12-07  
 **Deciders:** Yahor (wants a Windows `.exe` installer); engineering sizing below  
 **Related:** `pyproject.toml` (POSIX classifier), `src/runspecimen/lease.py`,

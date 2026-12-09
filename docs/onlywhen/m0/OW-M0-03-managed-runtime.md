@@ -1,18 +1,21 @@
 # OW-M0-03 — Managed agent runtime decision memo
 
-**Status:** Spike / decision memo (docs only)  
+**Status:** Accepted by Yahor 2026-12-09  
 **Ticket:** OW-M0-03  
 **Engine baseline:** RunSpecimen `0.2.0`  
-**Recommendation label:** **docker** — **recommended, pending Yahor acceptance**  
+**Recommendation label:** **docker** — **Accepted by Yahor 2026-12-09**  
 **Related:** [`../agentgate-docker-comparison.md`](../agentgate-docker-comparison.md),
 [`../adrs/OW-001-mac-app-runtime.md`](../adrs/OW-001-mac-app-runtime.md),
 `src/runspecimen/isolation.py`, `docs/ISOLATION_IMAGE.md`
 
+**Caveat (unchanged):** live Docker proofs have **not** been run. Protected
+mode must **refuse** the protected-session badge until those proofs pass. This
+acceptance does **not** claim any runtime proof.
+
 This memo picks **one** managed runtime for OnlyWhen protected Mac sessions.
-It is not a dependency merge, not a product-code change, and not a security
-guarantee. RunSpecimen remains an orchestration / evidence layer; opt-in
-isolation backends confine or relocate an approved argv — they are not an OS
-sandbox product.
+It is not a dependency merge and not a security guarantee. RunSpecimen remains
+an orchestration / evidence layer; opt-in isolation backends confine or
+relocate an approved argv — they are not an OS sandbox product.
 
 ---
 
@@ -61,7 +64,7 @@ Protected Mac sessions need the managed agent to be unable to:
 
 ### Written mounts / egress / credential exclusions (OnlyWhen docker profile)
 
-Pending Yahor acceptance, the protected managed-agent profile on top of the
+Accepted by Yahor 2026-12-09: the protected managed-agent profile on top of the
 existing `docker` backend must document and enforce:
 
 **Mounts (allow)**
@@ -104,8 +107,10 @@ excluded (or the agent root is a dedicated grant tree).
 ## 3. Recommendation
 
 **Choose `docker` (existing RunSpecimen OCI backend) as the single managed
-runtime for OnlyWhen protected Mac sessions — recommended, pending Yahor
-acceptance.**
+runtime for OnlyWhen protected Mac sessions — Accepted by Yahor 2026-12-09.**
+
+Live Docker proofs remain outstanding; protected mode must refuse until they
+pass. Do not claim containment from this acceptance alone.
 
 Why this one:
 

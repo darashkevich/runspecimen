@@ -1,6 +1,9 @@
 # OnlyWhen architecture map (current repository)
 
-**Status:** Discovery (docs only)  
+**Status:** Accepted by Yahor 2026-12-09  
+**Caveat:** live Docker proofs have not been run, and protected mode refuses
+the badge until they pass.
+
 **Engine identity:** RunSpecimen `0.2.0` (final, published 2026-12-07)  
 **Mac app candidate:** marketing **0.2.0**, build **(17)** (PR #122; matches engine)  
 **Sources:** live tree under `src/runspecimen/`, `apps/`, `pyproject.toml`, `docs/RELEASE_IDENTITY.md`

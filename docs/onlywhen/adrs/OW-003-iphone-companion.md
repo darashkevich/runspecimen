@@ -1,6 +1,7 @@
 # ADR OW-003 — OnlyWhen iPhone companion
 
-**Status:** Proposed (discovery)  
+**Status:** Accepted by Yahor 2026-12-09  
+
 **Date:** 2026-12-07  
 **Deciders:** Yahor (product); aligns with accepted ADR-003 / ADR-004  
 **Related:** `docs/ADR-003-ios-companion-observation.md`,

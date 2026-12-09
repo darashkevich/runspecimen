@@ -1,10 +1,13 @@
 # OnlyWhen — discovery / design pass
 
 **OnlyWhen** (capital O and W) is the planned consumer product built on the
-**RunSpecimen** engine (`0.2.0`, released 2026-12-07). This folder holds a
-docs-only discovery and design pass for planning. It authorizes **no** product
-code changes, approvals, merges, releases, deployments, signing, provisioning,
-purchases, or outreach.
+**RunSpecimen** engine (`0.2.0`, released 2026-12-07). This folder holds the
+discovery / design pass plus M0 progress notes. Architecture and ADRs are
+**Accepted by Yahor 2026-12-09** (live Docker proofs outstanding; protected
+mode refuses until they pass). Scoped product code for tickets such as
+OW-M0-04 lives in the engine (`src/runspecimen/coverage_status.py`). This
+pass still authorizes **no** approvals, merges, releases, deployments,
+signing, provisioning, purchases, or outreach.
 
 Tagline: **AI proposes. You decide.**
 
@@ -29,7 +32,7 @@ Tagline: **AI proposes. You decide.**
 | [`agentgate-docker-comparison.md`](agentgate-docker-comparison.md) | Gateway vs isolation: a gateway alone does not isolate an unrestricted host agent |
 | [`acceptance-fixtures.md`](acceptance-fixtures.md) | Synthetic CSV → budget edit → rehearsal → approval → bounded run → Outcome Check |
 | [`tickets-m0-m1.md`](tickets-m0-m1.md) | Ordered M0/M1 build tickets with acceptance tests |
-| [`m0/OW-M0-03-managed-runtime.md`](m0/OW-M0-03-managed-runtime.md) | Managed runtime decision: **docker** recommended, pending Yahor acceptance |
+| [`m0/OW-M0-03-managed-runtime.md`](m0/OW-M0-03-managed-runtime.md) | Managed runtime decision: **docker** — Accepted by Yahor 2026-12-09 (live Docker proofs outstanding; protected mode refuses until they pass) |
 | [`m0/OW-M0-05-license-pin-spike.md`](m0/OW-M0-05-license-pin-spike.md) | AgentGate / Docker license-pin spike (not approved for production without sign-off) |
 | [`m0/OW-M0-06-mac-shell-brand-spike.md`](m0/OW-M0-06-mac-shell-brand-spike.md) | Mac shell brand spike plan on `apps/macos` (OW-001; plan only) |
 | [`windows-port-status.md`](windows-port-status.md) | Live W0 status from #120 (`filelock.py`, `windows-engine` CI); complements OW-002 |
