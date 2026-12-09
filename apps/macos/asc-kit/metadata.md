@@ -53,12 +53,12 @@ runspecimen,evidence,approval,local,cli,developer,receipt,preflight,control
 
 | Key | Value |
 | --- | --- |
-| Short version | 0.1.6 |
+| Short version | 0.2.0 |
 | Build | 17 |
 | Bundled engine | 0.2.0 source; verify exact frozen build before upload |
 | Min macOS | 14.0 |
 
-## What's New (0.1.6)
+## What's New (0.2.0)
 
 Bundles engine 0.2.0. Interrupted runs no longer orphan the approved contract on SIGTERM or SIGHUP ([GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9)). Residual limits: a descendant that called `setsid()`; SIGKILL of both the supervisor and the bind watchdog; an unwritable state directory. App Sandbox still confines the UI and inherit helper only — it does not OS-sandbox the payload.
 

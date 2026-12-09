@@ -202,7 +202,7 @@ Shipped under `Resources/PrivacyInfo.xcprivacy`:
 | Bundle ID | `com.darashkevich.runspecimen` |
 | Display name | RunSpecimen |
 | Category | Developer Tools |
-| Short version | `0.1.6` |
+| Short version | `0.2.0` |
 | Build | `17` (builds **5**–**8** rejected or superseded; **9** was removed from the App Store (EU trader status missing)) |
 | Min macOS | 14.0 |
 | Bundled engine | source `__version__` is `0.2.0`; build 9 shipped `0.2.0rc14` |
@@ -256,7 +256,7 @@ Older 1280×800 captures, including the **STALE** About shot (**historical 0.1.3
 
 ## Packaging checklist (MAS)
 
-- [x] `./Scripts/build_app.sh --mas` succeeded for historical build 9 (Mach-O onedir engine `0.2.0rc14`, `RunSpecimenEngine/_internal`, no `Helpers/lib/`). A 0.1.6 (17) freeze must report `0.2.0`.
+- [x] `./Scripts/build_app.sh --mas` succeeded for historical build 9 (Mach-O onedir engine `0.2.0rc14`, `RunSpecimenEngine/_internal`, no `Helpers/lib/`). A 0.2.0 (17) freeze must report `0.2.0`.
 - [x] Helper entitlements: `codesign -d --entitlements - …/RunSpecimenEngine/runspecimen` shows sandbox+inherit
 - [x] App Sandbox entitlements (`RunSpecimen.mas.entitlements`)
 - [x] `PrivacyInfo.xcprivacy` present
