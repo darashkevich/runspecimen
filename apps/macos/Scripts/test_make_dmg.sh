@@ -65,9 +65,18 @@ expect_accept_guard() {
 
 make_min_app() {
   local app="$1"
+  local exe_name="${2:-RunSpecimen}"
   mkdir -p "$app/Contents/MacOS"
-  printf '#!/bin/sh\nexit 0\n' >"$app/Contents/MacOS/RunSpecimen"
-  chmod +x "$app/Contents/MacOS/RunSpecimen"
+  printf '#!/bin/sh\nexit 0\n' >"$app/Contents/MacOS/$exe_name"
+  chmod +x "$app/Contents/MacOS/$exe_name"
+  cat >"$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>$exe_name</string>
+  <key>CFBundleIdentifier</key><string>com.darashkevich.runspecimen</string>
+</dict></plist>
+EOF
 }
 
 write_dv_fixture() {
@@ -132,9 +141,48 @@ chmod +x "$BAD_SUFFIX/Contents/MacOS/RunSpecimen"
 expect_reject_msg "not-an-app-suffix" 'Expected an .app bundle' \
   env -u RS_NOTARY_PROFILE RS_DMG_GUARD_ONLY=1 "$SCRIPT" smoke "$BAD_SUFFIX"
 
+NO_EXE_APP="$TMP/NoExe.app"
+mkdir -p "$NO_EXE_APP/Contents/MacOS"
+cat >"$NO_EXE_APP/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>RunSpecimen</string>
+</dict></plist>
+EOF
+expect_reject_msg "missing-CFBundleExecutable-binary" 'Contents/MacOS/RunSpecimen|CFBundleExecutable' \
+  env -u RS_NOTARY_PROFILE RS_DMG_GUARD_ONLY=1 "$SCRIPT" smoke "$NO_EXE_APP"
+
 echo "==> smoke mode accepts after guards (no hdiutil)"
 expect_accept_guard "smoke-guard-only" \
   env -u RS_NOTARY_PROFILE RS_DMG_GUARD_ONLY=1 "$SCRIPT" smoke "$APP"
+
+echo "==> caller RS_APP_PATH / RS_DMG_PATH survive Config/signing.env"
+SIGNING_ENV="$ROOT/Config/signing.env"
+if [[ -e "$SIGNING_ENV" ]]; then
+  echo "skip: Config/signing.env already present (would clobber operator file)"
+else
+  cleanup_signing_env() {
+    rm -f "$SIGNING_ENV"
+  }
+  trap 'cleanup_signing_env; rm -rf "$TMP"' EXIT
+  cat >"$SIGNING_ENV" <<EOF
+RS_APP_PATH=$TMP/wrong-from-signing-env.app
+RS_DMG_PATH=$TMP/wrong-from-signing-env.dmg
+RS_DMG_VOLUME_NAME=WrongVolume
+RS_NOTARY_PROFILE=from-signing-env
+EOF
+  expect_accept_guard "caller-RS_APP_PATH-survives-signing.env" \
+    env RS_APP_PATH="$APP" \
+      RS_DMG_PATH="$TMP/caller-out.dmg" \
+      RS_DMG_VOLUME_NAME=CallerVolume \
+      RS_DMG_GUARD_ONLY=1 \
+      "$SCRIPT" smoke
+  expect_reject_msg "signing.env-used-when-caller-unset" 'App not found' \
+    env -u RS_APP_PATH -u RS_DMG_PATH RS_DMG_GUARD_ONLY=1 "$SCRIPT" smoke
+  cleanup_signing_env
+  trap 'rm -rf "$TMP"' EXIT
+fi
 
 echo "==> release refuses without notary profile"
 expect_reject_msg "release-no-profile" 'RS_NOTARY_PROFILE' \

@@ -164,7 +164,10 @@ xcrun stapler staple /path/to/RunSpecimen.app
 ```bash
 ditto -c -k --keepParent RunSpecimen.app RunSpecimen-macos.zip
 cd /path/to/apps/macos
-RS_APP_PATH=/path/to/RunSpecimen.app set -a && source Config/signing.env && set +a
+export RS_APP_PATH=/path/to/RunSpecimen.app
+set -a
+source Config/signing.env
+set +a
 ./Scripts/make_dmg.sh release
 ```
 

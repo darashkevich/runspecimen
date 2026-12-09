@@ -26,10 +26,27 @@ ENV_FILE="$ROOT/Config/signing.env"
 MODE="${1:-}"
 APP_ARG="${2:-}"
 
+# Caller-set packaging paths must win over Config/signing.env (which may export
+# empty or stale RS_APP_PATH / RS_DMG_PATH). Sentinel marks "was unset".
+_CALLER_RS_APP_PATH="${RS_APP_PATH-__RS_UNSET__}"
+_CALLER_RS_DMG_PATH="${RS_DMG_PATH-__RS_UNSET__}"
+_CALLER_RS_DMG_VOLUME_NAME="${RS_DMG_VOLUME_NAME-__RS_UNSET__}"
+
 if [[ -f "$ENV_FILE" ]]; then
   # shellcheck disable=SC1090
   set -a && source "$ENV_FILE" && set +a
 fi
+
+if [[ "$_CALLER_RS_APP_PATH" != "__RS_UNSET__" ]]; then
+  RS_APP_PATH="$_CALLER_RS_APP_PATH"
+fi
+if [[ "$_CALLER_RS_DMG_PATH" != "__RS_UNSET__" ]]; then
+  RS_DMG_PATH="$_CALLER_RS_DMG_PATH"
+fi
+if [[ "$_CALLER_RS_DMG_VOLUME_NAME" != "__RS_UNSET__" ]]; then
+  RS_DMG_VOLUME_NAME="$_CALLER_RS_DMG_VOLUME_NAME"
+fi
+unset _CALLER_RS_APP_PATH _CALLER_RS_DMG_PATH _CALLER_RS_DMG_VOLUME_NAME
 
 APP="${APP_ARG:-${RS_APP_PATH:-$BUILD/RunSpecimen.app}}"
 DMG="${RS_DMG_PATH:-$BUILD/RunSpecimen.dmg}"
@@ -72,8 +89,34 @@ esac
 
 [[ -d "$APP" ]] || die "App not found at $APP — pass a .app path or run ./Scripts/build_app.sh first."
 [[ "$APP" == *.app ]] || die "Expected an .app bundle, got: $APP"
-[[ -x "$APP/Contents/MacOS/RunSpecimen" || -d "$APP/Contents/MacOS" ]] \
-  || die "Not a RunSpecimen.app layout: $APP"
+
+resolve_bundle_executable() {
+  local app="$1"
+  local plist="$app/Contents/Info.plist"
+  local exe=""
+  if [[ ! -f "$plist" ]]; then
+    printf '%s\n' "RunSpecimen"
+    return 0
+  fi
+  if [[ -x /usr/libexec/PlistBuddy ]]; then
+    exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist" 2>/dev/null || true)"
+  fi
+  if [[ -z "$exe" ]]; then
+    exe="$(python3 -c 'import plistlib,sys
+with open(sys.argv[1],"rb") as fh:
+    data=plistlib.load(fh)
+exe=data.get("CFBundleExecutable") or ""
+if not exe:
+    raise SystemExit("missing CFBundleExecutable")
+print(exe)' "$plist" 2>/dev/null || true)"
+  fi
+  [[ -n "$exe" ]] || die "Info.plist missing CFBundleExecutable: $plist"
+  printf '%s\n' "$exe"
+}
+
+BUNDLE_EXE="$(resolve_bundle_executable "$APP")"
+[[ -x "$APP/Contents/MacOS/$BUNDLE_EXE" ]] \
+  || die "Missing executable Contents/MacOS/$BUNDLE_EXE (CFBundleExecutable) in $APP"
 
 # codesign -dv text (production or harness fixture).
 codesign_dv_for_app() {
@@ -240,7 +283,7 @@ if [[ "$MODE" == "release" ]]; then
     echo "OK: release mode guards passed (test fixture; skipping hdiutil / notarize)"
     exit 0
   fi
-  if ! command -v stapler >/dev/null 2>&1; then
+  if ! xcrun --find stapler >/dev/null 2>&1; then
     die "xcrun stapler is required for release mode"
   fi
   xcrun stapler validate "$APP" \
