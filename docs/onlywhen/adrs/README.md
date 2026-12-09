@@ -7,4 +7,4 @@
 | [OW-003](OW-003-iphone-companion.md) | iPhone app | Extend Observe companion; TestFlight → App Store; observe-only |
 | [OW-004](OW-004-installers.md) | Installers | Notarized `.dmg` (Mac), signed `.exe`/MSIX (Windows after port), TestFlight (iPhone) |
 
-Status of all four: **Proposed (discovery)**. No signing, provisioning, or publishing is authorized by accepting these drafts.
+Status of all four: **Accepted by Yahor 2026-12-09**. No signing, provisioning, or publishing is authorized by this acceptance.

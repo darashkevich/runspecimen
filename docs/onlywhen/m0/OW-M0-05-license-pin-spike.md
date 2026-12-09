@@ -76,8 +76,9 @@ gateway.
 | Pin practice | Pin **image digest** in the contract (`isolation.image` → recorded `isolation_image`); fingerprint the `docker` binary into the isolation plan (`tool_sha256`). Do not rely on floating tags at run time |
 
 **Production stance for OnlyWhen protected sessions:** runtime choice is
-**recommended, pending Yahor acceptance** (OW-M0-03). Shipping still requires
-Mac docker proofs and mount exclusions. This memo does **not** approve bundling
+**Accepted by Yahor 2026-12-09** (OW-M0-03). Live Docker proofs have not been
+run; protected mode must refuse until they pass. Shipping still requires Mac
+docker proofs and mount exclusions. This memo does **not** approve bundling
 Docker Desktop or adding container SDKs to the engine package.
 
 ---

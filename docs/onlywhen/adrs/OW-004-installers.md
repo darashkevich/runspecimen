@@ -1,6 +1,7 @@
 # ADR OW-004 — Installers and distribution channels
 
-**Status:** Proposed (discovery)  
+**Status:** Accepted by Yahor 2026-12-09  
+
 **Date:** 2026-12-07  
 **Deciders:** Yahor (product desire); engineering constraints below  
 **Related:** `apps/macos/NOTARIZATION.md`, `packaging/homebrew/`,

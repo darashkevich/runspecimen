@@ -1,6 +1,7 @@
 # ADR OW-001 — OnlyWhen Mac app runtime
 
-**Status:** Proposed (discovery)  
+**Status:** Accepted by Yahor 2026-12-09  
+
 **Date:** 2026-12-07  
 **Deciders:** Yahor (product); engineering to confirm during M0  
 **Related:** `apps/macos/docs/ADR-001-architecture.md`, `ADR-002-embedded-helper.md`,
