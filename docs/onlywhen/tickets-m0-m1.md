@@ -1,6 +1,7 @@
 # OnlyWhen ordered M0 / M1 build tickets
 
-**Status:** Discovery (docs only)  
+**Status:** M0 in progress (architecture / ADRs / docker runtime accepted
+2026-12-09; live Docker proofs outstanding; OW-M0-04 schema landed)  
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -19,16 +20,24 @@ Exit gate: architecture/ADRs accepted by Yahor; one managed-runtime choice
 recorded; adversarial host-read/write/network attempts demonstrated blocked **or**
 protected mode refuses the badge.
 
+**M0 progress (2026-12-09):** Architecture + ADRs + docker runtime choice
+**Accepted by Yahor 2026-12-09**. Live Docker proofs have **not** been run;
+protected mode must refuse until they pass (no runtime proof claimed). Coverage
+status schema (OW-M0-04) is in `src/runspecimen/coverage_status.py` with unit
+tests. M0 exit is **not** complete until docker proofs land **or** refuse path
+is demonstrated end-to-end on a docker host.
+
 ### OW-M0-01 — Freeze discovery artifacts in-repo
 
 **Deliverable:** This `docs/onlywhen/` discovery pass merged (architecture,
 invariants, threat model, ADRs, AgentGate comparison, fixtures, tickets).  
 **Acceptance**
 
-- [ ] `docs/onlywhen/README.md` indexes all artifacts
-- [ ] Engine identity stated as `0.2.0` and Mac app as `0.2.0 (17)` (no
+- [x] `docs/onlywhen/README.md` indexes all artifacts
+- [x] Engine identity stated as `0.2.0` and Mac app as `0.2.0 (17)` (no
       pre-release-as-current claims)
-- [ ] Docs-only diff (no product code)
+- [x] Docs-only diff (no product code) — satisfied by discovery / spike merges;
+      later M0 tickets may add scoped product code (e.g. OW-M0-04)
 
 **Size:** S · **Depends on:** —
 
@@ -43,9 +52,9 @@ app” wording). Package / `CONFIRM_PHRASE` / `STATE_DIRNAME` stability is also
 covered by that discover suite and release_check identity pins.  
 **Acceptance**
 
-- [ ] `release-check` stays green with `tests.test_stale_rc_identity` and
+- [x] `release-check` stays green with `tests.test_stale_rc_identity` and
       `tests.test_qafix10_p3` included in discover
-- [ ] No renames of `runspecimen`, `.runspecimen`, `APPROVE`, or confirm channels
+- [x] No renames of `runspecimen`, `.runspecimen`, `APPROVE`, or confirm channels
 
 **Size:** S · **Depends on:** OW-M0-01
 
@@ -56,10 +65,14 @@ existing `docker`/`podman`/`microvm`/`sandbox-exec` path, or an external
 sandbox product spiked under the comparison doc.  
 **Acceptance**
 
-- [ ] Written mounts / egress / credential exclusions
+- [x] Written mounts / egress / credential exclusions
+      (`m0/OW-M0-03-managed-runtime.md`) — **Accepted by Yahor 2026-12-09**
 - [ ] Proof: agent cannot read host home, `.runspecimen` trust state, or use
-      unrestricted network in the managed profile
-- [ ] If proof fails → protected mode **refuses** with plain-language gaps
+      unrestricted network in the managed profile — **outstanding** (no live
+      docker host in the spike VM; do not claim runtime proof)
+- [x] If proof fails → protected mode **refuses** with plain-language gaps —
+      policy recorded; coverage schema (OW-M0-04) refuses badge while
+      `runtime_isolation` stays unsupported until proofs pass
 
 **Size:** M · **Depends on:** OW-M0-01, comparison doc
 
@@ -67,11 +80,13 @@ sandbox product spiked under the comparison doc.
 
 **Deliverable:** Schema for five coverage dimensions: data scope, runtime
 isolation, tool routing, egress policy, approval channel.  
+**Module:** `src/runspecimen/coverage_status.py`  
 **Acceptance**
 
-- [ ] Unsupported dimension blocks protected-session badge
-- [ ] Integration-only mode label exists when gateway routing present without isolation
-- [ ] Unit tests for badge allow/deny matrix (no model calls)
+- [x] Unsupported dimension blocks protected-session badge
+- [x] Integration-only mode label exists when gateway routing present without isolation
+- [x] Unit tests for badge allow/deny matrix (no model calls)
+      (`tests/test_coverage_status.py`)
 
 **Size:** S–M · **Depends on:** OW-M0-03
 
@@ -80,9 +95,9 @@ isolation, tool routing, egress policy, approval channel.
 **Deliverable:** Pinned-version evaluation memo (not a dependency merge).  
 **Acceptance**
 
-- [ ] License, maintenance, enforcement path, failure mode recorded
-- [ ] Explicit “not approved for production” unless Yahor signs off
-- [ ] Gateway-bypass residual restated
+- [x] License, maintenance, enforcement path, failure mode recorded
+- [x] Explicit “not approved for production” unless Yahor signs off
+- [x] Gateway-bypass residual restated
 
 **Size:** S · **Depends on:** OW-M0-01
 
@@ -92,9 +107,9 @@ isolation, tool routing, egress policy, approval channel.
 visual system; no Store submit.  
 **Acceptance**
 
-- [ ] Maps Overview / Data access / Private Answers / Proposals / Activity / Settings
-- [ ] States PTY approve sheet retained
-- [ ] References OW-001
+- [x] Maps Overview / Data access / Private Answers / Proposals / Activity / Settings
+- [x] States PTY approve sheet retained
+- [x] References OW-001
 
 **Size:** S · **Depends on:** OW-M0-01, OW-001
 
