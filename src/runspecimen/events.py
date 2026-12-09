@@ -1,4 +1,4 @@
-"""Append-only SHA-256 hash-chained event log with fcntl append serialization."""
+"""Append-only SHA-256 hash-chained event log with filelock append serialization."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from runspecimen.errors import PathEscapeError
+from runspecimen.filelock import LOCK_EX, LOCK_SH, LOCK_UN, flock
 from runspecimen.hashutil import canonical_json_bytes, sha256_bytes
 from runspecimen.paths import (
     EVENTS_APPEND_LOCK_FILENAME,
@@ -20,11 +21,6 @@ from runspecimen.paths import (
     ensure_dir,
     open_regular_nofollow,
 )
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
 
 GENESIS_HASH = "0" * 64
 
@@ -200,15 +196,13 @@ class EventLog:
         return records[-1] if records else None
 
     def _with_lock(self, *, exclusive: bool):
-        if fcntl is None:
-            raise RuntimeError("fcntl event lock requires a POSIX platform")
         self._prepare_log_parent()
         fd = open_regular_nofollow(self.append_lock_path, os.O_RDWR | os.O_CREAT, 0o644)
 
         class _Guard:
             def __enter__(self_inner):
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                    flock(fd, LOCK_EX if exclusive else LOCK_SH)
                     if exclusive:
                         self._ensure_file_unlocked()
                 except BaseException:
@@ -219,7 +213,7 @@ class EventLog:
                     # catch on unlock is best-effort: if unlock fails we still must
                     # close the fd to avoid a leak.
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        flock(fd, LOCK_UN)
                     except OSError:
                         pass
                     os.close(fd)
@@ -228,7 +222,7 @@ class EventLog:
 
             def __exit__(self_inner, exc_type, exc, tb):
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    flock(fd, LOCK_UN)
                 finally:
                     os.close(fd)
                 return False
@@ -236,7 +230,7 @@ class EventLog:
         return _Guard()
 
     def append(self, event_type: str, body: dict[str, Any], *, ts: str | None = None) -> EventRecord:
-        """Serialize read-then-append under an exclusive fcntl lock."""
+        """Serialize read-then-append under an exclusive file lock."""
         with self._with_lock(exclusive=True):
             records = self._read_all_unlocked()
             seq = (records[-1].seq + 1) if records else 1

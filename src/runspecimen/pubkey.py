@@ -47,11 +47,7 @@ from runspecimen.signing import (
     validate_key_id,
 )
 from runspecimen._keyutil import keys_dir, _validate_keys_dir_security
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX
-    fcntl = None  # type: ignore[assignment]
+from runspecimen.filelock import LOCK_EX, LOCK_NB, LOCK_UN, flock
 
 ED25519_ALGORITHM = "ed25519-v1"
 _PRIVATE_SUFFIX = ".ed25519"
@@ -290,20 +286,18 @@ def hold_keys_dir_lock(
     """Exclusive cross-process lock for key-directory create/list/rotate/load/sign I/O.
 
     Serializes concurrent Ed25519 key operations so directory creation, listing,
-    rotation, and reads cannot interleave mid-mutation. Uses ``fcntl.flock`` on
+    rotation, and reads cannot interleave mid-mutation. Uses ``filelock.flock`` on
     ``.runspecimen/keys.op.lock`` (same posture as the execution lease).
     """
-    if fcntl is None:
-        raise SigningError("Ed25519 key locks require a POSIX platform with fcntl")
     control = _ensure_control_plane(workspace)
     lock_path = control / _KEYS_LOCK_NAME
     try:
         fd = open_regular_nofollow(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     except PathEscapeError as exc:
         raise SigningError(f"refusing to follow a symlink: {lock_path}") from exc
-    flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    flags = LOCK_EX if blocking else (LOCK_EX | LOCK_NB)
     try:
-        fcntl.flock(fd, flags)
+        flock(fd, flags)
     except OSError as exc:
         os.close(fd)
         raise SigningError(
@@ -313,7 +307,7 @@ def hold_keys_dir_lock(
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            flock(fd, LOCK_UN)
         finally:
             os.close(fd)
 

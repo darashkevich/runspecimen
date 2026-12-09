@@ -202,8 +202,8 @@ Shipped under `Resources/PrivacyInfo.xcprivacy`:
 | Bundle ID | `com.darashkevich.runspecimen` |
 | Display name | RunSpecimen |
 | Category | Developer Tools |
-| Short version | `0.1.6` |
-| Build | `16` (builds **5**–**8** rejected or superseded; **9** was removed from the App Store (EU trader status missing)) |
+| Short version | `0.2.0` |
+| Build | `17` (builds **5**–**8** rejected or superseded; **9** was removed from the App Store (EU trader status missing)) |
 | Min macOS | 14.0 |
 | Bundled engine | source `__version__` is `0.2.0`; build 9 shipped `0.2.0rc14` |
 | Icon | `Resources/AppIcon.icns` (+ iconset / 1024 for Connect) |
@@ -256,7 +256,7 @@ Older 1280×800 captures, including the **STALE** About shot (**historical 0.1.3
 
 ## Packaging checklist (MAS)
 
-- [x] `./Scripts/build_app.sh --mas` succeeded for historical build 9 (Mach-O onedir engine `0.2.0rc14`, `RunSpecimenEngine/_internal`, no `Helpers/lib/`). A 0.1.6 (16) freeze must report `0.2.0`.
+- [x] `./Scripts/build_app.sh --mas` succeeded for historical build 9 (Mach-O onedir engine `0.2.0rc14`, `RunSpecimenEngine/_internal`, no `Helpers/lib/`). A 0.2.0 (17) freeze must report `0.2.0`.
 - [x] Helper entitlements: `codesign -d --entitlements - …/RunSpecimenEngine/runspecimen` shows sandbox+inherit
 - [x] App Sandbox entitlements (`RunSpecimen.mas.entitlements`)
 - [x] `PrivacyInfo.xcprivacy` present
@@ -276,7 +276,7 @@ Older 1280×800 captures, including the **STALE** About shot (**historical 0.1.3
 ## Remaining Yahor-only blockers
 
 1. App Store Connect **historical 0.1.4 (9)** is **Removed from App Store** (EU trader status missing). Builds 5–8 were rejected or superseded.
-2. Product site still pinned public GitHub + PyPI `0.2.0rc15` on 2026-11-01 (site source is not in this repo). PyPI is `0.2.0rc17`. The Mac App Store binary is historical 0.1.4 (9) with engine `0.2.0rc14`. Human upload steps: [docs/MACOS_APPSTORE_SUBMISSION.md](../../docs/MACOS_APPSTORE_SUBMISSION.md).
+2. Product site still pinned public GitHub + PyPI `0.2.0rc15` on 2026-11-01 (site source is not in this repo; the site was updated to `0.2.0` on 2026-12-07). PyPI is `0.2.0`. The Mac App Store binary is historical 0.1.4 (9) with engine `0.2.0rc14`. Human upload steps: [docs/MACOS_APPSTORE_SUBMISSION.md](../../docs/MACOS_APPSTORE_SUBMISSION.md).
 3. Screenshots / privacy URL already in Connect.
 
 Do **not** use Developer ID notarization as a Mac App Store validation stand-in.

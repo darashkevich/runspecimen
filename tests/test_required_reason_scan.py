@@ -62,3 +62,6 @@ class RequiredReasonScanTests(unittest.TestCase):
         outside=self.binary(Path(self.tmp.name)/'outside')
         (self.root/'linked').symlink_to(outside)
         with self.assertRaisesRegex(ValueError,'outside'):self.scan.scan(self.root,read_symbols=lambda _: '')
+
+from tests.platform_markers import posix_only_module
+posix_only_module('release scan')

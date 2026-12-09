@@ -104,8 +104,8 @@ SHORT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_IN
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_IN_ARCHIVE/Contents/Info.plist")"
 CHANNEL="$(/usr/libexec/PlistBuddy -c 'Print :RSDistributionChannel' "$APP_IN_ARCHIVE/Contents/Info.plist")"
 ENC="$(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "$APP_IN_ARCHIVE/Contents/Info.plist")"
-test "$SHORT" = "0.1.6"
-test "$BUILD" = "16"
+test "$SHORT" = "0.2.0"
+test "$BUILD" = "17"
 test "$CHANNEL" = "mas"
 test "$ENC" = "false"
 

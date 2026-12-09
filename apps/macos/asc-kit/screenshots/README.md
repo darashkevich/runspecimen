@@ -1,7 +1,9 @@
-# RunSpecimen 0.1.6 (16) — Mac App Store screenshots
+# RunSpecimen Mac App Store screenshots
 
-Captured **2026-11-03** from the real running **MAS/Store-channel** app with
-bundled engine **0.2.0rc16** (captured on rc16 — not a stable `0.2.0` freeze).
+The current local candidate on this branch is **0.2.0 (17)** with bundled engine **0.2.0**.
+The PNGs below were captured **2026-11-03** from the real running **MAS/Store-channel** app
+at **historical 0.1.6 (16)** with bundled engine **0.2.0rc16**. That is a capture record, not a claim
+that a stable `0.2.0` freeze was used for those images.
 These five PNGs replace the prior local-channel set. Each is **2880 × 1800
 (16:10), RGB, sRGB IEC61966-2.1, with no alpha**, verified with `sips` and PNG
 IHDR inspection.
@@ -17,7 +19,7 @@ IHDR inspection.
 ## Store-channel verification
 
 - Source at build time: `18f509ececa92c7a41faea35a42926241e84f53b`.
-- Verified built Info.plist: `RSDistributionChannel=mas`, version **0.1.6**, build **16**.
+- Verified built Info.plist: `RSDistributionChannel=mas`, version **historical 0.1.6**, build **16**.
 - Built on 2026-11-02 with `Scripts/build_app.sh --mas`, `RS_SIGN_IDENTITY=-` and the repository's real MAS entitlements.
 - Frozen bundled Mach-O helper **0.2.0rc16** under `Contents/Resources/RunSpecimenEngine/`; no source-tree/host-Python helper fallback. The private CPython 3.12.15 runtime was built with `Scripts/build_mas_python.sh` and excludes the unused disk-space APIs.
 - App and helper signatures: **ad-hoc**, `TeamIdentifier=not set`. Both use App Sandbox; the helper inherits the sandbox. Deep/strict signature verification passed again after capture.

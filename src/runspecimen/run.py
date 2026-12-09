@@ -44,6 +44,7 @@ from runspecimen.paths import (
 from runspecimen.preflight import check_outputs_absent, check_predecessor
 from runspecimen.state import load_state, update_state
 from runspecimen.runtime import job_environment, runtime_matches, runtime_provenance
+from runspecimen.platform_support import require_posix
 from runspecimen.tripwire import TripwireSession, assert_tripwire_feasible
 
 # Process supervision timing constants
@@ -107,6 +108,7 @@ _pending_signal: contextvars.ContextVar[list[int] | None] = contextvars.ContextV
 def _termination_signals(*, restore: bool = True):
     # Python only permits installing handlers in the main thread. Library calls
     # from worker threads retain their existing exception-based cancellation.
+    require_posix("signal-based process supervision (SIGINT/SIGTERM/SIGHUP)")
     pending: list[int] = []
     token = _pending_signal.set(pending)
     previous = {}
@@ -160,6 +162,7 @@ def _kill_process_group(proc: subprocess.Popen[bytes], *, timeout: float = GROUP
     not ESRCH, for an unreaped zombie-only group; Linux may succeed or
     return ESRCH for the same state.
     """
+    require_posix("process-group supervision (killpg)")
     if proc.pid is None:
         return
     try:

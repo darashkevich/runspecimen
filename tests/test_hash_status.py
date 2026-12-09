@@ -23,6 +23,9 @@ from runspecimen.postflight import postflight
 from runspecimen.preflight import preflight
 from runspecimen.run import run_contract
 from runspecimen.status import status_for
+from tests.platform_markers import posix_only_reason
+
+_RUN_PATH_POSIX = posix_only_reason("run path needs process supervision (phase 2)")
 
 
 class TestHashAtomic(RunSpecimenTestCase):
@@ -147,6 +150,7 @@ class TestStatusCli(RunSpecimenTestCase):
                 130,
             )
 
+    @_RUN_PATH_POSIX
     def test_status_and_cli_verify(self) -> None:
         cpath = write_contract(self.ws, "contract.json", base_contract())
         approve(self.ws, cpath)
@@ -194,6 +198,17 @@ class TestStatusCli(RunSpecimenTestCase):
         contract = load_contract(cpath)
         self.assertEqual(contract.campaign_id, "demo-campaign")
         self.assertEqual(contract.version, 1)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows run-path gate")
+class TestRunContractWindowsGate(RunSpecimenTestCase):
+    def test_run_contract_raises_clear_unsupported_error(self) -> None:
+        cpath = write_contract(self.ws, "contract.json", base_contract())
+        approve(self.ws, cpath)
+        preflight(contract_path=cpath, workspace=self.ws)
+        with self.assertRaises(RuntimeError) as ctx:
+            run_contract(contract_path=cpath, workspace=self.ws)
+        self.assertIn("not yet supported on Windows", str(ctx.exception))
 
 
 if __name__ == "__main__":

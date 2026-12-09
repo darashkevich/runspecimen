@@ -18,7 +18,6 @@ import base64
 import hashlib
 import hmac
 import os
-import pwd
 import secrets
 import select
 import subprocess
@@ -29,9 +28,11 @@ from typing import Any
 
 from runspecimen.atomic import atomic_write_json, read_json
 from runspecimen.errors import PathEscapeError
+from runspecimen.filelock import LOCK_EX, LOCK_UN, flock
 from runspecimen.hashutil import canonical_json_bytes
 from runspecimen.holder_protocol import LaunchRequest, ProtocolError, bind_execution
 from runspecimen.paths import ensure_within, open_regular_nofollow
+from runspecimen.platform_support import require_posix
 
 from ._domains import (
     PHONE_RECEIPT_OUTCOME,
@@ -46,11 +47,6 @@ from ._domains import (
 )
 from ._exceptions import HolderRefusal
 from ._protocol import _has_history, message_mac
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
 
 
 class ExecutionHolder:
@@ -2525,6 +2521,7 @@ class ExecutionHolder:
         the payload drops to the mapped console user. Unprivileged tests do not
         prove installed protection. This is not functional biometric execution.
         """
+        require_posix("execution holder process supervision (killpg/setsid)")
         with self._transaction():
             self._load()
             lease_path = self.root / "lease.json"
@@ -3653,16 +3650,14 @@ class ExecutionHolder:
 
         class _Lock:
             def __enter__(self_inner):
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                flock(fd, LOCK_EX)
                 return self_inner
 
             def __exit__(self_inner, exc_type, exc, tb):
-                if fcntl is not None:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
+                try:
+                    flock(fd, LOCK_UN)
+                except OSError:
+                    pass
                 os.close(fd)
                 return False
 

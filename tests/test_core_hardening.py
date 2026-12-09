@@ -116,3 +116,6 @@ class TestJsonAssertions(RunSpecimenTestCase):
                 run_contract(contract_path=cpath, workspace=self.ws)
                 with self.assertRaisesRegex(PostflightError, "json_equals"):
                     postflight(contract_path=cpath, workspace=self.ws)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('process supervision / lifecycle')

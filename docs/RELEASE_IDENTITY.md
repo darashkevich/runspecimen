@@ -5,7 +5,7 @@ This file records what shipped; it does not authorize App Store Connect changes.
 
 Candidate source on this branch identifies as **`0.2.0`** / **`0.2.0`**. Tag **`v0.2.0`** (annotated) points at main `daf0fa32603f32ea89410f58c646a4bede7ee5f3` (merge of #115). Advisory [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9). The in-tree Homebrew formula and the public tap pin the published PyPI `0.2.0` sdist. The product site (source is `darashkevich/darashkevich.com` `sites/runspecimen/`, not this repo) serves `0.2.0` with the checksums below since 2026-12-07.
 
-App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from App Store` (EU trader status missing) and `downloadable=true` (build `51a18894-02e3-4846-86f5-29cc345567f0`, review item `APPROVED`). That release is unchanged. The current preparation target is **0.1.6 (16)**: Yahor authorized merging PR #75 on 2026-10-18 and confirmed Mac 0.1.5 withdrawn from review. This records preparation only; shipping is blocked until independent QA findings are closed.
+App Store Connect macOS **0.1.4 (9)** was queried on 2026-09-28 as `Removed from App Store` (EU trader status missing) and `downloadable=true` (build `51a18894-02e3-4846-86f5-29cc345567f0`, review item `APPROVED`). That release is unchanged. The current preparation target is **0.2.0 (17)**: Yahor authorized merging PR #75 on 2026-10-18 and confirmed Mac historical 0.1.5 withdrawn from review; marketing version was later bumped from historical 0.1.6 because that train closed in App Store Connect. This records preparation only; shipping is blocked until independent QA findings are closed.
 
 ## What is live today
 
