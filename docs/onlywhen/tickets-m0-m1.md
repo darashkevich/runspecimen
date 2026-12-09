@@ -26,20 +26,26 @@ invariants, threat model, ADRs, AgentGate comparison, fixtures, tickets).
 **Acceptance**
 
 - [ ] `docs/onlywhen/README.md` indexes all artifacts
-- [ ] Engine identity stated as `0.2.0` (no “current = rc16” claims)
+- [ ] Engine identity stated as `0.2.0` and Mac app as `0.2.0 (17)` (no
+      pre-release-as-current claims)
 - [ ] Docs-only diff (no product code)
 
 **Size:** S · **Depends on:** —
 
 ### OW-M0-02 — Confirm stable identifier checklist in CI docs gate
 
-**Deliverable:** Short checklist test or release_check note that critical strings
-(`runspecimen`, `.runspecimen`, `APPROVE`, confirm channels) remain present.  
+**Deliverable:** Rely on existing CI hooks rather than inventing a parallel gate:
+CI job **`release-check`** runs `python scripts/release_check.py`, which
+executes `python -m unittest discover -s tests` and therefore includes
+`tests.test_stale_rc_identity` (no stale pre-release identity outside the
+allowlist) and `tests.test_qafix10_p3` (qualified “cannot approve through the
+app” wording). Package / `CONFIRM_PHRASE` / `STATE_DIRNAME` stability is also
+covered by that discover suite and release_check identity pins.  
 **Acceptance**
 
-- [ ] Automated grep/unit assertion fails if package name / `CONFIRM_PHRASE` /
-      `STATE_DIRNAME` drift unexpectedly
-- [ ] No renames shipped
+- [ ] `release-check` stays green with `tests.test_stale_rc_identity` and
+      `tests.test_qafix10_p3` included in discover
+- [ ] No renames of `runspecimen`, `.runspecimen`, `APPROVE`, or confirm channels
 
 **Size:** S · **Depends on:** OW-M0-01
 

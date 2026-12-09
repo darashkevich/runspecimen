@@ -9,16 +9,21 @@
 
 ## Context
 
-Yahor wants a Windows `.exe` installer for OnlyWhen. Today the RunSpecimen
-engine is **POSIX-only**:
+Yahor wants a Windows `.exe` installer for OnlyWhen. The Community engine remains
+**POSIX-classified** for product claims, but **phase W0 is partly done** (PR #120):
 
-- `pyproject.toml` classifier: `Operating System :: POSIX` (no Windows classifier)
-- README: “POSIX (`fcntl` leases)”
-- CI: Ubuntu + macOS only — **no Windows jobs**
-- Core concurrency and cleanup assume Unix primitives
+- `pyproject.toml` classifier: still `Operating System :: POSIX` (no Windows claim yet)
+- Cross-platform locks: `src/runspecimen/filelock.py` (`fcntl.flock` on POSIX;
+  stdlib ctypes `LockFileEx` / `UnlockFileEx` on Windows — **not** portalocker/pywin32)
+- Reparse-point / junction refusal on Windows; symlink/`O_NOFOLLOW` refusal on POSIX
+- CI: Ubuntu + macOS `release-check`, plus non-required **`windows-engine`** on
+  `windows-latest` (locking + platform-neutral subset)
+- Process supervision (`killpg` / `setsid` / signals), AF_UNIX holder, and the
+  approve→verify run path are still **gated** on Windows
 
-Shipping a polished OnlyWhen Windows installer **before** the engine can hold a
-lease, append events, and supervise a bounded run on Windows would be dishonest.
+Shipping a polished OnlyWhen Windows installer **before** Job Objects and a green
+approve→verify path on Windows would be dishonest. See
+`docs/onlywhen/windows-port-status.md`.
 
 ## Decision
 
@@ -32,11 +37,11 @@ lease, append events, and supervise a bounded run on Windows would be dishonest.
 
 | Dependency | Where | Windows direction |
 |---|---|---|
-| `fcntl.flock` | `lease.py` (workspace exclusive lease), `events.py` (append lock), `pubkey.py` (`keys.op.lock`), holder lock paths | Replace with a lock abstraction: `msvcrt.locking` (limited), preferred **`portalocker`** / `pywin32` `LockFileEx` on a lock file; preserve fail-closed if lock unavailable; watch **inode vs path** unlink races (already documented for POSIX) |
+| Advisory file locks | `lease.py`, `events.py`, `pubkey.py`, holder `_transaction` via `filelock.py` | **Done in W0 (#120):** stdlib ctypes `LockFileEx`/`UnlockFileEx` on Windows; `fcntl.flock` on POSIX. Fail-closed symlink/reparse refusal. Note inode-vs-path unlink difference (POSIX can replace unlinked lock path; Windows keeps held path unlinkable) |
 | `signal.SIGINT` / `SIGTERM` / `SIGHUP` | `run.py`, supervisor paths | Map Console Ctrl handlers + explicit cancel; no SIGHUP equivalent |
 | `os.killpg` / `os.setsid` / process groups | `run.py`, `run_supervisor.py`, `run_bind_exec.py` | **Windows Job Objects** to assign and terminate the payload tree; no `setsid` |
 | Linux `PR_SET_PDEATHSIG` | `run_bind_exec.py` | Job Object + watcher process; document residual if watcher is killed |
-| `O_NOFOLLOW` / symlink control-plane refusal | `paths.py`, `atomic.py`, `events.py`, keys | Use Windows open flags / reparse-point checks; refuse symlinks/junctions at control plane |
+| `O_NOFOLLOW` / symlink control-plane refusal | `paths.py`, `atomic.py`, `events.py`, keys | **Partly done in W0:** Windows reparse-point/junction refusal via `filelock.assert_lock_target_safe`; keep fail-closed |
 | `pwd` / `os.getuid` for approver identity | `approve.py` `local_approver()` | Already has non-POSIX `getpass.getuser()` fallback — harden against env spoofing with Win32 APIs |
 | POSIX file modes `0600` / `0700` | keys, challenges, holder state | ACL APIs (`icacls` / `win32security`); document weaker semantics vs Unix modes |
 | Darwin `chmod +a` ACLs | holder macOS path | N/A on Windows; separate DACL design for any holder port |
@@ -45,24 +50,23 @@ lease, append events, and supervise a bounded run on Windows would be dishonest.
 | Isolation backends `bwrap`, `sandbox-exec` | `isolation.py` | Not available; prefer **Windows containers** or documented WSL2 *with honest labeling* (WSL2 ≠ native Windows confinement) |
 | `docker`/`podman` backends | image digest pin | Feasible where Docker Desktop exists; still not a universal sandbox claim |
 | Path conventions | workspace paths, `//` refusal tests | `pathlib` + careful drive/UNC handling; keep control-plane symlink/junction refusal |
-| CI | `.github/workflows/ci.yml` | Add `windows-latest` matrix jobs once locks + supervisor land |
+| CI | `.github/workflows/ci.yml` | **`windows-engine` job exists** (#120, not required). Expand once Job Objects + approve→verify land |
 
 ### Proposed port phases
 
 | Phase | Scope | Honest sizing |
 |---|---|---|
-| W0 | Lock/path abstraction behind interfaces; feature-detect; keep POSIX default | **S–M** (focused PR series; high regression risk on lease/events) |
-| W1 | Job Object process supervision + Console cancel; recovery parity tests | **M–L** (security-sensitive; mirrors GHSA cleanup work) |
-| W2 | Approve / preflight / run / postflight / verify green on Windows CI | **M** after W0–W1 |
+| W0 | Lock/path abstraction; feature-detect; keep POSIX classifier | **Partly done (#120):** `filelock.py`, reparse refusal, `windows-engine` CI. Residual: broader path/ACL work |
+| W1 | Job Object process supervision + Console cancel; recovery parity tests | **M–L** (still open; security-sensitive) |
+| W2 | Approve / preflight / run / postflight / verify green on Windows CI | **M** after W1 (still open) |
 | W3 | Isolation story (containers and/or explicitly labeled WSL2 helper) | **L** |
 | W4 | Windows UI shell (see below) + signed installer (OW-004) | **L** (parallelizable after W2) |
 | W5 | Holder/daemon named-pipe port (optional; not required for Community TTY path) | **L** |
 
-**Overall Community Windows engine + UI installer:** multi-milestone effort on the
-order of a **substantial subsystem port** (locking, supervision, CI, isolation,
-UI, signing) — **not** an M0/M1 OnlyWhen task and **not** a packaging-only week.
-Re-estimate after a W0 spike that proves `Lease` + `EventLog` under concurrent
-PowerShell workers.
+**Overall Community Windows engine + UI installer:** still a **substantial
+subsystem port** (supervision, full lifecycle CI, isolation, UI, signing) even
+with W0 locks landed — **not** an M0/M1 OnlyWhen task and **not** packaging-only.
+Next gate: Job Objects + approve→verify on `windows-engine`.
 
 ### Windows UI stack (product shell)
 
@@ -75,7 +79,8 @@ PowerShell workers.
 
 **Recommendation for UI:** prefer a **thin native WinUI 3 shell** that invokes
 `runspecimen.exe` (frozen), mirroring ADR OW-001 — after W2. Do not ship UI
-that pretends Windows is supported while `fcntl` still fail-closes.
+that pretends Windows is supported while process supervision and approve→verify
+remain gated.
 
 ## Alternatives considered
 
@@ -94,6 +99,7 @@ that pretends Windows is supported while `fcntl` still fail-closes.
 
 ## Recommendation
 
-**Defer full Windows support behind a phased engine port; size as a large
-multi-milestone effort.** Do not gate OnlyWhen Mac M0/M1 on Windows. Prove
-locks + Job Object supervision on CI before promising a signed `.exe` product.
+**Defer full Windows support behind the remaining phased port; size as a large
+multi-milestone effort even with W0 locks landed.** Do not gate OnlyWhen Mac
+M0/M1 on Windows. Prove Job Object supervision + approve→verify on
+`windows-engine` before promising a signed `.exe` product.

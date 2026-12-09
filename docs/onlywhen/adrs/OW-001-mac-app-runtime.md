@@ -27,6 +27,12 @@ the handoff), while **keeping the RunSpecimen engine** (`runspecimen` CLI,
 `.runspecimen` state, contracts, receipts, identifiers) unchanged as the
 authority boundary.
 
+Current Mac candidate identity from PR #122: marketing **0.2.0**, build **(17)**
+(aligned with engine `0.2.0`). Keep `project.yml` as the XcodeGen source of
+truth; CI job `macos-xcodegen-sync` (PR #121) fails when committed
+`project.pbxproj` drifts from XcodeGen 2.46.0 output
+(`apps/macos/Scripts/check_xcodeproj_sync.sh`).
+
 Concrete implications:
 
 1. Thin shell stays thin: no Swift reimplementation of lease / hash / certificate logic.
@@ -39,6 +45,8 @@ Concrete implications:
 5. Optional later rename of display strings / bundle marketing name is a packaging
    decision; do **not** rename package `runspecimen`, state dir `.runspecimen`,
    or receipt schema ids in this phase.
+6. Do not hand-edit `project.pbxproj` object IDs; regenerate via XcodeGen and let
+   `macos-xcodegen-sync` enforce parity.
 
 ## Alternatives considered
 

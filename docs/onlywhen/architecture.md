@@ -2,9 +2,11 @@
 
 **Status:** Discovery (docs only)  
 **Engine identity:** RunSpecimen `0.2.0` (final, published 2026-12-07)  
+**Mac app candidate:** marketing **0.2.0**, build **(17)** (PR #122; matches engine)  
 **Sources:** live tree under `src/runspecimen/`, `apps/`, `pyproject.toml`, `docs/RELEASE_IDENTITY.md`
 
-Older handoff notes that cite `0.2.0rc15` / `rc16` / `rc17` as “current” are stale for version identity.
+Older handoff notes that treated a pre-release cut as “current” are stale for
+version identity; use engine **0.2.0** and Mac app **0.2.0 (17)**.
 
 ---
 
@@ -71,9 +73,11 @@ Package metadata (`pyproject.toml`): name `runspecimen`, version `0.2.0`,
 | Core policy | `Sources/RunSpecimenCore/` | Channel policy, helper policy, process capture, biometrics helpers |
 | Helper | `Helpers/`, `Scripts/freeze_helper.sh` | PyInstaller **onedir** engine for MAS / bundled builds |
 | Docs | `README.md`, `APP_STORE.md`, `NOTARIZATION.md`, `docs/ADR-001`, `docs/ADR-002` | MAS primary docs; Developer ID notarized **zip** today (no checked-in DMG pipeline) |
+| XcodeGen sync | `project.yml`, `Scripts/check_xcodeproj_sync.sh`, CI job `macos-xcodegen-sync` (PR #121) | Committed `project.pbxproj` must match XcodeGen 2.46.0 output |
 
 Distribution channels (`DistributionChannel.swift`): `mas` (bundled helper
-required, no PATH), `developer-id`, `local`.
+required, no PATH), `developer-id`, `local`. Local candidate marketing version
+is **0.2.0 (17)** per PR #122 (not an App Store upload by itself).
 
 **Related but separate Mac products**
 
@@ -149,7 +153,7 @@ compatibility-sensitive.
 | Typed budget-file patch executor + rehearsal copies | **New** (bounded adapter on existing lifecycle) |
 | Session / DataGrant / Proposal domain objects | **New** — map onto versioned contracts |
 | Managed restricted agent runtime with coverage badge | **New** — fail closed if containment missing |
-| Windows engine + `.exe` installer | **Unverified / not present** — see ADR OW-002 / OW-004 |
+| Windows engine + `.exe` installer | **Partial (W0):** stdlib `filelock.py` + `windows-engine` CI; approve→verify / Job Objects / installer still open — see ADR OW-002 / OW-004 and `windows-port-status.md` |
 | OnlyWhen `.dmg` pipeline | **Not present** (Developer ID ships zip today) |
 
 ---
@@ -158,8 +162,11 @@ compatibility-sensitive.
 
 `.github/workflows/ci.yml`:
 
-- Engine `release-check`: Ubuntu (Py 3.9–3.14) + macOS (Py 3.11, 3.14)
+- Engine `release-check`: Ubuntu (Py 3.9–3.14) + macOS (Py 3.11, 3.14) — runs full `unittest discover` (includes `tests.test_stale_rc_identity`, `tests.test_qafix10_p3`)
 - `macos-app`, `holder-swift`, `ios-observe` on macOS runners
-- **No Windows jobs**
+- `macos-xcodegen-sync` (PR #121): `apps/macos/Scripts/check_xcodeproj_sync.sh`
+- `windows-engine` (PR #120): `windows-latest` / Python 3.12 — locking + platform-neutral subset; **not** required for merge; process supervision still gated
 
-This matches `pyproject.toml` POSIX classifier and `fcntl`-based leases.
+`pyproject.toml` still classifies `Operating System :: POSIX`. Lease/event/key
+locks use `src/runspecimen/filelock.py` (`fcntl.flock` on POSIX; ctypes
+`LockFileEx` on Windows).

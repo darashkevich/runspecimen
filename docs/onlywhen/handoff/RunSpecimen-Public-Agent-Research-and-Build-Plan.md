@@ -40,7 +40,7 @@ Build the proposal schema, human-readable review, policy decisions, lifecycle bi
 
 ## Current RunSpecimen baseline
 
-The installed `runspecimen about` reports version 0.2.0rc16, while the available integration guidance is packaged as rc15. Resolve this version difference during repository discovery.
+Current published identities (rechecked against the live tree): engine **0.2.0** final and Mac app candidate **0.2.0 (17)** (PR #122). Older planning notes that cited a pre-release cut as “current” are historical only.
 
 The installed CLI describes one human-approved bounded local run, provenance binding, a workspace lease, hash-chained events, and certificates. Its lifecycle is approve → preflight → run → postflight → verify. It explicitly says it is not an OS sandbox. The dashboard is read-only; plugins and agents cannot approve through the app. Local TTY approval is primary; optional paired remote human confirmation is not TTY-equivalent.
 
@@ -89,7 +89,7 @@ Separate the agent from authority:
 1. A human-owned control surface creates data grants and reviews evidence. The existing dashboard remains read-only.
 2. A trusted supervisor creates immutable input snapshots, starts a constrained runtime and owns policy state outside that runtime.
 3. The agent receives only a restricted session identity, approved input access, bounded scratch and reviewed tool interfaces.
-4. A proposal broker validates structured proposals and creates contracts. It cannot approve them on the agent's behalf.
+4. A proposal broker validates structured proposals and creates contracts. It cannot approve them through the app on the agent's behalf.
 5. The existing human approval/lifecycle authorizes one exact run. A trusted executor performs the permitted change and emits evidence.
 
 For the first file-change adapter, restrict execution to a typed patch operation on a user-selected output file, not a general shell string. If the current lifecycle requires a command, bind a fixed reviewed executor binary and immutable patch input in the contract. Confirm that this fits the real contract schema before implementation.
@@ -149,7 +149,7 @@ Do not advertise a generally secure public release merely because these estimate
 7. Model/provider outages, malformed responses, policy-store failures, receipt-write failures and disconnected approval surfaces fail closed; already-started effects are reported honestly.
 8. Audit exports exclude credentials and raw financial content by default; altered receipt chains are detected. Document same-user tampering limitations and test the protected-state boundary.
 9. CSV calculations reconcile on synthetic fixtures with refunds, duplicate rows, locale differences and mixed currencies. Unsupported formats produce visible warnings rather than confident totals.
-10. Existing RunSpecimen regression checks pass; dashboard remains read-only, agents cannot approve, and one approval does not authorize a swarm or multiple workspace runs.
+10. Existing RunSpecimen regression checks pass; dashboard remains read-only, agents cannot approve through the app, and one approval does not authorize a swarm or multiple workspace runs.
 
 ## Pilot and product decision
 
@@ -161,7 +161,7 @@ Stop or narrow the product if isolation requires broad permanent host access, us
 
 ## Handoff: Grok Bot
 
-Read this brief and inspect the actual RunSpecimen repository before proposing code changes. Reconcile the installed rc16 and integration-guidance rc15 versions. Produce: a current architecture map; preserved approval invariants; a threat model covering same-user tampering and gateway bypass; a decision on one supported managed runtime; a pinned-version integration/license comparison for AgentGate and Docker components; and acceptance fixtures for the first CSV-to-budget-file journey. Mark each item existing, reusable, new or unverified. Own the product/research/ADR documents. Do not create a new remote approval path or assume a named agent has an API. Hand Build small dependency-ordered tickets with measurable exits from this brief.
+Read this brief and inspect the actual RunSpecimen repository before proposing code changes. Confirm engine **0.2.0** and Mac app **0.2.0 (17)** against the live tree (do not treat older pre-release notes as current). Produce: a current architecture map; preserved approval invariants; a threat model covering same-user tampering and gateway bypass; a decision on one supported managed runtime; a pinned-version integration/license comparison for AgentGate and Docker components; and acceptance fixtures for the first CSV-to-budget-file journey. Mark each item existing, reusable, new or unverified. Own the product/research/ADR documents. Do not create a new remote approval path or assume a named agent has an API. Hand Build small dependency-ordered tickets with measurable exits from this brief.
 
 ## Handoff: Grok Build
 

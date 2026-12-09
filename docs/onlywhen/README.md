@@ -14,9 +14,10 @@ Tagline: **AI proposes. You decide.**
    decisions and UX. **Takes precedence** over older briefs in `handoff/`.
 2. This discovery pass — current-repo architecture, ADRs, threat model, fixtures,
    and M0/M1 tickets grounded in the **0.2.0 final** tree.
-3. Older rc notes inside `handoff/RunSpecimen-Public-Agent-Research-and-Build-Plan.md`
-   and `handoff/agent-permissions-brief.md` are **stale** for version identity
-   (they mention rc15/rc16). Treat engine identity as **0.2.0**.
+3. Older planning notes inside `handoff/RunSpecimen-Public-Agent-Research-and-Build-Plan.md`
+   and `handoff/agent-permissions-brief.md` that treated a pre-release cut as
+   current are **stale** for version identity. Treat engine identity as **0.2.0**
+   and the Mac app candidate as **0.2.0 (17)** (PR #122).
 
 ## Document index
 
@@ -28,6 +29,7 @@ Tagline: **AI proposes. You decide.**
 | [`agentgate-docker-comparison.md`](agentgate-docker-comparison.md) | Gateway vs isolation: a gateway alone does not isolate an unrestricted host agent |
 | [`acceptance-fixtures.md`](acceptance-fixtures.md) | Synthetic CSV → budget edit → rehearsal → approval → bounded run → Outcome Check |
 | [`tickets-m0-m1.md`](tickets-m0-m1.md) | Ordered M0/M1 build tickets with acceptance tests |
+| [`windows-port-status.md`](windows-port-status.md) | Live W0 status from #120 (`filelock.py`, `windows-engine` CI); complements OW-002 |
 | [`adrs/`](adrs/) | Architecture Decision Records OW-001 … OW-004 |
 | [`fixtures/`](fixtures/) | Synthetic statement / budget sample files for the first flow |
 | [`handoff/`](handoff/) | Original design handoff pack (planning context only) |
@@ -37,7 +39,7 @@ Tagline: **AI proposes. You decide.**
 | ADR | Recommendation |
 |---|---|
 | [OW-001 Mac app runtime](adrs/OW-001-mac-app-runtime.md) | **Evolve `apps/macos`** into the OnlyWhen Mac shell; keep the RunSpecimen engine and CLI boundary |
-| [OW-002 Windows support](adrs/OW-002-windows-support.md) | **Defer a full Windows engine port** behind Mac M0–M1; inventory is large (fcntl, signals, AF_UNIX, O_NOFOLLOW). Target a phased POSIX-abstraction + Job Objects path; honest multi-milestone effort |
+| [OW-002 Windows support](adrs/OW-002-windows-support.md) | **Defer full Windows support** behind Mac M0–M1; **W0 partly done** (#120: `filelock.py` + `windows-engine` CI). Job Objects / approve→verify still open |
 | [OW-003 iPhone app](adrs/OW-003-iphone-companion.md) | **Extend `apps/ios` Observe** into an OnlyWhen-branded companion; stay observe / optional Mac-armed confirm only; ship via TestFlight then App Store |
 | [OW-004 Installers](adrs/OW-004-installers.md) | Plan **Developer ID–signed notarized `.dmg`** (Mac), **signed `.exe` installer** (Windows, after port), **TestFlight** (iPhone). No signing or publishing in this pass |
 

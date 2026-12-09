@@ -23,7 +23,7 @@ Current repository reality:
 | Homebrew CLI | `packaging/homebrew/runspecimen.rb` → PyPI `runspecimen-0.2.0` |
 | Mac Developer ID app | `sign_and_notarize.sh` produces **`RunSpecimen-macos.zip`** (not DMG) |
 | Mac App Store | Archive / export scripts; historical submission docs; operator-owned |
-| Windows | **No** engine build, CI job, or installer scripts |
+| Windows | W0 engine locks + non-required `windows-engine` CI (#120); **no** installer scripts yet; approve→verify still open |
 | iOS | Observe project; TestFlight blocked on portal/account steps per ASC status |
 
 This ADR plans installer **design**. It authorizes **no** signing, notarization,
