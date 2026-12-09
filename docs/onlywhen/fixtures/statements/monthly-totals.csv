@@ -1,0 +1,7 @@
+month,total_eur,currency,note
+2026-06,30.00,EUR,synthetic aggregate
+2026-07,30.00,EUR,synthetic aggregate
+2026-08,32.00,EUR,synthetic aggregate
+2026-09,34.00,EUR,synthetic aggregate
+2026-10,36.00,EUR,synthetic aggregate
+2026-11,39.00,EUR,must equal sum of november-charges.csv

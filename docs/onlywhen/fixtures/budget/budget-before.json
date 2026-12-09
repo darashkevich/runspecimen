@@ -1,0 +1,13 @@
+{
+  "schema": "onlywhen.budget.fixture.v1",
+  "currency": "EUR",
+  "planned_annual_total_eur": "1200.00",
+  "categories": [
+    {
+      "id": "subscriptions",
+      "label": "Subscriptions",
+      "limit_eur": "35.00"
+    }
+  ],
+  "notes": "Synthetic planning file. No live payments."
+}
