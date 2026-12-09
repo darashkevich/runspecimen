@@ -200,3 +200,6 @@ class QA2PR79OpeningsTests(unittest.TestCase):
                 text,
                 f"{path} must not read the shared defaults suite",
             )
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macos / holder')

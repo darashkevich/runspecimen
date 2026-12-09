@@ -16,6 +16,7 @@ if str(SRC) not in sys.path:
 from runspecimen.errors import ApprovalError, LeaseError, PreflightError
 from runspecimen.lease import Lease, hold_workspace_lease
 from runspecimen.preflight import preflight
+from tests.platform_markers import posix_only_reason
 
 
 def _hold_workspace_lease_until_event(workspace: str, ready_evt, release_evt, done_evt) -> None:
@@ -97,6 +98,10 @@ class TestLease(RunSpecimenTestCase):
         self.assertFalse(lease.held)
         self.assertIsNone(lease.read_meta())
 
+    @posix_only_reason(
+        "POSIX inode-follows-flock: unlink while held replaces the path; "
+        "Windows LockFileEx refuses unlink of an open lock (WinError 32)"
+    )
     def test_same_user_unlink_replaces_the_held_lease(self) -> None:
         """A workspace lease is not guarantee (2). flock follows the inode, not the path."""
         first = Lease.for_workspace(self.ws, holder="first")
@@ -119,6 +124,20 @@ class TestLease(RunSpecimenTestCase):
         self.assertEqual(saved.read_bytes(), b"consumed\n")
         first.release()
         second.release()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows locked-file unlink semantics")
+    def test_unlink_held_lease_fails_while_locked(self) -> None:
+        """Windows refuses unlink of an open LockFileEx-held lease (stricter than POSIX)."""
+        lease = Lease.for_workspace(self.ws, holder="held")
+        lease.acquire()
+        try:
+            with self.assertRaises(PermissionError):
+                os.unlink(lease.lock_path)
+            self.assertTrue(lease.lock_path.exists())
+            self.assertTrue(lease.held)
+        finally:
+            # Release before tearDown so TemporaryDirectory rmtree can delete the lock.
+            lease.release()
 
     def test_status_metadata_only_describes_active_holder(self) -> None:
         from runspecimen.status import status_for

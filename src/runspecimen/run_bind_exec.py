@@ -30,6 +30,16 @@ import time
 from pathlib import Path
 
 
+def _require_posix_bind_exec() -> None:
+    # Stdlib-only: this file is exec'd by path as a helper and may not have the
+    # package on sys.path until installed; avoid importing runspecimen here.
+    if sys.platform == "win32":
+        raise RuntimeError(
+            "bind-exec process supervision (setsid/killpg/pdeathsig) is "
+            "not yet supported on Windows"
+        )
+
+
 def bind_argv(
     payload: list[str],
     *,
@@ -37,6 +47,7 @@ def bind_argv(
     lease_fd: int | None,
 ) -> list[str]:
     """Wrap *payload* so it dies with the supervising parent."""
+    _require_posix_bind_exec()
     helper = str(Path(__file__).resolve())
     argv = [sys.executable, helper, "--parent-pid", str(parent_pid)]
     if lease_fd is not None:
@@ -214,6 +225,7 @@ def _run_watchdog(parent: int, payload_pgid: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _require_posix_bind_exec()
     parser = argparse.ArgumentParser(prog="run-bind-exec")
     parser.add_argument("--parent-pid", type=int, required=True)
     parser.add_argument("--lease-fd", type=int, default=-1)

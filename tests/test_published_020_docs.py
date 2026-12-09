@@ -116,3 +116,6 @@ class Published020DocsTests(unittest.TestCase):
             "9cef7d0c2de75d013d29c0a79babbd15b6543f69cb3c059bb08b8ba717233e10",
         ):
             self.assertIn(digest, text)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('docs packaging')

@@ -372,9 +372,9 @@ from a draft. Do not publish the rc11 draft.
 
 ## 3b. Mac App Store (`com.darashkevich.runspecimen`)
 
-**Status (App Store Connect):** macOS version **historical 0.1.4 (9)** is **Removed from App Store** (EU trader status missing). Builds 5–8 were rejected or superseded. Removed from the Mac App Store (EU trader status missing). Build **14** (historical 0.1.5) was uploaded; next candidate is **0.1.6 (16)**. Yahor confirmed Mac historical 0.1.5 was withdrawn from review on 2026-10-18. Submission remains blocked on final QA closure.
+**Status (App Store Connect):** macOS version **historical 0.1.4 (9)** is **Removed from App Store** (EU trader status missing). Builds 5–8 were rejected or superseded. Removed from the Mac App Store (EU trader status missing). Build **14** (historical 0.1.5) was uploaded; next candidate is **0.2.0 (17)**. Yahor confirmed Mac historical 0.1.5 was withdrawn from review on 2026-10-18. Submission remains blocked on final QA closure.
 
-The Mac App Store listing is **not live**. **historical 0.1.4 (9)** is `Removed from App Store` (EU trader status missing). There is no public `apps.apple.com` URL. Next candidate is **0.1.6 (16)** and is not an upload. See [MACOS_APPSTORE_SUBMISSION.md](MACOS_APPSTORE_SUBMISSION.md).
+The Mac App Store listing is **not live**. **historical 0.1.4 (9)** is `Removed from App Store` (EU trader status missing). There is no public `apps.apple.com` URL. Next candidate is **0.2.0 (17)** and is not an upload. See [MACOS_APPSTORE_SUBMISSION.md](MACOS_APPSTORE_SUBMISSION.md).
 
 ### Working MAS build path (Yahor's Mac)
 

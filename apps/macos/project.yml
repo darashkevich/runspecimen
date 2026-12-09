@@ -71,8 +71,8 @@ targets:
         CFBundleIdentifier: com.darashkevich.runspecimen
         CFBundleName: RunSpecimen
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "0.1.6"
-        CFBundleVersion: "16"
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "17"
         ITSAppUsesNonExemptEncryption: false
         RSDistributionChannel: mas
         LSApplicationCategoryType: public.app-category.developer-tools
@@ -96,8 +96,8 @@ targets:
         # Frozen Homebrew runtime is arm64. Do not advertise an Intel slice
         # whose engine cannot launch. A universal runtime needs its own QA.
         ARCHS: arm64
-        MARKETING_VERSION: "0.1.6"
-        CURRENT_PROJECT_VERSION: "16"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "17"
         INFOPLIST_FILE: Config/Info-mas.plist
         PRODUCT_NAME: RunSpecimen
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

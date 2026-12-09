@@ -58,12 +58,12 @@ CANDIDATE_ENGINE_PINS = (
     ("apps/macos/asc-kit/README.md", r"Source engine on this branch: \*\*([^*]+)\*\*", ("python",)),
     (
         "apps/macos/asc-kit/STATUS.md",
-        r"This integrated branch is \*\*0\.1\.6 \(16\)\*\* / prepared engine \*\*([^*]+)\*\*",
+        r"This integrated branch is \*\*0\.2\.0 \(17\)\*\* / prepared engine \*\*([^*]+)\*\*",
         ("python",),
     ),
     (
         "apps/macos/asc-kit/STATUS.md",
-        r"\| Integrated candidate \| \*\*0\.1\.6 \(16\)\*\* .* prepared engine \*\*([^*]+)\*\*",
+        r"\| Integrated candidate \| \*\*0\.2\.0 \(17\)\*\* .* prepared engine \*\*([^*]+)\*\*",
         ("python",),
     ),
     ("apps/macos/asc-kit/metadata.md", r"\| Bundled engine \| ([0-9.]+(?:rc\d+)?) source", ("python",)),

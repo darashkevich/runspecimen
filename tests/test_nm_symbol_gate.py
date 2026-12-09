@@ -100,3 +100,6 @@ class NmSymbolGateNegativeTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertNotIn("beforeConsumptionDecision", first)
             self.assertTrue(obj.stat().st_mode & stat.S_IFREG)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('nm / native symbols')

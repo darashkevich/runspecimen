@@ -90,3 +90,6 @@ class RuntimeTrustChainTests(unittest.TestCase):
                 assert_path_chain(target, require_uid=os.getuid())
             self.assertIn("group-writable", str(ctx.exception))
             self.assertFalse(stat.S_ISLNK(target.lstat().st_mode))
+
+from tests.platform_markers import posix_only_module
+posix_only_module('POSIX permission checks')

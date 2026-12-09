@@ -699,3 +699,6 @@ class QualificationTests(unittest.TestCase):
             snap = stat.S_IMODE(holder.snapshot_base.stat().st_mode)
             self.assertEqual(snap & 0o006, 0)
             self.assertFalse((root / "enrollment.json").exists())
+
+from tests.platform_markers import posix_only_module
+posix_only_module('holder release ledger')

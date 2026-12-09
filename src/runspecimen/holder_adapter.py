@@ -35,6 +35,7 @@ from runspecimen.holder_io import (
     read_frame,
     write_frame,
 )
+from runspecimen.platform_support import require_posix
 from runspecimen.runtime import runtime_provenance
 
 HumanFor = Callable[[str, str], dict[str, Any]]
@@ -73,6 +74,7 @@ class AdapterServer:
         return self._admission.entered.wait(timeout=timeout)
 
     def start(self) -> None:
+        require_posix("AF_UNIX holder adapter")
         if self.socket_path.exists():
             self.socket_path.unlink()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -188,6 +190,7 @@ class HolderClient:
         self.device_secrets = dict(device_secrets or {})
 
     def call(self, body: dict[str, Any]) -> dict[str, Any]:
+        require_posix("AF_UNIX holder client")
         message = seal(self.caller_secret, caller_id=self.caller_id, body=body)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:

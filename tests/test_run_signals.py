@@ -81,3 +81,6 @@ class RunSignalTests(unittest.TestCase):
 
     def test_sigint_stops_contract_and_records_interruption(self) -> None:
         self.check_signal(signal.SIGINT)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('signal-based process supervision')
