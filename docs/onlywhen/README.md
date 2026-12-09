@@ -1,10 +1,13 @@
 # OnlyWhen — discovery / design pass
 
 **OnlyWhen** (capital O and W) is the planned consumer product built on the
-**RunSpecimen** engine (`0.2.0`, released 2026-12-07). This folder holds a
-docs-only discovery and design pass for planning. It authorizes **no** product
-code changes, approvals, merges, releases, deployments, signing, provisioning,
-purchases, or outreach.
+**RunSpecimen** engine (`0.2.0`, released 2026-12-07). This folder holds the
+discovery / design pass plus M0 progress notes. Architecture and ADRs are
+**Accepted by Yahor 2026-12-09** (live Docker proofs outstanding; protected
+mode refuses until they pass). Scoped product code for tickets such as
+OW-M0-04 lives in the engine (`src/runspecimen/coverage_status.py`). This
+pass still authorizes **no** approvals, merges, releases, deployments,
+signing, provisioning, purchases, or outreach.
 
 Tagline: **AI proposes. You decide.**
 

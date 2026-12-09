@@ -19,6 +19,7 @@ from runspecimen.coverage_status import (
     MODE_UNPROTECTED,
     STATUS_SUPPORTED,
     STATUS_UNSUPPORTED,
+    SUPPORTED_COVERAGE_SCHEMA_VERSIONS,
     CoverageStatusError,
     evaluate_coverage_status,
     protected_badge_allowed,
@@ -44,6 +45,14 @@ class CoverageStatusSchemaTests(unittest.TestCase):
             ),
         )
         self.assertEqual(CURRENT_COVERAGE_SCHEMA_VERSION, 1)
+        self.assertEqual(SUPPORTED_COVERAGE_SCHEMA_VERSIONS, frozenset({1}))
+
+    def test_unsupported_schema_version_fails_closed(self) -> None:
+        with self.assertRaises(CoverageStatusError) as ctx:
+            evaluate_coverage_status(**_all_supported(), schema_version=99)
+        self.assertIn("unsupported coverage schema_version: 99", str(ctx.exception))
+        with self.assertRaises(CoverageStatusError):
+            evaluate_coverage_status(**_all_supported(), schema_version=True)  # type: ignore[arg-type]
 
     def test_all_supported_allows_protected_badge(self) -> None:
         status = evaluate_coverage_status(**_all_supported())

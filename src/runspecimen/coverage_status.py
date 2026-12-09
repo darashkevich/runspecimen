@@ -97,6 +97,20 @@ def _normalize_status(value: Any, *, label: str) -> str:
     return value
 
 
+def _assert_supported_schema_version(version: Any) -> int:
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise CoverageStatusError("schema_version must be a JSON integer")
+    if version not in SUPPORTED_COVERAGE_SCHEMA_VERSIONS:
+        supported = ", ".join(
+            str(v) for v in sorted(SUPPORTED_COVERAGE_SCHEMA_VERSIONS)
+        )
+        raise CoverageStatusError(
+            f"unsupported coverage schema_version: {version} "
+            f"(supported: {supported})"
+        )
+    return version
+
+
 def evaluate_coverage_status(
     *,
     data_scope: str,
@@ -106,13 +120,16 @@ def evaluate_coverage_status(
     approval_channel: str,
     gateway_routing_present: bool = False,
     details: Mapping[str, str] | None = None,
+    schema_version: int = CURRENT_COVERAGE_SCHEMA_VERSION,
 ) -> CoverageStatus:
     """Evaluate the five coverage dimensions into mode + badge + gaps.
 
     ``gateway_routing_present`` is independent of the ``tool_routing``
     dimension status: a gateway may be present while still being incomplete
-    or unsupported as a reviewed routing surface.
+    or unsupported as a reviewed routing surface. Unsupported
+    ``schema_version`` values fail closed.
     """
+    version = _assert_supported_schema_version(schema_version)
     if not isinstance(gateway_routing_present, bool):
         raise CoverageStatusError("gateway_routing_present must be a bool")
 
@@ -155,7 +172,7 @@ def evaluate_coverage_status(
         badge = False
 
     return CoverageStatus(
-        schema_version=CURRENT_COVERAGE_SCHEMA_VERSION,
+        schema_version=version,
         dimensions=tuple(reports),
         mode=mode,
         protected_session_badge=badge,
