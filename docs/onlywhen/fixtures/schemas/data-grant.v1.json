@@ -1,0 +1,19 @@
+{
+  "schema_kind": "onlywhen.data_grant",
+  "schema_version": 1,
+  "grant_id": "grant-november-charges",
+  "resource_id": "stmt-november-charges",
+  "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "origin": "fixtures/statements/november-charges.csv",
+  "permitted_operations": [
+    "read_snapshot"
+  ],
+  "sensitivity": "financial",
+  "row_limit": 64,
+  "byte_limit": 65536,
+  "retention": "session",
+  "allowed_destinations": [
+    "local"
+  ],
+  "contract_version": 1
+}
