@@ -1,0 +1,41 @@
+{
+  "schema_kind": "onlywhen.proposal",
+  "schema_version": 1,
+  "proposal_id": "prop-budget-subs-limit",
+  "revision": 1,
+  "session_id": "sess-nov-2026-demo",
+  "agent": {
+    "identity": "onlywhen.sample-agent",
+    "version": "0.1.0-sample"
+  },
+  "operation": "budget_limit_patch",
+  "target": {
+    "path": "budget.json",
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "canonical_arguments": {
+    "category_id": "subscriptions",
+    "limit_eur_before": "35.00",
+    "limit_eur_after": "40.00",
+    "planned_annual_total_eur_before": "1200.00",
+    "planned_annual_total_eur_after": "1205.00"
+  },
+  "preconditions": [
+    "session_mode_allows_propose",
+    "target_sha256_matches",
+    "grant_budget_selected"
+  ],
+  "input_hashes": {
+    "budget-before.json": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "evidence_hashes": {
+    "november-charges.csv": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "expected_effects": [
+    "update_subscriptions_limit_eur_35_to_40",
+    "update_planned_annual_total_eur_1200_to_1205"
+  ],
+  "expires_at_unix": 1764886400,
+  "idempotency_key": "idem-budget-subs-limit-r1",
+  "contract_version": 1
+}

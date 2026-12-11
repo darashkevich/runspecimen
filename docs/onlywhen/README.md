@@ -5,8 +5,9 @@
 discovery / design pass plus M0 progress notes. Architecture and ADRs are
 **Accepted by Yahor 2026-12-09** (live Docker proofs outstanding; protected
 mode refuses until they pass). Scoped product code for tickets such as
-OW-M0-04 lives in the engine (`src/runspecimen/coverage_status.py`). This
-pass still authorizes **no** approvals, merges, releases, deployments,
+OW-M0-04 lives in the engine (`src/runspecimen/coverage_status.py`). M1
+schema validators (OW-M1-01) live in `src/runspecimen/onlywhen_schemas.py`.
+This pass still authorizes **no** approvals, merges, releases, deployments,
 signing, provisioning, purchases, or outreach.
 
 Tagline: **AI proposes. You decide.**
@@ -35,6 +36,7 @@ Tagline: **AI proposes. You decide.**
 | [`m0/OW-M0-03-managed-runtime.md`](m0/OW-M0-03-managed-runtime.md) | Managed runtime decision: **docker** — Accepted by Yahor 2026-12-09 (live Docker proofs outstanding; protected mode refuses until they pass) |
 | [`m0/OW-M0-05-license-pin-spike.md`](m0/OW-M0-05-license-pin-spike.md) | AgentGate / Docker license-pin spike (not approved for production without sign-off) |
 | [`m0/OW-M0-06-mac-shell-brand-spike.md`](m0/OW-M0-06-mac-shell-brand-spike.md) | Mac shell brand spike plan on `apps/macos` (OW-001; plan only) |
+| [`m1/OW-M1-01-session-grant-proposal-schemas.md`](m1/OW-M1-01-session-grant-proposal-schemas.md) | Session / DataGrant / Proposal / AuthorizationReference schemas (`onlywhen_schemas.py`; contract `version: 1` binding) |
 | [`windows-port-status.md`](windows-port-status.md) | Live W0 status from #120 (`filelock.py`, `windows-engine` CI); complements OW-002 |
 | [`adrs/`](adrs/) | Architecture Decision Records OW-001 … OW-004 |
 | [`fixtures/`](fixtures/) | Synthetic statement / budget sample files for the first flow |

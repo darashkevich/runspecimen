@@ -20,3 +20,7 @@ Files:
 | `budget/budget-before.json` | Category limit €35 before proposal |
 | `budget/budget-after.json` | Expected post-execution limit €40 |
 | `budget/budget-rehearsal-copy.json` | Copy used for rehearsal (starts at €35) |
+| `schemas/session.v1.json` | OW-M1-01 Session round-trip fixture |
+| `schemas/data-grant.v1.json` | OW-M1-01 DataGrant round-trip fixture |
+| `schemas/proposal.v1.json` | OW-M1-01 Proposal revision 1 fixture |
+| `schemas/authorization-reference.v1.json` | OW-M1-01 auth ref bound to revision 1 |

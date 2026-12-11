@@ -154,7 +154,7 @@ compatibility-sensitive.
 | Mac SwiftUI shell + PTY approve | **Existing** — evolve branding / UX |
 | Financial CSV analysis, Private Answers, proposal cards | **New** (product layer) |
 | Typed budget-file patch executor + rehearsal copies | **New** (bounded adapter on existing lifecycle) |
-| Session / DataGrant / Proposal domain objects | **New** — map onto versioned contracts |
+| Session / DataGrant / Proposal domain objects | **New (OW-M1-01)** — `src/runspecimen/onlywhen_schemas.py`; map onto contract `version: 1` |
 | Managed restricted agent runtime with coverage badge | **New** — fail closed if containment missing |
 | Windows engine + `.exe` installer | **Partial (W0):** stdlib `filelock.py` + `windows-engine` CI; approve→verify / Job Objects / installer still open — see ADR OW-002 / OW-004 and `windows-port-status.md` |
 | OnlyWhen `.dmg` pipeline | **Not present** (Developer ID ships zip today) |
