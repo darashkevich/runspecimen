@@ -12,11 +12,12 @@ stripped silently.
 
 Proposal revision
 -----------------
-Editing a proposal yields a new revision. Any prior
-``AuthorizationReference`` bound to an older revision is invalid for
-execution (``authorization_reference_valid`` returns False). An authorization
-reference is not a client-supplied ``approved: true`` flag; it binds
-contract hash, proposal revision, policy, executor, resources, and expiry.
+Editing a proposal yields a new revision and a fresh idempotency key. Any
+prior ``AuthorizationReference`` bound to an older revision is invalid for
+execution. ``authorization_reference_valid`` requires ``contract_hash`` and
+``now_unix`` (fail closed). An authorization reference is not a
+client-supplied ``approved: true`` flag; it binds contract hash, proposal
+revision, policy, executor, resources, and expiry.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from typing import Any, Mapping
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.paths import validate_id
-from runspecimen.schema import CURRENT_CONTRACT_VERSION, SUPPORTED_CONTRACT_VERSIONS
+from runspecimen.schema import CURRENT_CONTRACT_VERSION
 
 CURRENT_ONLYWHEN_SCHEMA_VERSION = 1
 SUPPORTED_ONLYWHEN_SCHEMA_VERSIONS = frozenset({1})
@@ -42,15 +43,18 @@ SESSION_MODES = frozenset({"analyze_only", "propose_changes"})
 SENSITIVITY_LEVELS = frozenset({"financial", "personal", "other"})
 MODEL_DESTINATION_KINDS = frozenset({"local", "cloud", "none"})
 
-# First-pack operations that proposals may name. Broader policy (allow /
-# propose-only / deny) is OW-M1-02; here we only validate shape.
-KNOWN_PROPOSAL_OPERATIONS = frozenset(
+# Closed first-pack operation vocabulary shared by Proposal.operation and
+# DataGrant.permitted_operations. Broader policy (allow / propose-only /
+# deny) is OW-M1-02; here unknown ops fail closed.
+FIRST_PACK_OPERATIONS = frozenset(
     {
         "budget_limit_patch",
         "read_snapshot",
         "rehearse_budget_patch",
     }
 )
+# Alias retained for callers/tests that named the proposal set.
+KNOWN_PROPOSAL_OPERATIONS = FIRST_PACK_OPERATIONS
 
 _HEX_CHARS = set("0123456789abcdefABCDEF")
 _MAX_STRING_CHARS = 16 * 1024
@@ -148,16 +152,45 @@ def _assert_schema_version(version: Any) -> int:
 
 
 def _assert_contract_version_binding(version: Any) -> int:
-    """Require binding to a supported RunSpecimen contract version (currently 1)."""
+    """Pin OnlyWhen objects to CURRENT_CONTRACT_VERSION (1), not the engine set.
+
+    A future engine ``SUPPORTED_CONTRACT_VERSIONS`` expansion must not auto-
+    accept OnlyWhen documents until this pin is raised deliberately.
+    """
     if isinstance(version, bool) or not isinstance(version, int):
         raise OnlyWhenSchemaError("contract_version must be a JSON integer")
-    if version not in SUPPORTED_CONTRACT_VERSIONS:
-        supported = ", ".join(str(v) for v in sorted(SUPPORTED_CONTRACT_VERSIONS))
+    if version != CURRENT_CONTRACT_VERSION:
         raise OnlyWhenSchemaError(
             f"unsupported contract_version binding: {version} "
-            f"(supported: {supported}; OnlyWhen maps onto contract version 1)"
+            f"(OnlyWhen requires contract_version == {CURRENT_CONTRACT_VERSION})"
         )
     return version
+
+
+def _require_first_pack_operations(
+    raw: Any, label: str
+) -> tuple[str, ...]:
+    """Parse a non-empty list of first-pack ops; unknown names fail closed."""
+    ops_raw = _require_list(raw, label)
+    ops: list[str] = []
+    for i, item in enumerate(ops_raw):
+        op = _require_str(item, f"{label}[{i}]")
+        if op not in FIRST_PACK_OPERATIONS:
+            raise OnlyWhenSchemaError(
+                f"unknown {label} operation {op!r}; "
+                f"known: {sorted(FIRST_PACK_OPERATIONS)}"
+            )
+        ops.append(op)
+    if not ops:
+        raise OnlyWhenSchemaError(f"{label} must be non-empty")
+    return tuple(ops)
+
+
+def default_revision_idempotency_key(proposal_id: str, revision: int) -> str:
+    """Path-safe idempotency key derived from proposal id + revision."""
+    if revision < 1:
+        raise OnlyWhenSchemaError("revision must be >= 1")
+    return _require_id(f"{proposal_id}-r{revision}", "idempotency_key")
 
 
 def _require_str_map(obj: Any, label: str) -> dict[str, str]:
@@ -482,10 +515,9 @@ def parse_data_grant(raw: Mapping[str, Any] | dict[str, Any]) -> DataGrant:
         )
     schema_version = _assert_schema_version(obj.get("schema_version"))
     contract_version = _assert_contract_version_binding(obj.get("contract_version"))
-    ops_raw = _require_list(obj.get("permitted_operations"), "permitted_operations")
-    ops = tuple(_require_str(item, f"permitted_operations[{i}]") for i, item in enumerate(ops_raw))
-    if not ops:
-        raise OnlyWhenSchemaError("permitted_operations must be non-empty")
+    ops = _require_first_pack_operations(
+        obj.get("permitted_operations"), "permitted_operations"
+    )
     dests_raw = _require_list(obj.get("allowed_destinations"), "allowed_destinations")
     dests = tuple(
         _require_str(item, f"allowed_destinations[{i}]") for i, item in enumerate(dests_raw)
@@ -579,10 +611,10 @@ def parse_proposal(raw: Mapping[str, Any] | dict[str, Any]) -> Proposal:
     if revision < 1:
         raise OnlyWhenSchemaError("revision must be >= 1")
     operation = _require_str(obj.get("operation"), "operation")
-    if operation not in KNOWN_PROPOSAL_OPERATIONS:
+    if operation not in FIRST_PACK_OPERATIONS:
         raise OnlyWhenSchemaError(
             f"unknown proposal operation {operation!r}; "
-            f"known: {sorted(KNOWN_PROPOSAL_OPERATIONS)}"
+            f"known: {sorted(FIRST_PACK_OPERATIONS)}"
         )
     preconditions_raw = _require_list(obj.get("preconditions"), "preconditions")
     preconditions = tuple(
@@ -671,8 +703,24 @@ def revise_proposal(
     expires_at_unix: int | None = None,
     idempotency_key: str | None = None,
 ) -> Proposal:
-    """Return a new proposal with ``revision + 1`` (invalidates prior auth refs)."""
+    """Return a new proposal with ``revision + 1`` (invalidates prior auth refs).
+
+    When ``idempotency_key`` is omitted, a fresh revision-derived key is
+    assigned so keys never collide across revisions. An explicit key that
+    equals the prior revision's key is refused.
+    """
     next_revision = proposal.revision + 1
+    if idempotency_key is None:
+        new_key = default_revision_idempotency_key(
+            proposal.proposal_id, next_revision
+        )
+    else:
+        new_key = _require_id(idempotency_key, "idempotency_key")
+        if new_key == proposal.idempotency_key:
+            raise OnlyWhenSchemaError(
+                "idempotency_key must change across proposal revisions; "
+                f"got reused key {new_key!r}"
+            )
     return Proposal(
         schema_version=proposal.schema_version,
         proposal_id=proposal.proposal_id,
@@ -707,11 +755,7 @@ def revise_proposal(
             if expires_at_unix is not None
             else proposal.expires_at_unix
         ),
-        idempotency_key=(
-            idempotency_key
-            if idempotency_key is not None
-            else proposal.idempotency_key
-        ),
+        idempotency_key=new_key,
         contract_version=proposal.contract_version,
     )
 
@@ -720,21 +764,26 @@ def authorization_reference_valid(
     auth: AuthorizationReference,
     proposal: Proposal,
     *,
-    contract_hash: str | None = None,
-    now_unix: int | None = None,
+    contract_hash: str,
+    now_unix: int,
 ) -> bool:
     """Return whether ``auth`` still authorizes ``proposal``.
 
-    A proposal revision bump, id mismatch, contract-hash mismatch, or expiry
-    invalidates the reference. Does not inspect or invent an ``approved`` flag.
+    ``contract_hash`` and ``now_unix`` are required (fail closed): callers
+    must not silently skip expiry or contract-hash checks. A proposal
+    revision bump, id mismatch, contract-hash mismatch, or expiry
+    invalidates the reference. Does not inspect or invent an ``approved``
+    flag.
     """
+    expected_hash = _require_sha256_hex(contract_hash, "contract_hash")
+    clock = _require_int(now_unix, "now_unix")
     if auth.proposal_id != proposal.proposal_id:
         return False
     if auth.proposal_revision != proposal.revision:
         return False
-    if contract_hash is not None and auth.contract_hash != contract_hash.lower():
+    if auth.contract_hash != expected_hash:
         return False
-    if now_unix is not None and now_unix > auth.expires_at_unix:
+    if clock > auth.expires_at_unix:
         return False
     return True
 

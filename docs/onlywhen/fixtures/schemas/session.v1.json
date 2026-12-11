@@ -7,7 +7,7 @@
     "identity": "onlywhen.sample-agent",
     "version": "0.1.0-sample"
   },
-  "mode": "analyze_only",
+  "mode": "propose_changes",
   "runtime_identity": "docker-protected-pending-proof",
   "policy_revision": "onlywhen.policy.pack.v1",
   "model_destination": {

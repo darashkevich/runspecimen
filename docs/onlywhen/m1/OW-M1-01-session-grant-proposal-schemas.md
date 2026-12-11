@@ -33,15 +33,28 @@ bound to the supported RunSpecimen contract generation.
 `OnlyWhenSchemaError`. Values are never stripped silently. This matches
 contract `version: 1` behavior in `docs/SCHEMA_COMPATIBILITY.md`.
 
+`contract_version` is pinned to `CURRENT_CONTRACT_VERSION` (1), not the
+engine's broader `SUPPORTED_CONTRACT_VERSIONS` set, so a future contract v2
+is not auto-accepted by OnlyWhen documents.
+
+First-pack `operation` / `permitted_operations` values are a closed set
+(`budget_limit_patch`, `read_snapshot`, `rehearse_budget_patch`); unknown
+names fail closed. Broader allow / propose-only / deny policy is OW-M1-02.
+
+`Proposal.target.path` is stored as a non-empty string here.
+**Path traversal / symlink escape validation is deferred to OW-M1-03**
+(immutable snapshot ingestion).
+
 ## Proposal revision → authorization invalidation
 
 1. A human-reviewed proposal starts at `revision: 1`.
 2. Any edit via `revise_proposal(...)` returns a new object with
-   `revision = previous + 1`.
+   `revision = previous + 1` and a **fresh** revision-derived
+   `idempotency_key` (or an explicit new key; reusing the prior key fails).
 3. An `AuthorizationReference` records `proposal_revision` at bind time.
-4. `authorization_reference_valid(auth, proposal)` returns **False** when
-   `auth.proposal_revision != proposal.revision` (or id / contract hash /
-   expiry mismatch).
+4. `authorization_reference_valid(auth, proposal, *, contract_hash, now_unix)`
+   requires both `contract_hash` and `now_unix` (fail closed — no silent skip)
+   and returns **False** when id / revision / contract hash / expiry mismatch.
 
 Opening a proposal card or displaying Terminal approve instructions does
 **not** create or refresh an authorization reference.
