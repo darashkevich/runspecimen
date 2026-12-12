@@ -5,7 +5,8 @@ Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
 OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
 ingestion landed; OW-M1-04 financial CSV fixture pack automation landed;
 OW-M1-05 evidence-backed finding objects landed; OW-M1-06 budget proposal +
-rehearsal landed; OW-M1-07 approve lifecycle dry integration landed  
+rehearsal landed; OW-M1-07 approve lifecycle dry integration landed;
+OW-M1-08 Outcome Check / Activity wiring landed  
 
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
@@ -232,11 +233,13 @@ approval in test harness that uses the real TTY gate or documented test doubles
 
 **Deliverable:** State machine UI model: proposed → awaiting auth → authorized →
 executing → executed → verified (+ terminal failures).  
+**Module:** `src/runspecimen/onlywhen_activity.py`  
+**Doc:** `m1/OW-M1-08-outcome-check-activity.md`  
 **Acceptance**
 
-- [ ] Distinct states for authorize vs execute vs verify
-- [ ] Green verified only after verify success fixture
-- [ ] Unknown outcome path requires reconciliation flag
+- [x] Distinct states for authorize vs execute vs verify
+- [x] Green verified only after verify success fixture
+- [x] Unknown outcome path requires reconciliation flag
 
 **Size:** S–M · **Depends on:** OW-M1-07
 

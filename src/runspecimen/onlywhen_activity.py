@@ -1,0 +1,812 @@
+"""OnlyWhen OW-M1-08 — Outcome Check wiring in the Activity model.
+
+State machine UI model:
+
+  proposed → awaiting_auth → authorized → executing → executed → verified
+
+plus terminal failures (failed / outcome_unknown / rejected / expired /
+revoked / conflicted). Authorize, execute, and verify stay distinct.
+Green ``verified`` appears **only** after a live engine ``verify_run_receipt``
+bound to the authorized run and the M1-07 ``promote_started`` /
+``promote_completed`` chained events (engine exact trailing-promote rule),
+plus an immediate pre-mint dirfd live re-check.
+
+Public ``OutcomeCheckSuccess`` minting without a live verify is closed
+(threat-model T10). Opening a proposal card never marks Activity verified.
+
+No model calls. No network. Never types ``APPROVE`` or passes
+``--human-invoked``. Does not weaken TTY approve, the read-only dashboard, or
+protected-mode coverage refusals. Disk writers (if any) stay pinned under the
+run state dir; this module does not mutate the live budget.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+import hashlib
+import json
+
+from runspecimen.certificate import load_certificate, verify_run_receipt
+from runspecimen.contract import load_contract
+from runspecimen.errors import CertificateError, LeaseError, RunSpecimenError
+from runspecimen.lease import hold_workspace_lease
+from runspecimen.onlywhen_approve import (
+    DEFAULT_CAMPAIGN_ID,
+    DEFAULT_CONTRACT_RELPATH,
+    DEFAULT_LIVE_BUDGET_RELPATH,
+    DEFAULT_RUN_ID,
+    BudgetApproveBinding,
+    OnlyWhenApproveError,
+    lookup_promote_events_for_binding,
+)
+import runspecimen.onlywhen_approve as _approve
+from runspecimen.onlywhen_budget import (
+    ACTIVITY_AUTHORIZE_STATES,
+    ACTIVITY_EXECUTE_STATES,
+    ACTIVITY_STATE_AUTHORIZED,
+    ACTIVITY_STATE_AWAITING_AUTH,
+    ACTIVITY_STATE_CARD_OPENED,
+    ACTIVITY_STATE_CONFLICTED,
+    ACTIVITY_STATE_EXECUTED,
+    ACTIVITY_STATE_EXECUTING,
+    ACTIVITY_STATE_EXPIRED,
+    ACTIVITY_STATE_FAILED,
+    ACTIVITY_STATE_OUTCOME_UNKNOWN,
+    ACTIVITY_STATE_PROPOSED,
+    ACTIVITY_STATE_REHEARSED,
+    ACTIVITY_STATE_REJECTED,
+    ACTIVITY_STATE_REVOKED,
+    ACTIVITY_STATE_VERIFIED,
+    ACTIVITY_STATES,
+    ACTIVITY_TERMINAL_FAILURE_STATES,
+    ACTIVITY_VERIFY_STATES,
+    CURRENT_BUDGET_SCHEMA_VERSION,
+    DEFAULT_BUDGET_AFTER_RELPATH,
+    ActivityView,
+    OnlyWhenBudgetError,
+    ProposalCard,
+    activity_state_is_verified,
+    budget_documents_financially_equal,
+    load_budget_document_nofollow,
+    open_proposal_card,
+    parse_budget_document,
+    _activity_view_from_live_outcome_check,
+    _mint_live_outcome_check_success,
+)
+from runspecimen.onlywhen_schemas import (
+    CURRENT_CONTRACT_VERSION,
+    Proposal,
+    OnlyWhenSchemaError,
+    parse_proposal,
+)
+from runspecimen.onlywhen_snapshots import (
+    DEFAULT_PER_FILE_BYTE_LIMIT,
+    OnlyWhenSnapshotError,
+)
+from runspecimen.paths import resolve_workspace, run_state_dir
+from runspecimen.state import load_state
+
+CURRENT_ACTIVITY_SCHEMA_VERSION = CURRENT_BUDGET_SCHEMA_VERSION
+SUPPORTED_ACTIVITY_SCHEMA_VERSIONS = frozenset({CURRENT_ACTIVITY_SCHEMA_VERSION})
+
+SCHEMA_KIND_ACTIVITY_TRANSITION = "onlywhen.activity_transition"
+
+# Legal forward transitions (fail closed on illegal jumps).
+_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    ACTIVITY_STATE_PROPOSED: frozenset(
+        {
+            ACTIVITY_STATE_CARD_OPENED,
+            ACTIVITY_STATE_REHEARSED,
+            ACTIVITY_STATE_AWAITING_AUTH,
+            ACTIVITY_STATE_EXPIRED,
+            ACTIVITY_STATE_REJECTED,
+        }
+    ),
+    ACTIVITY_STATE_CARD_OPENED: frozenset(
+        {
+            ACTIVITY_STATE_REHEARSED,
+            ACTIVITY_STATE_AWAITING_AUTH,
+            ACTIVITY_STATE_EXPIRED,
+            ACTIVITY_STATE_REJECTED,
+        }
+    ),
+    ACTIVITY_STATE_REHEARSED: frozenset(
+        {
+            ACTIVITY_STATE_AWAITING_AUTH,
+            ACTIVITY_STATE_EXPIRED,
+            ACTIVITY_STATE_REJECTED,
+        }
+    ),
+    ACTIVITY_STATE_AWAITING_AUTH: frozenset(
+        {
+            ACTIVITY_STATE_AUTHORIZED,
+            ACTIVITY_STATE_EXPIRED,
+            ACTIVITY_STATE_REJECTED,
+            ACTIVITY_STATE_REVOKED,
+        }
+    ),
+    ACTIVITY_STATE_AUTHORIZED: frozenset(
+        {
+            ACTIVITY_STATE_EXECUTING,
+            ACTIVITY_STATE_FAILED,
+            ACTIVITY_STATE_REVOKED,
+            ACTIVITY_STATE_EXPIRED,
+            ACTIVITY_STATE_CONFLICTED,
+        }
+    ),
+    ACTIVITY_STATE_EXECUTING: frozenset(
+        {
+            ACTIVITY_STATE_EXECUTED,
+            ACTIVITY_STATE_FAILED,
+            ACTIVITY_STATE_OUTCOME_UNKNOWN,
+            ACTIVITY_STATE_CONFLICTED,
+        }
+    ),
+    ACTIVITY_STATE_EXECUTED: frozenset(
+        {
+            ACTIVITY_STATE_VERIFIED,
+            ACTIVITY_STATE_OUTCOME_UNKNOWN,
+            ACTIVITY_STATE_FAILED,
+            ACTIVITY_STATE_CONFLICTED,
+        }
+    ),
+    ACTIVITY_STATE_VERIFIED: frozenset(),
+    ACTIVITY_STATE_FAILED: frozenset(),
+    ACTIVITY_STATE_OUTCOME_UNKNOWN: frozenset(),
+    ACTIVITY_STATE_REJECTED: frozenset(),
+    ACTIVITY_STATE_EXPIRED: frozenset(),
+    ACTIVITY_STATE_REVOKED: frozenset(),
+    ACTIVITY_STATE_CONFLICTED: frozenset(),
+}
+
+
+class OnlyWhenActivityError(RunSpecimenError):
+    """Activity state machine / Outcome Check refused (fail closed)."""
+
+
+@dataclass(frozen=True)
+class ActivityTransition:
+    """Record of one Activity state change (UI / tests; not authority)."""
+
+    schema_version: int
+    proposal_id: str
+    from_state: str
+    to_state: str
+    verified: bool
+    needs_reconciliation: bool
+    contract_version: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_kind": SCHEMA_KIND_ACTIVITY_TRANSITION,
+            "schema_version": self.schema_version,
+            "proposal_id": self.proposal_id,
+            "from_state": self.from_state,
+            "to_state": self.to_state,
+            "verified": self.verified,
+            "needs_reconciliation": self.needs_reconciliation,
+            "contract_version": self.contract_version,
+            "marks_activity_verified": self.to_state == ACTIVITY_STATE_VERIFIED
+            and self.verified,
+        }
+
+
+__all__ = [
+    "ACTIVITY_AUTHORIZE_STATES",
+    "ACTIVITY_EXECUTE_STATES",
+    "ACTIVITY_STATE_AUTHORIZED",
+    "ACTIVITY_STATE_AWAITING_AUTH",
+    "ACTIVITY_STATE_CARD_OPENED",
+    "ACTIVITY_STATE_CONFLICTED",
+    "ACTIVITY_STATE_EXECUTED",
+    "ACTIVITY_STATE_EXECUTING",
+    "ACTIVITY_STATE_EXPIRED",
+    "ACTIVITY_STATE_FAILED",
+    "ACTIVITY_STATE_OUTCOME_UNKNOWN",
+    "ACTIVITY_STATE_PROPOSED",
+    "ACTIVITY_STATE_REHEARSED",
+    "ACTIVITY_STATE_REJECTED",
+    "ACTIVITY_STATE_REVOKED",
+    "ACTIVITY_STATE_VERIFIED",
+    "ACTIVITY_STATES",
+    "ACTIVITY_TERMINAL_FAILURE_STATES",
+    "ACTIVITY_VERIFY_STATES",
+    "ActivityTransition",
+    "ActivityView",
+    "CURRENT_ACTIVITY_SCHEMA_VERSION",
+    "OnlyWhenActivityError",
+    "SCHEMA_KIND_ACTIVITY_TRANSITION",
+    "SUPPORTED_ACTIVITY_SCHEMA_VERSIONS",
+    "activity_authorized",
+    "activity_awaiting_auth",
+    "activity_executed",
+    "activity_executing",
+    "activity_failed",
+    "activity_outcome_unknown",
+    "activity_proposed",
+    "activity_state_is_verified",
+    "assert_activity_transition_allowed",
+    "derive_budget_activity_state",
+    "open_proposal_card",
+    "transition_record",
+    "verify_and_seal_budget_activity",
+]
+
+
+def _parse_proposal_arg(proposal: Proposal | Mapping[str, Any]) -> Proposal:
+    if isinstance(proposal, Mapping):
+        try:
+            return parse_proposal(proposal)
+        except OnlyWhenSchemaError as exc:
+            raise OnlyWhenActivityError(f"invalid proposal: {exc}") from exc
+    if isinstance(proposal, Proposal):
+        return proposal
+    raise OnlyWhenActivityError("proposal must be a Proposal or mapping")
+
+
+def assert_activity_transition_allowed(from_state: str, to_state: str) -> None:
+    """Refuse illegal Activity state jumps (fail closed)."""
+    if from_state not in ACTIVITY_STATES:
+        raise OnlyWhenActivityError(f"unknown from_state: {from_state!r}")
+    if to_state not in ACTIVITY_STATES:
+        raise OnlyWhenActivityError(f"unknown to_state: {to_state!r}")
+    allowed = _ALLOWED_TRANSITIONS.get(from_state, frozenset())
+    if to_state not in allowed:
+        raise OnlyWhenActivityError(
+            f"illegal Activity transition {from_state!r} → {to_state!r}"
+        )
+
+
+def transition_record(
+    previous: ActivityView | None,
+    nxt: ActivityView,
+) -> ActivityTransition:
+    """Build a transition record; refuses illegal jumps when previous is set."""
+    if not isinstance(nxt, ActivityView):
+        raise OnlyWhenActivityError("next view must be an ActivityView")
+    if previous is None:
+        from_state = ACTIVITY_STATE_PROPOSED
+    else:
+        if not isinstance(previous, ActivityView):
+            raise OnlyWhenActivityError("previous view must be an ActivityView")
+        if previous.proposal_id != nxt.proposal_id:
+            raise OnlyWhenActivityError("proposal_id mismatch across transition")
+        from_state = previous.state
+        assert_activity_transition_allowed(from_state, nxt.state)
+    return ActivityTransition(
+        schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+        proposal_id=nxt.proposal_id,
+        from_state=from_state,
+        to_state=nxt.state,
+        verified=nxt.verified,
+        needs_reconciliation=nxt.needs_reconciliation,
+        contract_version=nxt.contract_version,
+    )
+
+
+def _base_view(
+    *,
+    proposal_id: str,
+    state: str,
+    card_opened: bool,
+    contract_version: int = CURRENT_CONTRACT_VERSION,
+    needs_reconciliation: bool = False,
+    contract_hash: str | None = None,
+    campaign_id: str | None = None,
+    run_id: str | None = None,
+) -> ActivityView:
+    if state == ACTIVITY_STATE_VERIFIED:
+        raise OnlyWhenActivityError(
+            "verified Activity can only be minted by verify_and_seal_budget_activity"
+        )
+    try:
+        return ActivityView(
+            schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+            proposal_id=proposal_id,
+            state=state,
+            verified=False,
+            card_opened=card_opened,
+            needs_reconciliation=needs_reconciliation,
+            contract_version=contract_version,
+            contract_hash=contract_hash,
+            campaign_id=campaign_id,
+            run_id=run_id,
+        )
+    except OnlyWhenBudgetError as exc:
+        raise OnlyWhenActivityError(str(exc)) from exc
+
+
+def activity_proposed(
+    proposal: Proposal | Mapping[str, Any] | ProposalCard,
+) -> ActivityView:
+    """Initial proposed Activity (not verified)."""
+    if isinstance(proposal, ProposalCard):
+        return _base_view(
+            proposal_id=proposal.proposal_id,
+            state=ACTIVITY_STATE_PROPOSED,
+            card_opened=False,
+            contract_version=proposal.contract_version,
+        )
+    parsed = _parse_proposal_arg(proposal)
+    return _base_view(
+        proposal_id=parsed.proposal_id,
+        state=ACTIVITY_STATE_PROPOSED,
+        card_opened=False,
+        contract_version=parsed.contract_version,
+    )
+
+
+def activity_awaiting_auth(
+    binding: BudgetApproveBinding,
+    *,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+) -> ActivityView:
+    """Authorize phase: binding prepared; human TTY approve not yet settled."""
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    view = _base_view(
+        proposal_id=binding.proposal_id,
+        state=ACTIVITY_STATE_AWAITING_AUTH,
+        card_opened=card_opened,
+        contract_version=binding.contract_version,
+        contract_hash=binding.contract_hash.lower(),
+        campaign_id=DEFAULT_CAMPAIGN_ID,
+        run_id=DEFAULT_RUN_ID,
+    )
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
+def activity_authorized(
+    binding: BudgetApproveBinding,
+    *,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+) -> ActivityView:
+    """Authorize phase settled (human APPROVE already happened elsewhere)."""
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    view = _base_view(
+        proposal_id=binding.proposal_id,
+        state=ACTIVITY_STATE_AUTHORIZED,
+        card_opened=card_opened,
+        contract_version=binding.contract_version,
+        contract_hash=binding.contract_hash.lower(),
+        campaign_id=DEFAULT_CAMPAIGN_ID,
+        run_id=DEFAULT_RUN_ID,
+    )
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
+def activity_executing(
+    binding: BudgetApproveBinding,
+    *,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+) -> ActivityView:
+    """Execute phase in flight (preflight/run/promote not yet completed)."""
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    view = _base_view(
+        proposal_id=binding.proposal_id,
+        state=ACTIVITY_STATE_EXECUTING,
+        card_opened=card_opened,
+        contract_version=binding.contract_version,
+        contract_hash=binding.contract_hash.lower(),
+        campaign_id=DEFAULT_CAMPAIGN_ID,
+        run_id=DEFAULT_RUN_ID,
+    )
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
+def activity_executed(
+    binding: BudgetApproveBinding,
+    *,
+    promote_completed_event_hash: str,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+    needs_reconciliation: bool = False,
+) -> ActivityView:
+    """Execute phase complete (promote_completed observed). Not verified."""
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    if (
+        not isinstance(promote_completed_event_hash, str)
+        or len(promote_completed_event_hash) != 64
+    ):
+        raise OnlyWhenActivityError(
+            "promote_completed_event_hash must be a 64-char hex digest"
+        )
+    view = _base_view(
+        proposal_id=binding.proposal_id,
+        state=ACTIVITY_STATE_EXECUTED,
+        card_opened=card_opened,
+        contract_version=binding.contract_version,
+        needs_reconciliation=needs_reconciliation,
+        contract_hash=binding.contract_hash.lower(),
+        campaign_id=DEFAULT_CAMPAIGN_ID,
+        run_id=DEFAULT_RUN_ID,
+    )
+    # Attach promote hash via replace-safe construction fields.
+    try:
+        view = ActivityView(
+            schema_version=view.schema_version,
+            proposal_id=view.proposal_id,
+            state=ACTIVITY_STATE_EXECUTED,
+            verified=False,
+            card_opened=card_opened,
+            needs_reconciliation=needs_reconciliation,
+            contract_version=view.contract_version,
+            contract_hash=view.contract_hash,
+            campaign_id=view.campaign_id,
+            run_id=view.run_id,
+            promote_completed_event_hash=promote_completed_event_hash.lower(),
+        )
+    except OnlyWhenBudgetError as exc:
+        raise OnlyWhenActivityError(str(exc)) from exc
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
+def activity_failed(
+    proposal_id: str,
+    *,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+    contract_version: int = CURRENT_CONTRACT_VERSION,
+    contract_hash: str | None = None,
+    campaign_id: str | None = None,
+    run_id: str | None = None,
+) -> ActivityView:
+    """Terminal failure (executed side effect may or may not exist)."""
+    view = _base_view(
+        proposal_id=proposal_id,
+        state=ACTIVITY_STATE_FAILED,
+        card_opened=card_opened,
+        contract_version=contract_version,
+        needs_reconciliation=False,
+        contract_hash=contract_hash,
+        campaign_id=campaign_id,
+        run_id=run_id,
+    )
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
+def activity_outcome_unknown(
+    proposal_id: str,
+    *,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+    contract_version: int = CURRENT_CONTRACT_VERSION,
+    contract_hash: str | None = None,
+    campaign_id: str | None = None,
+    run_id: str | None = None,
+) -> ActivityView:
+    """Unknown outcome — always requires reconciliation (acceptance A6)."""
+    view = _base_view(
+        proposal_id=proposal_id,
+        state=ACTIVITY_STATE_OUTCOME_UNKNOWN,
+        card_opened=card_opened,
+        contract_version=contract_version,
+        needs_reconciliation=True,
+        contract_hash=contract_hash,
+        campaign_id=campaign_id,
+        run_id=run_id,
+    )
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
+def derive_budget_activity_state(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> ActivityView:
+    """Honest Activity state from binding + promote events + live budget.
+
+    Does not call approve. Does not mint verified (that requires
+    ``verify_and_seal_budget_activity``). Unknown promote paths set
+    ``needs_reconciliation``.
+    """
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    parsed = _parse_proposal_arg(proposal)
+    if binding.proposal_id != parsed.proposal_id:
+        raise OnlyWhenActivityError("binding proposal_id mismatch")
+    if binding.proposal_revision != parsed.revision:
+        raise OnlyWhenActivityError(
+            "binding proposal_revision mismatch; revision bump requires fresh review"
+        )
+
+    ws = resolve_workspace(workspace)
+    contract_path = ws / DEFAULT_CONTRACT_RELPATH
+    if not contract_path.is_file():
+        return activity_awaiting_auth(binding)
+
+    try:
+        started, completed = lookup_promote_events_for_binding(
+            ws, binding, now_unix=now_unix
+        )
+    except OnlyWhenApproveError:
+        # Approval not settled / planted — still awaiting auth.
+        return activity_awaiting_auth(binding)
+
+    contract = load_contract(contract_path)
+    state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    try:
+        phase = load_state(state_dir).get("phase")
+    except Exception:  # noqa: BLE001 — fail closed to unknown when unreadable
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
+
+    if completed is not None:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            card_opened=True,
+            needs_reconciliation=False,
+        )
+
+    if started is not None and completed is None:
+        # promote_started without completed — reconcile unless live already
+        # matches after (recovery path may still be pending).
+        try:
+            live_doc = load_budget_document_nofollow(
+                ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+            )
+            after_doc = load_budget_document_nofollow(
+                ws, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+            )
+            if budget_documents_financially_equal(live_doc, after_doc):
+                # Live matches after but completed event missing → unknown.
+                return activity_outcome_unknown(
+                    binding.proposal_id,
+                    contract_version=binding.contract_version,
+                    contract_hash=binding.contract_hash.lower(),
+                    campaign_id=contract.campaign_id,
+                    run_id=contract.run_id,
+                )
+        except OnlyWhenBudgetError:
+            pass
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
+
+    if phase in {"running", "preflighted"}:
+        return activity_executing(binding)
+    if phase in {"completed", "postflighted"}:
+        # Run finished but promote not started — still executing toward live.
+        return activity_executing(binding)
+    if phase in {"approved"}:
+        return activity_authorized(binding)
+
+    return activity_awaiting_auth(binding)
+
+
+def _recheck_live_after_under_lease(
+    workspace: Path,
+    *,
+    completed_body: Mapping[str, Any],
+    byte_limit: int,
+) -> tuple[bool, str | None]:
+    """Re-read live budget via dirfd + fstat under lease; check after binding.
+
+    Returns ``(ok, reason)``. On failure the caller must not mint verified.
+    """
+    try:
+        with hold_workspace_lease(workspace, holder="onlywhen-outcome-check"):
+            live_bytes = _approve._read_leaf_bytes_dirfd(
+                workspace,
+                (),
+                DEFAULT_LIVE_BUDGET_RELPATH,
+                byte_limit=byte_limit,
+                label="outcome-check-live",
+            )
+            live_digest = hashlib.sha256(live_bytes).hexdigest()
+            after_digest = str(completed_body.get("after_digest", "")).lower()
+            if after_digest and live_digest != after_digest:
+                return False, "live digest does not match promote after_digest"
+            try:
+                live_doc = parse_budget_document(
+                    json.loads(live_bytes.decode("utf-8"))
+                )
+                after_doc = load_budget_document_nofollow(
+                    workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+                )
+            except (
+                OnlyWhenBudgetError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+                OnlyWhenApproveError,
+            ) as exc:
+                return False, f"live re-check parse failed: {exc}"
+            if not budget_documents_financially_equal(live_doc, after_doc):
+                return False, "live no longer financially equals after fixture"
+            return True, None
+    except (LeaseError, OnlyWhenApproveError, OnlyWhenSnapshotError) as exc:
+        return False, str(exc)
+
+
+def verify_and_seal_budget_activity(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> ActivityView:
+    """Live Outcome Check: sole public path to ``state=verified``.
+
+    Requires:
+    1. Valid authorization binding + non-expired chained approval
+    2. Chained ``promote_started`` **and** ``promote_completed`` for this auth
+    3. Live budget financially equals the expected after fixture
+    4. Engine ``verify_run_receipt`` (bound promote trail + live provenance)
+    5. Immediate pre-mint dirfd re-check of live vs after (TOCTOU close)
+
+    On verify failure after a completed promote, returns ``executed`` with
+    ``needs_reconciliation=True`` (side effect remains visible). Unknown
+    promote paths return ``outcome_unknown`` with reconciliation required.
+    Never types ``APPROVE``. Never mutates the live budget.
+    """
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    parsed = _parse_proposal_arg(proposal)
+    if binding.proposal_id != parsed.proposal_id:
+        raise OnlyWhenActivityError("binding proposal_id mismatch")
+    if binding.proposal_revision != parsed.revision:
+        raise OnlyWhenActivityError(
+            "binding proposal_revision mismatch; revision bump requires fresh review"
+        )
+
+    ws = resolve_workspace(workspace)
+    contract_path = ws / DEFAULT_CONTRACT_RELPATH
+    if not contract_path.is_file():
+        raise OnlyWhenActivityError("pinned contract missing; prepare binding first")
+    contract = load_contract(contract_path)
+    if contract.contract_hash != binding.contract_hash:
+        raise OnlyWhenActivityError(
+            "contract hash changed since binding; refuse Outcome Check"
+        )
+
+    try:
+        started, completed = lookup_promote_events_for_binding(
+            ws, binding, now_unix=now_unix
+        )
+    except OnlyWhenApproveError as exc:
+        raise OnlyWhenActivityError(str(exc)) from exc
+
+    if started is None and completed is None:
+        raise OnlyWhenActivityError(
+            "Outcome Check requires promote_started/promote_completed for "
+            "this authorization; nothing to verify yet"
+        )
+
+    if started is not None and completed is None:
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
+
+    if completed is None or started is None:
+        raise OnlyWhenActivityError(
+            "Outcome Check requires chained promote_started and "
+            "promote_completed (promote_started alone is not enough to seal)"
+        )
+
+    completed_body = completed.body if isinstance(completed.body, dict) else {}
+
+    # Live after-state must match the expected fixture (executed side effect).
+    try:
+        live_doc = load_budget_document_nofollow(
+            ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+        )
+        after_doc = load_budget_document_nofollow(
+            ws, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except OnlyWhenBudgetError as exc:
+        raise OnlyWhenActivityError(str(exc)) from exc
+    if not budget_documents_financially_equal(live_doc, after_doc):
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    cert = load_certificate(state_dir)
+    if cert is None:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    try:
+        result = verify_run_receipt(
+            workspace=ws,
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+            contract=contract,
+            require_live_provenance=True,
+        )
+    except CertificateError:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    certificate_id = result.get("certificate_id")
+    if not isinstance(certificate_id, str) or len(certificate_id) != 64:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    # TOCTOU close: re-read live under lease immediately before mint.
+    ok_recheck, _reason = _recheck_live_after_under_lease(
+        ws, completed_body=completed_body, byte_limit=byte_limit
+    )
+    if not ok_recheck:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    live_success = _mint_live_outcome_check_success(
+        proposal_id=binding.proposal_id,
+        verify_receipt_sha256=certificate_id.lower(),
+        promote_completed_event_hash=str(completed.event_hash).lower(),
+        contract_hash=binding.contract_hash.lower(),
+        campaign_id=contract.campaign_id,
+        run_id=contract.run_id,
+        contract_version=binding.contract_version,
+    )
+    try:
+        sealed = _activity_view_from_live_outcome_check(live_success)
+    except OnlyWhenBudgetError as exc:
+        raise OnlyWhenActivityError(str(exc)) from exc
+
+    if not activity_state_is_verified(sealed):
+        raise OnlyWhenActivityError(
+            "live Outcome Check succeeded but Activity failed to seal verified"
+        )
+    return sealed

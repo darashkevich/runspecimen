@@ -1,0 +1,234 @@
+"""Engine certificate verify: bound trailing promote trail (exact rule).
+
+Plain receipts with no promote trail must verify exactly as before.
+After ``certificate_issued``, only:
+  - zero events, or
+  - exactly ``promote_started``, or
+  - exactly ``promote_started`` then ``promote_completed``
+are permitted, each bound to run_id / approval / proposal / contract /
+before+after digests; ``promote_completed`` must reference its started event.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+from tests.helpers import SRC, RunSpecimenTestCase, approve, base_contract, write_contract
+
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from runspecimen.approve import latest_approval_event  # noqa: E402
+from runspecimen.certificate import (  # noqa: E402
+    PROMOTE_COMPLETED_EVENT,
+    PROMOTE_LEGACY_EVENT,
+    PROMOTE_STARTED_EVENT,
+    verify_run_receipt,
+)
+from runspecimen.contract import load_contract  # noqa: E402
+from runspecimen.errors import CertificateError  # noqa: E402
+from runspecimen.events import EventLog  # noqa: E402
+from runspecimen.paths import run_state_dir  # noqa: E402
+from runspecimen.postflight import postflight  # noqa: E402
+from runspecimen.preflight import preflight  # noqa: E402
+from runspecimen.run import run_contract  # noqa: E402
+
+
+def _promote_body(
+    *,
+    campaign_id: str,
+    run_id: str,
+    approval_event_hash: str,
+    contract_hash: str,
+    proposal_id: str = "prop-budget-subs-limit",
+    proposal_revision: int = 1,
+    before_digest: str | None = None,
+    after_digest: str | None = None,
+) -> dict:
+    return {
+        "campaign_id": campaign_id,
+        "run_id": run_id,
+        "approval_event_hash": approval_event_hash,
+        "proposal_id": proposal_id,
+        "proposal_revision": proposal_revision,
+        "contract_hash": contract_hash.lower(),
+        "before_digest": (before_digest or ("b" * 64)).lower(),
+        "after_digest": (after_digest or ("a" * 64)).lower(),
+    }
+
+
+class TestCertificatePromoteTrail(RunSpecimenTestCase):
+    def _happy_path(self) -> Path:
+        cpath = write_contract(self.ws, "contract.json", base_contract())
+        approve(self.ws, cpath)
+        preflight(contract_path=cpath, workspace=self.ws)
+        run_contract(contract_path=cpath, workspace=self.ws)
+        postflight(contract_path=cpath, workspace=self.ws)
+        return cpath
+
+    def _append_bound_promote(
+        self,
+        *,
+        started_only: bool = False,
+        mutate_body: dict | None = None,
+        extra_event: tuple[str, dict] | None = None,
+        reorder: bool = False,
+        duplicate_started: bool = False,
+        legacy: bool = False,
+    ) -> None:
+        state_dir = run_state_dir(self.ws, "camp", "run-a")
+        log = EventLog.for_state_dir(state_dir)
+        approval = latest_approval_event(state_dir)
+        assert approval is not None
+        contract = load_contract(self.ws / "contract.json")
+        body = _promote_body(
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+            approval_event_hash=str(approval.event_hash),
+            contract_hash=contract.contract_hash,
+        )
+        if mutate_body:
+            body = {**body, **mutate_body}
+        if legacy:
+            log.append(PROMOTE_LEGACY_EVENT, dict(body))
+            return
+        if reorder:
+            # Illegal: completed before started.
+            log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+            log.append(PROMOTE_STARTED_EVENT, dict(body))
+            return
+        started = log.append(PROMOTE_STARTED_EVENT, dict(body))
+        if duplicate_started:
+            log.append(PROMOTE_STARTED_EVENT, dict(body))
+            return
+        if started_only:
+            return
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+        if extra_event is not None:
+            etype, ebody = extra_event
+            log.append(etype, ebody)
+        # Silence unused warning for started when not needed.
+        _ = started
+
+    def test_plain_receipt_still_verifies_final_certificate_issued(self) -> None:
+        cpath = self._happy_path()
+        contract = load_contract(cpath)
+        result = verify_run_receipt(
+            workspace=self.ws,
+            campaign_id="camp",
+            run_id="run-a",
+            contract=contract,
+            require_live_provenance=True,
+        )
+        self.assertTrue(result["ok"])
+        types = [
+            r.type
+            for r in EventLog.for_state_dir(
+                run_state_dir(self.ws, "camp", "run-a")
+            ).read_all()
+        ]
+        self.assertEqual(types[-1], "certificate_issued")
+
+    def test_promote_started_only_verifies(self) -> None:
+        cpath = self._happy_path()
+        self._append_bound_promote(started_only=True)
+        contract = load_contract(cpath)
+        result = verify_run_receipt(
+            workspace=self.ws,
+            campaign_id="camp",
+            run_id="run-a",
+            contract=contract,
+            require_live_provenance=True,
+        )
+        self.assertTrue(result["ok"])
+
+    def test_promote_started_then_completed_verifies(self) -> None:
+        cpath = self._happy_path()
+        self._append_bound_promote()
+        contract = load_contract(cpath)
+        result = verify_run_receipt(
+            workspace=self.ws,
+            campaign_id="camp",
+            run_id="run-a",
+            contract=contract,
+            require_live_provenance=True,
+        )
+        self.assertTrue(result["ok"])
+
+    def test_refuse_reordered_trail(self) -> None:
+        self._happy_path()
+        self._append_bound_promote(reorder=True)
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertRegex(str(ctx.exception).lower(), r"promote|trail|begin")
+
+    def test_refuse_duplicate_started(self) -> None:
+        self._happy_path()
+        self._append_bound_promote(duplicate_started=True)
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"extra|duplicate|refuse|promote_completed|promote_started",
+        )
+
+    def test_refuse_legacy_promote_event(self) -> None:
+        self._happy_path()
+        self._append_bound_promote(legacy=True)
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertIn(PROMOTE_LEGACY_EVENT, str(ctx.exception))
+
+    def test_refuse_foreign_run_id_binding(self) -> None:
+        self._happy_path()
+        self._append_bound_promote(mutate_body={"run_id": "other-run"})
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertIn("run_id", str(ctx.exception).lower())
+
+    def test_refuse_foreign_approval_hash(self) -> None:
+        self._happy_path()
+        self._append_bound_promote(mutate_body={"approval_event_hash": "0" * 64})
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertIn("approval_event_hash", str(ctx.exception).lower())
+
+    def test_refuse_extra_event_after_completed(self) -> None:
+        self._happy_path()
+        self._append_bound_promote(
+            extra_event=("noise", {"x": 1}),
+        )
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertRegex(str(ctx.exception).lower(), r"extra|duplicate|refuse")
+
+    def test_refuse_mismatched_completed_bindings(self) -> None:
+        state_cpath = self._happy_path()
+        state_dir = run_state_dir(self.ws, "camp", "run-a")
+        log = EventLog.for_state_dir(state_dir)
+        approval = latest_approval_event(state_dir)
+        assert approval is not None
+        contract = load_contract(state_cpath)
+        body = _promote_body(
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+            approval_event_hash=str(approval.event_hash),
+            contract_hash=contract.contract_hash,
+        )
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        tampered = {**body, "after_digest": "f" * 64}
+        log.append(PROMOTE_COMPLETED_EVENT, tampered)
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertRegex(str(ctx.exception).lower(), r"match|binding|foreign")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+from tests.platform_markers import posix_only_module
+
+posix_only_module("process supervision / lifecycle")

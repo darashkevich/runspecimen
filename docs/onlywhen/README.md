@@ -14,7 +14,8 @@ automation (OW-M1-04) lives in `src/runspecimen/onlywhen_csv.py`;
 evidence-backed findings (OW-M1-05) live in
 `src/runspecimen/onlywhen_findings.py`; budget proposal + rehearsal (OW-M1-06)
 live in `src/runspecimen/onlywhen_budget.py`; approve-lifecycle dry integration
-(OW-M1-07) lives in `src/runspecimen/onlywhen_approve.py`.
+(OW-M1-07) lives in `src/runspecimen/onlywhen_approve.py`; Outcome Check /
+Activity wiring (OW-M1-08) lives in `src/runspecimen/onlywhen_activity.py`.
 This pass still authorizes **no** approvals, merges, releases, deployments,
 signing, provisioning, purchases, or outreach.
 
@@ -51,6 +52,7 @@ Tagline: **AI proposes. You decide.**
 | [`m1/OW-M1-05-evidence-backed-findings.md`](m1/OW-M1-05-evidence-backed-findings.md) | Evidence-backed finding objects (`onlywhen_findings.py`; cited rows + calculation trace; no “verified savings”) |
 | [`m1/OW-M1-06-budget-proposal-rehearsal.md`](m1/OW-M1-06-budget-proposal-rehearsal.md) | Typed budget patch + proposal card + non-authoritative rehearsal (`onlywhen_budget.py`) |
 | [`m1/OW-M1-07-approve-lifecycle-bind.md`](m1/OW-M1-07-approve-lifecycle-bind.md) | Bind proposal to TTY approve lifecycle; exact command + post-approval preflight/run/postflight + leased promote resume (`onlywhen_approve.py`) |
+| [`m1/OW-M1-08-outcome-check-activity.md`](m1/OW-M1-08-outcome-check-activity.md) | Activity authorize→execute→verify state machine + live Outcome Check seal (`onlywhen_activity.py`); public OutcomeCheckSuccess mint closed |
 | [`windows-port-status.md`](windows-port-status.md) | Live W0 status from #120 (`filelock.py`, `windows-engine` CI); complements OW-002 |
 | [`adrs/`](adrs/) | Architecture Decision Records OW-001 … OW-004 |
 | [`fixtures/`](fixtures/) | Synthetic statement / budget sample files for the first flow |
