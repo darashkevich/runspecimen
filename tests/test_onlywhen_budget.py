@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -22,6 +23,7 @@ from runspecimen.coverage_status import (  # noqa: E402
     STATUS_UNSUPPORTED,
     evaluate_coverage_status,
 )
+from runspecimen import onlywhen_budget as budget_mod  # noqa: E402
 from runspecimen.onlywhen_budget import (  # noqa: E402
     ACTIVITY_STATE_CARD_OPENED,
     ACTIVITY_STATE_VERIFIED,
@@ -35,27 +37,33 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     HANDOFF_LIMIT_EUR_BEFORE,
     REHEARSAL_LABEL_NON_AUTHORITATIVE,
     OnlyWhenBudgetError,
+    OutcomeCheckSuccess,
+    TypedBudgetPatch,
     activity_state_is_verified,
+    activity_view_from_outcome_check_success,
     apply_typed_budget_patch,
     assert_proposal_matches_patch,
     budget_documents_financially_equal,
     build_proposal_card,
     handoff_subscriptions_limit_patch,
     load_budget_document_nofollow,
-    mark_activity_verified_after_outcome_check,
     open_proposal_card,
     parse_budget_document,
     parse_typed_budget_patch,
     patch_from_proposal,
+    proposal_card_from_dict,
     rehearse_budget_patch_on_copy,
     seed_rehearsal_copy_from_before,
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
-    finding_prose_render_sequence,
+    finding_prose_display_lines,
     findings_from_fixture_pack,
     serialize_finding,
 )
-from runspecimen.onlywhen_schemas import parse_proposal  # noqa: E402
+from runspecimen.onlywhen_schemas import (  # noqa: E402
+    CURRENT_CONTRACT_VERSION,
+    parse_proposal,
+)
 
 FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
 BUDGET_DIR = FIXTURES / "budget"
@@ -151,12 +159,40 @@ class OnlyWhenRehearsalTests(unittest.TestCase):
             rehearse_budget_patch_on_copy(self.ws)
         self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
 
-    def test_rehearsal_refuses_identical_before_path(self) -> None:
-        with self.assertRaises(OnlyWhenBudgetError):
+    def test_rehearsal_refuses_attacker_chosen_relpaths(self) -> None:
+        # P3(c): pinned fixture paths — before-path as rehearsal refuses.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
             rehearse_budget_patch_on_copy(
                 self.ws,
                 rehearsal_relpath=DEFAULT_BUDGET_BEFORE_RELPATH,
             )
+        self.assertIn("pinned", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError):
+            rehearse_budget_patch_on_copy(
+                self.ws,
+                expected_after_relpath="docs/onlywhen/fixtures/budget/evil-after.json",
+            )
+
+    def test_rehearsal_refuses_arbitrary_typed_patch(self) -> None:
+        # P3(c): handoff amounts only.
+        other = TypedBudgetPatch(
+            schema_version=1,
+            category_id="subscriptions",
+            currency="EUR",
+            limit_eur_before=Decimal("35.00"),
+            limit_eur_after=Decimal("99.00"),
+            planned_annual_total_eur_before=Decimal("1200.00"),
+            planned_annual_total_eur_after=Decimal("1999.00"),
+            contract_version=CURRENT_CONTRACT_VERSION,
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws, patch=other)
+        self.assertIn("pinned", str(ctx.exception).lower())
+        # Identical handoff object is accepted.
+        result = rehearse_budget_patch_on_copy(
+            self.ws, patch=handoff_subscriptions_limit_patch()
+        )
+        self.assertTrue(result.matches_expected_after)
 
 
 class OnlyWhenProposalCardTests(unittest.TestCase):
@@ -181,16 +217,57 @@ class OnlyWhenProposalCardTests(unittest.TestCase):
         self.assertFalse(payload["rehearsal_authoritative"])
         self.assertGreaterEqual(len(payload["evidence"]), 1)
         self.assertEqual(payload["evidence"][0]["finding_id"], findings[0].finding_id)
+        self.assertEqual(len(payload["findings"]), len(findings))
 
-        # Finding prose on the card is gated + ordered (T13).
-        expected_prose = finding_prose_render_sequence(findings[0])
-        self.assertEqual(card.finding_prose[: len(expected_prose)], expected_prose)
+        # Finding prose on the card is derived (T13) — never a stored field.
+        expected_prose = finding_prose_display_lines(findings[0])
+        self.assertEqual(
+            card.finding_prose_display_lines()[: len(expected_prose)],
+            expected_prose,
+        )
         self.assertEqual(
             [entry["field"] for entry in payload["finding_prose"][:3]],
             ["finding_id", "title", "summary"],
         )
-        # serialize_finding already ran; banned claims cannot appear.
+        self.assertFalse(hasattr(card, "finding_prose"))
         serialize_finding(findings[0])
+
+    def test_raw_finding_prose_replace_refused_and_cannot_split_verified_savings(
+        self,
+    ) -> None:
+        # P2 repro: replace(card, finding_prose=(...split...)) must not open /
+        # emit "verified savings".
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        findings = findings_from_fixture_pack(ROOT)
+        card = build_proposal_card(proposal, findings=findings)
+
+        with self.assertRaises(TypeError):
+            dataclasses.replace(
+                card,
+                finding_prose=(
+                    ("title", "veri"),
+                    ("summary", "fied sav"),
+                    ("labels[0]", "ings"),
+                ),
+            )
+
+        # from_dict also refuses raw finding_prose input.
+        payload = card.to_dict()
+        payload["finding_prose"] = [
+            {"field": "title", "text": "veri"},
+            {"field": "summary", "text": "fied sav"},
+            {"field": "labels", "text": "ings"},
+        ]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload)
+        self.assertIn("finding_prose is not accepted", str(ctx.exception))
+
+        # Happy path still derives prose; concatenated display must not form
+        # the banned claim (findings gates already enforce this).
+        opened = open_proposal_card(card, now_unix=1)
+        self.assertEqual(opened.state, ACTIVITY_STATE_CARD_OPENED)
+        joined = "".join(text for _name, text in card.finding_prose_display_lines())
+        self.assertNotIn("verifiedsavings", joined.replace(" ", "").lower())
 
     def test_agent_prose_cannot_replace_canonical_args(self) -> None:
         proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
@@ -221,23 +298,46 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
     def test_opening_card_is_not_verified(self) -> None:
         proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
         card = build_proposal_card(proposal)
-        view = open_proposal_card(card)
+        view = open_proposal_card(card, now_unix=1)
         self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
         self.assertTrue(view.card_opened)
         self.assertFalse(view.verified)
         self.assertFalse(activity_state_is_verified(view))
 
-        verified = mark_activity_verified_after_outcome_check(
-            card.proposal_id, outcome_check_passed=True
+        verified = activity_view_from_outcome_check_success(
+            OutcomeCheckSuccess(
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="a" * 64,
+            )
         )
         self.assertEqual(verified.state, ACTIVITY_STATE_VERIFIED)
         self.assertTrue(activity_state_is_verified(verified))
         self.assertNotEqual(view.state, verified.state)
 
-    def test_verified_refused_without_outcome_check(self) -> None:
+    def test_open_refuses_expired_card(self) -> None:
+        # P3(a): expires_at_unix <= now_unix refuses.
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=card.expires_at_unix)
+        self.assertIn("expired", str(ctx.exception).lower())
         with self.assertRaises(OnlyWhenBudgetError):
-            mark_activity_verified_after_outcome_check(
-                "prop-budget-subs-limit", outcome_check_passed=False
+            open_proposal_card(card, now_unix=card.expires_at_unix + 1)
+        # Still openable before expiry.
+        view = open_proposal_card(card, now_unix=card.expires_at_unix - 1)
+        self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
+
+    def test_verified_requires_outcome_check_success_object(self) -> None:
+        # P3(b): no public bool forge API.
+        self.assertFalse(
+            hasattr(budget_mod, "mark_activity_verified_after_outcome_check")
+        )
+        with self.assertRaises(OnlyWhenBudgetError):
+            activity_view_from_outcome_check_success(True)  # type: ignore[arg-type]
+        with self.assertRaises(OnlyWhenBudgetError):
+            OutcomeCheckSuccess(
+                proposal_id="prop-budget-subs-limit",
+                verify_receipt_sha256="not-a-digest",
             )
 
 

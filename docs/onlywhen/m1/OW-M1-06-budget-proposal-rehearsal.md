@@ -77,17 +77,28 @@ rehearsal destination refuse.
 - **expiry** — `expires_at_unix`
 - **approval method** — `local_tty_approve` (display only; does not settle)
 
-Attached findings are validated with `serialize_finding` /
-`finding_prose_render_sequence` (allowlist + claim skeleton + T13 order:
-`finding_id`, `title`, `summary`, `labels`, `expression`, step labels).
-Policy `budget_limit_patch` remains `propose_only`.
+Attached findings are **carried as `Finding` objects** (rebuilt via
+`finding_from_dict` in `ProposalCard.__post_init__`). Display prose is
+**always derived** with `finding_prose_display_lines` (T13 order) — never
+stored or accepted as raw split fields (`proposal_card_from_dict` refuses
+`finding_prose` input). Policy `budget_limit_patch` remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 
-`open_proposal_card` returns `ActivityView` with `state=card_opened`,
-`verified=False`. Green verified requires
-`mark_activity_verified_after_outcome_check(..., outcome_check_passed=True)`
-(Outcome Check wiring is OW-M1-07 / OW-M1-08). Threat-model **T10**.
+`open_proposal_card(card, *, now_unix=…)` returns `ActivityView` with
+`state=card_opened`, `verified=False`, and refuses expired cards
+(`expires_at_unix <= now_unix`). Green verified requires a typed
+`OutcomeCheckSuccess` via `activity_view_from_outcome_check_success` (not a
+caller-supplied bool). Outcome Check wiring is OW-M1-07 / OW-M1-08.
+Threat-model **T10**.
+
+## Rehearsal pin
+
+`rehearse_budget_patch_on_copy` is pinned to the handoff patch amounts and
+the default fixture relpaths under the workspace. Arbitrary
+`TypedBudgetPatch` values and attacker-chosen relpaths refuse. Policy still
+decides by **operation table only** (open M1-02 P3 on `resource.kind` /
+path binding) — see threat-model **T14**.
 
 ## API
 
@@ -96,13 +107,14 @@ Policy `budget_limit_patch` remains `propose_only`.
 - `parse_budget_document` / `load_budget_document_nofollow`
 - `apply_typed_budget_patch` / `budget_documents_financially_equal`
 - `patch_from_proposal` / `assert_proposal_matches_patch`
-- `build_proposal_card` / `ProposalCard`
+- `build_proposal_card` / `ProposalCard` / `proposal_card_from_dict`
 - `open_proposal_card` / `ActivityView` / `activity_state_is_verified`
+- `OutcomeCheckSuccess` / `activity_view_from_outcome_check_success`
 - `rehearse_budget_patch_on_copy` / `RehearsalResult`
 - `seed_rehearsal_copy_from_before` (test / fixture helper)
 
-Findings helpers used (OW-M1-05 additive exports):
-`finding_prose_render_sequence`, `assert_user_visible_finding_text`.
+Findings helpers used: `finding_prose_display_lines`, `finding_from_dict`,
+`serialize_finding`.
 
 ## Tests
 
