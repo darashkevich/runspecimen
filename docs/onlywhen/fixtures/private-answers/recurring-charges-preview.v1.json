@@ -1,0 +1,48 @@
+{
+  "schema_kind": "onlywhen.private_answer_preview",
+  "schema_version": 1,
+  "preview_id": "pa-november-recurring-2026",
+  "query": "What are my recurring charges?",
+  "period_label": "2026-11",
+  "transmission_state": "preview",
+  "transmitted": false,
+  "disclosed_fields": [
+    "amount",
+    "currency",
+    "disclosure_alias",
+    "period_kind"
+  ],
+  "kept_local": [
+    "source_files",
+    "account_identifiers",
+    "merchant_names",
+    "exact_dates",
+    "raw_rows",
+    "unrelated_purchases"
+  ],
+  "items": [
+    {
+      "disclosure_alias": "Merchant A",
+      "period_kind": "Monthly",
+      "amount": "12.00",
+      "currency": "EUR"
+    },
+    {
+      "disclosure_alias": "Merchant B",
+      "period_kind": "Monthly",
+      "amount": "18.00",
+      "currency": "EUR"
+    },
+    {
+      "disclosure_alias": "Merchant C",
+      "period_kind": "Monthly",
+      "amount": "9.00",
+      "currency": "EUR"
+    }
+  ],
+  "model_destination": {
+    "kind": "local",
+    "label": "On this Mac"
+  },
+  "finding": null
+}

@@ -75,7 +75,7 @@ exclusivity, or that a gateway alone isolates an unrestricted host agent.
 | T4 | Path traversal / symlink swap on snapshot or budget target | `O_NOFOLLOW` / nofollow reads; path escape fail-closed; recheck at preflight | TOCTOU races — revalidate under lease |
 | T5 | Stale approval reuse after budget or contract edit | Bind hashes; invalidate on revision; exclusive lease | Operator force-copies state trees |
 | T6 | Double execution / crash retry commits twice | Lease + recovery / abandon semantics; typed idempotent local patch | External systems without idempotency (out of first scope) |
-| T7 | Cloud model exfiltration inside allowlisted domain | Disclose fields; local-only mode disables cloud; minimize Private Answers payload | Content inside allowed request |
+| T7 | Cloud model exfiltration inside allowlisted domain | Disclose fields; local-only mode disables cloud; minimize Private Answers payload (OW-M1-10: allowlisted aliases/amounts only; preview ≠ transmitted; cloud mode fails closed without destination + field disclosure; account-id patterns refused in minimized JSON) | Content inside allowed request; minimization ≠ anonymity |
 | T8 | Same-user forges `approval.json` + event chain | Detect inconsistent planted approvals; optional Ed25519 with key unavailable to agent | Full rewrite of evidence still possible (E2) |
 | T9 | Companion LAN MITM | Default loopback; LAN requires TLS + fingerprint pin; no public control plane | Weak operator pairing hygiene |
 | T10 | Marking pending change “verified” from UI alone | Separate Activity states; green only after `verify` | Copy/marketing mistakes — review gates |
