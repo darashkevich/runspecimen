@@ -1,0 +1,370 @@
+"""OW-M1-05 evidence-backed finding objects (no model calls)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+from tests.helpers import ROOT, SRC
+
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from runspecimen.coverage_status import (  # noqa: E402
+    DOCKER_PROOFS_OUTSTANDING_DETAIL,
+    MODE_PROTECTED,
+    STATUS_UNSUPPORTED,
+    evaluate_coverage_status,
+)
+from runspecimen.onlywhen_csv import (  # noqa: E402
+    HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR,
+    HANDOFF_NOVEMBER_SUM_EUR,
+    ChargeRow,
+    analyze_charges_csv_text,
+)
+from runspecimen.onlywhen_findings import (  # noqa: E402
+    CERTAINTY_OBSERVED,
+    CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+    FINDING_KIND_MONTHLY_TOTAL,
+    FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+    LABEL_UNCERTAIN_MERCHANT_MATCH,
+    SCHEMA_KIND_FINDING,
+    CalculationStep,
+    CalculationTrace,
+    EvidenceCitation,
+    Finding,
+    OnlyWhenFindingError,
+    assert_evidence_bound,
+    build_november_total_finding,
+    build_uncertain_merchant_match_finding,
+    evidence_index_from_charge_rows,
+    finding_from_dict,
+    finding_to_json,
+    findings_from_fixture_pack,
+    make_finding,
+    november_finding_from_workspace,
+    serialize_finding,
+)
+
+FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
+NOVEMBER = FIXTURES / "statements" / "november-charges.csv"
+FINDING_FIXTURE = FIXTURES / "findings" / "november-total.v1.json"
+
+
+def _november_charges():
+    return analyze_charges_csv_text(NOVEMBER.read_text(encoding="utf-8"))
+
+
+class OnlyWhenNovemberFindingTests(unittest.TestCase):
+    def test_november_39_cites_three_rows(self) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        self.assertEqual(finding.kind, FINDING_KIND_MONTHLY_TOTAL)
+        self.assertEqual(finding.certainty, CERTAINTY_OBSERVED)
+        self.assertEqual(finding.amount, HANDOFF_NOVEMBER_SUM_EUR)
+        self.assertEqual(finding.currency, "EUR")
+        self.assertEqual(len(finding.evidence), 3)
+        cited_amounts = tuple(e.amount for e in finding.evidence)
+        self.assertEqual(cited_amounts, HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR)
+        self.assertEqual(
+            tuple(e.row_id for e in finding.evidence),
+            ("charge-1", "charge-2", "charge-3"),
+        )
+        self.assertEqual(
+            finding.calculation.expression,
+            "12.00 + 18.00 + 9.00 = 39.00",
+        )
+        self.assertIn("charge-1", finding.calculation.steps[0].row_ids)
+        payload = serialize_finding(finding)
+        self.assertEqual(payload["schema_kind"], SCHEMA_KIND_FINDING)
+        self.assertEqual(payload["amount"], "39.00")
+        self.assertEqual(
+            [e["amount"] for e in payload["evidence"]],
+            ["12.00", "18.00", "9.00"],
+        )
+
+    def test_november_finding_from_workspace_nofollow(self) -> None:
+        finding = november_finding_from_workspace(ROOT)
+        self.assertEqual(finding.amount, Decimal("39.00"))
+        self.assertEqual(len(finding.evidence), 3)
+
+    def test_findings_from_fixture_pack(self) -> None:
+        findings = findings_from_fixture_pack(ROOT)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].amount, Decimal("39.00"))
+
+
+class OnlyWhenUncertainMerchantMatchTests(unittest.TestCase):
+    def test_uncertain_merchant_match_visibly_labeled(self) -> None:
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+            ChargeRow(
+                "charge-2",
+                "2026-10-22",
+                "Streamlight Media LLC",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+        )
+        finding = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+            candidate_alias="Streamlight Media",
+        )
+        self.assertEqual(finding.kind, FINDING_KIND_UNCERTAIN_MERCHANT_MATCH)
+        self.assertEqual(finding.certainty, CERTAINTY_UNCERTAIN_MERCHANT_MATCH)
+        self.assertIn(LABEL_UNCERTAIN_MERCHANT_MATCH, finding.labels)
+        payload = serialize_finding(finding)
+        self.assertEqual(payload["certainty"], "uncertain_merchant_match")
+        self.assertIn("uncertain_merchant_match", payload["labels"])
+        blob = finding_to_json(finding)
+        self.assertIn("uncertain_merchant_match", blob)
+        self.assertIn("uncertain", finding.summary.lower())
+
+
+class OnlyWhenSerializerLanguageTests(unittest.TestCase):
+    def test_no_verified_savings_in_serializer(self) -> None:
+        finding = build_november_total_finding(
+            _november_charges(),
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        payload = serialize_finding(finding)
+        blob = json.dumps(payload).casefold()
+        self.assertNotIn("verified savings", blob)
+        self.assertNotIn("guaranteed savings", blob)
+
+    def test_construction_refuses_verified_savings_title(self) -> None:
+        charges = _november_charges()
+        rows = charges.rows[:1]
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        cite = EvidenceCitation(
+            row_id=rows[0].row_id,
+            amount=rows[0].amount,
+            currency=rows[0].currency,
+            merchant_alias=rows[0].merchant_alias,
+            date=rows[0].date,
+            source_relpath=source,
+        )
+        calc = CalculationTrace(
+            expression="12.00 = 12.00",
+            result_amount=Decimal("12.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label="solo",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(rows[0].row_id,),
+                ),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-bad-savings-claim",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Verified savings of €4",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+            )
+        self.assertIn("verified savings", str(ctx.exception).casefold())
+
+
+class OnlyWhenEvidenceBindingTests(unittest.TestCase):
+    def test_fabricated_row_id_refused(self) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        index = evidence_index_from_charge_rows(
+            charges.rows,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        fake = Finding(
+            schema_version=finding.schema_version,
+            finding_id=finding.finding_id,
+            kind=finding.kind,
+            certainty=finding.certainty,
+            title=finding.title,
+            summary=finding.summary,
+            currency=finding.currency,
+            amount=finding.amount,
+            evidence=(
+                EvidenceCitation(
+                    row_id="charge-999",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias="Ghost Merchant",
+                    date="2026-11-03",
+                    source_relpath=(
+                        "docs/onlywhen/fixtures/statements/november-charges.csv"
+                    ),
+                ),
+            ),
+            calculation=finding.calculation,
+            labels=finding.labels,
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(fake, index)
+        self.assertIn("unknown evidence", str(ctx.exception).lower())
+
+    def test_amount_mismatch_refused(self) -> None:
+        charges = _november_charges()
+        index = evidence_index_from_charge_rows(
+            charges.rows,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        bad = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("99.00"),
+            currency="EUR",
+            merchant_alias="Cafe Alba",
+            date="2026-11-03",
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        calc = CalculationTrace(
+            expression="99.00 = 99.00",
+            result_amount=Decimal("99.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label="tampered",
+                    amount=Decimal("99.00"),
+                    currency="EUR",
+                    row_ids=("charge-1",),
+                ),
+            ),
+        )
+        finding = Finding(
+            schema_version=1,
+            finding_id="finding-tampered-amount",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="Tampered",
+            summary="Observation",
+            currency="EUR",
+            amount=Decimal("99.00"),
+            evidence=(bad,),
+            calculation=calc,
+            labels=("observation",),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, index)
+        self.assertIn("amount mismatch", str(ctx.exception).lower())
+
+    def test_round_trip_fixture_binds(self) -> None:
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        finding = finding_from_dict(raw)
+        charges = _november_charges()
+        index = evidence_index_from_charge_rows(
+            charges.rows,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        assert_evidence_bound(finding, index)
+        self.assertEqual(finding.amount, Decimal("39.00"))
+        # Unknown fields fail closed.
+        bad = dict(raw)
+        bad["agent_prose"] = "trust me"
+        with self.assertRaises(OnlyWhenFindingError):
+            finding_from_dict(bad)
+
+
+class OnlyWhenFindingFilesystemAdversarialTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ow-m105-")
+        self.ws = Path(self._tmp.name)
+        statements = self.ws / "fixtures" / "statements"
+        statements.mkdir(parents=True)
+        self.nov = statements / "november-charges.csv"
+        self.nov.write_bytes(NOVEMBER.read_bytes())
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_symlink_csv_cannot_back_finding(self) -> None:
+        real = self.ws / "fixtures" / "statements" / "real.csv"
+        real.write_text(
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic\n"
+            "2026-11-14,Northline Transit,transit,18.00,EUR,synthetic\n"
+            "2026-11-22,Streamlight Media,subscriptions,9.00,EUR,synthetic\n",
+            encoding="utf-8",
+        )
+        link = self.ws / "fixtures" / "statements" / "link.csv"
+        os.symlink(real.name, link)
+        with self.assertRaises(OnlyWhenFindingError):
+            november_finding_from_workspace(
+                self.ws,
+                november_relpath="fixtures/statements/link.csv",
+            )
+
+    def test_path_escape_cannot_back_finding(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError):
+            november_finding_from_workspace(
+                self.ws, november_relpath="../outside.csv"
+            )
+        with self.assertRaises(OnlyWhenFindingError):
+            november_finding_from_workspace(
+                self.ws, november_relpath="/etc/passwd"
+            )
+
+    def test_source_relpath_escape_in_citation_refused(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError):
+            evidence_index_from_charge_rows(
+                _november_charges().rows,
+                source_relpath="../secrets.csv",
+            )
+
+    def test_workspace_happy_path_leaves_source_unchanged(self) -> None:
+        before = self.nov.read_bytes()
+        finding = november_finding_from_workspace(
+            self.ws,
+            november_relpath="fixtures/statements/november-charges.csv",
+        )
+        self.assertEqual(finding.amount, Decimal("39.00"))
+        self.assertEqual(self.nov.read_bytes(), before)
+
+
+class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
+    def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
+        findings_from_fixture_pack(ROOT)
+        status = evaluate_coverage_status(
+            data_scope=STATUS_UNSUPPORTED,
+            runtime_isolation=STATUS_UNSUPPORTED,
+            tool_routing=STATUS_UNSUPPORTED,
+            egress_policy=STATUS_UNSUPPORTED,
+            approval_channel=STATUS_UNSUPPORTED,
+            details={"runtime_isolation": DOCKER_PROOFS_OUTSTANDING_DETAIL},
+        )
+        self.assertFalse(status.protected_session_badge)
+        self.assertNotEqual(status.mode, MODE_PROTECTED)
+
+
+if __name__ == "__main__":
+    unittest.main()

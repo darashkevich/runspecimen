@@ -3,7 +3,8 @@
 **Status:** M0 architecture / ADRs / docker runtime accepted 2026-12-09 (live
 Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
 OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
-ingestion landed; OW-M1-04 financial CSV fixture pack automation landed  
+ingestion landed; OW-M1-04 financial CSV fixture pack automation landed;
+OW-M1-05 evidence-backed finding objects landed  
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -183,11 +184,13 @@ symlink/path escape tests.
 ### OW-M1-05 — Evidence-backed finding objects
 
 **Deliverable:** Finding type with cited row ids + calculation trace.  
+**Module:** `src/runspecimen/onlywhen_findings.py`  
+**Doc:** `m1/OW-M1-05-evidence-backed-findings.md`  
 **Acceptance**
 
-- [ ] November €39 finding cites three rows (€12, €18, €9)
-- [ ] Uncertain merchant match visibly labeled in fixture test
-- [ ] No “verified savings” language in finding serializer
+- [x] November €39 finding cites three rows (€12, €18, €9)
+- [x] Uncertain merchant match visibly labeled in fixture test
+- [x] No “verified savings” language in finding serializer
 
 **Size:** M · **Depends on:** OW-M1-04
 
