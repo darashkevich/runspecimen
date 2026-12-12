@@ -1,0 +1,142 @@
+# OW-M1-06 — Budget proposal + rehearsal-on-copy
+
+**Status:** Implemented (typed patch + proposal card + rehearsal writer)  
+**Module:** `src/runspecimen/onlywhen_budget.py`  
+**Depends on:** OW-M1-02 (`onlywhen_policy`), OW-M1-05 (`onlywhen_findings`)  
+**Also reuses:** OW-M1-01 (`onlywhen_schemas` Proposal), OW-M1-03
+(`onlywhen_snapshots` nofollow reads / path safety)  
+**Fixtures:** `docs/onlywhen/fixtures/budget/`, `fixtures/schemas/proposal.v1.json`
+
+## Purpose
+
+Typed **budget patch** object for the first-flow change
+(subscriptions limit **€35 → €40**, planned annual total **€1200 → €1205**)
+plus a **rehearsal writer** that applies the patch only to an app-owned
+`budget-rehearsal-copy.json`. Proposal **card** fields expose target,
+before/after, evidence, expiry, and approval method. Opening the card never
+marks Activity as verified.
+
+No model calls. No network. Never mutates the real before-file from the
+rehearsal path. Does not weaken TTY `APPROVE`, the read-only dashboard, or
+protected-mode coverage refusals. Agents never type `APPROVE` or pass
+`--human-invoked`. Live approve binding is OW-M1-07.
+
+## Acceptance (handoff / ticket)
+
+| Check | Expected |
+|---|---|
+| Rehearsal output | Financially equals `budget-after.json` (limit €40, annual €1205) |
+| Real before-file | Unchanged (€35 / €1200) after rehearsal |
+| Proposal card fields | target, before/after, evidence, expiry, approval method |
+| Opening card | ≠ verified Activity state |
+
+## Typed patch
+
+`TypedBudgetPatch` / `handoff_subscriptions_limit_patch()`:
+
+| Field | Before | After |
+|---|---|---|
+| `subscriptions.limit_eur` | `35.00` | `40.00` |
+| `planned_annual_total_eur` | `1200.00` | `1205.00` |
+| `currency` | `EUR` | `EUR` (first pack; no silent FX) |
+
+`apply_typed_budget_patch` is pure and fail-closed when the document’s
+before-values do not match the patch. Unknown JSON fields refuse.
+`Proposal.canonical_arguments` must equal the typed patch payload —
+agent prose cannot replace before/after (`assert_proposal_matches_patch`).
+
+Fixture `notes` are commentary and may differ across before / after /
+rehearsal copies. Acceptance equality for the typed patch is the **money
+and category state** (`budget_documents_financially_equal`), not byte-identity
+of notes.
+
+## Rehearsal-on-copy
+
+`rehearse_budget_patch_on_copy`:
+
+1. Evaluates policy `rehearse_budget_patch` on a
+   `budget_rehearsal_copy` resource — must be `allow`.
+2. Path-safety via `assert_proposal_target_path_safe` (dirfd / `O_NOFOLLOW`).
+3. Reads rehearsal + before via `read_workspace_relpath_bytes`.
+4. Applies the typed patch; refuses if result does not financially match
+   `budget-after.json`.
+5. Atomically writes **only** the rehearsal path.
+6. Re-reads the real before-file and fails closed if bytes changed.
+7. Labels the result `non_authoritative_rehearsal` (`authoritative=False`).
+
+Symlink rehearsal targets, path escape, and writing the before-path as the
+rehearsal destination refuse.
+
+## Proposal card
+
+`build_proposal_card` surfaces:
+
+- **target** — path + sha256 from the Proposal
+- **before/after** — from the typed patch (not free agent text)
+- **evidence** — finding ids (+ content digests) from OW-M1-05 `Finding`s
+- **expiry** — `expires_at_unix`
+- **approval method** — `local_tty_approve` (display only; does not settle)
+
+Attached findings are **carried as `Finding` objects** (rebuilt via
+`finding_from_dict` in `ProposalCard.__post_init__`). Display prose is
+**always derived** with `finding_prose_display_lines` (T13 order) — never
+stored or accepted as raw split fields (`proposal_card_from_dict` refuses
+`finding_prose` input). Policy `budget_limit_patch` remains `propose_only`.
+
+## Activity (card open ≠ verified)
+
+`open_proposal_card(card, *, now_unix=…)` returns `ActivityView` with
+`state=card_opened`, `verified=False`, and refuses expired cards
+(`expires_at_unix <= now_unix`). Green verified requires a typed
+`OutcomeCheckSuccess` via `activity_view_from_outcome_check_success`, which
+mints a module-private `_OutcomeCheckSeal`. Direct `ActivityView` /
+`dataclasses.replace` cannot forge verified. Outcome Check wiring is
+OW-M1-07 / OW-M1-08. Threat-model **T10**.
+
+## Rehearsal pin / write surface
+
+Public disk writers are only `rehearse_budget_patch_on_copy` (and the
+private `_seed_rehearsal_copy_from_before` test helper). Both:
+
+- treat before / after fixtures as **read-only**
+- write **only** the pinned rehearsal-copy path
+- refuse destination aliasing of before/after via realpath / inode / hardlink
+- refuse caller-chosen relpaths and free-text notes overrides
+
+`rehearse_budget_patch_on_copy` is further pinned to the handoff patch
+amounts. Policy still decides by **operation table only** (open M1-02 P3)
+— see threat-model **T14**.
+
+## API
+
+- `TypedBudgetPatch` / `BudgetDocument` / `BudgetCategory`
+- `handoff_subscriptions_limit_patch` / `parse_typed_budget_patch`
+- `parse_budget_document` / `load_budget_document_nofollow`
+- `apply_typed_budget_patch` / `budget_documents_financially_equal`
+- `patch_from_proposal` / `assert_proposal_matches_patch`
+- `build_proposal_card` / `ProposalCard` / `proposal_card_from_dict`
+- `open_proposal_card` / `ActivityView` / `activity_state_is_verified`
+- `OutcomeCheckSuccess` / `activity_view_from_outcome_check_success`
+- `rehearse_budget_patch_on_copy` / `RehearsalResult`
+- `_seed_rehearsal_copy_from_before` (private test helper; not in `__all__`)
+
+Findings helpers used: `finding_prose_display_lines`, `finding_from_dict`,
+`serialize_finding`.
+
+## Tests
+
+`tests/test_onlywhen_budget.py` (no model calls) — handoff amounts,
+rehearsal matches after + before unchanged, symlink refusal, card fields,
+canonical-args tamper refusal, card-open ≠ verified, coverage refusal
+regression.
+
+## Non-goals (this ticket)
+
+- Binding proposals into live `approve` (OW-M1-07)
+- Full Activity authorize → execute → verify machine (OW-M1-08)
+- Stop / revoke session (OW-M1-09)
+- Private Answers minimization (OW-M1-10)
+- Policy `resource.kind` / path binding for authority (open P3 from OW-M1-02;
+  this ticket evaluates known ops but does not close that P3)
+- Weakening coverage, Docker-proof refusals, TTY `APPROVE`, or the read-only
+  dashboard

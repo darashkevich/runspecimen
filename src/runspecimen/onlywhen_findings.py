@@ -25,7 +25,8 @@ prose-only concat in **canonical render order**
 (``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
 step labels) plus every contiguous sliding window of that list;
 (4) ordered pairs over the payload-walk strings. Renderers must display
-prose in that canonical order. Reassembly across 3+ non-adjacent,
+prose in that canonical order via ``finding_prose_display_lines`` /
+``FINDING_PROSE_DISPLAY_ORDER``. Reassembly across 3+ non-adjacent,
 out-of-render-order fields is an accepted residual. Mentions such as
 \"Not verified savings\" are intentionally refused. Digits-for-letters
 obfuscation is a documented non-goal. Evidence-derived citation strings
@@ -865,6 +866,64 @@ def serialize_finding(finding: Finding) -> dict[str, Any]:
 def finding_to_json(finding: Finding, *, indent: int | None = 2) -> str:
     """JSON text of a finding; inherits serializer forbidden-phrase rules."""
     return json.dumps(serialize_finding(finding), indent=indent, sort_keys=True)
+
+
+# Canonical T13 / OW-M1-05 prose display order for renderers and dashboards.
+# Labels and step labels expand as ordered entries under their group keys.
+FINDING_PROSE_DISPLAY_ORDER: tuple[str, ...] = (
+    "finding_id",
+    "title",
+    "summary",
+    "labels",
+    "expression",
+    "step_labels",
+)
+
+
+def finding_prose_display_lines(
+    finding: Finding,
+) -> tuple[tuple[str, str], ...]:
+    """Return prose ``(field_key, text)`` lines in canonical render order.
+
+    Re-validates through ``serialize_finding`` so callers cannot bypass the
+    allowlist / claim-skeleton gates. Threat-model T13 requires UI renderers
+    to show prose in this order (``finding_id`` → ``title`` → ``summary`` →
+    ``labels`` → ``expression`` → step labels).
+    """
+    payload = serialize_finding(finding)
+    lines: list[tuple[str, str]] = [
+        ("finding_id", str(payload["finding_id"])),
+        ("title", str(payload["title"])),
+        ("summary", str(payload["summary"])),
+    ]
+    for lab in payload.get("labels") or ():
+        lines.append(("labels", str(lab)))
+    calc = payload.get("calculation")
+    if not isinstance(calc, Mapping):
+        raise OnlyWhenFindingError("finding calculation missing for display")
+    lines.append(("expression", str(calc["expression"])))
+    for step in calc.get("steps") or ():
+        if isinstance(step, Mapping):
+            lines.append(("step_labels", str(step["label"])))
+    return tuple(lines)
+
+
+# Alias retained for OW-M1-06 call sites that named the sequence helper first.
+def finding_prose_render_sequence(
+    finding: Finding,
+) -> tuple[tuple[str, str], ...]:
+    """Alias of ``finding_prose_display_lines`` (T13 order)."""
+    return finding_prose_display_lines(finding)
+
+
+def assert_user_visible_finding_text(text: str, *, label: str = "text") -> str:
+    """Validate free-text that will appear as finding/card prose.
+
+    Reuses the OW-M1-05 allowlist + claim-skeleton gates. Prefer attaching
+    full ``Finding`` objects via ``serialize_finding`` /
+    ``finding_prose_display_lines`` when possible.
+    """
+    return _assert_prose_text(text, label)
 
 
 def _require_source_relpath(source_relpath: Any) -> str:
