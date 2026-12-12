@@ -89,20 +89,25 @@ Pinned writers (no caller-chosen destinations):
 - Re-checks engine ``approval_is_valid`` (TTL + chained event) on every
   promote path; expired/stale approval refuses with live intact (human must
   re-approve).
-- **Promotes** under workspace lease: dirfd `O_NOFOLLOW` + fstat read of
-  applied bytes once → validate financial after-state + bind to
-  proposal/contract/before digests → write those exact validated bytes via
-  exclusive-create + write-loop + fsync + `rename` + parent dir fsync
-  (parent fsync failures raise; never path-based `unlink`; never re-read the
-  applied path for the write).
-- **Consume-once** per authorized contract: after successful rename, writes
-  `budget-promote.receipt.json` under the run state dir via pinned
-  `atomic_write_json`, bound to `run_id`, approval event hash,
-  proposal/contract digests, and before/after digests, then chains
-  `onlywhen_budget_promoted` into `events.jsonl`. A second promote is refused
-  even after a live-file revert; deleted/forged receipts cannot re-enable
-  promote while the chained event remains.
-- On any promote failure before rename succeeds, live stays byte-identical
+- **At-most-once promote** with the hash-chained event log as the trust
+  anchor (same model as approvals), under workspace lease:
+  1. dirfd `O_NOFOLLOW` + fstat read of applied bytes once; validate
+     financial after-state + bind to proposal/contract/before digests;
+  2. durably append chained `promote_started` (fsync'd) bound to `run_id`,
+     approval event hash, proposal/contract digests, and before/after digests
+     **before any live mutation**;
+  3. write those exact validated bytes via exclusive-create + write-loop +
+     fsync + `rename` + parent dir fsync (parent fsync failures raise);
+  4. append chained `promote_completed`.
+  A `budget-promote.receipt.json` under the run state dir is only a derived
+  convenience; its absence or presence never authorizes anything. Orphan
+  receipts are ignored.
+- If `promote_started` exists without `promote_completed` and live already
+  equals the bound after-state, recovery appends `promote_completed` only
+  (no mutation). If live still equals before (or anything else) after
+  `promote_started`, refuse and require a fresh human approval — never
+  re-apply.
+- On any promote failure before `promote_started`, live stays byte-identical
   to the authorized before-state.
 - Asserts live `budget.json` financially equals `budget-after.json`.
 - Does not mint verified Activity (OW-M1-08 / Outcome Check).
@@ -112,11 +117,9 @@ Pinned writers (no caller-chosen destinations):
 - Needs **no new approval document**, but the existing approval must still
   pass ``approval_is_valid`` (TTL / chain); requires phase `completed` or
   `postflighted`.
-- Re-runs/honors postflight, then re-verifies the same binding under lease
-  (applied bytes match bound digest; live still equals before digest).
-- Consume-once: refuses when a chained promote receipt already exists
-  (including after revert); also refuses live-already-after as defense in
-  depth.
+- Re-runs/honors postflight, then re-verifies under lease using the event-log
+  consume protocol above (including recovery when live already matches the
+  bound after-state).
 
 ## Tests
 
@@ -131,10 +134,10 @@ Pinned writers (no caller-chosen destinations):
   mid-prepare interrupt each leave live intact
 - Double prepare after failure never loses a unique input capture marker
 - Promote safety: live edit between approval and promote refused; tampered
-  applied refused with live intact; promote failure then successful resume;
-  double promote / revert-replay refused via consume-once receipt; crash
-  between run and promote resumed; expired approval on resume refused;
-  deleted/forged receipt cannot re-enable promote
+  applied refused with live intact; crash after `promote_started` before
+  rename refused on retry; crash/fsync after rename recovers via
+  `promote_completed` only then revert-replay refused; deleted/forged/orphan
+  receipts never authorize; expired approval on resume refused
 
 ## Non-goals (this ticket)
 

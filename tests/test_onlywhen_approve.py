@@ -16,10 +16,10 @@ Test plan (agents must not type APPROVE)
   expiry, abandon, and mid-prepare interrupt each leave the live budget
   intact; a second prepare never overwrites a differing input capture.
 * Promote safety: live edit between approval and promote refused; tampered
-  applied refused with live intact; promote failure then successful resume;
-  double promote / revert-replay refused via consume-once receipt; crash
-  between run and promote resumed via ``promote_authorized_budget_patch``;
-  expired approval on resume refused; deleted/forged receipt cannot re-enable.
+  applied refused with live intact; crash after ``promote_started`` before
+  rename refused on retry; crash/fsync after rename recovers via
+  ``promote_completed`` only; revert-replay refused; deleted/forged/orphan
+  receipts never authorize; expired approval on resume refused.
 """
 
 from __future__ import annotations
@@ -58,6 +58,7 @@ from runspecimen.coverage_status import (  # noqa: E402
 )
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import ApprovalError  # noqa: E402
+from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
@@ -69,8 +70,9 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
     OnlyWhenApproveError,
-    PROMOTE_EVENT_TYPE,
+    PROMOTE_COMPLETED_EVENT,
     PROMOTE_RECEIPT_FILENAME,
+    PROMOTE_STARTED_EVENT,
     format_tty_approve_command,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
@@ -469,40 +471,145 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
         )
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
-    def test_promote_fails_then_retries_successfully(self) -> None:
+    def test_crash_after_promote_started_before_rename_retry_refused(
+        self,
+    ) -> None:
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
         )
         self._approve_run_stop_before_promote(binding, proposal)
-        # First promote attempt: bind digest under lease, then fail rename.
         import runspecimen.onlywhen_approve as mod
 
-        real_rename = mod.os.rename
-        calls = {"n": 0}
+        def _fail_rename(*_a, **_k):
+            raise OSError("injected promote rename failure")
 
-        def _fail_once(*args, **kwargs):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise OSError("injected promote rename failure")
-            return real_rename(*args, **kwargs)
-
-        with patch.object(mod.os, "rename", side_effect=_fail_once):
+        with patch.object(mod.os, "rename", side_effect=_fail_rename):
             with self.assertRaises(OnlyWhenApproveError) as ctx:
                 promote_authorized_budget_patch(
                     self.ws, binding, proposal, now_unix=NOW_UNIX + 10
                 )
         self.assertIn("promote rename failed", str(ctx.exception).lower())
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
-        self.assertTrue((self.ws / DEFAULT_APPLIED_DIGEST_RELPATH).is_file())
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        events = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn(PROMOTE_STARTED_EVENT, events)
+        self.assertNotIn(f'"{PROMOTE_COMPLETED_EVENT}"', events)
+
+        # Retry must refuse (never re-apply); live stays before.
+        with self.assertRaises(OnlyWhenApproveError) as ctx2:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertRegex(
+            str(ctx2.exception).lower(),
+            r"promote_started|refuse re-apply|fresh human approval",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_crash_after_rename_before_completed_recovers_without_mutation(
+        self,
+    ) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        import runspecimen.onlywhen_approve as mod
+
+        real_append = EventLog.append
+
+        def _crash_on_completed(self, event_type, body, **kwargs):
+            if event_type == PROMOTE_COMPLETED_EVENT:
+                raise OSError("injected crash before promote_completed")
+            return real_append(self, event_type, body, **kwargs)
+
+        with patch.object(EventLog, "append", _crash_on_completed):
+            with self.assertRaises(OSError):
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        # Mutation applied; started present; completed missing.
+        after = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_AFTER_RELPATH
+        )
+        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
+        self.assertTrue(budget_documents_financially_equal(live, after))
+        after_bytes = self.live_path.read_bytes()
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        events = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn(PROMOTE_STARTED_EVENT, events)
+        self.assertNotIn(f'"{PROMOTE_COMPLETED_EVENT}"', events)
+
+        # Recovery: append completed only, no further mutation.
+        result = promote_authorized_budget_patch(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(result.promoted)
+        self.assertEqual(self.live_path.read_bytes(), after_bytes)
+        events2 = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn(PROMOTE_COMPLETED_EVENT, events2)
+
+        # Revert then promote must still refuse.
+        self.live_path.write_bytes(self.live_bytes)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 30
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"already completed|refuse replay",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_parent_fsync_raise_after_rename_recovers_like_crash(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        import runspecimen.onlywhen_approve as mod
+
+        renamed = {"done": False}
+        real_rename = mod.os.rename
+        real_fsync = mod.os.fsync
+
+        def _rename(*args, **kwargs):
+            result = real_rename(*args, **kwargs)
+            renamed["done"] = True
+            return result
+
+        def _fsync(fd):
+            if renamed["done"]:
+                raise OSError("injected parent-directory fsync failure")
+            return real_fsync(fd)
+
+        with patch.object(mod.os, "rename", side_effect=_rename):
+            with patch.object(mod.os, "fsync", side_effect=_fsync):
+                with self.assertRaises(OnlyWhenApproveError) as ctx:
+                    promote_authorized_budget_patch(
+                        self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                    )
+        self.assertIn("fsync", str(ctx.exception).lower())
+        after = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_AFTER_RELPATH
+        )
+        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
+        self.assertTrue(budget_documents_financially_equal(live, after))
+        after_bytes = self.live_path.read_bytes()
 
         result = promote_authorized_budget_patch(
             self.ws, binding, proposal, now_unix=NOW_UNIX + 20
         )
         self.assertTrue(result.promoted)
-        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
-        after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
-        self.assertTrue(budget_documents_financially_equal(live, after))
+        self.assertEqual(self.live_path.read_bytes(), after_bytes)
+
+        self.live_path.write_bytes(self.live_bytes)
+        with self.assertRaises(OnlyWhenApproveError):
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 30
+            )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_double_promote_refused(self) -> None:
         proposal = self._proposal_for_live_budget()
@@ -522,7 +629,7 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             )
         self.assertRegex(
             str(ctx.exception).lower(),
-            r"already consumed|double promote|refuse replay",
+            r"already completed|double promote|refuse replay",
         )
         self.assertEqual(self.live_path.read_bytes(), after_bytes)
 
@@ -579,11 +686,11 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             )
         self.assertRegex(
             str(ctx.exception).lower(),
-            r"already consumed|refuse replay",
+            r"already completed|refuse replay",
         )
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
-    def test_deleted_or_forged_receipt_cannot_reenable_promote(self) -> None:
+    def test_deleted_or_forged_receipt_has_no_effect(self) -> None:
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
@@ -598,7 +705,7 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
         receipt_path = state_dir / PROMOTE_RECEIPT_FILENAME
         self.assertTrue(receipt_path.is_file())
 
-        # Deleted receipt + reverted live must still refuse (chained event).
+        # Deleted receipt + reverted live must still refuse (event log).
         receipt_path.unlink()
         self.live_path.write_bytes(self.live_bytes)
         with self.assertRaises(OnlyWhenApproveError) as ctx:
@@ -607,11 +714,11 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             )
         self.assertRegex(
             str(ctx.exception).lower(),
-            r"already consumed|refuse replay|chained",
+            r"already completed|refuse replay",
         )
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
-        # Forged receipt without a matching chain also cannot clear the block.
+        # Forged receipt cannot clear the event-log block.
         receipt_path.write_text(
             json.dumps(
                 {
@@ -630,13 +737,11 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             )
         self.assertRegex(
             str(ctx2.exception).lower(),
-            r"already consumed|forged|mismatch|refuse",
+            r"already completed|refuse replay",
         )
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
-    def test_planted_receipt_without_event_refused_before_first_promote(
-        self,
-    ) -> None:
+    def test_orphan_receipt_ignored_and_revert_still_refused(self) -> None:
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
@@ -649,18 +754,28 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             + "\n",
             encoding="utf-8",
         )
+        # Orphan receipt alone must be ignored (not a planted refusal).
+        result = promote_authorized_budget_patch(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        events = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn(PROMOTE_STARTED_EVENT, events)
+        self.assertIn(PROMOTE_COMPLETED_EVENT, events)
+
+        # After success: orphan/deleted receipt + revert still refused.
+        planted.unlink(missing_ok=True)
+        planted.write_text('{"orphan": true}\n', encoding="utf-8")
+        self.live_path.write_bytes(self.live_bytes)
         with self.assertRaises(OnlyWhenApproveError) as ctx:
             promote_authorized_budget_patch(
-                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
         self.assertRegex(
             str(ctx.exception).lower(),
-            r"forged|planted|without a matching chained",
+            r"already completed|refuse replay",
         )
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
-        # No promote event should have been appended.
-        events = (state_dir / "events.jsonl").read_text(encoding="utf-8")
-        self.assertNotIn(PROMOTE_EVENT_TYPE, events)
 
 
 class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):
