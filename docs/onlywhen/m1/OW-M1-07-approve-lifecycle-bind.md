@@ -4,14 +4,14 @@
 **Module:** `src/runspecimen/onlywhen_approve.py`  
 **Depends on:** OW-M1-06 (`onlywhen_budget`), existing `approve` / `preflight` / `run`  
 **Also reuses:** OW-M1-01 (`AuthorizationReference`), OW-M1-02 (`onlywhen_policy`),
-OW-M1-03 path safety, OW-M1-05 findings validators via proposal cards
+OW-M1-03 path safety / dirfd patterns, OW-M1-05 findings validators via proposal cards
 
 ## Purpose
 
 Generate a pinned RunSpecimen **contract** for the handoff typed budget patch,
 surface the exact `runspecimen approve --workspace … --contract …` command,
 document the **human** Terminal step, and automate **only** `preflight` → `run`
-after a human-created approval.
+(then a leased dirfd promote) after a human-created approval.
 
 Production approve still requires an interactive TTY and the exact phrase
 `APPROVE`. No web / API / non-interactive approve path. Agents never type
@@ -35,23 +35,28 @@ protected-mode coverage refusals or the read-only dashboard.
 1. Open a real Terminal or PTY on this Mac (not a pipe, script, or agent).
 2. Run the exact command from `BudgetApproveBinding.tty_approve_command`.
 3. Type `APPROVE` exactly when prompted. Agents must never type or pipe it.
-4. After approval settles, OnlyWhen may automate `preflight` then `run`.
+4. After approval settles, OnlyWhen may automate `preflight` then `run`, then
+   promote the applied output onto the live target under lease.
 
 `HUMAN_APPROVE_STEPS` in the module is fixed product prose, not agent text.
 
-## Contract + pin surface
+## Non-destructive prepare
 
 `prepare_budget_approve_binding`:
 
-1. Requires proposal target `budget.json` and the handoff patch amounts.
+1. Requires an existing live `budget.json` and the handoff patch amounts.
 2. Refuses expired proposals (`now_unix` required).
 3. Keeps `budget_limit_patch` **propose_only** in policy until TTY approve.
-4. Captures before-state into pinned
-   `onlywhen/bindings/live-budget-input.json`.
-5. Writes pinned patch JSON + reviewed executor script + contract.
-6. Leaves `budget.json` **absent** so engine preflight can create the output
-   (refuses overwrite of asserted outputs).
-7. Returns `BudgetApproveBinding` with exact approve command +
+4. Completes **digest + financial validation before any capture / binding
+   writes**.
+5. **Copies** live bytes into pinned
+   `onlywhen/bindings/live-budget-input.json` (never moves/unlinks live).
+6. Capture is **idempotent**: an existing capture with different bytes is
+   refused (never overwritten).
+7. Writes pinned patch JSON + reviewed executor + contract.
+8. Leaves live `budget.json` **byte-identical** on every success and failure
+   path of prepare.
+9. Returns `BudgetApproveBinding` with exact approve command +
    `AuthorizationReference` (does **not** settle approval; does **not** mark
    Activity verified).
 
@@ -60,10 +65,11 @@ Pinned writers (no caller-chosen destinations):
 | Relpath | Role |
 |---|---|
 | `onlywhen/bindings/typed-budget-patch.json` | Immutable patch input |
-| `onlywhen/bindings/live-budget-input.json` | Immutable before-state |
+| `onlywhen/bindings/live-budget-input.json` | Immutable before-state copy |
 | `onlywhen/bindings/apply_typed_budget_patch.py` | Reviewed executor |
 | `onlywhen/bindings/budget-limit-patch.contract.json` | Contract |
-| `budget.json` | Authorized output (created only by `run`) |
+| `onlywhen/applied/budget-applied.json` | Engine asserted output (created by `run`) |
+| `budget.json` | Live target — **untouched by prepare**; replaced only by post-approval promote |
 
 ## Post-approval harness
 
@@ -72,8 +78,10 @@ Pinned writers (no caller-chosen destinations):
 - Never calls `approve`.
 - Requires a chained approval event matching `approval.json`
   (`PLANTED_OR_EDITED_APPROVAL` otherwise).
-- Re-checks authorization reference + contract hash + expiry.
-- Runs `preflight` then `run` only.
+- Re-checks authorization reference + contract hash + expiry + live digest.
+- Runs `preflight` then `run` (writes pinned applied output only).
+- **Promotes** applied → live under workspace lease via M1-03 dirfd
+  exclusive-create + `rename` (never path-based `unlink`).
 - Asserts live `budget.json` financially equals `budget-after.json`.
 - Does not mint verified Activity (OW-M1-08 / Outcome Check).
 
@@ -86,7 +94,9 @@ Pinned writers (no caller-chosen destinations):
 - Dashboard read-only regression
 - Planted approval without chained event cannot launch
 - Coverage refusal regression
-- Expiry / pinned-path / non-handoff patch refusals
+- Non-destructive prepare: wrong digest / policy deny / expiry / abandon /
+  mid-prepare interrupt each leave live intact
+- Double prepare after failure never loses a unique input capture marker
 
 ## Non-goals (this ticket)
 

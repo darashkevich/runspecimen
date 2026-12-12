@@ -12,6 +12,9 @@ Test plan (agents must not type APPROVE)
 * Dashboard remains read-only (no mutate / approve routes).
 * Planted ``approval.json`` without a matching chained approval event cannot
   launch ``preflight`` / ``run``.
+* ``prepare_budget_approve_binding`` is non-destructive: wrong digest, deny,
+  expiry, abandon, and mid-prepare interrupt each leave the live budget
+  intact; a second prepare never overwrites a differing input capture.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.helpers import (
     ROOT,
@@ -50,8 +54,10 @@ from runspecimen.coverage_status import (  # noqa: E402
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import ApprovalError  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
+    DEFAULT_APPLIED_OUTPUT_RELPATH,
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
+    DEFAULT_LIVE_INPUT_RELPATH,
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
     OnlyWhenApproveError,
@@ -70,6 +76,11 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     open_proposal_card,
 )
 from runspecimen.onlywhen_findings import findings_from_fixture_pack  # noqa: E402
+from runspecimen.onlywhen_policy import (  # noqa: E402
+    DECISION_DENY,
+    PolicyDecisionResult,
+    PolicyResource,
+)
 from runspecimen.onlywhen_schemas import parse_proposal  # noqa: E402
 from runspecimen.paths import run_state_dir  # noqa: E402
 
@@ -98,18 +109,26 @@ class _OnlyWhenApproveWorkspace(unittest.TestCase):
         budget.mkdir(parents=True)
         shutil.copy2(BEFORE, budget / "budget-before.json")
         shutil.copy2(AFTER, budget / "budget-after.json")
+        # Live target starts as a copy of before; prepare must leave it intact.
+        shutil.copy2(BEFORE, self.ws / DEFAULT_LIVE_BUDGET_RELPATH)
+        self.live_path = self.ws / DEFAULT_LIVE_BUDGET_RELPATH
+        self.live_bytes = self.live_path.read_bytes()
 
-    def _proposal_for_live_budget(self):
-        # Proposal binds to the before-state digest that prepare will capture
-        # into the immutable live-budget input (budget.json starts absent or
-        # is moved into that input and removed so preflight can create it).
-        before_digest = _sha256_file(self.ws / DEFAULT_BUDGET_BEFORE_RELPATH)
+    def _proposal_for_live_budget(self, *, live_path: Path | None = None):
+        path = live_path or self.live_path
+        digest = _sha256_file(path)
         raw = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         raw["target"] = {
             "path": DEFAULT_LIVE_BUDGET_RELPATH,
-            "sha256": before_digest,
+            "sha256": digest,
         }
         return parse_proposal(raw)
+
+    def _unique_live_bytes(self) -> bytes:
+        """Financially equal to before, with a unique notes marker."""
+        doc = json.loads(self.live_bytes.decode("utf-8"))
+        doc["notes"] = "UNIQUE_MARKER_OW_M1_07_DO_NOT_LOSE"
+        return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
 
 
 class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
@@ -127,7 +146,9 @@ class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
         self.assertTrue(binding.to_dict()["agents_must_not_type_approve"])
         self.assertFalse(binding.to_dict()["settles_approval"])
         self.assertFalse(binding.to_dict()["marks_activity_verified"])
+        self.assertFalse(binding.to_dict()["prepare_mutates_live_budget"])
         self.assertEqual(binding.executor_identity, EXECUTOR_IDENTITY)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
         with self.assertRaises(OnlyWhenApproveError):
             format_tty_approve_command(
                 workspace=self.ws, contract_relpath="other/contract.json"
@@ -140,6 +161,7 @@ class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
                 self.ws, proposal, now_unix=proposal.expires_at_unix + 1
             )
         self.assertIn("expired", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_prepare_refuses_caller_chosen_contract_relpath(self) -> None:
         proposal = self._proposal_for_live_budget()
@@ -150,11 +172,10 @@ class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
                 now_unix=NOW_UNIX,
                 contract_relpath="attacker/contract.json",
             )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_prepare_refuses_non_handoff_patch(self) -> None:
         proposal = self._proposal_for_live_budget()
-        other = handoff_subscriptions_limit_patch()
-        # TypedBudgetPatch is frozen; build a mismatched proposal instead.
         raw = proposal.to_dict()
         raw["canonical_arguments"] = {
             **raw["canonical_arguments"],
@@ -163,7 +184,141 @@ class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
         tampered = parse_proposal(raw)
         with self.assertRaises(OnlyWhenApproveError):
             prepare_budget_approve_binding(self.ws, tampered, now_unix=NOW_UNIX)
-        del other
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+
+class OnlyWhenApproveNonDestructivePrepareTests(_OnlyWhenApproveWorkspace):
+    def test_wrong_digest_leaves_live_budget_intact(self) -> None:
+        unique = self._unique_live_bytes()
+        self.live_path.write_bytes(unique)
+        # Proposal still binds to original before digest (wrong for unique live).
+        proposal = self._proposal_for_live_budget(
+            live_path=self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(self.ws, proposal, now_unix=NOW_UNIX)
+        self.assertIn("sha256", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), unique)
+        self.assertFalse((self.ws / DEFAULT_LIVE_INPUT_RELPATH).exists())
+
+    def test_policy_deny_leaves_live_budget_intact(self) -> None:
+        proposal = self._proposal_for_live_budget()
+
+        def _deny(*_a, **_k):
+            return PolicyDecisionResult(
+                schema_version=1,
+                decision=DECISION_DENY,
+                operation="budget_limit_patch",
+                resource=PolicyResource(resource_id="budget-json", kind="budget_file"),
+                policy_pack="first-pack-v1",
+                policy_revision="1",
+                reason="test_deny",
+                model_suggestion_ignored=True,
+            )
+
+        with patch(
+            "runspecimen.onlywhen_approve.evaluate_operation", side_effect=_deny
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+        self.assertIn("propose_only", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        self.assertFalse((self.ws / DEFAULT_LIVE_INPUT_RELPATH).exists())
+
+    def test_expiry_leaves_live_budget_intact(self) -> None:
+        unique = self._unique_live_bytes()
+        self.live_path.write_bytes(unique)
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError):
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=proposal.expires_at_unix + 5
+            )
+        self.assertEqual(self.live_path.read_bytes(), unique)
+
+    def test_abandon_after_prepare_leaves_live_budget_intact(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        with self.assertRaises(OnlyWhenApproveError):
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX
+            )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        self.assertFalse((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).exists())
+
+    def test_interrupt_between_steps_leaves_live_budget_intact(self) -> None:
+        unique = self._unique_live_bytes()
+        self.live_path.write_bytes(unique)
+        proposal = self._proposal_for_live_budget()
+
+        import runspecimen.onlywhen_approve as mod
+
+        real_json = mod._atomic_write_pinned_json
+
+        def _boom(workspace, relpath, payload):
+            # Allow input capture (bytes path); fail on first post-capture
+            # artifact write (patch JSON).
+            if relpath == DEFAULT_LIVE_INPUT_RELPATH:
+                return real_json(workspace, relpath, payload)
+            raise OnlyWhenApproveError("injected interrupt after capture")
+
+        with patch.object(mod, "_atomic_write_pinned_json", side_effect=_boom):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+        self.assertIn("interrupt", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), unique)
+        # Capture may exist (copy-only); live must still be present.
+        self.assertTrue(self.live_path.is_file())
+
+    def test_double_prepare_after_failure_never_loses_unique_marker(self) -> None:
+        unique = self._unique_live_bytes()
+        self.live_path.write_bytes(unique)
+        proposal = self._proposal_for_live_budget()
+
+        # First prepare succeeds far enough to capture unique input, then fails.
+        import runspecimen.onlywhen_approve as mod
+
+        real_write = mod._atomic_write_pinned_json
+
+        def _fail_contract(workspace, relpath, payload):
+            if relpath == DEFAULT_CONTRACT_RELPATH:
+                raise OnlyWhenApproveError("injected failure after capture")
+            return real_write(workspace, relpath, payload)
+
+        with patch.object(mod, "_atomic_write_pinned_json", side_effect=_fail_contract):
+            with self.assertRaises(OnlyWhenApproveError):
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+
+        self.assertEqual(self.live_path.read_bytes(), unique)
+        captured = (self.ws / DEFAULT_LIVE_INPUT_RELPATH).read_bytes()
+        self.assertEqual(captured, unique)
+        self.assertIn(b"UNIQUE_MARKER_OW_M1_07_DO_NOT_LOSE", captured)
+
+        # Reset live to plain before while leaving unique capture in place.
+        self.live_path.write_bytes(self.live_bytes)
+        before_proposal = self._proposal_for_live_budget(
+            live_path=self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, before_proposal, now_unix=NOW_UNIX
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(), r"different bytes|refusing overwrite"
+        )
+        # Unique capture must not have been replaced with the before fixture.
+        self.assertEqual(
+            (self.ws / DEFAULT_LIVE_INPUT_RELPATH).read_bytes(), unique
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
 
 class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
@@ -173,10 +328,11 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
         )
+        # Prepare left live untouched (still before-state).
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         self.assertTrue(contract_path.is_file())
 
-        # Documented test seam only — not a production weaken.
         approval = approve(self.ws, contract_path, now=float(NOW_UNIX))
         self.assertEqual(approval["confirm_channel"], "local_tty_approve")
         self.assertEqual(CONFIRM_PHRASE, "APPROVE")
@@ -186,6 +342,7 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         )
         self.assertTrue(result.preflight_ok)
         self.assertTrue(result.run_ok)
+        self.assertTrue(result.promoted)
         self.assertTrue(result.matches_expected_after)
         self.assertFalse(result.to_dict()["marks_activity_verified"])
 
@@ -195,8 +352,8 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         self.assertEqual(
             (self.ws / DEFAULT_BUDGET_BEFORE_RELPATH).read_bytes(), before_bytes
         )
+        self.assertTrue((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).is_file())
 
-        # Opening the proposal card still ≠ verified Activity.
         findings = findings_from_fixture_pack(ROOT)
         card = build_proposal_card(proposal, findings=findings)
         opened = open_proposal_card(card, now_unix=NOW_UNIX)
@@ -213,6 +370,7 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
                 self.ws, binding, proposal, now_unix=NOW_UNIX
             )
         self.assertIn("approval", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_planted_approval_without_chained_event_cannot_launch(self) -> None:
         proposal = self._proposal_for_live_budget()
@@ -234,15 +392,13 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
             )
         self.assertEqual(str(ctx.exception), PLANTED_OR_EDITED_APPROVAL)
 
-        # Output must remain absent; before fixture unchanged.
-        self.assertFalse((self.ws / DEFAULT_LIVE_BUDGET_RELPATH).exists())
+        # Live remains at before amounts; applied output not created.
+        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
         before = load_budget_document_nofollow(
             self.ws, DEFAULT_BUDGET_BEFORE_RELPATH
         )
-        self.assertEqual(
-            before.planned_annual_total_eur,
-            handoff_subscriptions_limit_patch().planned_annual_total_eur_before,
-        )
+        self.assertTrue(budget_documents_financially_equal(live, before))
+        self.assertFalse((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).exists())
 
 
 class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):
@@ -256,9 +412,9 @@ class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):
                 workspace=self.ws,
                 stdin=io.StringIO(f"{CONFIRM_PHRASE}\n"),
                 stdout=io.StringIO(),
-                # Production path: skip_tty_check defaults False.
             )
         self.assertIn("interactive TTY", str(ctx.exception))
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_production_approve_refuses_wrong_phrase_even_with_tty_double(
         self,
@@ -293,7 +449,6 @@ class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):
         self.assertNotIn("/api/run", page)
         self.assertNotIn('method="post"', page.lower())
         self.assertNotIn("/approve", page.lower().split("approve in a terminal")[0])
-        # Binding surfaces the real command; dashboard still cannot settle it.
         self.assertIn("runspecimen approve", binding.tty_approve_command)
 
     def test_protected_coverage_still_refuses_without_docker_proofs(self) -> None:

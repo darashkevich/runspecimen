@@ -5,6 +5,14 @@ budget patch, surface the exact ``runspecimen approve …`` command, document th
 human TTY step, and automate **only** ``preflight`` → ``run`` after a
 human-created approval.
 
+``prepare_budget_approve_binding`` is **non-destructive** to the live
+``budget.json``: it copies before-state into a pinned input capture, never
+moves or unlinks the live file, and finishes digest / financial validation
+before writing binding artifacts. The engine writes a separate pinned applied
+output; ``run_budget_patch_after_approval`` promotes that output onto the live
+target under the workspace lease via dirfd (M1-03 pattern) only after a
+human-created approval.
+
 Production approve still requires an interactive TTY and the exact phrase
 ``APPROVE``. This module never types or pipes ``APPROVE``, never adds a web /
 API approve path, and never auto-approves. Tests must use the documented
@@ -18,7 +26,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +42,14 @@ from runspecimen.approve import (
 )
 from runspecimen.atomic import atomic_write_bytes
 from runspecimen.contract import Contract, load_contract
-from runspecimen.errors import ApprovalError, PathEscapeError, PreflightError, RunSpecimenError
+from runspecimen.errors import (
+    ApprovalError,
+    LeaseError,
+    PathEscapeError,
+    PreflightError,
+    RunSpecimenError,
+)
+from runspecimen.lease import hold_workspace_lease
 from runspecimen.onlywhen_budget import (
     DEFAULT_BUDGET_AFTER_RELPATH,
     DEFAULT_BUDGET_BEFORE_RELPATH,
@@ -43,6 +60,7 @@ from runspecimen.onlywhen_budget import (
     budget_documents_financially_equal,
     handoff_subscriptions_limit_patch,
     load_budget_document_nofollow,
+    parse_budget_document,
     patch_from_proposal,
 )
 from runspecimen.onlywhen_policy import (
@@ -71,6 +89,7 @@ from runspecimen.onlywhen_snapshots import (
     assert_proposal_target_path_safe,
     read_workspace_relpath_bytes,
 )
+import runspecimen.onlywhen_snapshots as _snaps
 from runspecimen.paths import ensure_dir, resolve_workspace, run_state_dir
 from runspecimen.preflight import preflight
 from runspecimen.run import run_contract
@@ -85,11 +104,14 @@ DEFAULT_BINDING_DIR_RELPATH = "onlywhen/bindings"
 DEFAULT_CONTRACT_RELPATH = "onlywhen/bindings/budget-limit-patch.contract.json"
 DEFAULT_PATCH_RELPATH = "onlywhen/bindings/typed-budget-patch.json"
 DEFAULT_EXECUTOR_RELPATH = "onlywhen/bindings/apply_typed_budget_patch.py"
-# Immutable before-state input (hashed in contract source). The live mutation
-# destination is DEFAULT_LIVE_BUDGET_RELPATH and must be absent at preflight
-# (engine refuses overwrite of asserted outputs).
+# Immutable before-state input (hashed in contract source). Copied from the
+# live budget; prepare never moves/unlinks the live file.
 DEFAULT_LIVE_INPUT_RELPATH = "onlywhen/bindings/live-budget-input.json"
+# Engine asserted output (outside source roots). Promoted to live after run.
+DEFAULT_APPLIED_OUTPUT_RELPATH = "onlywhen/applied/budget-applied.json"
 DEFAULT_LIVE_BUDGET_RELPATH = "budget.json"
+
+_PROMOTE_TEMP_LEAF = ".budget.json.onlywhen-promote"
 
 EXECUTOR_IDENTITY = "onlywhen.typed-budget-patch.v1"
 DEFAULT_CAMPAIGN_ID = "onlywhen-budget"
@@ -106,13 +128,13 @@ HUMAN_APPROVE_STEPS: tuple[str, ...] = (
     "the app.",
 )
 
-_PINNED_WRITE_RELPATHS: frozenset[str] = frozenset(
+# Prepare-time disk writers only (never the live budget target).
+_PINNED_PREPARE_WRITE_RELPATHS: frozenset[str] = frozenset(
     {
         DEFAULT_CONTRACT_RELPATH,
         DEFAULT_PATCH_RELPATH,
         DEFAULT_EXECUTOR_RELPATH,
         DEFAULT_LIVE_INPUT_RELPATH,
-        DEFAULT_LIVE_BUDGET_RELPATH,
     }
 )
 
@@ -123,13 +145,13 @@ _PROTECTED_READ_ONLY_RELPATHS: frozenset[str] = frozenset(
     }
 )
 
-# Reviewed executor template. Paths are pinned; amounts come from the immutable
-# patch JSON written beside this script (hashed in contract source roots).
+# Reviewed executor template. Writes the pinned applied output (not live).
 _REVIEWED_EXECUTOR_SOURCE = '''\
 """Reviewed OnlyWhen typed-budget-patch executor (OW-M1-07).
 
-Reads the immutable patch JSON under onlywhen/bindings/ and applies it to the
-pinned live target budget.json. Not an approve path. Not a web endpoint.
+Reads the immutable patch + live-budget input under onlywhen/bindings/ and
+writes the pinned applied output under onlywhen/applied/. Does not touch
+budget.json (promotion is post-approval under lease). Not an approve path.
 """
 from __future__ import annotations
 
@@ -141,7 +163,7 @@ from pathlib import Path
 
 PATCH_RELPATH = "onlywhen/bindings/typed-budget-patch.json"
 INPUT_RELPATH = "onlywhen/bindings/live-budget-input.json"
-TARGET_RELPATH = "budget.json"
+APPLIED_RELPATH = "onlywhen/applied/budget-applied.json"
 HANDOFF_LIMIT_BEFORE = Decimal("35.00")
 HANDOFF_LIMIT_AFTER = Decimal("40.00")
 HANDOFF_ANNUAL_BEFORE = Decimal("1200.00")
@@ -178,15 +200,14 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 def main() -> None:
     patch_path = Path(PATCH_RELPATH)
     input_path = Path(INPUT_RELPATH)
-    target_path = Path(TARGET_RELPATH)
+    applied_path = Path(APPLIED_RELPATH)
     if not patch_path.is_file() or patch_path.is_symlink():
         raise SystemExit("immutable patch input missing or is a symlink")
     if not input_path.is_file() or input_path.is_symlink():
         raise SystemExit("immutable live-budget input missing or is a symlink")
-    if target_path.exists() or target_path.is_symlink():
+    if applied_path.exists() or applied_path.is_symlink():
         raise SystemExit(
-            "live budget output already exists; engine refuses overwrite — "
-            "binding must leave budget.json absent until authorized run"
+            "applied output already exists; engine refuses overwrite"
         )
 
     patch = json.loads(patch_path.read_text(encoding="utf-8"))
@@ -237,7 +258,7 @@ def main() -> None:
 
     doc["categories"] = updated_categories
     doc["planned_annual_total_eur"] = f"{HANDOFF_ANNUAL_AFTER:.2f}"
-    _atomic_write_json(target_path, doc)
+    _atomic_write_json(applied_path, doc)
     print("onlywhen.typed-budget-patch.v1 applied")
 
 
@@ -269,6 +290,7 @@ class BudgetApproveBinding:
     expires_at_unix: int
     executor_identity: str
     live_budget_relpath: str
+    live_input_sha256: str
     authorization_reference: AuthorizationReference
     contract_version: int
 
@@ -286,18 +308,20 @@ class BudgetApproveBinding:
             "expires_at_unix": self.expires_at_unix,
             "executor_identity": self.executor_identity,
             "live_budget_relpath": self.live_budget_relpath,
+            "live_input_sha256": self.live_input_sha256,
             "authorization_reference": self.authorization_reference.to_dict(),
             "contract_version": self.contract_version,
             # Explicit non-claims for UX / threat-model honesty.
             "settles_approval": False,
             "marks_activity_verified": False,
             "agents_must_not_type_approve": True,
+            "prepare_mutates_live_budget": False,
         }
 
 
 @dataclass(frozen=True)
 class AuthorizedRunResult:
-    """Result of post-approval preflight → run (dry integration)."""
+    """Result of post-approval preflight → run → promote (dry integration)."""
 
     schema_version: int
     proposal_id: str
@@ -306,6 +330,7 @@ class AuthorizedRunResult:
     matches_expected_after: bool
     preflight_ok: bool
     run_ok: bool
+    promoted: bool
     contract_version: int
 
     def to_dict(self) -> dict[str, Any]:
@@ -317,6 +342,7 @@ class AuthorizedRunResult:
             "matches_expected_after": self.matches_expected_after,
             "preflight_ok": self.preflight_ok,
             "run_ok": self.run_ok,
+            "promoted": self.promoted,
             "contract_version": self.contract_version,
             "marks_activity_verified": False,
         }
@@ -328,6 +354,7 @@ __all__ = [
     "BudgetApproveBinding",
     "CONFIRM_PHRASE",
     "CURRENT_APPROVE_BIND_SCHEMA_VERSION",
+    "DEFAULT_APPLIED_OUTPUT_RELPATH",
     "DEFAULT_BINDING_DIR_RELPATH",
     "DEFAULT_CAMPAIGN_ID",
     "DEFAULT_CONTRACT_RELPATH",
@@ -368,18 +395,21 @@ def _assert_pinned_relpath(relpath: str, expected: str, *, label: str) -> str:
     return cleaned
 
 
-def _assert_write_destination_safe(workspace: Path, relpath: str) -> Path:
-    """Refuse writes that alias protected before/after fixtures."""
-    if relpath not in _PINNED_WRITE_RELPATHS:
+def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Path:
+    """Refuse prepare-time writes that alias protected before/after fixtures."""
+    if relpath not in _PINNED_PREPARE_WRITE_RELPATHS:
         raise OnlyWhenApproveError(
-            f"disk writer destination {relpath!r} is not a pinned write path"
+            f"disk writer destination {relpath!r} is not a pinned prepare path"
         )
     if relpath in _PROTECTED_READ_ONLY_RELPATHS:
         raise OnlyWhenApproveError(
             f"refusing to write protected read-only fixture path {relpath!r}"
         )
+    if relpath == DEFAULT_LIVE_BUDGET_RELPATH:
+        raise OnlyWhenApproveError(
+            "prepare must not write the live budget target"
+        )
     dest = workspace / relpath
-    # Parent dirs must exist for the nofollow dirfd walk (create=False).
     ensure_dir(dest.parent)
     try:
         assert_proposal_target_path_safe(workspace, relpath, must_exist=False)
@@ -403,12 +433,12 @@ def _assert_write_destination_safe(workspace: Path, relpath: str) -> Path:
 
 
 def _atomic_write_pinned_bytes(workspace: Path, relpath: str, data: bytes) -> Path:
-    dest = _assert_write_destination_safe(workspace, relpath)
+    dest = _assert_prepare_write_destination_safe(workspace, relpath)
     try:
         atomic_write_bytes(dest, data)
     except PathEscapeError as exc:
         raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
-    _assert_write_destination_safe(workspace, relpath)
+    _assert_prepare_write_destination_safe(workspace, relpath)
     return dest
 
 
@@ -445,37 +475,37 @@ def format_tty_approve_command(
     )
 
 
-def _seed_live_input_from_before(
+def _capture_live_input_copy(
     workspace: Path,
+    live_bytes: bytes,
     *,
-    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
-) -> str:
-    """Private: seed pinned live-budget input from the before fixture.
+    byte_limit: int,
+) -> None:
+    """Copy ``live_bytes`` into the pinned input path (never move/unlink live).
 
-    Writes only ``DEFAULT_LIVE_INPUT_RELPATH``. Ensures the asserted output
-    ``budget.json`` is absent so preflight can create it under lease.
+    Idempotent: an existing capture with identical bytes is accepted. An
+    existing capture whose bytes differ is refused (never overwritten).
     """
-    before_rel = DEFAULT_BUDGET_BEFORE_RELPATH
-    try:
-        assert_proposal_target_path_safe(workspace, before_rel, must_exist=True)
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
-
-    before_bytes = read_workspace_relpath_bytes(
-        workspace, before_rel, byte_limit=byte_limit
-    )
-    _atomic_write_pinned_bytes(workspace, DEFAULT_LIVE_INPUT_RELPATH, before_bytes)
-
-    live_out = workspace / DEFAULT_LIVE_BUDGET_RELPATH
-    if live_out.is_symlink():
+    input_rel = DEFAULT_LIVE_INPUT_RELPATH
+    input_path = workspace / input_rel
+    if input_path.is_symlink():
         raise OnlyWhenApproveError(
-            f"{DEFAULT_LIVE_BUDGET_RELPATH!r} must not be a symlink"
+            f"{input_rel!r} must not be a symlink"
         )
-    if live_out.exists():
-        # Output slot must be empty for engine overwrite refusal. Content is
-        # already captured in the immutable input binding file.
-        live_out.unlink()
-    return _sha256_hex(before_bytes)
+    if input_path.exists():
+        try:
+            existing = read_workspace_relpath_bytes(
+                workspace, input_rel, byte_limit=byte_limit
+            )
+        except OnlyWhenSnapshotError as exc:
+            raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+        if existing != live_bytes:
+            raise OnlyWhenApproveError(
+                "live-budget input capture already exists with different bytes; "
+                "refusing overwrite (rebind with a fresh capture path / review)"
+            )
+        return
+    _atomic_write_pinned_bytes(workspace, input_rel, live_bytes)
 
 
 def _build_contract_document(
@@ -493,7 +523,7 @@ def _build_contract_document(
             "roots": [DEFAULT_BINDING_DIR_RELPATH],
             "excludes": ["*.pyc", "__pycache__"],
         },
-        "outputs": {"required": [DEFAULT_LIVE_BUDGET_RELPATH]},
+        "outputs": {"required": [DEFAULT_APPLIED_OUTPUT_RELPATH]},
         "caps": {
             "wall_timeout_sec": 30,
             "stdout_max_bytes": 65536,
@@ -507,12 +537,12 @@ def _build_contract_document(
             "output_sha256": {},
             "json_equals": [
                 {
-                    "path": DEFAULT_LIVE_BUDGET_RELPATH,
+                    "path": DEFAULT_APPLIED_OUTPUT_RELPATH,
                     "field": "planned_annual_total_eur",
                     "equals": "1205.00",
                 },
                 {
-                    "path": DEFAULT_LIVE_BUDGET_RELPATH,
+                    "path": DEFAULT_APPLIED_OUTPUT_RELPATH,
                     "field": "currency",
                     "equals": "EUR",
                 },
@@ -520,6 +550,119 @@ def _build_contract_document(
             "source_unchanged": True,
         },
     }
+
+
+def _dirfd_unlink_temp_if_present(parent_fd: int, leaf_name: str) -> None:
+    """Remove a leftover promote temp leaf via dirfd (never path-based unlink)."""
+    try:
+        info = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise OnlyWhenApproveError(
+            f"cannot inspect promote temp leaf {leaf_name!r}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise OnlyWhenApproveError(
+            f"refusing symlink promote temp leaf {leaf_name!r}"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise OnlyWhenApproveError(
+            f"refusing non-regular promote temp leaf {leaf_name!r}"
+        )
+    try:
+        _snaps._unlink_verified_via_dirfd(
+            parent_fd,
+            leaf_name,
+            info.st_dev,
+            info.st_ino,
+            label=leaf_name,
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"promote temp cleanup refused: {exc}") from exc
+
+
+def _promote_applied_to_live(
+    workspace: Path,
+    *,
+    expected_live_sha256: str,
+    byte_limit: int,
+) -> None:
+    """Atomically replace live ``budget.json`` with applied output under lease.
+
+    Uses the M1-03 dirfd walk + exclusive create + ``rename`` pattern. Never
+    path-based ``unlink``. Live file must still match the authorized input
+    digest at promote time (fail closed on concurrent change).
+    """
+    try:
+        applied_bytes = read_workspace_relpath_bytes(
+            workspace, DEFAULT_APPLIED_OUTPUT_RELPATH, byte_limit=byte_limit
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"applied output unreadable: {exc}") from exc
+
+    try:
+        with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
+            # Re-check live still matches the authorized before-state capture.
+            try:
+                assert_proposal_target_path_safe(
+                    workspace, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
+                )
+            except OnlyWhenSnapshotError as exc:
+                raise OnlyWhenApproveError(
+                    f"live budget missing or unsafe at promote: {exc}"
+                ) from exc
+            live_now = read_workspace_relpath_bytes(
+                workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+            )
+            if _sha256_hex(live_now) != expected_live_sha256.lower():
+                raise OnlyWhenApproveError(
+                    "live budget changed since authorize binding; refuse promote"
+                )
+
+            with _snaps._held_dir_walk(
+                workspace,
+                (),
+                create=False,
+                label="onlywhen-promote-live",
+            ) as (root_fd, _root_path):
+                _dirfd_unlink_temp_if_present(root_fd, _PROMOTE_TEMP_LEAF)
+                tmp_label = workspace / _PROMOTE_TEMP_LEAF
+                try:
+                    tmp_fd = _snaps._create_leaf_exclusive(
+                        root_fd, _PROMOTE_TEMP_LEAF, path_label=tmp_label
+                    )
+                except OnlyWhenSnapshotError as exc:
+                    raise OnlyWhenApproveError(
+                        f"cannot create promote temp leaf: {exc}"
+                    ) from exc
+                try:
+                    os.write(tmp_fd, applied_bytes)
+                    os.fsync(tmp_fd)
+                finally:
+                    _snaps._close_quiet(tmp_fd)
+                try:
+                    os.rename(
+                        _PROMOTE_TEMP_LEAF,
+                        DEFAULT_LIVE_BUDGET_RELPATH,
+                        src_dir_fd=root_fd,
+                        dst_dir_fd=root_fd,
+                    )
+                except TypeError as exc:
+                    raise OnlyWhenApproveError(
+                        "dir_fd rename unsupported on this platform (fail closed)"
+                    ) from exc
+                except OSError as exc:
+                    # Best-effort dirfd cleanup of temp; leave live untouched.
+                    try:
+                        _dirfd_unlink_temp_if_present(root_fd, _PROMOTE_TEMP_LEAF)
+                    except OnlyWhenApproveError:
+                        pass
+                    raise OnlyWhenApproveError(
+                        f"promote rename failed: {exc}"
+                    ) from exc
+    except LeaseError as exc:
+        raise OnlyWhenApproveError(str(exc)) from exc
 
 
 def prepare_budget_approve_binding(
@@ -535,9 +678,10 @@ def prepare_budget_approve_binding(
 ) -> BudgetApproveBinding:
     """Write pinned contract + patch + reviewed executor; return approve binding.
 
-    Does **not** call approve, does **not** mutate the live budget beyond an
-    optional seed from the before fixture when the pinned target is missing,
-    and does **not** mark Activity verified.
+    Non-destructive to the live ``budget.json``: copies before-state into the
+    pinned input capture only after digest and financial checks succeed. Never
+    moves, unlinks, or replaces the live target. Does **not** call approve and
+    does **not** mark Activity verified.
     """
     _assert_pinned_relpath(
         contract_relpath, DEFAULT_CONTRACT_RELPATH, label="contract_relpath"
@@ -602,56 +746,47 @@ def prepare_budget_approve_binding(
         )
 
     ws = resolve_workspace(workspace)
-
-    # Prefer an existing user live file as the before-state input; otherwise
-    # seed from the before fixture. Either way, capture bytes into the pinned
-    # immutable input and leave budget.json absent for preflight.
     live_out = ws / DEFAULT_LIVE_BUDGET_RELPATH
     if live_out.is_symlink():
         raise OnlyWhenApproveError(
             f"{DEFAULT_LIVE_BUDGET_RELPATH!r} must not be a symlink"
         )
-    if live_out.exists():
-        try:
-            assert_proposal_target_path_safe(
-                ws, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
-            )
-        except OnlyWhenSnapshotError as exc:
-            raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
-        live_bytes = read_workspace_relpath_bytes(
-            ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    if not live_out.exists():
+        raise OnlyWhenApproveError(
+            f"live budget {DEFAULT_LIVE_BUDGET_RELPATH!r} must exist before "
+            "prepare (copy from before fixture); prepare never creates it by "
+            "moving/unlinking another file"
         )
-        live_digest = _sha256_hex(live_bytes)
-        _atomic_write_pinned_bytes(ws, DEFAULT_LIVE_INPUT_RELPATH, live_bytes)
-        live_out.unlink()
-    else:
-        live_digest = _seed_live_input_from_before(ws, byte_limit=byte_limit)
 
+    try:
+        assert_proposal_target_path_safe(
+            ws, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+
+    live_bytes = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    live_digest = _sha256_hex(live_bytes)
+
+    # Finish digest + financial validation BEFORE any capture / binding writes.
     if live_digest != parsed.target.sha256.lower():
         raise OnlyWhenApproveError(
-            "proposal.target.sha256 does not match pinned live-budget input "
-            "bytes; rebind the proposal before generating an approve contract"
+            "proposal.target.sha256 does not match live budget bytes; "
+            "rebind the proposal before generating an approve contract"
         )
-
-    # Confirm captured input still matches the handoff before-values.
     try:
-        input_doc = load_budget_document_nofollow(
-            ws, DEFAULT_LIVE_INPUT_RELPATH, byte_limit=byte_limit
-        )
+        live_doc = parse_budget_document(json.loads(live_bytes.decode("utf-8")))
         before_doc = load_budget_document_nofollow(
             ws, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
         )
-    except OnlyWhenBudgetError as exc:
+    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise OnlyWhenApproveError(str(exc)) from exc
-    if not budget_documents_financially_equal(input_doc, before_doc):
+    if not budget_documents_financially_equal(live_doc, before_doc):
         raise OnlyWhenApproveError(
-            "live-budget input must financially match the before fixture before "
+            "live budget must financially match the before fixture before "
             "authorization (refuse applying a second time without fresh review)"
-        )
-    if (ws / DEFAULT_LIVE_BUDGET_RELPATH).exists():
-        raise OnlyWhenApproveError(
-            f"{DEFAULT_LIVE_BUDGET_RELPATH!r} must be absent after binding so "
-            "preflight can create the authorized output"
         )
 
     remaining = parsed.expires_at_unix - clock
@@ -663,7 +798,19 @@ def prepare_budget_approve_binding(
     if not isinstance(python_bin, str) or not python_bin:
         raise OnlyWhenApproveError("python_executable must be a non-empty string")
 
-    # Write immutable patch + reviewed executor first (source roots), then contract.
+    # Capture is copy-only and idempotent (refuse differing existing capture).
+    _capture_live_input_copy(ws, live_bytes, byte_limit=byte_limit)
+
+    # Re-assert live untouched after capture.
+    after_capture = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    if after_capture != live_bytes:
+        raise OnlyWhenApproveError(
+            "live budget changed during prepare capture (fail closed)"
+        )
+
+    # Write immutable patch + reviewed executor + contract (not the live target).
     _atomic_write_pinned_json(ws, DEFAULT_PATCH_RELPATH, typed.to_dict())
     _atomic_write_pinned_bytes(
         ws, DEFAULT_EXECUTOR_RELPATH, _REVIEWED_EXECUTOR_SOURCE.encode("utf-8")
@@ -676,6 +823,15 @@ def prepare_budget_approve_binding(
         ws, DEFAULT_CONTRACT_RELPATH, contract_doc
     )
     contract = load_contract(contract_path)
+
+    # Final integrity: live still present and byte-identical.
+    final_live = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    if final_live != live_bytes:
+        raise OnlyWhenApproveError(
+            "live budget changed during prepare binding writes (fail closed)"
+        )
 
     auth = AuthorizationReference(
         schema_version=CURRENT_ONLYWHEN_SCHEMA_VERSION,
@@ -713,6 +869,7 @@ def prepare_budget_approve_binding(
         expires_at_unix=parsed.expires_at_unix,
         executor_identity=EXECUTOR_IDENTITY,
         live_budget_relpath=DEFAULT_LIVE_BUDGET_RELPATH,
+        live_input_sha256=live_digest,
         authorization_reference=auth,
         contract_version=CURRENT_CONTRACT_VERSION,
     )
@@ -741,10 +898,11 @@ def run_budget_patch_after_approval(
     now_unix: int,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> AuthorizedRunResult:
-    """Run ``preflight`` then ``run`` only after a human-created approval.
+    """Run ``preflight`` then ``run``, then promote applied → live under lease.
 
     Never calls ``approve``. Never types ``APPROVE``. Planted ``approval.json``
-    without a matching chained event cannot launch.
+    without a matching chained event cannot launch. Live ``budget.json`` is
+    replaced only here, after a successful authorized run.
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
@@ -792,11 +950,27 @@ def run_budget_patch_after_approval(
     # Explicit planted-approval gate (also enforced inside preflight).
     _require_chained_approval(ws, contract)
 
+    # Live must still be the authorized before-state before run/promote.
+    live_before_run = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    if _sha256_hex(live_before_run) != binding.live_input_sha256.lower():
+        raise OnlyWhenApproveError(
+            "live budget no longer matches authorized input digest; refuse run"
+        )
+
     try:
         preflight(contract_path=contract_path, workspace=ws, now=float(clock))
         run_contract(contract_path=contract_path, workspace=ws, now=float(clock))
     except (PreflightError, ApprovalError) as exc:
         raise OnlyWhenApproveError(str(exc)) from exc
+
+    # Promote applied output → live under lease (dirfd); only destructive step.
+    _promote_applied_to_live(
+        ws,
+        expected_live_sha256=binding.live_input_sha256,
+        byte_limit=byte_limit,
+    )
 
     try:
         live_doc = load_budget_document_nofollow(
@@ -810,18 +984,20 @@ def run_budget_patch_after_approval(
     matches = budget_documents_financially_equal(live_doc, after_doc)
     if not matches:
         raise OnlyWhenApproveError(
-            "authorized run completed but live budget does not financially "
+            "authorized promote completed but live budget does not financially "
             "match expected after document"
         )
 
-    # Before fixture must remain untouched (real mutation is the live target only).
+    # Before fixture must remain untouched.
     before_path = ws / DEFAULT_BUDGET_BEFORE_RELPATH
     if before_path.is_file():
         before_doc = load_budget_document_nofollow(
             ws, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
         )
-        # Financial before-state still €35 / €1200.
-        if before_doc.planned_annual_total_eur != handoff_subscriptions_limit_patch().planned_annual_total_eur_before:
+        if (
+            before_doc.planned_annual_total_eur
+            != handoff_subscriptions_limit_patch().planned_annual_total_eur_before
+        ):
             raise OnlyWhenApproveError(
                 "before fixture mutated during authorized run (fail closed)"
             )
@@ -834,5 +1010,6 @@ def run_budget_patch_after_approval(
         matches_expected_after=True,
         preflight_ok=True,
         run_ok=True,
+        promoted=True,
         contract_version=CURRENT_CONTRACT_VERSION,
     )
