@@ -231,6 +231,23 @@ class ProposalRevisionInvalidatesAuthTests(unittest.TestCase):
             revise_proposal(proposal, idempotency_key=proposal.idempotency_key)
         self.assertIn("must change across proposal revisions", str(ctx.exception))
 
+    def test_revise_proposal_omit_key_avoids_next_revision_default_collision(self) -> None:
+        """P3: if revision N already holds {id}-r{N+1}, omit-key must not reuse it."""
+        raw = load_json_object(FIXTURES / "proposal.v1.json")
+        colliding = default_revision_idempotency_key(raw["proposal_id"], 2)
+        raw["idempotency_key"] = colliding
+        proposal = parse_proposal(raw)
+        self.assertEqual(proposal.revision, 1)
+        self.assertEqual(proposal.idempotency_key, colliding)
+
+        revised = revise_proposal(proposal)
+        self.assertEqual(revised.revision, 2)
+        self.assertNotEqual(revised.idempotency_key, proposal.idempotency_key)
+        self.assertEqual(
+            revised.idempotency_key,
+            f"{proposal.proposal_id}-r2-n",
+        )
+
     def test_contract_hash_and_now_unix_are_required(self) -> None:
         """P2-1: omitting contract_hash or now_unix must not silently skip checks."""
         proposal = parse_proposal(load_json_object(FIXTURES / "proposal.v1.json"))
