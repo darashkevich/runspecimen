@@ -86,11 +86,22 @@ Pinned writers (no caller-chosen destinations):
 - Runs `preflight` then `run` (writes pinned applied output only).
 - Runs (or honors) contract **postflight** (`json_equals` /
   `source_unchanged`) **before** any live replace.
+- Re-checks engine ``approval_is_valid`` (TTL + chained event) on every
+  promote path; expired/stale approval refuses with live intact (human must
+  re-approve).
 - **Promotes** under workspace lease: dirfd `O_NOFOLLOW` + fstat read of
   applied bytes once → validate financial after-state + bind to
   proposal/contract/before digests → write those exact validated bytes via
   exclusive-create + write-loop + fsync + `rename` + parent dir fsync
-  (never path-based `unlink`; never re-read the applied path for the write).
+  (parent fsync failures raise; never path-based `unlink`; never re-read the
+  applied path for the write).
+- **Consume-once** per authorized contract: after successful rename, writes
+  `budget-promote.receipt.json` under the run state dir via pinned
+  `atomic_write_json`, bound to `run_id`, approval event hash,
+  proposal/contract digests, and before/after digests, then chains
+  `onlywhen_budget_promoted` into `events.jsonl`. A second promote is refused
+  even after a live-file revert; deleted/forged receipts cannot re-enable
+  promote while the chained event remains.
 - On any promote failure before rename succeeds, live stays byte-identical
   to the authorized before-state.
 - Asserts live `budget.json` financially equals `budget-after.json`.
@@ -98,10 +109,14 @@ Pinned writers (no caller-chosen destinations):
 
 `promote_authorized_budget_patch` (promote-only resume):
 
-- Needs **no new approval**; requires phase `completed` or `postflighted`.
+- Needs **no new approval document**, but the existing approval must still
+  pass ``approval_is_valid`` (TTL / chain); requires phase `completed` or
+  `postflighted`.
 - Re-runs/honors postflight, then re-verifies the same binding under lease
   (applied bytes match bound digest; live still equals before digest).
-- Idempotent: refuses double promote once live financially equals after.
+- Consume-once: refuses when a chained promote receipt already exists
+  (including after revert); also refuses live-already-after as defense in
+  depth.
 
 ## Tests
 
@@ -117,7 +132,9 @@ Pinned writers (no caller-chosen destinations):
 - Double prepare after failure never loses a unique input capture marker
 - Promote safety: live edit between approval and promote refused; tampered
   applied refused with live intact; promote failure then successful resume;
-  double promote refused; crash between run and promote resumed
+  double promote / revert-replay refused via consume-once receipt; crash
+  between run and promote resumed; expired approval on resume refused;
+  deleted/forged receipt cannot re-enable promote
 
 ## Non-goals (this ticket)
 

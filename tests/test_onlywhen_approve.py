@@ -17,8 +17,9 @@ Test plan (agents must not type APPROVE)
   intact; a second prepare never overwrites a differing input capture.
 * Promote safety: live edit between approval and promote refused; tampered
   applied refused with live intact; promote failure then successful resume;
-  double promote refused; crash between run and promote resumed via
-  ``promote_authorized_budget_patch``.
+  double promote / revert-replay refused via consume-once receipt; crash
+  between run and promote resumed via ``promote_authorized_budget_patch``;
+  expired approval on resume refused; deleted/forged receipt cannot re-enable.
 """
 
 from __future__ import annotations
@@ -60,12 +61,16 @@ from runspecimen.errors import ApprovalError  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
+    DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_LIVE_INPUT_RELPATH,
+    DEFAULT_RUN_ID,
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
     OnlyWhenApproveError,
+    PROMOTE_EVENT_TYPE,
+    PROMOTE_RECEIPT_FILENAME,
     format_tty_approve_command,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
@@ -515,7 +520,10 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             promote_authorized_budget_patch(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
-        self.assertIn("double promote", str(ctx.exception).lower())
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"already consumed|double promote|refuse replay",
+        )
         self.assertEqual(self.live_path.read_bytes(), after_bytes)
 
     def test_crash_between_run_and_promote_can_resume(self) -> None:
@@ -532,6 +540,127 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
         live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
         after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
         self.assertTrue(budget_documents_financially_equal(live, after))
+
+    def test_expired_approval_on_resume_refused_live_intact(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        approval = load_approval(state_dir)
+        self.assertIsNotNone(approval)
+        expires = int(approval["expires_at_unix"])
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=expires + 1
+            )
+        self.assertIn("expired", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_promote_revert_promote_refused_consume_once(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        self.assertTrue((state_dir / PROMOTE_RECEIPT_FILENAME).is_file())
+        # Revert live to before-state; same approval must not promote again.
+        self.live_path.write_bytes(self.live_bytes)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"already consumed|refuse replay",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_deleted_or_forged_receipt_cannot_reenable_promote(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        receipt_path = state_dir / PROMOTE_RECEIPT_FILENAME
+        self.assertTrue(receipt_path.is_file())
+
+        # Deleted receipt + reverted live must still refuse (chained event).
+        receipt_path.unlink()
+        self.live_path.write_bytes(self.live_bytes)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"already consumed|refuse replay|chained",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+        # Forged receipt without a matching chain also cannot clear the block.
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "schema_kind": "onlywhen.budget_promote_receipt",
+                    "proposal_id": "forged",
+                    "run_id": DEFAULT_RUN_ID,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx2:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 30
+            )
+        self.assertRegex(
+            str(ctx2.exception).lower(),
+            r"already consumed|forged|mismatch|refuse",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_planted_receipt_without_event_refused_before_first_promote(
+        self,
+    ) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        planted = state_dir / PROMOTE_RECEIPT_FILENAME
+        planted.write_text(
+            json.dumps({"schema_kind": "forged", "run_id": DEFAULT_RUN_ID})
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"forged|planted|without a matching chained",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        # No promote event should have been appended.
+        events = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(PROMOTE_EVENT_TYPE, events)
 
 
 class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):

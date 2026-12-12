@@ -15,9 +15,14 @@ pattern) only after a human-created approval. Promote reads applied bytes once
 under the lease (``O_NOFOLLOW`` + fstat), validates them against the expected
 after-state and the bound proposal/contract/before digests **before** any
 replace, then writes those exact validated bytes (write-loop + fsync + parent
-dir fsync). ``promote_authorized_budget_patch`` is the promote-only resume
-seam after ``run`` reaches ``completed`` / ``postflighted`` (no new approval;
-idempotent; refuses double promote).
+dir fsync). Every promote path re-checks ``approval_is_valid`` (TTL / chain).
+Promote is **consume-once** per authorized contract: after a successful
+rename it writes a durable receipt under the run state dir (pinned
+``atomic_write_json``) and chains it into ``events.jsonl``; a second promote
+is refused even after a live-file revert. Deleted or forged receipts cannot
+re-enable promote while the chained event remains. ``promote_authorized_budget_patch``
+is the promote-only resume seam after ``run`` reaches ``completed`` /
+``postflighted`` (no new approval; still requires a non-expired approval).
 
 Production approve still requires an interactive TTY and the exact phrase
 ``APPROVE``. This module never types or pipes ``APPROVE``, never adds a web /
@@ -43,10 +48,12 @@ from typing import Any, Mapping
 from runspecimen.approve import (
     CONFIRM_PHRASE,
     PLANTED_OR_EDITED_APPROVAL,
+    approval_is_valid,
     approval_matches_latest_event,
+    latest_approval_event,
     load_approval,
 )
-from runspecimen.atomic import atomic_write_bytes
+from runspecimen.atomic import atomic_write_bytes, atomic_write_json
 from runspecimen.contract import Contract, load_contract
 from runspecimen.errors import (
     ApprovalError,
@@ -56,6 +63,8 @@ from runspecimen.errors import (
     PreflightError,
     RunSpecimenError,
 )
+from runspecimen.events import EventLog
+from runspecimen.hashutil import canonical_json_bytes, hash_source, sha256_bytes
 from runspecimen.lease import hold_workspace_lease
 from runspecimen.onlywhen_budget import (
     DEFAULT_BUDGET_AFTER_RELPATH,
@@ -126,6 +135,9 @@ _PROMOTE_TEMP_LEAF = ".budget.json.onlywhen-promote"
 _APPLIED_DIGEST_LEAF = "budget-applied.bound-sha256"
 _APPLIED_OUTPUT_LEAF = "budget-applied.json"
 _APPLIED_DIR_PARTS: tuple[str, ...] = ("onlywhen", "applied")
+PROMOTE_RECEIPT_FILENAME = "budget-promote.receipt.json"
+PROMOTE_EVENT_TYPE = "onlywhen_budget_promoted"
+SCHEMA_KIND_PROMOTE_RECEIPT = "onlywhen.budget_promote_receipt"
 
 EXECUTOR_IDENTITY = "onlywhen.typed-budget-patch.v1"
 DEFAULT_CAMPAIGN_ID = "onlywhen-budget"
@@ -382,7 +394,10 @@ __all__ = [
     "HUMAN_APPROVE_STEPS",
     "OnlyWhenApproveError",
     "PLANTED_OR_EDITED_APPROVAL",
+    "PROMOTE_EVENT_TYPE",
+    "PROMOTE_RECEIPT_FILENAME",
     "SCHEMA_KIND_APPROVE_BINDING",
+    "SCHEMA_KIND_PROMOTE_RECEIPT",
     "format_tty_approve_command",
     "prepare_budget_approve_binding",
     "promote_authorized_budget_patch",
@@ -793,20 +808,161 @@ def _bind_or_verify_applied_digest(
     return digest
 
 
+def _promote_receipt_path(state_dir: Path) -> Path:
+    return state_dir / PROMOTE_RECEIPT_FILENAME
+
+
+def _promote_receipt_document_hash(receipt: Mapping[str, Any]) -> str:
+    return sha256_bytes(canonical_json_bytes(dict(receipt)))
+
+
+def _latest_promote_event(state_dir: Path):
+    log = EventLog.for_state_dir(state_dir)
+    if not log.path.exists():
+        return None
+    ok, msg = log.verify_chain()
+    if not ok:
+        raise OnlyWhenApproveError(
+            f"event log chain invalid before promote: {msg}"
+        )
+    for rec in reversed(log.read_all()):
+        if rec.type == PROMOTE_EVENT_TYPE:
+            return rec
+    return None
+
+
+def _assert_promote_not_consumed(
+    state_dir: Path,
+    binding: BudgetApproveBinding,
+) -> None:
+    """Refuse if this authorization already consumed a promote (event or receipt).
+
+    The chained ``onlywhen_budget_promoted`` event is authoritative: deleting
+    the receipt file cannot re-enable promote. A receipt without a matching
+    chained event is treated as forged/planted and refused. Cross-proposal
+    replay on the same run is refused because any promote event consumes the
+    authorization for this ``run_id``.
+    """
+    promote_rec = _latest_promote_event(state_dir)
+    receipt_path = _promote_receipt_path(state_dir)
+    receipt_exists = receipt_path.exists() or receipt_path.is_symlink()
+
+    if promote_rec is not None:
+        body = promote_rec.body if isinstance(promote_rec.body, dict) else {}
+        if receipt_exists:
+            try:
+                loaded = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise OnlyWhenApproveError(
+                    f"promote receipt unreadable: {exc}"
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise OnlyWhenApproveError(
+                    "promote receipt is not a JSON object; refuse promote"
+                )
+            digest = _promote_receipt_document_hash(loaded)
+            if body.get("promote_receipt_hash") != digest:
+                raise OnlyWhenApproveError(
+                    "promote receipt does not match chained event; "
+                    "forged receipt refused (live unchanged)"
+                )
+            if (
+                loaded.get("proposal_id") != binding.proposal_id
+                or loaded.get("proposal_revision") != binding.proposal_revision
+                or str(loaded.get("contract_hash", "")).lower()
+                != binding.contract_hash.lower()
+            ):
+                raise OnlyWhenApproveError(
+                    "promote receipt proposal/contract mismatch; "
+                    "refuse cross-proposal replay (live unchanged)"
+                )
+        raise OnlyWhenApproveError(
+            "promote already consumed for this authorized contract "
+            "(chained promote receipt event present); refuse replay "
+            "(live unchanged)"
+        )
+
+    if receipt_exists:
+        raise OnlyWhenApproveError(
+            "promote receipt present without a matching chained event; "
+            "forged or planted receipt refused (live unchanged)"
+        )
+
+
+def _write_promote_receipt(
+    state_dir: Path,
+    *,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    approval_event_hash: str,
+    before_digest: str,
+    after_digest: str,
+) -> dict[str, Any]:
+    """Durably write consume-once receipt and chain it into events.jsonl."""
+    ensure_dir(state_dir)
+    receipt: dict[str, Any] = {
+        "schema_kind": SCHEMA_KIND_PROMOTE_RECEIPT,
+        "schema_version": CURRENT_APPROVE_BIND_SCHEMA_VERSION,
+        "campaign_id": contract.campaign_id,
+        "run_id": contract.run_id,
+        "approval_event_hash": approval_event_hash,
+        "proposal_id": binding.proposal_id,
+        "proposal_revision": binding.proposal_revision,
+        "contract_hash": binding.contract_hash.lower(),
+        "before_digest": before_digest.lower(),
+        "after_digest": after_digest.lower(),
+        "live_budget_relpath": DEFAULT_LIVE_BUDGET_RELPATH,
+        "applied_output_relpath": DEFAULT_APPLIED_OUTPUT_RELPATH,
+    }
+    atomic_write_json(_promote_receipt_path(state_dir), receipt)
+    document_hash = _promote_receipt_document_hash(receipt)
+    log = EventLog.for_state_dir(state_dir)
+    log.append(
+        PROMOTE_EVENT_TYPE,
+        {
+            "promote_receipt_hash": document_hash,
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": approval_event_hash,
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "before_digest": before_digest.lower(),
+            "after_digest": after_digest.lower(),
+        },
+    )
+    return receipt
+
+
 def _promote_under_lease(
     workspace: Path,
     binding: BudgetApproveBinding,
+    contract: Contract,
     *,
+    now_unix: int,
     byte_limit: int,
     require_existing_bind: bool = False,
 ) -> str:
     """Read/validate applied under lease, then rename exact bytes onto live.
 
     On any failure before rename succeeds, live remains byte-identical to the
-    authorized before-state. Returns the bound applied sha256.
+    authorized before-state. Returns the bound applied sha256. Promote is
+    consume-once per authorized contract (chained receipt).
     """
     try:
         with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
+            state_dir = run_state_dir(
+                workspace, contract.campaign_id, contract.run_id
+            )
+            # Re-check approval TTL / chain under the promote lease.
+            _require_valid_approval(workspace, contract, now_unix=now_unix)
+            approval_rec = latest_approval_event(state_dir)
+            if approval_rec is None:
+                raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+
+            # Consume-once: refuse if a chained promote receipt already exists.
+            _assert_promote_not_consumed(state_dir, binding)
+
             try:
                 assert_proposal_target_path_safe(
                     workspace, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
@@ -833,7 +989,7 @@ def _promote_under_lease(
             ) as exc:
                 raise OnlyWhenApproveError(str(exc)) from exc
 
-            # Double-promote: live already after-state → refuse (idempotent).
+            # Defense in depth: live already after-state → refuse.
             if budget_documents_financially_equal(live_doc, after_doc):
                 raise OnlyWhenApproveError(
                     "live budget already matches after-state; "
@@ -915,8 +1071,10 @@ def _promote_under_lease(
                     ) from exc
                 try:
                     os.fsync(root_fd)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    raise OnlyWhenApproveError(
+                        f"promote parent-directory fsync failed: {exc}"
+                    ) from exc
 
             live_after = read_workspace_relpath_bytes(
                 workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
@@ -925,6 +1083,16 @@ def _promote_under_lease(
                 raise OnlyWhenApproveError(
                     "post-promote live bytes differ from validated applied bytes"
                 )
+
+            after_digest = _sha256_hex(applied_bytes)
+            _write_promote_receipt(
+                state_dir,
+                binding=binding,
+                contract=contract,
+                approval_event_hash=str(approval_rec.event_hash),
+                before_digest=binding.live_input_sha256.lower(),
+                after_digest=after_digest,
+            )
             return bound_digest
     except LeaseError as exc:
         raise OnlyWhenApproveError(str(exc)) from exc
@@ -1140,17 +1308,38 @@ def prepare_budget_approve_binding(
     )
 
 
-def _require_chained_approval(workspace: Path, contract: Contract) -> dict[str, Any]:
-    """Refuse planted approval.json without a matching chained approval event."""
+def _require_valid_approval(
+    workspace: Path,
+    contract: Contract,
+    *,
+    now_unix: int,
+) -> dict[str, Any]:
+    """Require a chained, non-expired approval (engine ``approval_is_valid``).
+
+    Fail-closed: after TTL expiry a human must re-approve. Planted
+    ``approval.json`` without a matching chained event cannot promote.
+    """
     state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
     approval = load_approval(state_dir)
     if approval is None:
         raise OnlyWhenApproveError(
             "no approval.json present; human must complete TTY APPROVE first"
         )
-    ok, reason = approval_matches_latest_event(approval, state_dir)
+    # Preserve planted-approval sentence when the chain alone is wrong.
+    ok_chain, chain_reason = approval_matches_latest_event(approval, state_dir)
+    if not ok_chain:
+        raise OnlyWhenApproveError(chain_reason)
+    source_hash, _ = hash_source(
+        workspace, list(contract.source.roots), list(contract.source.excludes)
+    )
+    ok, reason = approval_is_valid(
+        approval,
+        contract,
+        source_hash,
+        now=float(now_unix),
+        state_dir=state_dir,
+    )
     if not ok:
-        # Preserve the engine's planted-approval sentence for regressions.
         raise OnlyWhenApproveError(reason)
     return approval
 
@@ -1209,7 +1398,7 @@ def _authorize_binding_context(
         raise OnlyWhenApproveError(
             "contract hash changed since binding; refuse stale authorization"
         )
-    _require_chained_approval(ws, contract)
+    _require_valid_approval(ws, contract, now_unix=clock)
     return ws, contract, contract_path, parsed, clock
 
 
@@ -1327,7 +1516,9 @@ def run_budget_patch_after_approval(
     _ensure_contract_postflight(ws, contract, contract_path)
 
     # Promote: dirfd read → validate → bind → write exact validated bytes.
-    _promote_under_lease(ws, binding, byte_limit=byte_limit)
+    _promote_under_lease(
+        ws, binding, contract, now_unix=clock, byte_limit=byte_limit
+    )
 
     return _finalize_promoted_result(
         parsed=parsed,
@@ -1349,12 +1540,13 @@ def promote_authorized_budget_patch(
 ) -> AuthorizedRunResult:
     """Promote-only resume after ``run`` reached ``completed`` / ``postflighted``.
 
-    Needs no new approval. Idempotent: refuses when live already equals the
-    after-state. Re-verifies under lease that the approved run completed, the
-    applied bytes match the bound digest (created on first validated promote
-    attempt), and the live file still equals the authorized before digest.
+    Needs no new approval document, but the existing approval must still pass
+    ``approval_is_valid`` (TTL / chain). Consume-once: refuses when a chained
+    promote receipt already exists (even after a live-file revert). Re-verifies
+    under lease that the approved run completed, the applied bytes match the
+    bound digest, and the live file still equals the authorized before digest.
     """
-    ws, contract, contract_path, parsed, _clock = _authorize_binding_context(
+    ws, contract, contract_path, parsed, clock = _authorize_binding_context(
         workspace, binding, proposal, now_unix=now_unix
     )
 
@@ -1370,8 +1562,10 @@ def promote_authorized_budget_patch(
     # Honor or run contract postflight before promote.
     _ensure_contract_postflight(ws, contract, contract_path)
 
-    # Under lease: re-verify binding, refuse double promote, write validated bytes.
-    _promote_under_lease(ws, binding, byte_limit=byte_limit)
+    # Under lease: TTL + consume-once receipt + validate + write.
+    _promote_under_lease(
+        ws, binding, contract, now_unix=clock, byte_limit=byte_limit
+    )
 
     return _finalize_promoted_result(
         parsed=parsed,
