@@ -36,7 +36,7 @@ are `assert_proposal_target_path_safe`.
 | Per-file or total byte limit exceeded | refuse |
 | Destination escapes store root | refuse |
 | Source digest changes during ingest | refuse |
-| Multi-select partial failure | roll back copies from that call (all-or-nothing) |
+| Multi-select partial failure | roll back via held parent dir fds + inode match (never path-based unlink) |
 | NFC + casefold selection collision | refuse |
 | Platform without `dir_fd` / `O_DIRECTORY` / `O_NOFOLLOW` | refuse |
 
