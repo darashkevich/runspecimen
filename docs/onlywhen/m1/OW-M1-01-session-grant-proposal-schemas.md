@@ -51,6 +51,8 @@ names fail closed. Broader allow / propose-only / deny policy is OW-M1-02.
 2. Any edit via `revise_proposal(...)` returns a new object with
    `revision = previous + 1` and a **fresh** revision-derived
    `idempotency_key` (or an explicit new key; reusing the prior key fails).
+   If revision `N` already holds `{proposal_id}-r{N+1}`, the omit-key path
+   picks `{proposal_id}-r{N+1}-n` instead of reusing the prior key (P3).
 3. An `AuthorizationReference` records `proposal_revision` at bind time.
 4. `authorization_reference_valid(auth, proposal, *, contract_hash, now_unix)`
    requires both `contract_hash` and `now_unix` (fail closed — no silent skip)
@@ -72,7 +74,8 @@ Tests: `tests/test_onlywhen_schemas.py` (no model calls).
 
 ## Non-goals (this ticket)
 
-- Deterministic allow / propose-only / deny policy pack (OW-M1-02)
+- Deterministic allow / propose-only / deny policy pack (OW-M1-02) —
+  see [`OW-M1-02-deterministic-policy-engine.md`](OW-M1-02-deterministic-policy-engine.md)
 - Snapshot ingestion / path escape enforcement (OW-M1-03)
 - Binding into live `approve` / dashboard UI (later M1 tickets)
 - Weakening coverage or Docker-proof refusals
