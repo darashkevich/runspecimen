@@ -88,17 +88,24 @@ stored or accepted as raw split fields (`proposal_card_from_dict` refuses
 `open_proposal_card(card, *, now_unix=…)` returns `ActivityView` with
 `state=card_opened`, `verified=False`, and refuses expired cards
 (`expires_at_unix <= now_unix`). Green verified requires a typed
-`OutcomeCheckSuccess` via `activity_view_from_outcome_check_success` (not a
-caller-supplied bool). Outcome Check wiring is OW-M1-07 / OW-M1-08.
-Threat-model **T10**.
+`OutcomeCheckSuccess` via `activity_view_from_outcome_check_success`, which
+mints a module-private `_OutcomeCheckSeal`. Direct `ActivityView` /
+`dataclasses.replace` cannot forge verified. Outcome Check wiring is
+OW-M1-07 / OW-M1-08. Threat-model **T10**.
 
-## Rehearsal pin
+## Rehearsal pin / write surface
 
-`rehearse_budget_patch_on_copy` is pinned to the handoff patch amounts and
-the default fixture relpaths under the workspace. Arbitrary
-`TypedBudgetPatch` values and attacker-chosen relpaths refuse. Policy still
-decides by **operation table only** (open M1-02 P3 on `resource.kind` /
-path binding) — see threat-model **T14**.
+Public disk writers are only `rehearse_budget_patch_on_copy` (and the
+private `_seed_rehearsal_copy_from_before` test helper). Both:
+
+- treat before / after fixtures as **read-only**
+- write **only** the pinned rehearsal-copy path
+- refuse destination aliasing of before/after via realpath / inode / hardlink
+- refuse caller-chosen relpaths and free-text notes overrides
+
+`rehearse_budget_patch_on_copy` is further pinned to the handoff patch
+amounts. Policy still decides by **operation table only** (open M1-02 P3)
+— see threat-model **T14**.
 
 ## API
 
@@ -111,7 +118,7 @@ path binding) — see threat-model **T14**.
 - `open_proposal_card` / `ActivityView` / `activity_state_is_verified`
 - `OutcomeCheckSuccess` / `activity_view_from_outcome_check_success`
 - `rehearse_budget_patch_on_copy` / `RehearsalResult`
-- `seed_rehearsal_copy_from_before` (test / fixture helper)
+- `_seed_rehearsal_copy_from_before` (private test helper; not in `__all__`)
 
 Findings helpers used: `finding_prose_display_lines`, `finding_from_dict`,
 `serialize_finding`.

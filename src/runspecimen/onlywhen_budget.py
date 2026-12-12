@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import os
+import stat
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -104,6 +106,14 @@ ACTIVITY_STATES = frozenset(
 
 REHEARSAL_LABEL_NON_AUTHORITATIVE = "non_authoritative_rehearsal"
 
+# Read-only source / expected-after fixtures — never write destinations.
+_PROTECTED_BUDGET_RELPATHS: frozenset[str] = frozenset(
+    {
+        DEFAULT_BUDGET_BEFORE_RELPATH,
+        DEFAULT_BUDGET_AFTER_RELPATH,
+    }
+)
+
 _MAX_STRING_CHARS = 16 * 1024
 _MAX_CATEGORIES = 64
 _BUDGET_DOC_FIELDS = frozenset(
@@ -129,6 +139,85 @@ _PATCH_FIELDS = frozenset(
         "contract_version",
     }
 )
+
+# Module-private marker for Outcome Check → verified Activity sealing (T10).
+_OUTCOME_SEAL_MARKER = object()
+
+
+@dataclass(frozen=True)
+class _OutcomeCheckSeal:
+    """Sealed Outcome Check token. Minted only by ``_seal_outcome_check_success``."""
+
+    _marker: object
+    proposal_id: str
+    verify_receipt_sha256: str
+    contract_version: int
+
+
+def _seal_outcome_check_success(result: OutcomeCheckSuccess) -> _OutcomeCheckSeal:
+    """Mint a verified-Activity seal from a typed Outcome Check success."""
+    if not isinstance(result, OutcomeCheckSuccess):
+        raise OnlyWhenBudgetError(
+            "outcome seal requires an OutcomeCheckSuccess result object"
+        )
+    return _OutcomeCheckSeal(
+        _marker=_OUTCOME_SEAL_MARKER,
+        proposal_id=result.proposal_id,
+        verify_receipt_sha256=result.verify_receipt_sha256,
+        contract_version=result.contract_version,
+    )
+
+
+__all__ = [
+    "ACTIVITY_STATE_AWAITING_AUTH",
+    "ACTIVITY_STATE_CARD_OPENED",
+    "ACTIVITY_STATE_PROPOSED",
+    "ACTIVITY_STATE_REHEARSED",
+    "ACTIVITY_STATE_VERIFIED",
+    "ACTIVITY_STATES",
+    "APPROVAL_METHOD_LOCAL_TTY",
+    "CURRENT_BUDGET_SCHEMA_VERSION",
+    "DEFAULT_BUDGET_AFTER_RELPATH",
+    "DEFAULT_BUDGET_BEFORE_RELPATH",
+    "DEFAULT_BUDGET_REHEARSAL_RELPATH",
+    "HANDOFF_ANNUAL_EUR_AFTER",
+    "HANDOFF_ANNUAL_EUR_BEFORE",
+    "HANDOFF_CATEGORY_ID",
+    "HANDOFF_CURRENCY",
+    "HANDOFF_LIMIT_EUR_AFTER",
+    "HANDOFF_LIMIT_EUR_BEFORE",
+    "KNOWN_APPROVAL_METHODS",
+    "OnlyWhenBudgetError",
+    "OutcomeCheckSuccess",
+    "ProposalCard",
+    "ProposalCardEvidence",
+    "REHEARSAL_LABEL_NON_AUTHORITATIVE",
+    "RehearsalResult",
+    "SCHEMA_KIND_ACTIVITY_VIEW",
+    "SCHEMA_KIND_BUDGET_DOCUMENT",
+    "SCHEMA_KIND_PROPOSAL_CARD",
+    "SCHEMA_KIND_REHEARSAL_RESULT",
+    "SCHEMA_KIND_TYPED_BUDGET_PATCH",
+    "SUPPORTED_BUDGET_SCHEMA_VERSIONS",
+    "TypedBudgetPatch",
+    "BudgetCategory",
+    "BudgetDocument",
+    "ActivityView",
+    "activity_state_is_verified",
+    "activity_view_from_outcome_check_success",
+    "apply_typed_budget_patch",
+    "assert_proposal_matches_patch",
+    "budget_documents_financially_equal",
+    "build_proposal_card",
+    "handoff_subscriptions_limit_patch",
+    "load_budget_document_nofollow",
+    "open_proposal_card",
+    "parse_budget_document",
+    "parse_typed_budget_patch",
+    "patch_from_proposal",
+    "proposal_card_from_dict",
+    "rehearse_budget_patch_on_copy",
+]
 
 
 class OnlyWhenBudgetError(RunSpecimenError):
@@ -402,7 +491,12 @@ class ProposalCard:
 
 @dataclass(frozen=True)
 class ActivityView:
-    """Minimal Activity surface for proposal-card open semantics (not verified)."""
+    """Minimal Activity surface for proposal-card open semantics (not verified).
+
+    ``state=verified`` / ``verified=True`` is sealed: construction and
+    ``dataclasses.replace`` require a module-private ``_OutcomeCheckSeal``
+    minted only by ``activity_view_from_outcome_check_success``.
+    """
 
     schema_version: int
     proposal_id: str
@@ -410,6 +504,9 @@ class ActivityView:
     verified: bool
     card_opened: bool
     contract_version: int
+    _outcome_seal: _OutcomeCheckSeal | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
@@ -438,6 +535,24 @@ class ActivityView:
             raise OnlyWhenBudgetError(
                 f"contract_version must be {CURRENT_CONTRACT_VERSION}"
             )
+
+        seal = self._outcome_seal
+        if state == ACTIVITY_STATE_VERIFIED:
+            if (
+                not isinstance(seal, _OutcomeCheckSeal)
+                or seal._marker is not _OUTCOME_SEAL_MARKER
+                or seal.proposal_id != proposal_id
+                or seal.contract_version != contract_version
+            ):
+                raise OnlyWhenBudgetError(
+                    "verified Activity requires a sealed OutcomeCheckSuccess "
+                    "from activity_view_from_outcome_check_success"
+                )
+        elif seal is not None:
+            raise OnlyWhenBudgetError(
+                "non-verified Activity must not carry an outcome seal"
+            )
+
         object.__setattr__(self, "proposal_id", proposal_id)
         object.__setattr__(self, "state", state)
         object.__setattr__(self, "contract_version", contract_version)
@@ -1108,12 +1223,11 @@ def activity_view_from_outcome_check_success(
     """Create a verified Activity view from a typed Outcome Check success.
 
     Public API — requires ``OutcomeCheckSuccess`` (receipt digest), not a
-    caller-supplied boolean. Live verify wiring remains OW-M1-07 / OW-M1-08.
+    caller-supplied boolean. Mints a module-private seal so direct
+    ``ActivityView`` / ``dataclasses.replace`` cannot forge verified.
+    Live verify wiring remains OW-M1-07 / OW-M1-08.
     """
-    if not isinstance(result, OutcomeCheckSuccess):
-        raise OnlyWhenBudgetError(
-            "verified Activity requires an OutcomeCheckSuccess result object"
-        )
+    seal = _seal_outcome_check_success(result)
     return ActivityView(
         schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
         proposal_id=result.proposal_id,
@@ -1121,6 +1235,7 @@ def activity_view_from_outcome_check_success(
         verified=True,
         card_opened=True,
         contract_version=result.contract_version,
+        _outcome_seal=seal,
     )
 
 
@@ -1134,6 +1249,106 @@ def _activity_view_from_outcome_check_success_for_tests(
 def _assert_distinct_paths(left: str, right: str, *, label: str) -> None:
     if left == right:
         raise OnlyWhenBudgetError(label)
+
+
+def _workspace_join(workspace: Path, relpath: str) -> Path:
+    return workspace.joinpath(*Path(relpath).parts)
+
+
+def _assert_rehearsal_write_destination_safe(
+    workspace: Path,
+    dest_relpath: str,
+) -> Path:
+    """Refuse writes except to the pinned rehearsal copy path.
+
+    Sources (before / after) are read-only. Destination must not equal or
+    alias those paths by relpath, realpath, inode, or hardlink.
+    """
+    if dest_relpath != DEFAULT_BUDGET_REHEARSAL_RELPATH:
+        raise OnlyWhenBudgetError(
+            "write destination is pinned to the rehearsal fixture path "
+            f"{DEFAULT_BUDGET_REHEARSAL_RELPATH!r}; attacker-chosen paths refused"
+        )
+    if dest_relpath in _PROTECTED_BUDGET_RELPATHS:
+        raise OnlyWhenBudgetError(
+            f"refusing write to protected budget path: {dest_relpath!r}"
+        )
+
+    dest = _workspace_join(workspace, dest_relpath)
+    if dest.is_symlink():
+        raise OnlyWhenBudgetError(
+            f"refusing symlink rehearsal destination: {dest_relpath}"
+        )
+
+    dest_stat: os.stat_result | None = None
+    if dest.exists():
+        try:
+            dest_stat = os.lstat(dest)
+        except OSError as exc:
+            raise OnlyWhenBudgetError(
+                f"cannot lstat rehearsal destination: {dest_relpath}"
+            ) from exc
+        if stat.S_ISLNK(dest_stat.st_mode):
+            raise OnlyWhenBudgetError(
+                f"refusing symlink rehearsal destination: {dest_relpath}"
+            )
+        if not stat.S_ISREG(dest_stat.st_mode):
+            raise OnlyWhenBudgetError(
+                f"rehearsal destination is not a regular file: {dest_relpath}"
+            )
+
+    for protected_rel in sorted(_PROTECTED_BUDGET_RELPATHS):
+        protected = _workspace_join(workspace, protected_rel)
+        if dest == protected:
+            raise OnlyWhenBudgetError(
+                f"rehearsal destination aliases protected path {protected_rel!r}"
+            )
+        # realpath alias (follows symlinks on both sides when present)
+        try:
+            if dest.exists() and protected.exists():
+                if dest.resolve() == protected.resolve():
+                    raise OnlyWhenBudgetError(
+                        "rehearsal destination realpath aliases protected "
+                        f"path {protected_rel!r}"
+                    )
+        except OnlyWhenBudgetError:
+            raise
+        except OSError:
+            pass
+        # inode / hardlink identity via lstat (do not follow)
+        if dest_stat is not None and protected.exists() and not protected.is_symlink():
+            try:
+                prot_stat = os.lstat(protected)
+            except OSError:
+                continue
+            if stat.S_ISREG(prot_stat.st_mode) and (
+                dest_stat.st_dev,
+                dest_stat.st_ino,
+            ) == (prot_stat.st_dev, prot_stat.st_ino):
+                raise OnlyWhenBudgetError(
+                    "rehearsal destination is a hardlink/inode alias of "
+                    f"protected path {protected_rel!r}"
+                )
+    return dest
+
+
+def _atomic_write_rehearsal_json(
+    workspace: Path,
+    payload: Mapping[str, Any],
+) -> Path:
+    """Atomically write JSON only to the pinned rehearsal copy path."""
+    dest = _assert_rehearsal_write_destination_safe(
+        workspace, DEFAULT_BUDGET_REHEARSAL_RELPATH
+    )
+    try:
+        atomic_write_json(dest, dict(payload), sort_keys=False)
+    except PathEscapeError as exc:
+        raise OnlyWhenBudgetError(f"rehearsal write refused: {exc}") from exc
+    # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
+    _assert_rehearsal_write_destination_safe(
+        workspace, DEFAULT_BUDGET_REHEARSAL_RELPATH
+    )
+    return dest
 
 
 def rehearse_budget_patch_on_copy(
@@ -1243,12 +1458,8 @@ def rehearse_budget_patch_on_copy(
             "rehearsal result does not financially match expected after document"
         )
 
-    # Write only the rehearsal path (atomic replace; symlink refused).
-    dest = ws.joinpath(*Path(rehearsal).parts)
-    try:
-        atomic_write_json(dest, updated.to_dict(), sort_keys=False)
-    except PathEscapeError as exc:
-        raise OnlyWhenBudgetError(f"rehearsal write refused: {exc}") from exc
+    # Write only the pinned rehearsal path (alias / hardlink / symlink refuse).
+    _atomic_write_rehearsal_json(ws, updated.to_dict())
 
     # Re-read before-file; must be unchanged.
     after_before_bytes = read_workspace_relpath_bytes(
@@ -1283,21 +1494,19 @@ def rehearse_budget_patch_on_copy(
     )
 
 
-def seed_rehearsal_copy_from_before(
+def _seed_rehearsal_copy_from_before(
     workspace: Path | str,
     *,
-    before_relpath: str = DEFAULT_BUDGET_BEFORE_RELPATH,
-    rehearsal_relpath: str = DEFAULT_BUDGET_REHEARSAL_RELPATH,
-    notes: str | None = None,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> BudgetDocument:
-    """Reset a rehearsal copy from the before document (test / fixture helper).
+    """Private helper: reset the pinned rehearsal copy from the before fixture.
 
-    Does not apply the patch. Notes default to the before-file notes unless
-    overridden (checked-in fixture commentary may differ).
+    Not part of the public API (leading underscore; omitted from ``__all__``).
+    Sources are read-only. Writes only ``DEFAULT_BUDGET_REHEARSAL_RELPATH``.
+    No caller-chosen relpaths and no free-text notes overrides.
     """
-    before_rel = _require_relpath(before_relpath, "before_relpath")
-    rehearsal_rel = _require_relpath(rehearsal_relpath, "rehearsal_relpath")
+    before_rel = DEFAULT_BUDGET_BEFORE_RELPATH
+    rehearsal_rel = DEFAULT_BUDGET_REHEARSAL_RELPATH
     _assert_distinct_paths(
         before_rel,
         rehearsal_rel,
@@ -1313,16 +1522,13 @@ def seed_rehearsal_copy_from_before(
     source = load_budget_document_nofollow(
         ws, before_rel, byte_limit=byte_limit
     )
+    # Preserve source notes exactly — no free-text override surface.
     seeded = BudgetDocument(
         schema=source.schema,
         currency=source.currency,
         planned_annual_total_eur=source.planned_annual_total_eur,
         categories=source.categories,
-        notes=_require_str(notes, "notes") if notes is not None else source.notes,
+        notes=source.notes,
     )
-    dest = ws.joinpath(*Path(rehearsal_rel).parts)
-    try:
-        atomic_write_json(dest, seeded.to_dict(), sort_keys=False)
-    except PathEscapeError as exc:
-        raise OnlyWhenBudgetError(f"rehearsal seed write refused: {exc}") from exc
+    _atomic_write_rehearsal_json(ws, seeded.to_dict())
     return seeded

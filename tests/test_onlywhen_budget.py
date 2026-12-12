@@ -28,6 +28,7 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     ACTIVITY_STATE_CARD_OPENED,
     ACTIVITY_STATE_VERIFIED,
     APPROVAL_METHOD_LOCAL_TTY,
+    CURRENT_BUDGET_SCHEMA_VERSION,
     DEFAULT_BUDGET_AFTER_RELPATH,
     DEFAULT_BUDGET_BEFORE_RELPATH,
     DEFAULT_BUDGET_REHEARSAL_RELPATH,
@@ -36,6 +37,7 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     HANDOFF_LIMIT_EUR_AFTER,
     HANDOFF_LIMIT_EUR_BEFORE,
     REHEARSAL_LABEL_NON_AUTHORITATIVE,
+    ActivityView,
     OnlyWhenBudgetError,
     OutcomeCheckSuccess,
     TypedBudgetPatch,
@@ -53,7 +55,6 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     patch_from_proposal,
     proposal_card_from_dict,
     rehearse_budget_patch_on_copy,
-    seed_rehearsal_copy_from_before,
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
     finding_prose_display_lines,
@@ -117,11 +118,9 @@ class OnlyWhenRehearsalTests(unittest.TestCase):
         shutil.copy2(BEFORE, budget / "budget-before.json")
         shutil.copy2(AFTER, budget / "budget-after.json")
         # Start rehearsal identical financially to before (fresh copy).
-        seed_rehearsal_copy_from_before(
-            self.ws,
-            notes="Rehearsal starts identical to budget-before.json.",
-        )
+        budget_mod._seed_rehearsal_copy_from_before(self.ws)
         self.before_path = self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        self.after_path = self.ws / DEFAULT_BUDGET_AFTER_RELPATH
         self.rehearsal_path = self.ws / DEFAULT_BUDGET_REHEARSAL_RELPATH
         self.before_bytes = self.before_path.read_bytes()
 
@@ -159,6 +158,18 @@ class OnlyWhenRehearsalTests(unittest.TestCase):
             rehearse_budget_patch_on_copy(self.ws)
         self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
 
+    def test_rehearsal_refuses_hardlink_alias_of_before(self) -> None:
+        # Destination hardlinked to before must refuse (inode alias).
+        self.rehearsal_path.unlink()
+        os.link(self.before_path, self.rehearsal_path)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"hardlink|inode|alias",
+        )
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+
     def test_rehearsal_refuses_attacker_chosen_relpaths(self) -> None:
         # P3(c): pinned fixture paths — before-path as rehearsal refuses.
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
@@ -193,6 +204,57 @@ class OnlyWhenRehearsalTests(unittest.TestCase):
             self.ws, patch=handoff_subscriptions_limit_patch()
         )
         self.assertTrue(result.matches_expected_after)
+
+
+class OnlyWhenSeedWriteSurfaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        budget = self.ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        self.before_path = self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        self.before_bytes = self.before_path.read_bytes()
+
+    def test_public_seed_api_removed_from_module(self) -> None:
+        # P2: former public seed_rehearsal_copy_from_before must not be callable.
+        self.assertNotIn("seed_rehearsal_copy_from_before", budget_mod.__all__)
+        self.assertFalse(hasattr(budget_mod, "seed_rehearsal_copy_from_before"))
+        self.assertTrue(callable(budget_mod._seed_rehearsal_copy_from_before))
+
+    def test_seed_rejects_caller_chosen_relpaths_and_notes(self) -> None:
+        # Exact DO-NOT-SHIP repro kwargs must TypeError (no free surface).
+        with self.assertRaises(TypeError):
+            budget_mod._seed_rehearsal_copy_from_before(
+                self.ws,
+                before_relpath=DEFAULT_BUDGET_AFTER_RELPATH,
+                rehearsal_relpath=DEFAULT_BUDGET_BEFORE_RELPATH,
+                notes="MUTATED",
+            )
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+
+    def test_seed_writes_only_rehearsal_and_preserves_before(self) -> None:
+        seeded = budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+        rehearsal = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_REHEARSAL_RELPATH
+        )
+        before = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_BEFORE_RELPATH
+        )
+        self.assertTrue(budget_documents_financially_equal(seeded, before))
+        self.assertTrue(budget_documents_financially_equal(rehearsal, before))
+        self.assertEqual(seeded.notes, before.notes)
+
+    def test_seed_refuses_hardlink_destination_aliasing_before(self) -> None:
+        rehearsal_path = self.ws / DEFAULT_BUDGET_REHEARSAL_RELPATH
+        os.link(self.before_path, rehearsal_path)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.assertRegex(str(ctx.exception).lower(), r"hardlink|inode|alias")
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
 
 
 class OnlyWhenProposalCardTests(unittest.TestCase):
@@ -339,6 +401,43 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
                 proposal_id="prop-budget-subs-limit",
                 verify_receipt_sha256="not-a-digest",
             )
+
+    def test_constructor_and_replace_cannot_forge_verified(self) -> None:
+        # P3: ActivityView(state=verified) / dataclasses.replace without seal.
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        opened = open_proposal_card(card, now_unix=1)
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            ActivityView(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=card.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        self.assertIn("sealed", str(ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            dataclasses.replace(
+                opened,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+            )
+        self.assertIn("sealed", str(ctx.exception).lower())
+
+        # Seal minted only via OutcomeCheckSuccess path still works.
+        sealed = activity_view_from_outcome_check_success(
+            OutcomeCheckSuccess(
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="b" * 64,
+            )
+        )
+        self.assertTrue(activity_state_is_verified(sealed))
+        # Mismatched seal/proposal via replace still refuses.
+        with self.assertRaises(OnlyWhenBudgetError):
+            dataclasses.replace(sealed, proposal_id="forged-other-id")
 
 
 class OnlyWhenBudgetFixturePackTests(unittest.TestCase):
