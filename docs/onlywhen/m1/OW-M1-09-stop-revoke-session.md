@@ -64,11 +64,13 @@ never silently cleared).
 
 **Not covered (engine threat-model E2 residual):**
 
-- A same-user attacker who **deletes** the tombstone **and** rewrites
-  session + control + snapshots into a fully consistent “active” tree can
-  forge a local record. Signatures / isolation (later) detect authenticity;
-  Community OnlyWhen does not claim to stop same-user full rewrite of
-  `.runspecimen/`. Documented in `threat-model.md` (E2 / T8 family).
+- A same-user attacker who **deletes** `revoked.tombstone` **and** rewrites
+  `session.json` + `session_control.json` to a consistent active state
+  (clear revoke bits; restore `grant_ids` and a `read_snapshot` ceiling)
+  can forge local reads again. Snapshot store blobs need **not** be
+  rewritten. Signatures / isolation (later) detect authenticity;
+  Community OnlyWhen does not claim to stop same-user rewrite of
+  `.runspecimen/`. Documented in `threat-model.md` (E2 / T8b).
 
 ## API
 
