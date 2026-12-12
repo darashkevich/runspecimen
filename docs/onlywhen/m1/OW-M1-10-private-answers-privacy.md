@@ -39,14 +39,33 @@ exact dates never appear in the minimized JSON.
 
 ## Finding prose / T13 renderer
 
-Any finding attached to a preview is re-validated through
-`onlywhen_findings.serialize_finding` / `finding_prose_display_lines`. Display
-lines follow the canonical order:
+Previews **never** accept rendered `finding_prose_lines` on input (fail
+closed if that key is present). An optional attached finding is carried as a
+serialized Finding payload under `finding` and rebuilt only via
+`onlywhen_findings.finding_from_dict` (allowlist, skeleton, joint / T13
+windows — the full findings gate surface). Display lines are always derived
+afterward with `finding_prose_display_lines` in canonical order:
 
 `finding_id` → `title` → `summary` → `labels` → `expression` → step labels
 
 (`FINDING_PROSE_DISPLAY_ORDER` in `onlywhen_findings.py`). Private Answers
-does not invent a parallel prose gate.
+does not invent a parallel prose gate and does not deserialize display order.
+
+## Typed minimization (structural)
+
+Minimized item fields are closed/typed in `__post_init__` and on deserialize:
+
+| Field | Rule |
+|---|---|
+| `disclosure_alias` | `^Merchant [A-Z]{1,2}$` (raw merchant / email / path refused) |
+| `period_kind` | Closed enum (`Monthly` in the first pack) |
+| `amount` | Finite `Decimal` (no float) |
+| `currency` | ISO 4217 via `onlywhen_findings` currency validator |
+
+Payload keys must **exactly** equal the allowlist at each nesting level
+(no soft/NFKC key matching). Homoglyph / ZWSP key variants fail closed.
+Account-id scanning remains defence in depth (NFKC, strip Cf/soft hyphen,
+map Pd dashes, refuse 8+ digit runs after dropping separators).
 
 ## Cloud disclosure (no send path)
 
@@ -63,8 +82,8 @@ keeps **`transmitted=false`** — OW-M1-10 does not implement network send.
 - `minimize_charge_rows` / `disclosure_alias_for_index`
 - `assert_preview_not_transmitted` / `assert_no_account_identifiers`
 - `assert_cloud_mode_disclosed` / `build_cloud_disclosure`
-- `render_finding_for_private_answers`
-- `preview_to_json` / `preview_from_dict` (unknown fields fail closed)
+- `render_finding_for_private_answers` / `PrivateAnswerPreview.finding_prose_display_lines`
+- `preview_to_json` / `preview_from_dict` (exact allowlist keys; `finding_prose_lines` refused)
 
 ## Tests
 
