@@ -706,21 +706,30 @@ def revise_proposal(
     """Return a new proposal with ``revision + 1`` (invalidates prior auth refs).
 
     When ``idempotency_key`` is omitted, a fresh revision-derived key is
-    assigned so keys never collide across revisions. An explicit key that
-    equals the prior revision's key is refused.
+    assigned so keys never collide across revisions. If revision ``N`` already
+    holds ``{proposal_id}-r{N+1}``, the default path picks
+    ``{proposal_id}-r{N+1}-n`` instead of reusing the prior key. An explicit
+    key that equals the prior revision's key is refused.
     """
     next_revision = proposal.revision + 1
     if idempotency_key is None:
         new_key = default_revision_idempotency_key(
             proposal.proposal_id, next_revision
         )
+        # P3: omit-key must not reuse a key that already equals the next
+        # revision's default (e.g. revision N holding {id}-r{N+1}).
+        if new_key == proposal.idempotency_key:
+            new_key = _require_id(
+                f"{proposal.proposal_id}-r{next_revision}-n",
+                "idempotency_key",
+            )
     else:
         new_key = _require_id(idempotency_key, "idempotency_key")
-        if new_key == proposal.idempotency_key:
-            raise OnlyWhenSchemaError(
-                "idempotency_key must change across proposal revisions; "
-                f"got reused key {new_key!r}"
-            )
+    if new_key == proposal.idempotency_key:
+        raise OnlyWhenSchemaError(
+            "idempotency_key must change across proposal revisions; "
+            f"got reused key {new_key!r}"
+        )
     return Proposal(
         schema_version=proposal.schema_version,
         proposal_id=proposal.proposal_id,
