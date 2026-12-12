@@ -380,6 +380,74 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         self.assertIn("jointly", str(ctx.exception).lower())
         self.assertIn("verified saving", str(ctx.exception).casefold())
 
+    def test_deserialize_ordered_pairs_canonical_order_ignores_shuffled_keys(
+        self,
+    ) -> None:
+        """P3b: early deserialize pairs use canonical prose order, not dict keys.
+
+        Split title='verified' + expression='savings = 12.00' with a benign
+        summary gap. Dict key order puts calculation before title so a
+        payload-walk pair check would miss; canonical order must still refuse.
+        make_finding must still refuse the same split.
+        """
+        cite, calc, _source = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError) as make_ctx:
+            make_finding(
+                finding_id="finding-shuffled-pairs",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="verified",
+                summary="Observation only",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=CalculationTrace(
+                    expression="savings = 12.00",
+                    result_amount=Decimal("12.00"),
+                    result_currency="EUR",
+                    steps=calc.steps,
+                ),
+            )
+        self.assertIn("jointly", str(make_ctx.exception).lower())
+        self.assertIn("verified saving", str(make_ctx.exception).casefold())
+
+        base = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        # Insert keys so calculation (expression) appears before title in walk.
+        shuffled: dict[str, object] = {}
+        for key in (
+            "schema_kind",
+            "schema_version",
+            "finding_id",
+            "kind",
+            "certainty",
+            "summary",
+            "currency",
+            "amount",
+            "evidence",
+            "calculation",
+            "labels",
+            "title",
+        ):
+            shuffled[key] = base[key]
+        shuffled["finding_id"] = "finding-shuffled-pairs"
+        shuffled["title"] = "verified"
+        shuffled["summary"] = "Observation only"
+        shuffled["labels"] = []
+        shuffled["calculation"] = {
+            **base["calculation"],
+            "expression": "savings = 12.00",
+            "result_amount": "12.00",
+            "result_currency": "EUR",
+            "steps": base["calculation"]["steps"],
+        }
+        # Confirm dict iteration sees calculation before title.
+        keys = list(shuffled.keys())
+        self.assertLess(keys.index("calculation"), keys.index("title"))
+        with self.assertRaises(OnlyWhenFindingError) as deser_ctx:
+            finding_from_dict(shuffled)
+        self.assertIn("jointly", str(deser_ctx.exception).lower())
+        self.assertIn("verified saving", str(deser_ctx.exception).casefold())
+
     def test_three_field_prose_splits_refuse(self) -> None:
         """P2 re-review 5: contiguous prose-window catches 3-piece splits."""
         cite, calc, _source = _solo_cite_and_calc()

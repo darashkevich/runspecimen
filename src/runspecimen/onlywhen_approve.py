@@ -1648,10 +1648,14 @@ def promote_authorized_budget_patch(
     """Promote-only resume after ``run`` reached ``completed`` / ``postflighted``.
 
     Needs no new approval document, but the existing approval must still pass
-    ``approval_is_valid`` (TTL / chain). Consume-once: refuses when a chained
-    promote receipt already exists (even after a live-file revert). Re-verifies
-    under lease that the approved run completed, the applied bytes match the
-    bound digest, and the live file still equals the authorized before digest.
+    ``approval_is_valid`` (TTL / chain). The chained ``promote_completed``
+    event is the at-most-once authority (receipt files are ignored and never
+    authorize). Refuses when ``promote_completed`` is already present even
+    after a live-file revert. Re-verifies under lease that the approved run
+    completed and the applied bytes match the bound digest. Fresh promote
+    still requires live == authorized before; crash recovery after
+    ``promote_started`` allows live == bound after (append completed only)
+    and refuses re-apply when live is still before or anything else.
     """
     ws, contract, contract_path, parsed, clock = _authorize_binding_context(
         workspace, binding, proposal, now_unix=now_unix
@@ -1669,7 +1673,7 @@ def promote_authorized_budget_patch(
     # Honor or run contract postflight before promote.
     _ensure_contract_postflight(ws, contract, contract_path)
 
-    # Under lease: TTL + consume-once receipt + validate + write.
+    # Under lease: TTL + chained promote_completed authority + validate + write.
     _promote_under_lease(
         ws, binding, contract, now_unix=clock, byte_limit=byte_limit
     )

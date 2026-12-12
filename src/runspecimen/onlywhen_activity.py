@@ -32,12 +32,15 @@ import json
 from runspecimen.certificate import load_certificate, verify_run_receipt
 from runspecimen.contract import load_contract
 from runspecimen.errors import CertificateError, LeaseError, RunSpecimenError
+from runspecimen.events import EventLog
 from runspecimen.lease import hold_workspace_lease
 from runspecimen.onlywhen_approve import (
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_RUN_ID,
+    PROMOTE_COMPLETED_EVENT,
+    PROMOTE_STARTED_EVENT,
     BudgetApproveBinding,
     OnlyWhenApproveError,
     lookup_promote_events_for_binding,
@@ -617,6 +620,7 @@ def _recheck_live_after_under_lease(
     """Re-read live budget via dirfd + fstat under lease; check after binding.
 
     Returns ``(ok, reason)``. On failure the caller must not mint verified.
+    Empty or missing ``after_digest`` fails closed (no soft-skip).
     """
     try:
         with hold_workspace_lease(workspace, holder="onlywhen-outcome-check"):
@@ -628,8 +632,11 @@ def _recheck_live_after_under_lease(
                 label="outcome-check-live",
             )
             live_digest = hashlib.sha256(live_bytes).hexdigest()
-            after_digest = str(completed_body.get("after_digest", "")).lower()
-            if after_digest and live_digest != after_digest:
+            raw_after = completed_body.get("after_digest", "")
+            after_digest = str(raw_after or "").strip().lower()
+            if not after_digest:
+                return False, "promote after_digest missing or empty"
+            if live_digest != after_digest:
                 return False, "live digest does not match promote after_digest"
             try:
                 live_doc = parse_budget_document(
@@ -652,6 +659,65 @@ def _recheck_live_after_under_lease(
         return False, str(exc)
 
 
+def _bound_promote_is_engine_trailing_trail(
+    state_dir: Path,
+    cert: Mapping[str, Any],
+    *,
+    started: Any,
+    completed: Any,
+) -> bool:
+    """True iff bound promote pair is exactly the trailing trail after issuance.
+
+    Engine ``verify_run_receipt`` validates only the trailing trail after
+    ``certificate_issued``. Seal must not trust promote events looked up
+    elsewhere in the log (e.g. appended before postflight/issuance).
+    Requires a non-empty trail of exactly ``promote_started`` then
+    ``promote_completed`` whose event hashes match ``started`` / ``completed``.
+    """
+    certificate_id = cert.get("certificate_id")
+    if not isinstance(certificate_id, str) or not certificate_id:
+        return False
+    try:
+        started_hash = str(started.event_hash).lower()
+        completed_hash = str(completed.event_hash).lower()
+    except AttributeError:
+        return False
+    if not started_hash or not completed_hash:
+        return False
+
+    log = EventLog.for_state_dir(state_dir)
+    if not log.path.exists():
+        return False
+    ok, _msg = log.verify_chain()
+    if not ok:
+        return False
+    records = log.read_all()
+    issued_idx: int | None = None
+    for i, rec in enumerate(records):
+        body = rec.body if isinstance(rec.body, dict) else {}
+        if (
+            rec.type == "certificate_issued"
+            and body.get("certificate_id") == certificate_id
+        ):
+            issued_idx = i
+            break
+    if issued_idx is None:
+        return False
+    trail = records[issued_idx + 1 :]
+    if len(trail) != 2:
+        return False
+    trail_started, trail_completed = trail[0], trail[1]
+    if trail_started.type != PROMOTE_STARTED_EVENT:
+        return False
+    if trail_completed.type != PROMOTE_COMPLETED_EVENT:
+        return False
+    if str(trail_started.event_hash).lower() != started_hash:
+        return False
+    if str(trail_completed.event_hash).lower() != completed_hash:
+        return False
+    return True
+
+
 def verify_and_seal_budget_activity(
     workspace: Path | str,
     binding: BudgetApproveBinding,
@@ -667,12 +733,15 @@ def verify_and_seal_budget_activity(
     2. Chained ``promote_started`` **and** ``promote_completed`` for this auth
     3. Live budget financially equals the expected after fixture
     4. Engine ``verify_run_receipt`` (bound promote trail + live provenance)
-    5. Immediate pre-mint dirfd re-check of live vs after (TOCTOU close)
+    5. Bound promote pair is exactly the engine trailing trail after
+       ``certificate_issued`` (non-empty; refuse pre-issuance promote)
+    6. Immediate pre-mint dirfd re-check of live vs after (TOCTOU close)
 
-    On verify failure after a completed promote, returns ``executed`` with
+    On verify failure after a completed promote, or when looked-up promote
+    events are not the trailing trail, returns ``executed`` with
     ``needs_reconciliation=True`` (side effect remains visible). Unknown
     promote paths return ``outcome_unknown`` with reconciliation required.
-    Never types ``APPROVE``. Never mutates the live budget.
+    Never types the confirm phrase. Never mutates the live budget.
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
@@ -774,6 +843,17 @@ def verify_and_seal_budget_activity(
 
     certificate_id = result.get("certificate_id")
     if not isinstance(certificate_id, str) or len(certificate_id) != 64:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    # Bound promote must be the engine-validated trailing trail (non-empty).
+    # Lookup alone accepts promote events anywhere in the log; seal must not.
+    if not _bound_promote_is_engine_trailing_trail(
+        state_dir, cert, started=started, completed=completed
+    ):
         return activity_executed(
             binding,
             promote_completed_event_hash=str(completed.event_hash),

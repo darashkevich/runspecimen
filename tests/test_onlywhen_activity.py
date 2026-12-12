@@ -41,6 +41,9 @@ from runspecimen.coverage_status import (  # noqa: E402
     evaluate_coverage_status,
 )
 from runspecimen.dashboard import make_handler  # noqa: E402
+from runspecimen.approve import latest_approval_event  # noqa: E402
+from runspecimen.contract import load_contract  # noqa: E402
+from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_AUTHORIZE_STATES,
     ACTIVITY_EXECUTE_STATES,
@@ -54,6 +57,7 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_STATE_VERIFIED,
     ACTIVITY_VERIFY_STATES,
     OnlyWhenActivityError,
+    _recheck_live_after_under_lease,
     activity_authorized,
     activity_awaiting_auth,
     activity_executed,
@@ -72,6 +76,8 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_RUN_ID,
+    PROMOTE_COMPLETED_EVENT,
+    PROMOTE_STARTED_EVENT,
     prepare_budget_approve_binding,
     run_budget_patch_after_approval,
 )
@@ -87,6 +93,11 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
 )
 import runspecimen.onlywhen_budget as budget_mod  # noqa: E402
 from runspecimen.onlywhen_schemas import parse_proposal  # noqa: E402
+from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT  # noqa: E402
+from runspecimen.paths import run_state_dir  # noqa: E402
+from runspecimen.postflight import postflight  # noqa: E402
+from runspecimen.preflight import preflight  # noqa: E402
+from runspecimen.run import run_contract  # noqa: E402
 FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
 BUDGET_DIR = FIXTURES / "budget"
 BEFORE = BUDGET_DIR / "budget-before.json"
@@ -346,6 +357,82 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(view.verified)
         self.assertFalse(activity_state_is_verified(view))
         self.assertEqual(self.live_path.read_bytes(), before_bytes)
+
+    def test_promote_before_issuance_never_seals_verified(self) -> None:
+        """P3: promote events before postflight/issuance must not seal verified."""
+        import hashlib
+
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 5))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 6))
+
+        after_bytes = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        self.live_path.write_bytes(after_bytes)
+
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        body = {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": hashlib.sha256(after_bytes).hexdigest(),
+        }
+        log = EventLog.for_state_dir(state_dir)
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+
+        # Issuance after the promote pair → trail after certificate_issued is empty.
+        postflight(contract_path=contract_path, workspace=self.ws)
+
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_recheck_empty_after_digest_fails_closed(self) -> None:
+        """P3 minor: empty/missing after_digest must not soft-skip the digest check."""
+        proposal, binding = self._prepare_approve_and_promote()
+        _ = (proposal, binding)
+        ok_empty, reason_empty = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": ""},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_empty)
+        self.assertIsNotNone(reason_empty)
+        self.assertIn("after_digest", (reason_empty or "").lower())
+
+        ok_missing, reason_missing = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_missing)
+        self.assertIsNotNone(reason_missing)
+        self.assertIn("after_digest", (reason_missing or "").lower())
+
+        after_digest = _sha256_file(self.live_path)
+        ok_good, reason_good = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": after_digest},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertTrue(ok_good)
+        self.assertIsNone(reason_good)
 
     def test_transition_record_tracks_authorize_execute_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()

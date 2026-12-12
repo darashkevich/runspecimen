@@ -61,13 +61,16 @@ race):
       `finding_id`, `title`, `summary`, `labels` (in order),
       `calculation.expression`, step labels (in order) — plus every
       contiguous sliding window of that prose list;
-   4. every ordered pair of payload-walk strings.
+   4. every ordered pair of that same **canonical prose list** (never
+      dict insertion / JSON key order).
    Renderers / dashboards **must** display prose fields in that canonical
    order. Splits such as `title='verifi'` + `summary='ed'` +
    `expression='savings = 12.00'`, `title`/`summary`/`labels`, and
    `finding_id`/`title`/`summary` refuse.
-4. **Accepted residual:** reassembly across **3+ non-adjacent,
-   out-of-render-order** fields is not required to refuse.
+4. **Accepted residuals (owner decision e):** reassembly across **3+
+   non-adjacent, out-of-render-order** fields is not required to refuse;
+   **in-order non-contiguous splits with a gap field** are also an
+   accepted residual.
 5. **Payload walk:** serialize/deserialize share the same joint surface as
    construction (defence in depth).
 
