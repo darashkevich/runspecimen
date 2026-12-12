@@ -36,6 +36,7 @@ from runspecimen.onlywhen_snapshots import (  # noqa: E402
     assert_proposal_target_path_safe,
     ingest_selected_snapshots,
     list_granted_origins,
+    read_workspace_relpath_bytes,
     session_snapshot_root,
 )
 
@@ -390,6 +391,46 @@ class OnlyWhenSnapshotIngestTests(unittest.TestCase):
 
     def test_default_limits_are_positive(self) -> None:
         self.assertGreaterEqual(DEFAULT_PER_FILE_BYTE_LIMIT, 1)
+
+    def test_read_workspace_relpath_bytes_avoids_leaf_resolve_filenotfound(self) -> None:
+        """P2: no ensure_within leaf resolve; FileNotFoundError → module error."""
+        # Happy path still reads bytes.
+        data = read_workspace_relpath_bytes(
+            self.ws, "fixtures/statements/november-charges.csv"
+        )
+        self.assertEqual(data, self.nov_before)
+
+        # Even if ensure_within would raise FileNotFoundError on a racey resolve,
+        # read_workspace_relpath_bytes must not call it (non-resolving join).
+        def boom(*_a, **_k):
+            raise FileNotFoundError("simulated resolve race")
+
+        with mock.patch(
+            "runspecimen.onlywhen_snapshots.ensure_within", side_effect=boom
+        ):
+            data2 = read_workspace_relpath_bytes(
+                self.ws, "fixtures/statements/november-charges.csv"
+            )
+        self.assertEqual(data2, self.nov_before)
+
+        # A FileNotFoundError from the dirfd open path converts to module error.
+        with mock.patch.object(
+            onlywhen_snapshots,
+            "_open_source_fd",
+            side_effect=FileNotFoundError("leaf vanished"),
+        ):
+            with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+                read_workspace_relpath_bytes(
+                    self.ws, "fixtures/statements/november-charges.csv"
+                )
+        self.assertNotIsInstance(ctx.exception, FileNotFoundError)
+        self.assertIn("fail closed", str(ctx.exception).lower())
+
+        # Missing leaf without mocks also refuses as OnlyWhenSnapshotError.
+        with self.assertRaises(OnlyWhenSnapshotError):
+            read_workspace_relpath_bytes(
+                self.ws, "fixtures/statements/missing-leaf.csv"
+            )
 
     def test_ingest_does_not_weaken_protected_mode_refusal(self) -> None:
         status = evaluate_coverage_status(

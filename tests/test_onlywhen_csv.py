@@ -36,6 +36,7 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     analyze_charges_csv_text,
     analyze_fixture_pack,
     analyze_monthly_totals_csv_text,
+    decode_csv_bytes,
     handoff_history_matches,
     handoff_november_sum_matches,
     load_csv_text_nofollow,
@@ -151,6 +152,82 @@ class OnlyWhenCsvWarningHookTests(unittest.TestCase):
         analysis = analyze_charges_csv_text(text)
         codes = {w.code for w in analysis.warnings}
         self.assertIn(WARNING_DUPLICATE_ROWS, codes)
+
+    def test_duplicate_hook_normalizes_decimal_amount_forms(self) -> None:
+        """P2: 12 / 12.0 / 12.00 must collide as duplicate_rows (not string keys)."""
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-03",
+                "Cafe Alba",
+                "dining",
+                Decimal("12.00"),
+                "EUR",
+                "",
+                "12.00",
+            ),
+            ChargeRow(
+                "charge-2",
+                "2026-11-03",
+                "Cafe Alba",
+                "dining",
+                Decimal("12.0"),
+                "EUR",
+                "",
+                "12.0",
+            ),
+            ChargeRow(
+                "charge-3",
+                "2026-11-03",
+                "Cafe Alba",
+                "dining",
+                Decimal("12"),
+                "EUR",
+                "",
+                "12",
+            ),
+        )
+        warnings = warn_duplicate_charge_rows(rows)
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].code, WARNING_DUPLICATE_ROWS)
+        self.assertEqual(
+            set(warnings[0].row_ids),
+            {"charge-1", "charge-2", "charge-3"},
+        )
+
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic\n"
+            "2026-11-03,Cafe Alba,dining,12.0,EUR,synthetic\n"
+            "2026-11-03,Cafe Alba,dining,12,EUR,synthetic\n"
+        )
+        analysis = analyze_charges_csv_text(text)
+        codes = {w.code for w in analysis.warnings}
+        self.assertIn(WARNING_DUPLICATE_ROWS, codes)
+        # Distinct merchants with same numeric amount are not duplicates.
+        distinct = (
+            ChargeRow(
+                "a",
+                "2026-11-03",
+                "Cafe Alba",
+                "dining",
+                Decimal("12.00"),
+                "EUR",
+                "",
+                "12.00",
+            ),
+            ChargeRow(
+                "b",
+                "2026-11-03",
+                "Other Cafe",
+                "dining",
+                Decimal("12"),
+                "EUR",
+                "",
+                "12",
+            ),
+        )
+        self.assertEqual(warn_duplicate_charge_rows(distinct), ())
 
     def test_locale_warning_hook(self) -> None:
         text = (
@@ -315,6 +392,43 @@ class OnlyWhenCsvAdversarialTests(unittest.TestCase):
             read_workspace_relpath_bytes(
                 self.ws, "fixtures/statements/nov-hardlink.csv"
             )
+
+    def test_utf8_bom_header_parses_identically(self) -> None:
+        """P3: leading UTF-8 BOM must not poison the header as \\ufeffdate."""
+        body = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic\n"
+            "2026-11-14,Northline Transit,transit,18.00,EUR,synthetic\n"
+            "2026-11-22,Streamlight Media,subscriptions,9.00,EUR,synthetic\n"
+        )
+        bom_bytes = b"\xef\xbb\xbf" + body.encode("utf-8")
+        text = decode_csv_bytes(bom_bytes)
+        self.assertFalse(text.startswith("\ufeff"))
+        analysis = analyze_charges_csv_text(text)
+        self.assertEqual(len(analysis.rows), 3)
+        self.assertEqual(analysis.total.amount, Decimal("39.00"))
+
+        bom_path = self.ws / "fixtures" / "statements" / "bom-november.csv"
+        bom_path.write_bytes(bom_bytes)
+        loaded = load_csv_text_nofollow(
+            self.ws, "fixtures/statements/bom-november.csv"
+        )
+        self.assertFalse(loaded.startswith("\ufeff"))
+        from_disk = analyze_charges_csv_text(loaded)
+        self.assertEqual(from_disk.total.amount, Decimal("39.00"))
+
+    def test_missing_leaf_read_raises_module_error_not_filenotfound(self) -> None:
+        """P2: concurrent missing leaf must be OnlyWhenSnapshotError / CsvError."""
+        with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+            read_workspace_relpath_bytes(
+                self.ws, "fixtures/statements/does-not-exist.csv"
+            )
+        self.assertNotIsInstance(ctx.exception, FileNotFoundError)
+        with self.assertRaises(OnlyWhenCsvError) as csv_ctx:
+            load_csv_text_nofollow(
+                self.ws, "fixtures/statements/does-not-exist.csv"
+            )
+        self.assertNotIsInstance(csv_ctx.exception, FileNotFoundError)
 
 
 class OnlyWhenCsvCoverageRegressionTests(unittest.TestCase):
