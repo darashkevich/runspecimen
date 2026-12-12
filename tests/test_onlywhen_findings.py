@@ -142,6 +142,35 @@ class OnlyWhenUncertainMerchantMatchTests(unittest.TestCase):
         self.assertIn("uncertain", finding.summary.lower())
 
 
+def _solo_cite_and_calc():
+    charges = _november_charges()
+    rows = charges.rows[:1]
+    source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+    cite = EvidenceCitation(
+        row_id=rows[0].row_id,
+        amount=rows[0].amount,
+        currency=rows[0].currency,
+        merchant_alias=rows[0].merchant_alias,
+        date=rows[0].date,
+        source_relpath=source,
+    )
+    calc = CalculationTrace(
+        expression="12.00 = 12.00",
+        result_amount=Decimal("12.00"),
+        result_currency="EUR",
+        steps=(
+            CalculationStep(
+                op="sum",
+                label="solo",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=(rows[0].row_id,),
+            ),
+        ),
+    )
+    return cite, calc, source
+
+
 class OnlyWhenSerializerLanguageTests(unittest.TestCase):
     def test_no_verified_savings_in_serializer(self) -> None:
         finding = build_november_total_finding(
@@ -154,31 +183,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         self.assertNotIn("guaranteed savings", blob)
 
     def test_construction_refuses_verified_savings_title(self) -> None:
-        charges = _november_charges()
-        rows = charges.rows[:1]
-        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
-        cite = EvidenceCitation(
-            row_id=rows[0].row_id,
-            amount=rows[0].amount,
-            currency=rows[0].currency,
-            merchant_alias=rows[0].merchant_alias,
-            date=rows[0].date,
-            source_relpath=source,
-        )
-        calc = CalculationTrace(
-            expression="12.00 = 12.00",
-            result_amount=Decimal("12.00"),
-            result_currency="EUR",
-            steps=(
-                CalculationStep(
-                    op="sum",
-                    label="solo",
-                    amount=Decimal("12.00"),
-                    currency="EUR",
-                    row_ids=(rows[0].row_id,),
-                ),
-            ),
-        )
+        cite, calc, _source = _solo_cite_and_calc()
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             make_finding(
                 finding_id="finding-bad-savings-claim",
@@ -193,8 +198,242 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
             )
         self.assertIn("verified savings", str(ctx.exception).casefold())
 
+    def test_savings_gate_normalizes_nbsp_zwsp_and_whitespace(self) -> None:
+        """P2: NBSP / tab / double-space / ZWSP must not bypass the gate."""
+        cite, calc, _source = _solo_cite_and_calc()
+        obfuscations = (
+            "Verified\u00a0savings of €4",  # NBSP between words
+            "Verified\tsavings of €4",  # tab between words
+            "Verified  savings of €4",  # double space
+            "Verified\u200b savings of €4",  # ZWSP before the separating space
+            "Verified \u200bsavings of €4",  # ZWSP after the separating space
+            "Veri\u200bfied savings of €4",  # ZWSP inside a word
+            "Verified\u2009\u200bsavings",  # thin space + ZWSP
+            "guaranteed\u00a0\u200bsaving",
+        )
+        for title in obfuscations:
+            with self.subTest(title=repr(title)):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        finding_id="finding-obfuscated-savings",
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title=title,
+                        summary="Observation",
+                        currency="EUR",
+                        amount=Decimal("12.00"),
+                        evidence=(cite,),
+                        calculation=calc,
+                    )
+                msg = str(ctx.exception).casefold()
+                self.assertTrue(
+                    "verified saving" in msg or "guaranteed saving" in msg,
+                    msg,
+                )
+
+    def test_deserialization_refuses_obfuscated_savings_in_nested_field(self) -> None:
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw["calculation"]["steps"][0]["label"] = "Verified\u00a0savings addend"
+        with self.assertRaises(OnlyWhenFindingError):
+            finding_from_dict(raw)
+
 
 class OnlyWhenEvidenceBindingTests(unittest.TestCase):
+    def test_duplicate_citation_row_ids_refused_on_make_finding(self) -> None:
+        """P2: duplicate row_ids must not double-count (charge-1 x2 → €24)."""
+        charges = _november_charges()
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        row = charges.rows[0]
+        cite = EvidenceCitation(
+            row_id=row.row_id,
+            amount=row.amount,
+            currency=row.currency,
+            merchant_alias=row.merchant_alias,
+            date=row.date,
+            source_relpath=source,
+        )
+        dup = (cite, cite)
+        calc = CalculationTrace(
+            expression="12.00 + 12.00 = 24.00",
+            result_amount=Decimal("24.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="addend",
+                    label="first",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(row.row_id,),
+                ),
+                CalculationStep(
+                    op="addend",
+                    label="dup",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(row.row_id,),
+                ),
+                CalculationStep(
+                    op="sum",
+                    label="total",
+                    amount=Decimal("24.00"),
+                    currency="EUR",
+                    row_ids=(row.row_id, row.row_id),
+                ),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-dup-row",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Dup",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("24.00"),
+                evidence=dup,
+                calculation=calc,
+            )
+        self.assertIn("duplicate", str(ctx.exception).lower())
+
+    def test_duplicate_citation_row_ids_refused_on_deserialize(self) -> None:
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw["evidence"] = [raw["evidence"][0], dict(raw["evidence"][0])]
+        raw["amount"] = "24.00"
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(raw)
+        self.assertIn("duplicate", str(ctx.exception).lower())
+
+    def test_duplicate_citation_row_ids_refused_on_assert_bound(self) -> None:
+        charges = _november_charges()
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        index = evidence_index_from_charge_rows(charges.rows, source_relpath=source)
+        row = charges.rows[0]
+        cite = EvidenceCitation(
+            row_id=row.row_id,
+            amount=row.amount,
+            currency=row.currency,
+            merchant_alias=row.merchant_alias,
+            date=row.date,
+            source_relpath=source,
+        )
+        finding = Finding(
+            schema_version=1,
+            finding_id="finding-dup-bound",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="Dup",
+            summary="Observation",
+            currency="EUR",
+            amount=Decimal("24.00"),
+            evidence=(cite, cite),
+            calculation=CalculationTrace(
+                expression="12.00 + 12.00 = 24.00",
+                result_amount=Decimal("24.00"),
+                result_currency="EUR",
+                steps=(),
+            ),
+            labels=("observation",),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, index)
+        self.assertIn("duplicate", str(ctx.exception).lower())
+
+    def test_source_relpath_mismatch_refused(self) -> None:
+        """P2: citation attributed to the wrong file must not bind."""
+        charges = _november_charges()
+        real_source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        wrong_source = "docs/onlywhen/fixtures/statements/monthly-totals.csv"
+        index = evidence_index_from_charge_rows(
+            charges.rows, source_relpath=real_source
+        )
+        row = charges.rows[0]
+        wrong = EvidenceCitation(
+            row_id=row.row_id,
+            amount=row.amount,
+            currency=row.currency,
+            merchant_alias=row.merchant_alias,
+            date=row.date,
+            source_relpath=wrong_source,
+        )
+        finding = Finding(
+            schema_version=1,
+            finding_id="finding-wrong-source",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="Wrong source",
+            summary="Observation",
+            currency="EUR",
+            amount=row.amount,
+            evidence=(wrong,),
+            calculation=CalculationTrace(
+                expression="12.00 = 12.00",
+                result_amount=row.amount,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label="solo",
+                        amount=row.amount,
+                        currency="EUR",
+                        row_ids=(row.row_id,),
+                    ),
+                ),
+            ),
+            labels=("observation",),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, index)
+        self.assertIn("source_relpath", str(ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError):
+            make_finding(
+                finding_id="finding-wrong-source-make",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Wrong source",
+                summary="Observation",
+                currency="EUR",
+                amount=row.amount,
+                evidence=(wrong,),
+                calculation=finding.calculation,
+                evidence_index=index,
+            )
+
+    def test_chargerow_only_index_refused_for_source_binding(self) -> None:
+        charges = _november_charges()
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        row = charges.rows[0]
+        cite = EvidenceCitation(
+            row_id=row.row_id,
+            amount=row.amount,
+            currency=row.currency,
+            merchant_alias=row.merchant_alias,
+            date=row.date,
+            source_relpath=source,
+        )
+        finding = Finding(
+            schema_version=1,
+            finding_id="finding-cr-index",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="CR index",
+            summary="Observation",
+            currency="EUR",
+            amount=row.amount,
+            evidence=(cite,),
+            calculation=CalculationTrace(
+                expression="12.00 = 12.00",
+                result_amount=row.amount,
+                result_currency="EUR",
+                steps=(),
+            ),
+            labels=("observation",),
+        )
+        cr_index = {row.row_id: row}
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, cr_index)
+        self.assertIn("EvidenceCitation", str(ctx.exception))
+
     def test_fabricated_row_id_refused(self) -> None:
         charges = _november_charges()
         finding = build_november_total_finding(
