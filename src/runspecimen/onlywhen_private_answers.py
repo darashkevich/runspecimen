@@ -266,7 +266,10 @@ def _require_money_decimal(obj: Any, label: str = "amount") -> Decimal:
         raise OnlyWhenPrivateAnswersError(f"{label} is not a decimal") from exc
     if not value.is_finite():
         raise OnlyWhenPrivateAnswersError(f"{label} must be finite")
-    return _quantize_money(value)
+    quantized = _quantize_money(value)
+    # Refuse PAN-magnitude digit runs at validation time (not only serialize).
+    assert_no_account_identifiers(_decimal_str(quantized), label=label)
+    return quantized
 
 
 def disclosure_alias_for_index(index: int) -> str:
@@ -278,13 +281,34 @@ def disclosure_alias_for_index(index: int) -> str:
     return f"Merchant {chr(ord('A') + index)}"
 
 
+# Non-Pd separators / lookalikes that still split digit groups after NFKC.
+# Pd dashes are handled via Unicode category; U+FF0D NFKC-folds to ASCII '-'.
+_ACCOUNT_SEPARATOR_LOOKALIKES = frozenset(
+    {
+        "\u2212",  # MINUS SIGN
+        "\u00b7",  # MIDDLE DOT
+        "\u2027",  # HYPHENATION POINT
+        "\u30fb",  # KATAKANA MIDDLE DOT
+        "\u2219",  # BULLET OPERATOR
+        "\u2022",  # BULLET
+        "\u2024",  # ONE DOT LEADER
+        "\u2044",  # FRACTION SLASH
+        "\u2215",  # DIVISION SLASH
+        "\u30a0",  # KATAKANA-HIRAGANA DOUBLE HYPHEN
+        "\ufe58",  # SMALL EM DASH
+        "\ufe63",  # SMALL HYPHEN-MINUS
+        "\uff0d",  # FULLWIDTH HYPHEN-MINUS (also NFKC → '-')
+    }
+)
+
+
 def _normalize_for_account_scan(text: str) -> str:
-    """NFKC → strip Cf/soft-hyphen → map every Pd dash to ASCII '-'."""
+    """NFKC → strip Cf/soft-hyphen → map Pd + separator lookalikes to '-'."""
     text = unicodedata.normalize("NFKC", text)
     text = _strip_format_controls(text)
     out: list[str] = []
     for ch in text:
-        if unicodedata.category(ch) == "Pd":
+        if unicodedata.category(ch) == "Pd" or ch in _ACCOUNT_SEPARATOR_LOOKALIKES:
             out.append("-")
         else:
             out.append(ch)
@@ -303,6 +327,28 @@ def text_looks_like_account_identifier(text: str) -> bool:
     if _IBAN_RE.search(normalized):
         return True
     return False
+
+
+def _assert_finding_not_cloud_bound(
+    *,
+    finding: Finding | None,
+    destination: ModelDestination | None,
+    label: str,
+) -> None:
+    """Refuse attached Finding whenever a cloud destination is in play.
+
+    Finding evidence carries raw merchants and source paths; cloud disclosure
+    / cloud destinations are limited to the exact Private Answers allowlist
+    (aliases, period_kind, amount, currency) and must never carry Finding.
+    """
+    if finding is None:
+        return
+    if destination is not None and destination.kind == "cloud":
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached Finding is not allowed with a cloud "
+            "model_destination (Finding evidence carries raw merchants/paths; "
+            "cloud disclosure allowlist is aliases/amounts only)"
+        )
 
 
 def assert_no_account_identifiers(
@@ -359,6 +405,8 @@ class MinimizedDisclosureItem:
         amount = _quantize_money(self.amount)
         if not amount.is_finite():
             raise OnlyWhenPrivateAnswersError("amount must be finite")
+        # Refuse PAN-magnitude amounts in memory (not only at serialize).
+        assert_no_account_identifiers(_decimal_str(amount), label="amount")
         object.__setattr__(self, "disclosure_alias", alias)
         object.__setattr__(self, "period_kind", period)
         object.__setattr__(self, "currency", currency)
@@ -459,6 +507,21 @@ class PrivateAnswerPreview:
                 raise OnlyWhenPrivateAnswersError(
                     f"attached finding failed findings validation: {exc}"
                 ) from exc
+        _assert_finding_not_cloud_bound(
+            finding=self.finding,
+            destination=self.model_destination,
+            label="private_answer_preview",
+        )
+        # Envelope string fields (T7): scan at construction, not items-only.
+        assert_no_account_identifiers(preview_id, label="preview_id")
+        assert_no_account_identifiers(query, label="query")
+        assert_no_account_identifiers(period, label="period_label")
+        for i, name in enumerate(self.kept_local):
+            assert_no_account_identifiers(name, label=f"kept_local[{i}]")
+        if self.model_destination is not None:
+            assert_no_account_identifiers(
+                self.model_destination.label, label="model_destination.label"
+            )
         object.__setattr__(self, "preview_id", preview_id)
         object.__setattr__(self, "query", query)
         object.__setattr__(self, "period_label", period)
@@ -494,10 +557,15 @@ class PrivateAnswerPreview:
         }
         _reject_unknown(payload, set(_PREVIEW_ALLOWED_KEYS), "private_answer_preview")
         assert_preview_not_transmitted(self)
-        # Minimized items must stay free of account ids; finding evidence is
-        # separately gated by onlywhen_findings and may cite merchant aliases.
-        for i, item in enumerate(payload["items"]):
-            assert_no_account_identifiers(item, label=f"items[{i}]")
+        _assert_finding_not_cloud_bound(
+            finding=self.finding,
+            destination=self.model_destination,
+            label="private_answer_preview",
+        )
+        # Full envelope walk (T7): every string except Finding. Finding may
+        # cite ISO dates / merchants and is barred from cloud destinations.
+        envelope = {k: v for k, v in payload.items() if k != "finding"}
+        assert_no_account_identifiers(envelope, label="private_answer_preview")
         return payload
 
 
@@ -535,7 +603,13 @@ class CloudDisclosure:
                     f"cloud disclosed field {name!r} is outside the allowlist "
                     f"{sorted(DISCLOSABLE_ITEM_FIELDS)}"
                 )
-        _require_str(self.preview_id, "preview_id")
+        preview_id = _require_str(self.preview_id, "preview_id")
+        assert_no_account_identifiers(preview_id, label="preview_id")
+        assert_no_account_identifiers(
+            self.destination.label, label="destination.label"
+        )
+        # Exact allowlist: Finding / merchants / paths are never cloud fields.
+        object.__setattr__(self, "preview_id", preview_id)
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -547,10 +621,8 @@ class CloudDisclosure:
             "transmitted": False,
         }
         _reject_unknown(payload, set(_CLOUD_DISCLOSURE_ALLOWED_KEYS), "cloud_disclosure")
-        assert_no_account_identifiers(
-            {k: v for k, v in payload.items() if k != "destination"},
-            label="cloud_disclosure",
-        )
+        # Full payload walk including destination.label (T7).
+        assert_no_account_identifiers(payload, label="cloud_disclosure")
         return payload
 
 
@@ -736,6 +808,11 @@ def build_local_preview(
 
     if finding is not None and not isinstance(finding, Finding):
         raise OnlyWhenPrivateAnswersError("finding must be a Finding or None")
+    _assert_finding_not_cloud_bound(
+        finding=finding,
+        destination=dest,
+        label="build_local_preview",
+    )
 
     preview = PrivateAnswerPreview(
         schema_version=CURRENT_PRIVATE_ANSWER_SCHEMA_VERSION,
@@ -751,8 +828,9 @@ def build_local_preview(
         finding=finding,
     )
     assert_preview_not_transmitted(preview)
-    for i, item in enumerate(preview.items):
-        assert_no_account_identifiers(item.to_dict(), label=f"items[{i}]")
+    # Envelope + items (Finding excluded; dates in evidence trip digit runs).
+    envelope = {k: v for k, v in preview.to_dict().items() if k != "finding"}
+    assert_no_account_identifiers(envelope, label="private_answer_preview")
     return preview
 
 
@@ -768,6 +846,12 @@ def build_cloud_disclosure(
             "build_cloud_disclosure requires a PrivateAnswerPreview"
         )
     assert_preview_not_transmitted(preview)
+    if preview.finding is not None:
+        raise OnlyWhenPrivateAnswersError(
+            "build_cloud_disclosure refuses an attached Finding "
+            "(cloud disclosure allowlist is aliases/amounts only; Finding "
+            "evidence carries raw merchants/paths)"
+        )
     fields = (
         tuple(disclosed_fields)
         if disclosed_fields is not None

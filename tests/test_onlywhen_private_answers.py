@@ -250,6 +250,73 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
             with self.assertRaises(OnlyWhenPrivateAnswersError):
                 assert_no_account_identifiers(sample, label="period_kind")
 
+    def test_scanner_normalizes_non_pd_separator_lookalikes(self) -> None:
+        """P3: U+2212 / middle-dot family / fullwidth hyphen must not hide PANs."""
+        samples = (
+            "4111\u22121111\u22121111\u22121111",  # MINUS SIGN
+            "4111\u00b71111\u00b71111\u00b71111",  # MIDDLE DOT
+            "4111\u20271111\u20271111\u20271111",  # HYPHENATION POINT
+            "4111\u30fb1111\u30fb1111\u30fb1111",  # KATAKANA MIDDLE DOT
+            "4111\uff0d1111\uff0d1111\uff0d1111",  # FULLWIDTH HYPHEN-MINUS
+            "4111\u22191111\u22191111\u22191111",  # BULLET OPERATOR
+        )
+        for sample in samples:
+            self.assertTrue(
+                text_looks_like_account_identifier(sample),
+                msg=repr(sample),
+            )
+            with self.assertRaises(OnlyWhenPrivateAnswersError):
+                assert_no_account_identifiers(sample, label="query")
+
+    def test_pan_magnitude_amount_refused_at_construction(self) -> None:
+        """P3: PAN-magnitude amounts fail in __post_init__, not only to_dict."""
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("4111111111111111.00"),
+                currency="EUR",
+            )
+        self.assertIn("amount", str(ctx.exception))
+
+    def test_envelope_fields_are_account_scanned(self) -> None:
+        """P3: T7 envelope strings (not only items) are walked for account ids."""
+        charges = _november_charges()
+        pan = "4111\u22121111\u22121111\u22121111"
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id="pa-ok",
+                period_label="2026-11",
+                query=f"charges for {pan}",
+            )
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id=pan,
+                period_label="2026-11",
+            )
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id="pa-ok",
+                period_label=pan,
+            )
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id="pa-ok",
+                period_label="2026-11",
+                kept_local=("source_files", pan),
+            )
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id="pa-ok",
+                period_label="2026-11",
+                model_destination=ModelDestination(kind="local", label=pan),
+            )
+
 
 class PrivateAnswersFindingGateTests(unittest.TestCase):
     """P1: never accept rendered prose; rebuild Finding via findings gates."""
@@ -424,6 +491,49 @@ class PrivateAnswersCloudDisclosureTests(unittest.TestCase):
             set(payload["disclosed_fields"]), set(DISCLOSABLE_ITEM_FIELDS)
         )
         assert_preview_not_transmitted(preview)
+        # Exact allowlist: Finding never appears on cloud disclosure payloads.
+        self.assertNotIn("finding", payload)
+        self.assertEqual(
+            set(payload),
+            {
+                "schema_kind",
+                "schema_version",
+                "preview_id",
+                "destination",
+                "disclosed_fields",
+                "transmitted",
+            },
+        )
+
+    def test_finding_never_enters_cloud_destination_or_disclosure(self) -> None:
+        """P3: attached Finding (raw merchants/paths) cannot bind to cloud."""
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-cloud-finding",
+                period_label="2026-11",
+                model_destination=ModelDestination(
+                    kind="cloud", label="Example Cloud Model"
+                ),
+                finding=finding,
+            )
+        self.assertIn("Finding", str(ctx.exception))
+
+        local = build_november_recurring_preview(charges, finding=finding)
+        self.assertIsNotNone(local.finding)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            build_cloud_disclosure(
+                local,
+                destination=ModelDestination(
+                    kind="cloud", label="Example Cloud Model"
+                ),
+            )
+        self.assertIn("Finding", str(ctx2.exception))
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
