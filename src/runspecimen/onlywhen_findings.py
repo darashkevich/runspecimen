@@ -12,11 +12,18 @@ merchant). Fabricated row ids or mismatched amounts fail closed. Workspace
 CSV loads reuse ``onlywhen_snapshots.read_workspace_relpath_bytes`` via
 ``onlywhen_csv`` (held dir fds, ``O_NOFOLLOW``).
 
-Serializer rule
----------------
-Serialized finding text must never contain \"verified savings\" (or close
-guaranteed-savings claims). Construction refuses those phrases in title /
-summary / labels.
+Prose / serializer gate
+-----------------------
+Free-text prose (title, summary, labels, calculation expression / step
+labels) is **allowlisted** after NFKC to ASCII printable, the euro sign, and
+Latin-1 Supplement / Latin Extended-A **letters**. Disallowed scripts and
+symbol sets fail closed. An alphanumeric **skeleton** check (kept on top)
+refuses banned claim phrases such as \"verified savings\", including when
+split across fields (prose concatenated with no separator). Mentions such as
+\"Not verified savings\" are intentionally refused. Digits-for-letters
+obfuscation is a documented non-goal. Evidence-derived citation strings
+(merchant names, dates, row ids) are exempt from the allowlist because they
+are bound to source rows and are not free prose.
 """
 
 from __future__ import annotations
@@ -190,6 +197,8 @@ class EvidenceCitation:
 
     def __post_init__(self) -> None:
         # Validate source at construction (not only on deserialize/bind).
+        # Evidence-derived strings (merchant/date/row_id) are NOT free prose:
+        # no allowlist / skeleton here — they must match bound CSV rows.
         try:
             normalized = validate_onlywhen_relpath(
                 self.source_relpath, label="source_relpath"
@@ -207,13 +216,10 @@ class EvidenceCitation:
             ("currency", self.currency),
             ("source_relpath", self.source_relpath),
         ):
-            if not isinstance(value, str):
-                raise OnlyWhenFindingError(f"{label} must be a string")
-            hit = _text_has_forbidden_phrase(value)
-            if hit is not None:
-                raise OnlyWhenFindingError(
-                    f"{label} must not contain forbidden claim language {hit!r}"
-                )
+            if not isinstance(value, str) or not value:
+                raise OnlyWhenFindingError(f"{label} must be a non-empty string")
+            if "\x00" in value:
+                raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -237,25 +243,9 @@ class CalculationStep:
     row_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.label, str) or not self.label:
-            raise OnlyWhenFindingError("calculation.step.label must be a non-empty string")
-        hit = _text_has_forbidden_phrase(self.label)
-        if hit is not None:
-            raise OnlyWhenFindingError(
-                f"calculation.step.label must not contain forbidden claim "
-                f"language {hit!r}"
-            )
+        _assert_prose_text(self.label, "calculation.step.label")
         if self.currency is not None:
-            if not isinstance(self.currency, str) or not self.currency:
-                raise OnlyWhenFindingError(
-                    "calculation.step.currency must be a non-empty string when set"
-                )
-            hit = _text_has_forbidden_phrase(self.currency)
-            if hit is not None:
-                raise OnlyWhenFindingError(
-                    f"calculation.step.currency must not contain forbidden claim "
-                    f"language {hit!r}"
-                )
+            _assert_prose_text(self.currency, "calculation.step.currency")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -277,26 +267,8 @@ class CalculationTrace:
     steps: tuple[CalculationStep, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.expression, str) or not self.expression:
-            raise OnlyWhenFindingError(
-                "calculation.expression must be a non-empty string"
-            )
-        hit = _text_has_forbidden_phrase(self.expression)
-        if hit is not None:
-            raise OnlyWhenFindingError(
-                f"calculation.expression must not contain forbidden claim "
-                f"language {hit!r}"
-            )
-        if not isinstance(self.result_currency, str) or not self.result_currency:
-            raise OnlyWhenFindingError(
-                "calculation.result_currency must be a non-empty string"
-            )
-        hit = _text_has_forbidden_phrase(self.result_currency)
-        if hit is not None:
-            raise OnlyWhenFindingError(
-                f"calculation.result_currency must not contain forbidden claim "
-                f"language {hit!r}"
-            )
+        _assert_prose_text(self.expression, "calculation.expression")
+        _assert_prose_text(self.result_currency, "calculation.result_currency")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -335,38 +307,25 @@ class Finding:
         if not self.evidence:
             raise OnlyWhenFindingError("finding must cite at least one evidence row")
         _assert_unique_citation_row_ids(self.evidence)
+        # Controlled identifiers / enums: allowlist only (not cross-field prose).
         for label, value in (
             ("finding_id", self.finding_id),
             ("kind", self.kind),
             ("certainty", self.certainty),
-            ("title", self.title),
-            ("summary", self.summary),
             ("currency", self.currency),
         ):
-            if not isinstance(value, str) or not value:
-                raise OnlyWhenFindingError(f"{label} must be a non-empty string")
-            hit = _text_has_forbidden_phrase(value)
-            if hit is not None:
-                raise OnlyWhenFindingError(
-                    f"{label} must not contain forbidden claim language {hit!r}"
-                )
+            _assert_prose_allowlist_only(value, label)
         if not isinstance(self.labels, tuple):
             raise OnlyWhenFindingError("labels must be a tuple of strings")
-        for lab in self.labels:
-            if not isinstance(lab, str) or not lab:
-                raise OnlyWhenFindingError("label must be a non-empty string")
-            hit = _text_has_forbidden_phrase(lab)
-            if hit is not None:
-                raise OnlyWhenFindingError(
-                    f"label must not contain forbidden claim language {hit!r}"
-                )
         if not isinstance(self.calculation, CalculationTrace):
             raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+        _assert_finding_prose_gates(self)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize; refuse if forbidden savings-claim language would appear."""
+        """Serialize; refuse disallowed prose / forbidden claim skeletons."""
         _assert_unique_citation_row_ids(self.evidence)
-        payload = {
+        _assert_finding_prose_gates(self)
+        return {
             "schema_kind": SCHEMA_KIND_FINDING,
             "schema_version": self.schema_version,
             "finding_id": self.finding_id,
@@ -380,8 +339,6 @@ class Finding:
             "calculation": self.calculation.to_dict(),
             "labels": list(self.labels),
         }
-        _assert_no_forbidden_serializer_language(payload)
-        return payload
 
 
 def _decimal_str(value: Decimal) -> str:
@@ -452,6 +409,41 @@ def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> No
         )
 
 
+def _is_allowed_prose_char(ch: str) -> bool:
+    """True when ``ch`` is in the free-text prose allowlist."""
+    if len(ch) != 1:
+        return False
+    code = ord(ch)
+    # ASCII printable (space through ~), including digits and punctuation.
+    if 0x20 <= code <= 0x7E:
+        return True
+    # Euro sign (explicitly allowed for money copy).
+    if ch == "€" or code == 0x20AC:
+        return True
+    # Latin-1 Supplement letters only (U+00C0..U+00FF letter code points).
+    if 0x00C0 <= code <= 0x00FF and ch.isalpha():
+        return True
+    # Latin Extended-A letters (U+0100..U+017F).
+    if 0x0100 <= code <= 0x017F and ch.isalpha():
+        return True
+    return False
+
+
+def _assert_prose_allowlist_only(text: Any, label: str) -> str:
+    """Require non-empty str whose NFKC form is prose-allowlisted."""
+    value = _require_str(text, label)
+    nfkc = unicodedata.normalize("NFKC", value)
+    for ch in nfkc:
+        if not _is_allowed_prose_char(ch):
+            raise OnlyWhenFindingError(
+                f"{label} contains disallowed character {ch!r} "
+                f"(U+{ord(ch):04X}) after NFKC; free-text prose allows only "
+                "ASCII printable, the euro sign, and Latin-1 Supplement / "
+                "Latin Extended-A letters"
+            )
+    return value
+
+
 def claim_text_skeleton(text: str) -> str:
     """Build an alphanumeric claim skeleton for forbidden-phrase matching.
 
@@ -462,8 +454,13 @@ def claim_text_skeleton(text: str) -> str:
     4. Casefold
     5. Remove every non-alphanumeric character
 
-    Hyphen / underscore / dot joins, soft hyphen / ZWNBSP separators, NBSP,
-    ZWSP, and similar obfuscations collapse into the same skeleton.
+    Kept **on top of** the prose allowlist. Hyphen / underscore / dot joins
+    and residual ASCII separators collapse into the same skeleton.
+
+    Intentional fail-closed: any prose whose skeleton contains a banned
+    substring (including ``Not verified savings`` / ``Unverified savings tip``)
+    is refused. Digits-for-letters (e.g. ``ver1fied sav1ngs``) is a documented
+    non-goal and is not required to refuse.
     """
     if not isinstance(text, str):
         raise OnlyWhenFindingError("claim text must be a string")
@@ -477,7 +474,7 @@ def claim_text_skeleton(text: str) -> str:
     return "".join(ch for ch in folded if ch.isalnum())
 
 
-# Alias retained for older call sites / tests that named the whitespace normalizer.
+# Alias retained for older call sites / tests.
 def _normalize_claim_text(text: str) -> str:
     return claim_text_skeleton(text)
 
@@ -490,14 +487,52 @@ def _text_has_forbidden_phrase(text: str) -> str | None:
     return None
 
 
-def _assert_clean_user_text(text: str, label: str) -> str:
-    value = _require_str(text, label)
+def _assert_prose_text(text: Any, label: str) -> str:
+    """Allowlist + per-field skeleton check for free-text prose."""
+    value = _assert_prose_allowlist_only(text, label)
     hit = _text_has_forbidden_phrase(value)
     if hit is not None:
         raise OnlyWhenFindingError(
             f"{label} must not contain forbidden claim language {hit!r}"
         )
     return value
+
+
+def _assert_clean_user_text(text: str, label: str) -> str:
+    """Public-ish helper used by ``make_finding`` (allowlist + skeleton)."""
+    return _assert_prose_text(text, label)
+
+
+def _collect_finding_prose(finding: Finding) -> list[tuple[str, str]]:
+    """Free-text prose fields (excludes evidence-derived citation strings)."""
+    parts: list[tuple[str, str]] = [
+        ("title", finding.title),
+        ("summary", finding.summary),
+        ("calculation.expression", finding.calculation.expression),
+    ]
+    for index, lab in enumerate(finding.labels):
+        parts.append((f"labels[{index}]", lab))
+    for index, step in enumerate(finding.calculation.steps):
+        parts.append((f"calculation.steps[{index}].label", step.label))
+    return parts
+
+
+def _assert_finding_prose_gates(finding: Finding) -> None:
+    """Per-field allowlist+skeleton, then cross-field skeleton on concat.
+
+    Prose fields are joined with **no** separator so splits such as
+    ``title='verified'`` + ``summary='savings observed'`` still refuse.
+    """
+    parts = _collect_finding_prose(finding)
+    for label, value in parts:
+        _assert_prose_text(value, label)
+    concat = "".join(value for _, value in parts)
+    hit = _text_has_forbidden_phrase(concat)
+    if hit is not None:
+        raise OnlyWhenFindingError(
+            f"finding prose fields jointly contain forbidden claim language "
+            f"{hit!r}"
+        )
 
 
 def _assert_unique_citation_row_ids(
@@ -513,33 +548,6 @@ def _assert_unique_citation_row_ids(
                 f"duplicate evidence citation row_id: {cite.row_id!r}"
             )
         seen.add(cite.row_id)
-
-
-def _walk_strings(obj: Any) -> list[str]:
-    if isinstance(obj, str):
-        return [obj]
-    if isinstance(obj, Mapping):
-        out: list[str] = []
-        for key, value in obj.items():
-            if isinstance(key, str):
-                out.append(key)
-            out.extend(_walk_strings(value))
-        return out
-    if isinstance(obj, (list, tuple)):
-        out = []
-        for item in obj:
-            out.extend(_walk_strings(item))
-        return out
-    return []
-
-
-def _assert_no_forbidden_serializer_language(payload: Mapping[str, Any]) -> None:
-    for text in _walk_strings(payload):
-        hit = _text_has_forbidden_phrase(text)
-        if hit is not None:
-            raise OnlyWhenFindingError(
-                f"finding serializer refused forbidden claim language {hit!r}"
-            )
 
 
 def serialize_finding(finding: Finding) -> dict[str, Any]:
@@ -846,7 +854,7 @@ def build_november_total_finding(
         title="November charges total €39.00",
         summary=(
             "Observed November total from three cited statement rows "
-            "(€12.00 + €18.00 + €9.00). Observation only — not a savings claim."
+            "(€12.00 + €18.00 + €9.00). Observation only - not a savings claim."
         ),
         currency="EUR",
         amount=HANDOFF_NOVEMBER_SUM_EUR,
@@ -902,7 +910,7 @@ def build_uncertain_merchant_match_finding(
         ),
     )
     calc = CalculationTrace(
-        expression=f"uncertain match → {_decimal_str(amount)} {currency}",
+        expression=f"uncertain match -> {_decimal_str(amount)} {currency}",
         result_amount=amount,
         result_currency=currency,
         steps=steps,
@@ -915,8 +923,8 @@ def build_uncertain_merchant_match_finding(
         title=f"Possible match for {alias} (uncertain)",
         summary=(
             f"Rows resemble {alias}, but the merchant match is uncertain. "
-            "Labeled estimate/observation only — not a verified cancellation "
-            "or savings claim."
+            "Labeled estimate/observation only - not a cancellable "
+            "subscription claim."
         ),
         currency=currency,
         amount=amount,

@@ -229,7 +229,9 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                     )
                 msg = str(ctx.exception).casefold()
                 self.assertTrue(
-                    "verified saving" in msg or "guaranteed saving" in msg,
+                    "verified saving" in msg
+                    or "guaranteed saving" in msg
+                    or "disallowed character" in msg,
                     msg,
                 )
 
@@ -285,7 +287,9 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                     )
                 msg = str(ctx.exception).casefold()
                 self.assertTrue(
-                    "verified saving" in msg or "guaranteed saving" in msg,
+                    "verified saving" in msg
+                    or "guaranteed saving" in msg
+                    or "disallowed character" in msg,
                     msg,
                 )
 
@@ -298,24 +302,83 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         payload = serialize_finding(finding)
         self.assertEqual(payload["amount"], "39.00")
         self.assertEqual(finding.evidence[0].merchant_alias, "Cafe Alba")
-        # Benign words that share letters but are not the banned skeleton.
-        cite, calc, source = _solo_cite_and_calc()
+        cite, calc, _source = _solo_cite_and_calc()
         ok = make_finding(
             finding_id="finding-benign-title",
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="November charges observation",
-            summary="Observed total from cited rows; not a savings claim.",
+            summary="We verified the savings account against cited rows.",
             currency="EUR",
             amount=Decimal("12.00"),
             evidence=(cite,),
             calculation=calc,
         )
         self.assertEqual(ok.title, "November charges observation")
-        self.assertEqual(
-            claim_text_skeleton("Cafe Alba · €12.00"),
-            "cafealba1200",
-        )
+        self.assertIn("verified the savings", ok.summary)
+
+    def test_intentional_fail_closed_mentions_refused(self) -> None:
+        """'Not verified savings' / 'Unverified savings tip' refuse on purpose."""
+        cite, calc, _source = _solo_cite_and_calc()
+        for title in (
+            "Not verified savings",
+            "Unverified savings tip",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        finding_id="finding-intentional-mention",
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title=title,
+                        summary="Observation",
+                        currency="EUR",
+                        amount=Decimal("12.00"),
+                        evidence=(cite,),
+                        calculation=calc,
+                    )
+                self.assertIn("verified saving", str(ctx.exception).casefold())
+
+    def test_allowlist_refuses_small_caps_and_armenian(self) -> None:
+        """Reviewer repros: small caps / Armenian lookalikes fail allowlist."""
+        cite, calc, _source = _solo_cite_and_calc()
+        # Phonetic small caps spelling of "verified savings" (reviewer repro).
+        small_caps = "\u1d20\u1d07\u0280\u026a\ua730\u026a\u1d07\u1d05 \ua731\u1d00\u1d20\u026a\u0274\u0262\ua731"
+        # Latin "verified" + Armenian օ (U+0585) lookalike + "avings"
+        armenian = "verified \u0585avings"
+        for title in (small_caps, armenian):
+            with self.subTest(title=repr(title)):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        finding_id="finding-allowlist-script",
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title=title,
+                        summary="Observation",
+                        currency="EUR",
+                        amount=Decimal("12.00"),
+                        evidence=(cite,),
+                        calculation=calc,
+                    )
+                self.assertIn("disallowed character", str(ctx.exception).lower())
+
+    def test_cross_field_skeleton_refuses_split_phrase(self) -> None:
+        """Reviewer repro: title='verified' + summary='savings observed'."""
+        cite, calc, _source = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-cross-field",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="verified",
+                summary="savings observed",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+            )
+        self.assertIn("jointly", str(ctx.exception).lower())
+        self.assertIn("verified saving", str(ctx.exception).casefold())
 
 
 class OnlyWhenEvidenceBindingTests(unittest.TestCase):

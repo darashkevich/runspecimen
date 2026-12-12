@@ -5,7 +5,7 @@
   "kind": "monthly_total",
   "certainty": "observed",
   "title": "November charges total €39.00",
-  "summary": "Observed November total from three cited statement rows (€12.00 + €18.00 + €9.00). Observation only — not a savings claim.",
+  "summary": "Observed November total from three cited statement rows (€12.00 + €18.00 + €9.00). Observation only - not a savings claim.",
   "currency": "EUR",
   "amount": "39.00",
   "evidence": [
