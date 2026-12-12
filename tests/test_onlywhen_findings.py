@@ -380,6 +380,131 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         self.assertIn("jointly", str(ctx.exception).lower())
         self.assertIn("verified saving", str(ctx.exception).casefold())
 
+    def test_currency_must_be_iso4217_not_prose(self) -> None:
+        """P2 regression: currency='verified savings' must not serialize."""
+        cite, calc, _source = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-bad-currency",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok title",
+                summary="Observation",
+                currency="verified savings",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+            )
+        self.assertIn("currency", str(ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError):
+            Finding(
+                schema_version=1,
+                finding_id="finding-bad-currency-direct",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok title",
+                summary="Observation",
+                currency="verified savings",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+                labels=("observation",),
+            )
+
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw["currency"] = "verified savings"
+        with self.assertRaises(OnlyWhenFindingError):
+            finding_from_dict(raw)
+
+        good = build_november_total_finding(
+            _november_charges(),
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            dataclasses.replace(good, currency="verified savings")
+
+    def test_kind_and_certainty_enums_on_direct_construction(self) -> None:
+        """P3: Finding()/replace() must enforce kind/certainty enums."""
+        cite, calc, _source = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            Finding(
+                schema_version=1,
+                finding_id="finding-bad-kind",
+                kind="not_a_real_kind",
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+                labels=("observation",),
+            )
+        self.assertIn("kind", str(ctx.exception).lower())
+
+        good = Finding(
+            schema_version=1,
+            finding_id="finding-enum-base",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="Ok",
+            summary="Observation",
+            currency="EUR",
+            amount=Decimal("12.00"),
+            evidence=(cite,),
+            calculation=calc,
+            labels=("observation",),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as cert_ctx:
+            dataclasses.replace(good, certainty="not_a_certainty")
+        self.assertIn("certainty", str(cert_ctx.exception).lower())
+
+    def test_latin_base_fold_refuses_lookalike_savings(self) -> None:
+        """P3: Latin-1/Ext-A folds (ø→o, ı→i, …) feed the skeleton check."""
+        cite, calc, _source = _solo_cite_and_calc()
+        # Dotless i (U+0131) does not NFKD to ASCII; fold ı→i yields banned skeleton.
+        title = "verified sav\u0131ngs"
+        self.assertEqual(claim_text_skeleton("\u00f8"), "o")  # ø→o
+        self.assertEqual(claim_text_skeleton("\u00df"), "ss")  # ß→ss
+        self.assertIn("verifiedsavings", claim_text_skeleton(title))
+        # Reviewer-style ø in the word: fold applies (saoings); ı form refuses.
+        self.assertEqual(
+            claim_text_skeleton("verified sa\u00f8ings"),
+            "verifiedsaoings",
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-latin-fold",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=title,
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+            )
+        self.assertIn("verified saving", str(ctx.exception).casefold())
+
+    def test_payload_walk_skeletons_non_evidence_strings(self) -> None:
+        """Defence in depth: serialize/deserialize skeleton-walk non-evidence."""
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        # Inject banned phrase into a future-ish nested label via existing field.
+        raw["labels"] = ["observation", "verified-savings"]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(raw)
+        self.assertIn("verified saving", str(ctx.exception).casefold())
+
+        # Evidence merchant may contain the words without blocking deserialize
+        # of a otherwise-valid finding when only evidence is exempt — ensure
+        # normal fixture still round-trips.
+        ok = finding_from_dict(
+            json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        )
+        self.assertEqual(ok.currency, "EUR")
+        serialize_finding(ok)
+
 
 class OnlyWhenEvidenceBindingTests(unittest.TestCase):
     def test_duplicate_citation_row_ids_refused_on_make_finding(self) -> None:

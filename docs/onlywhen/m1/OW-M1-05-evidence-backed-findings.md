@@ -47,17 +47,24 @@ race):
    **letters** from Latin-1 Supplement / Latin Extended-A. Anything else
    (small caps, IPA, Armenian, Cyrillic, Greek, math alphanumerics, bidi /
    format controls, etc.) fails closed.
-2. **Skeleton check (on top):** NFKD → drop `Mn`/`Me` → optional Cyrillic/Greek
-   lookalike map → casefold → strip non-alnum. Refuse if the skeleton contains
+2. **Skeleton check (on top):** NFKD → drop `Mn`/`Me` → Latin-1/Ext-A base
+   fold (`ø→o`, `ß→ss`, …) → optional Cyrillic/Greek lookalike map →
+   casefold → strip non-alnum. Refuse if the skeleton contains
    `verifiedsavings` / `verifiedsaving` / `guaranteedsavings` /
    `guaranteedsaving`.
 3. **Cross-field:** the same skeleton check runs on the concatenation of all
    prose fields joined with **no** separator, so splits such as
    `title='verified'` + `summary='savings observed'` refuse.
+4. **Payload walk:** serialize/deserialize also skeleton-checks every string
+   in the finding payload except evidence citation strings (defence in depth).
+
+`Finding.currency` is an ISO 4217 alphabetic code (`^[A-Z]{3}$`) from a known
+first-pack set including `EUR` — not free prose. `kind` / `certainty` are
+enforced as closed enums on every construction path (`__post_init__` included).
 
 Evidence-derived citation strings (merchant names, dates, row ids, currencies)
-are **exempt from the allowlist** because they are bound to source CSV rows and
-must not be treated as free prose.
+are **exempt from the allowlist and payload skeleton walk** because they are
+bound to source CSV rows and must not be treated as free prose.
 
 ### Intentional fail-closed mentions
 
