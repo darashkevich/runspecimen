@@ -258,6 +258,21 @@ def _decimal_str(value: Decimal) -> str:
     return format(value, "f")
 
 
+# First-pack fixtures are EUR (2 minor digits). Quantize duplicate keys so
+# Decimal("12.00"), Decimal("12.0"), and Decimal("12") collide.
+_CURRENCY_MINOR_QUANTUM = Decimal("0.01")
+
+
+def _amount_duplicate_key(amount: Decimal) -> Decimal:
+    """Normalize an amount for duplicate detection (currency minor unit)."""
+    try:
+        return amount.quantize(_CURRENCY_MINOR_QUANTUM)
+    except InvalidOperation as exc:
+        raise OnlyWhenCsvError(
+            f"amount cannot be quantized for duplicate detection: {amount!r}"
+        ) from exc
+
+
 def _require_schema_version(schema_version: int) -> int:
     if isinstance(schema_version, bool) or not isinstance(schema_version, int):
         raise OnlyWhenCsvError("schema_version must be a JSON integer")
@@ -352,14 +367,18 @@ def parse_amount_token(
 def warn_duplicate_charge_rows(
     rows: Sequence[ChargeRow],
 ) -> tuple[CsvWarning, ...]:
-    """Hook: identical date/merchant/amount/currency rows → duplicate warning."""
-    seen: dict[tuple[str, str, str, str], str] = {}
+    """Hook: identical date/merchant/amount/currency rows → duplicate warning.
+
+    Amounts are compared numerically after quantizing to the currency minor
+    unit, so ``12``, ``12.0``, and ``12.00`` count as the same amount.
+    """
+    seen: dict[tuple[str, str, Decimal, str], str] = {}
     dup_ids: list[str] = []
     for row in rows:
         key = (
             row.date,
             row.merchant_alias,
-            _decimal_str(row.amount),
+            _amount_duplicate_key(row.amount),
             row.currency,
         )
         prior = seen.get(key)
@@ -718,11 +737,15 @@ def analyze_monthly_totals_csv_text(
 
 
 def decode_csv_bytes(data: bytes) -> str:
-    """Decode CSV bytes as UTF-8 (fail closed on undecodable input)."""
+    """Decode CSV bytes as UTF-8 (BOM optional; fail closed on undecodable).
+
+    Uses ``utf-8-sig`` so a leading UTF-8 BOM does not poison the header
+    field name (``\\ufeffdate`` → ``date``).
+    """
     if not isinstance(data, (bytes, bytearray)):
         raise OnlyWhenCsvError("csv payload must be bytes")
     try:
-        return bytes(data).decode("utf-8")
+        return bytes(data).decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise OnlyWhenCsvError("csv payload is not valid UTF-8") from exc
 

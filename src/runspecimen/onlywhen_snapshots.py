@@ -682,6 +682,38 @@ def _read_fd_bounded(fd: int, *, byte_limit: int, path_label: Path) -> bytes:
     return b"".join(chunks)
 
 
+def _assert_relpath_under_workspace(workspace: Path, rel: str) -> Path:
+    """Join a validated relative path under ``workspace`` without resolving the leaf.
+
+    ``validate_onlywhen_relpath`` already refused ``..`` / absolute / unclean
+    forms, so a pure ``joinpath`` cannot escape. Avoid ``Path.resolve`` on the
+    leaf (``ensure_within``) — a concurrent unlink/symlink swap can raise a bare
+    ``FileNotFoundError`` mid-resolve. Containment + existence are enforced by
+    the subsequent dirfd ``O_NOFOLLOW`` walk.
+    """
+    parts = PurePosixPath(rel).parts
+    if not parts:
+        raise OnlyWhenSnapshotError("relpath is empty")
+    try:
+        ws_root = workspace.resolve()
+    except FileNotFoundError as exc:
+        raise OnlyWhenSnapshotError(
+            f"workspace root missing during path check: {workspace}"
+        ) from exc
+    except OSError as exc:
+        raise OnlyWhenSnapshotError(
+            f"cannot resolve workspace root: {workspace}"
+        ) from exc
+    joined = ws_root.joinpath(*parts)
+    try:
+        joined.relative_to(ws_root)
+    except ValueError as exc:
+        raise OnlyWhenSnapshotError(
+            f"relpath escapes workspace: {rel}"
+        ) from exc
+    return joined
+
+
 def read_workspace_relpath_bytes(
     workspace: Path | str,
     relpath: str,
@@ -693,21 +725,34 @@ def read_workspace_relpath_bytes(
     Used by Analyze-only CSV automation (OW-M1-04) so statement reads share
     the same escape / symlink / hardlink refusals as snapshot ingestion.
     Never follows path components; never writes the source.
+
+    Path containment uses a non-resolving join (no leaf ``Path.resolve``) so a
+    concurrent unlink/symlink race cannot surface as a bare ``FileNotFoundError``.
+    Any ``FileNotFoundError`` / ``OSError`` from the walk is converted to
+    ``OnlyWhenSnapshotError`` (fail closed).
     """
-    _require_dir_fd_support()
-    limit = _require_positive_limit(byte_limit, "byte_limit")
-    ws = resolve_workspace(workspace)
-    rel = _relpath_or_snapshot_error(relpath, label="relpath")
     try:
-        ensure_within(ws, Path(rel), label="relpath")
-    except PathEscapeError as exc:
-        raise OnlyWhenSnapshotError(str(exc)) from exc
-    fd, abs_path = _open_source_fd(ws, rel, kind="read")
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        return _read_fd_bounded(fd, byte_limit=limit, path_label=abs_path)
-    finally:
-        _close_quiet(fd)
+        _require_dir_fd_support()
+        limit = _require_positive_limit(byte_limit, "byte_limit")
+        ws = resolve_workspace(workspace)
+        rel = _relpath_or_snapshot_error(relpath, label="relpath")
+        _assert_relpath_under_workspace(ws, rel)
+        fd, abs_path = _open_source_fd(ws, rel, kind="read")
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            return _read_fd_bounded(fd, byte_limit=limit, path_label=abs_path)
+        finally:
+            _close_quiet(fd)
+    except OnlyWhenSnapshotError:
+        raise
+    except FileNotFoundError as exc:
+        raise OnlyWhenSnapshotError(
+            f"path missing during nofollow read (fail closed): {relpath}"
+        ) from exc
+    except OSError as exc:
+        raise OnlyWhenSnapshotError(
+            f"nofollow read refused (fail closed): {relpath}"
+        ) from exc
 
 
 def assert_proposal_target_path_safe(
