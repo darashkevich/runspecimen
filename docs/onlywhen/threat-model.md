@@ -81,6 +81,7 @@ exclusivity, or that a gateway alone isolates an unrestricted host agent.
 | T10 | Marking pending change “verified” from UI alone | Separate Activity states; green only after `verify` | Copy/marketing mistakes — review gates |
 | T11 | Spreadsheet formula injection in exports | Treat CSV as data; neutralize formula-leading cells on export | User opens hostile file outside app |
 | T12 | Mixed-currency false totals | Decimal/minor-unit math; refuse silent FX aggregation | Bad fixtures — acceptance tests |
+| T13 | Finding serializer / UI reassembles banned claim phrases (“verified savings” / “guaranteed saving”) by splitting them across fields | OW-M1-05 prose allowlist + claim skeleton; joint checks on each string, full payload-walk concat, **canonical prose-order** concat (`finding_id` → `title` → `summary` → `labels` → `expression` → step labels) with contiguous sliding windows, and ordered pairs (construct / serialize / deserialize). Renderers must use that display order. | Reassembly across **3+ non-adjacent, out-of-render-order** fields (accepted residual). Digits-for-letters obfuscation is a documented non-goal. |
 
 ---
 

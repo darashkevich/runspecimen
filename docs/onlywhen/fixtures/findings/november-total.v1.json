@@ -1,0 +1,85 @@
+{
+  "schema_kind": "onlywhen.finding",
+  "schema_version": 1,
+  "finding_id": "finding-november-total-2026-11",
+  "kind": "monthly_total",
+  "certainty": "observed",
+  "title": "November charges total €39.00",
+  "summary": "Observed November total from three cited statement rows (€12.00 + €18.00 + €9.00). Observation only - not a savings claim.",
+  "currency": "EUR",
+  "amount": "39.00",
+  "evidence": [
+    {
+      "row_id": "charge-1",
+      "amount": "12.00",
+      "currency": "EUR",
+      "merchant_alias": "Cafe Alba",
+      "date": "2026-11-03",
+      "source_relpath": "docs/onlywhen/fixtures/statements/november-charges.csv"
+    },
+    {
+      "row_id": "charge-2",
+      "amount": "18.00",
+      "currency": "EUR",
+      "merchant_alias": "Northline Transit",
+      "date": "2026-11-14",
+      "source_relpath": "docs/onlywhen/fixtures/statements/november-charges.csv"
+    },
+    {
+      "row_id": "charge-3",
+      "amount": "9.00",
+      "currency": "EUR",
+      "merchant_alias": "Streamlight Media",
+      "date": "2026-11-22",
+      "source_relpath": "docs/onlywhen/fixtures/statements/november-charges.csv"
+    }
+  ],
+  "calculation": {
+    "expression": "12.00 + 18.00 + 9.00 = 39.00",
+    "result_amount": "39.00",
+    "result_currency": "EUR",
+    "steps": [
+      {
+        "op": "addend",
+        "label": "Cafe Alba (2026-11-03)",
+        "amount": "12.00",
+        "currency": "EUR",
+        "row_ids": [
+          "charge-1"
+        ]
+      },
+      {
+        "op": "addend",
+        "label": "Northline Transit (2026-11-14)",
+        "amount": "18.00",
+        "currency": "EUR",
+        "row_ids": [
+          "charge-2"
+        ]
+      },
+      {
+        "op": "addend",
+        "label": "Streamlight Media (2026-11-22)",
+        "amount": "9.00",
+        "currency": "EUR",
+        "row_ids": [
+          "charge-3"
+        ]
+      },
+      {
+        "op": "sum",
+        "label": "November total",
+        "amount": "39.00",
+        "currency": "EUR",
+        "row_ids": [
+          "charge-1",
+          "charge-2",
+          "charge-3"
+        ]
+      }
+    ]
+  },
+  "labels": [
+    "observation"
+  ]
+}
