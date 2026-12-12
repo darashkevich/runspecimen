@@ -52,15 +52,24 @@ race):
    casefold → strip non-alnum. Refuse if the skeleton contains
    `verifiedsavings` / `verifiedsaving` / `guaranteedsavings` /
    `guaranteedsaving`.
-3. **Cross-field (generic):** the same skeleton check runs over **every**
-   non-evidence-exempt string from the serialized payload (including
-   `finding_id`, `kind`, `certainty`, currencies, labels, expression, title,
-   summary, step labels, and any future field): full no-separator concat plus
-   every ordered pair — so splits such as `title='verified'` +
-   `summary='savings observed'` or `finding_id='verified'` +
-   `title='savings observed'` refuse even when other fields sit between them.
-4. **Payload walk:** serialize/deserialize also skeleton-checks every
-   non-evidence-exempt string (and the same joint concat) for defence in depth.
+3. **Cross-field (owner decision e):** on construct, serialize, and
+   deserialize, the skeleton check runs on **all** of:
+   1. each non-evidence-exempt string alone;
+   2. the full payload-walk concat (every non-evidence-exempt string, no
+      separator);
+   3. a **prose-only** concat in **canonical render order** —
+      `finding_id`, `title`, `summary`, `labels` (in order),
+      `calculation.expression`, step labels (in order) — plus every
+      contiguous sliding window of that prose list;
+   4. every ordered pair of payload-walk strings.
+   Renderers / dashboards **must** display prose fields in that canonical
+   order. Splits such as `title='verifi'` + `summary='ed'` +
+   `expression='savings = 12.00'`, `title`/`summary`/`labels`, and
+   `finding_id`/`title`/`summary` refuse.
+4. **Accepted residual:** reassembly across **3+ non-adjacent,
+   out-of-render-order** fields is not required to refuse.
+5. **Payload walk:** serialize/deserialize share the same joint surface as
+   construction (defence in depth).
 
 Every currency field (`Finding.currency`, `CalculationTrace.result_currency`,
 `CalculationStep.currency` when set, `EvidenceCitation.currency`) must be an

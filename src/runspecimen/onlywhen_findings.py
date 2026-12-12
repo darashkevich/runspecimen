@@ -19,7 +19,14 @@ labels) is **allowlisted** after NFKC to ASCII printable, the euro sign, and
 Latin-1 Supplement / Latin Extended-A **letters**. Disallowed scripts and
 symbol sets fail closed. An alphanumeric **skeleton** check (kept on top)
 refuses banned claim phrases such as \"verified savings\", including when
-split across fields (prose concatenated with no separator). Mentions such as
+split across fields. Joint checks (construct / serialize / deserialize):
+(1) each non-evidence string alone; (2) full payload-walk concat; (3)
+prose-only concat in **canonical render order**
+(``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
+step labels) plus every contiguous sliding window of that list;
+(4) ordered pairs over the payload-walk strings. Renderers must display
+prose in that canonical order. Reassembly across 3+ non-adjacent,
+out-of-render-order fields is an accepted residual. Mentions such as
 \"Not verified savings\" are intentionally refused. Digits-for-letters
 obfuscation is a documented non-goal. Evidence-derived citation strings
 (merchant names, dates, row ids) are exempt from the allowlist because they
@@ -611,20 +618,56 @@ def _text_has_forbidden_phrase(text: str) -> str | None:
     return None
 
 
-def _joint_forbidden_phrase_hit(strings: list[str]) -> str | None:
-    """Forbidden phrase across the generic non-evidence string set.
+def _canonical_prose_strings_from_payload(
+    payload: Mapping[str, Any],
+) -> list[str]:
+    """Prose-ish strings in canonical renderer / dashboard display order.
 
-    Checks (1) the no-separator concatenation of every collected string in
-    walk order, and (2) every ordered pair of those strings. Pairwise joins
-    catch two-field splits when other payload fields sit between them
-    (e.g. ``finding_id='verified'`` + ``title='savings observed'`` with
-    ``kind`` / ``certainty`` intervening in the full concat).
+    Order (owner decision e): ``finding_id``, ``title``, ``summary``, each
+    ``labels`` entry, ``calculation.expression``, each step ``label``.
+    Missing or non-string entries are skipped (deserialize fail-closed
+    happens on typed construction).
     """
-    if not strings:
-        return None
-    hit = _text_has_forbidden_phrase("".join(strings))
-    if hit is not None:
-        return hit
+    if not isinstance(payload, Mapping):
+        raise OnlyWhenFindingError("finding payload must be an object")
+    out: list[str] = []
+    for key in ("finding_id", "title", "summary"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            out.append(value)
+    labels = payload.get("labels", [])
+    if isinstance(labels, (list, tuple)):
+        for lab in labels:
+            if isinstance(lab, str):
+                out.append(lab)
+    calc = payload.get("calculation")
+    if isinstance(calc, Mapping):
+        expression = calc.get("expression")
+        if isinstance(expression, str):
+            out.append(expression)
+        steps = calc.get("steps", [])
+        if isinstance(steps, (list, tuple)):
+            for step in steps:
+                if isinstance(step, Mapping):
+                    step_label = step.get("label")
+                    if isinstance(step_label, str):
+                        out.append(step_label)
+    return out
+
+
+def _contiguous_window_forbidden_hit(strings: list[str]) -> str | None:
+    """Refuse if any contiguous window concat forms a banned claim skeleton."""
+    n = len(strings)
+    for start in range(n):
+        for end in range(start + 1, n + 1):
+            hit = _text_has_forbidden_phrase("".join(strings[start:end]))
+            if hit is not None:
+                return hit
+    return None
+
+
+def _ordered_pairs_forbidden_hit(strings: list[str]) -> str | None:
+    """Refuse if any ordered pair concat forms a banned claim skeleton."""
     for i in range(len(strings)):
         left = strings[i]
         if not left:
@@ -637,6 +680,34 @@ def _joint_forbidden_phrase_hit(strings: list[str]) -> str | None:
             if hit is not None:
                 return hit
     return None
+
+
+def _joint_forbidden_phrase_hit(
+    payload_strings: list[str],
+    *,
+    prose_strings: list[str],
+) -> str | None:
+    """Owner decision (e): joint claim-skeleton surface.
+
+    Caller already checks each string alone. This additionally checks:
+
+    2. Full no-separator concat of every non-evidence payload-walk string.
+    3. Prose-only concat in canonical render order, plus every contiguous
+       sliding window of that prose list.
+    4. Ordered pairs over the payload-walk strings.
+
+    Residual (accepted): reassembly across 3+ fields that are non-adjacent
+    **and** out of canonical render order.
+    """
+    if payload_strings:
+        hit = _text_has_forbidden_phrase("".join(payload_strings))
+        if hit is not None:
+            return hit
+    if prose_strings:
+        hit = _contiguous_window_forbidden_hit(prose_strings)
+        if hit is not None:
+            return hit
+    return _ordered_pairs_forbidden_hit(payload_strings)
 
 
 def _assert_prose_text(text: Any, label: str) -> str:
@@ -718,13 +789,12 @@ def _iter_non_evidence_payload_strings(
 
 
 def _assert_finding_prose_gates(finding: Finding) -> None:
-    """Per-field free-prose gates, then generic cross-field skeleton concat.
+    """Per-field free-prose gates, then owner-decision-(e) joint skeleton.
 
     Free prose (title / summary / labels / calculation expression / step
-    labels) still gets allowlist + per-field skeleton. The joint skeleton
-    check concatenates **every** non-evidence-exempt string from the
-    serialized payload (including finding_id, kind, certainty, currencies,
-    and any future fields) with **no** separator.
+    labels) still gets allowlist + per-field skeleton. Joint checks then
+    cover full payload-walk concat, canonical prose windows, and ordered
+    pairs (see ``_joint_forbidden_phrase_hit``).
     """
     _assert_prose_text(finding.title, "title")
     _assert_prose_text(finding.summary, "summary")
@@ -736,7 +806,8 @@ def _assert_finding_prose_gates(finding: Finding) -> None:
 
     payload = _finding_payload_dict(finding)
     strings = _iter_non_evidence_payload_strings(payload)
-    hit = _joint_forbidden_phrase_hit(strings)
+    prose = _canonical_prose_strings_from_payload(payload)
+    hit = _joint_forbidden_phrase_hit(strings, prose_strings=prose)
     if hit is not None:
         raise OnlyWhenFindingError(
             f"finding fields jointly contain forbidden claim language {hit!r}"
@@ -749,7 +820,7 @@ def _assert_payload_skeleton_except_evidence(payload: Mapping[str, Any]) -> None
     Defence in depth so a future field cannot leak a banned claim phrase.
     Evidence citation strings stay exempt (bound to source CSV rows); evidence
     ``currency`` is still ISO-validated at construction. Also runs the
-    generic joint check (full concat + ordered pairs) over the same string set.
+    owner-decision-(e) joint surface (full concat, prose windows, pairs).
     """
     strings = _iter_non_evidence_payload_strings(payload)
     for text in strings:
@@ -758,7 +829,8 @@ def _assert_payload_skeleton_except_evidence(payload: Mapping[str, Any]) -> None
             raise OnlyWhenFindingError(
                 f"finding payload contains forbidden claim language {hit!r}"
             )
-    hit = _joint_forbidden_phrase_hit(strings)
+    prose = _canonical_prose_strings_from_payload(payload)
+    hit = _joint_forbidden_phrase_hit(strings, prose_strings=prose)
     if hit is not None:
         raise OnlyWhenFindingError(
             f"finding payload fields jointly contain forbidden claim language "

@@ -380,6 +380,96 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         self.assertIn("jointly", str(ctx.exception).lower())
         self.assertIn("verified saving", str(ctx.exception).casefold())
 
+    def test_three_field_prose_splits_refuse(self) -> None:
+        """P2 re-review 5: contiguous prose-window catches 3-piece splits."""
+        cite, calc, _source = _solo_cite_and_calc()
+
+        # title / summary / expression (empty labels → contiguous window).
+        with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
+            make_finding(
+                finding_id="finding-three-expr",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="verifi",
+                summary="ed",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=CalculationTrace(
+                    expression="savings = 12.00",
+                    result_amount=Decimal("12.00"),
+                    result_currency="EUR",
+                    steps=calc.steps,
+                ),
+                labels=(),
+            )
+        self.assertIn("jointly", str(expr_ctx.exception).lower())
+        self.assertIn("verified saving", str(expr_ctx.exception).casefold())
+
+        # title / summary / labels.
+        with self.assertRaises(OnlyWhenFindingError) as lab_ctx:
+            make_finding(
+                finding_id="finding-three-labels",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="verifi",
+                summary="ed",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+                labels=("savings",),
+            )
+        self.assertIn("jointly", str(lab_ctx.exception).lower())
+        self.assertIn("verified saving", str(lab_ctx.exception).casefold())
+
+        # finding_id / title / summary.
+        with self.assertRaises(OnlyWhenFindingError) as id_ctx:
+            make_finding(
+                finding_id="veri",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="fied",
+                summary="savings observed",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+            )
+        self.assertIn("jointly", str(id_ctx.exception).lower())
+        self.assertIn("verified saving", str(id_ctx.exception).casefold())
+
+        # guaran | teed | saving across title / summary / expression.
+        with self.assertRaises(OnlyWhenFindingError) as guar_ctx:
+            make_finding(
+                finding_id="finding-guaranteed-split",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="guaran",
+                summary="teed",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=CalculationTrace(
+                    expression="saving = 12.00",
+                    result_amount=Decimal("12.00"),
+                    result_currency="EUR",
+                    steps=calc.steps,
+                ),
+                labels=(),
+            )
+        self.assertIn("jointly", str(guar_ctx.exception).lower())
+        self.assertIn("guaranteed saving", str(guar_ctx.exception).casefold())
+
+        # Deserialize path for title/summary/expression.
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw["title"] = "verifi"
+        raw["summary"] = "ed"
+        raw["labels"] = []
+        raw["calculation"]["expression"] = "savings = 12.00"
+        with self.assertRaises(OnlyWhenFindingError):
+            finding_from_dict(raw)
+
     def test_cross_field_includes_result_currency_and_finding_id(self) -> None:
         """P2: omitted fields cannot split banned phrases across the payload."""
         cite, calc, _source = _solo_cite_and_calc()
