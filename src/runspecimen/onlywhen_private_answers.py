@@ -25,7 +25,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -252,6 +252,58 @@ def _require_iso_currency(obj: Any, label: str = "currency") -> str:
         raise OnlyWhenPrivateAnswersError(str(exc)) from exc
 
 
+# ISO/IEC 7812 PANs are 8–19 digits. Money amounts with 8–12 integer digits
+# (e.g. 10000000.00) are legitimate; OW-M1-10 defines no general amount cap
+# beyond finite Decimal quantization. Refuse only PAN-sized integer magnitudes.
+_PAN_AMOUNT_INTEGER_DIGITS_MIN = 13
+
+
+def _integer_digit_count(value: Decimal) -> int:
+    """Count digits in the absolute integer part (fractional cents ignored)."""
+    intact = abs(value).to_integral_value(rounding=ROUND_DOWN)
+    text = format(intact, "f")
+    if "." in text:
+        text = text.split(".", 1)[0]
+    return len(text.lstrip("+-"))
+
+
+def amount_looks_like_pan_magnitude(value: Decimal) -> bool:
+    """True when a money Decimal's integer magnitude looks like a stuffed PAN.
+
+    Uses digit-count magnitude (≥13 integer digits), not a text digit-run scan
+    of the serialized amount (which would false-positive 10000000.00).
+    """
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return False
+    return _integer_digit_count(value) >= _PAN_AMOUNT_INTEGER_DIGITS_MIN
+
+
+def _assert_amount_not_pan_magnitude(value: Decimal, label: str = "amount") -> None:
+    if amount_looks_like_pan_magnitude(value):
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} integer magnitude looks like a PAN "
+            f"(≥{_PAN_AMOUNT_INTEGER_DIGITS_MIN} digits); "
+            "OW-M1-10 has no general amount cap, but PAN-sized amounts are refused"
+        )
+
+
+def _parse_amount_for_pan_magnitude(value: Any, label: str) -> Decimal | None:
+    """Parse a serialized/typed amount for magnitude checks; None if not money."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, str):
+        try:
+            parsed = Decimal(value)
+        except (InvalidOperation, ValueError):
+            return None
+        return parsed if parsed.is_finite() else None
+    return None
+
+
 def _require_money_decimal(obj: Any, label: str = "amount") -> Decimal:
     if isinstance(obj, bool) or not isinstance(obj, (Decimal, int, str)):
         # Reject float (binary rounding) and bool (subclass of int).
@@ -266,7 +318,10 @@ def _require_money_decimal(obj: Any, label: str = "amount") -> Decimal:
         raise OnlyWhenPrivateAnswersError(f"{label} is not a decimal") from exc
     if not value.is_finite():
         raise OnlyWhenPrivateAnswersError(f"{label} must be finite")
-    return _quantize_money(value)
+    quantized = _quantize_money(value)
+    # Magnitude rule (not text digit-run): refuse PAN-sized amounts at validate.
+    _assert_amount_not_pan_magnitude(quantized, label=label)
+    return quantized
 
 
 def disclosure_alias_for_index(index: int) -> str:
@@ -279,15 +334,21 @@ def disclosure_alias_for_index(index: int) -> str:
 
 
 def _normalize_for_account_scan(text: str) -> str:
-    """NFKC → strip Cf/soft-hyphen → map every Pd dash to ASCII '-'."""
+    """NFKC, then map every non-alphanumeric character to ``-``.
+
+    After NFKC, Unicode punctuation/symbol/separator/format characters
+    (P* / S* / Z* / Cf) and every other non-alnum — including ASCII ``.`` /
+    ``/`` / ``_`` and NFKC products of U+2024 / U+FF0E — become separators so
+    digit groups rejoin for the 8+ run check. A lookalike allowlist is not
+    used; compatibility folding must not leave residual separators unmapped.
+    """
     text = unicodedata.normalize("NFKC", text)
-    text = _strip_format_controls(text)
     out: list[str] = []
     for ch in text:
-        if unicodedata.category(ch) == "Pd":
-            out.append("-")
-        else:
+        if ch.isalnum():
             out.append(ch)
+        else:
+            out.append("-")
     return "".join(out)
 
 
@@ -296,13 +357,35 @@ def text_looks_like_account_identifier(text: str) -> bool:
     if not isinstance(text, str) or not text:
         return False
     normalized = _normalize_for_account_scan(text)
-    # After dropping separators, refuse any run of 8+ digits.
-    no_seps = re.sub(r"[-\s]", "", normalized)
+    # Drop separators; refuse any run of 8+ digits (letters may remain).
+    no_seps = normalized.replace("-", "")
     if re.search(r"\d{8,}", no_seps):
         return True
-    if _IBAN_RE.search(normalized):
+    if _IBAN_RE.search(no_seps):
         return True
     return False
+
+
+def _assert_finding_not_cloud_bound(
+    *,
+    finding: Finding | None,
+    destination: ModelDestination | None,
+    label: str,
+) -> None:
+    """Refuse attached Finding whenever a cloud destination is in play.
+
+    Finding evidence carries raw merchants and source paths; cloud disclosure
+    / cloud destinations are limited to the exact Private Answers allowlist
+    (aliases, period_kind, amount, currency) and must never carry Finding.
+    """
+    if finding is None:
+        return
+    if destination is not None and destination.kind == "cloud":
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached Finding is not allowed with a cloud "
+            "model_destination (Finding evidence carries raw merchants/paths; "
+            "cloud disclosure allowlist is aliases/amounts only)"
+        )
 
 
 def assert_no_account_identifiers(
@@ -310,8 +393,19 @@ def assert_no_account_identifiers(
     *,
     label: str = "payload",
 ) -> None:
-    """Fail closed if account-like keys or values appear in a minimized tree."""
+    """Fail closed if account-like keys or values appear in a minimized tree.
+
+    ``amount`` fields use PAN-magnitude rules (≥13 integer digits), not the
+    free-text 8+ digit-run scanner, so legitimate large money values such as
+    ``10000000.00`` are not refused.
+    """
     if isinstance(payload, str):
+        # Bare amount strings (construction / labeled checks) use magnitude.
+        if label == "amount" or label.endswith(".amount"):
+            parsed = _parse_amount_for_pan_magnitude(payload, label)
+            if parsed is not None:
+                _assert_amount_not_pan_magnitude(parsed, label=label)
+                return
         if text_looks_like_account_identifier(payload):
             raise OnlyWhenPrivateAnswersError(
                 f"{label} must not contain account identifiers"
@@ -328,13 +422,26 @@ def assert_no_account_identifiers(
                 raise OnlyWhenPrivateAnswersError(
                     f"{label} must not include account identifier field {key_s!r}"
                 )
-            assert_no_account_identifiers(value, label=f"{label}.{key_s}")
+            child_label = f"{label}.{key_s}"
+            if key_s == "amount" or stripped == "amount":
+                parsed = _parse_amount_for_pan_magnitude(value, child_label)
+                if parsed is None:
+                    raise OnlyWhenPrivateAnswersError(
+                        f"{child_label} must be a finite Decimal or decimal string"
+                    )
+                _assert_amount_not_pan_magnitude(parsed, label=child_label)
+                continue
+            assert_no_account_identifiers(value, label=child_label)
         return
     if isinstance(payload, (list, tuple)):
         for i, item in enumerate(payload):
             assert_no_account_identifiers(item, label=f"{label}[{i}]")
         return
-    if payload is None or isinstance(payload, (int, float, bool, Decimal)):
+    if isinstance(payload, Decimal):
+        if label == "amount" or label.endswith(".amount"):
+            _assert_amount_not_pan_magnitude(payload, label=label)
+        return
+    if payload is None or isinstance(payload, (int, float, bool)):
         return
     raise OnlyWhenPrivateAnswersError(
         f"{label} has unsupported type {type(payload).__name__}"
@@ -359,6 +466,9 @@ class MinimizedDisclosureItem:
         amount = _quantize_money(self.amount)
         if not amount.is_finite():
             raise OnlyWhenPrivateAnswersError("amount must be finite")
+        # Magnitude rule at construction (not only serialize); see
+        # amount_looks_like_pan_magnitude.
+        _assert_amount_not_pan_magnitude(amount, label="amount")
         object.__setattr__(self, "disclosure_alias", alias)
         object.__setattr__(self, "period_kind", period)
         object.__setattr__(self, "currency", currency)
@@ -459,6 +569,21 @@ class PrivateAnswerPreview:
                 raise OnlyWhenPrivateAnswersError(
                     f"attached finding failed findings validation: {exc}"
                 ) from exc
+        _assert_finding_not_cloud_bound(
+            finding=self.finding,
+            destination=self.model_destination,
+            label="private_answer_preview",
+        )
+        # Envelope string fields (T7): scan at construction, not items-only.
+        assert_no_account_identifiers(preview_id, label="preview_id")
+        assert_no_account_identifiers(query, label="query")
+        assert_no_account_identifiers(period, label="period_label")
+        for i, name in enumerate(self.kept_local):
+            assert_no_account_identifiers(name, label=f"kept_local[{i}]")
+        if self.model_destination is not None:
+            assert_no_account_identifiers(
+                self.model_destination.label, label="model_destination.label"
+            )
         object.__setattr__(self, "preview_id", preview_id)
         object.__setattr__(self, "query", query)
         object.__setattr__(self, "period_label", period)
@@ -494,10 +619,15 @@ class PrivateAnswerPreview:
         }
         _reject_unknown(payload, set(_PREVIEW_ALLOWED_KEYS), "private_answer_preview")
         assert_preview_not_transmitted(self)
-        # Minimized items must stay free of account ids; finding evidence is
-        # separately gated by onlywhen_findings and may cite merchant aliases.
-        for i, item in enumerate(payload["items"]):
-            assert_no_account_identifiers(item, label=f"items[{i}]")
+        _assert_finding_not_cloud_bound(
+            finding=self.finding,
+            destination=self.model_destination,
+            label="private_answer_preview",
+        )
+        # Full envelope walk (T7): every string except Finding. Finding may
+        # cite ISO dates / merchants and is barred from cloud destinations.
+        envelope = {k: v for k, v in payload.items() if k != "finding"}
+        assert_no_account_identifiers(envelope, label="private_answer_preview")
         return payload
 
 
@@ -535,7 +665,13 @@ class CloudDisclosure:
                     f"cloud disclosed field {name!r} is outside the allowlist "
                     f"{sorted(DISCLOSABLE_ITEM_FIELDS)}"
                 )
-        _require_str(self.preview_id, "preview_id")
+        preview_id = _require_str(self.preview_id, "preview_id")
+        assert_no_account_identifiers(preview_id, label="preview_id")
+        assert_no_account_identifiers(
+            self.destination.label, label="destination.label"
+        )
+        # Exact allowlist: Finding / merchants / paths are never cloud fields.
+        object.__setattr__(self, "preview_id", preview_id)
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -547,10 +683,8 @@ class CloudDisclosure:
             "transmitted": False,
         }
         _reject_unknown(payload, set(_CLOUD_DISCLOSURE_ALLOWED_KEYS), "cloud_disclosure")
-        assert_no_account_identifiers(
-            {k: v for k, v in payload.items() if k != "destination"},
-            label="cloud_disclosure",
-        )
+        # Full payload walk including destination.label (T7).
+        assert_no_account_identifiers(payload, label="cloud_disclosure")
         return payload
 
 
@@ -736,6 +870,11 @@ def build_local_preview(
 
     if finding is not None and not isinstance(finding, Finding):
         raise OnlyWhenPrivateAnswersError("finding must be a Finding or None")
+    _assert_finding_not_cloud_bound(
+        finding=finding,
+        destination=dest,
+        label="build_local_preview",
+    )
 
     preview = PrivateAnswerPreview(
         schema_version=CURRENT_PRIVATE_ANSWER_SCHEMA_VERSION,
@@ -751,8 +890,9 @@ def build_local_preview(
         finding=finding,
     )
     assert_preview_not_transmitted(preview)
-    for i, item in enumerate(preview.items):
-        assert_no_account_identifiers(item.to_dict(), label=f"items[{i}]")
+    # Envelope + items (Finding excluded; dates in evidence trip digit runs).
+    envelope = {k: v for k, v in preview.to_dict().items() if k != "finding"}
+    assert_no_account_identifiers(envelope, label="private_answer_preview")
     return preview
 
 
@@ -768,6 +908,12 @@ def build_cloud_disclosure(
             "build_cloud_disclosure requires a PrivateAnswerPreview"
         )
     assert_preview_not_transmitted(preview)
+    if preview.finding is not None:
+        raise OnlyWhenPrivateAnswersError(
+            "build_cloud_disclosure refuses an attached Finding "
+            "(cloud disclosure allowlist is aliases/amounts only; Finding "
+            "evidence carries raw merchants/paths)"
+        )
     fields = (
         tuple(disclosed_fields)
         if disclosed_fields is not None
