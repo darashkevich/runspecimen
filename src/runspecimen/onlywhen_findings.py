@@ -1,0 +1,863 @@
+"""OnlyWhen evidence-backed finding objects (OW-M1-05).
+
+Finding type with cited row ids and a calculation trace. Findings are
+**observations** (and optionally user-reviewable suggestions), never
+guaranteed or \"verified savings\". No model calls. No network. No source
+mutation.
+
+Evidence binding
+----------------
+Every citation must resolve to a real evidence row (id + amount + currency +
+merchant). Fabricated row ids or mismatched amounts fail closed. Workspace
+CSV loads reuse ``onlywhen_snapshots.read_workspace_relpath_bytes`` via
+``onlywhen_csv`` (held dir fds, ``O_NOFOLLOW``).
+
+Serializer rule
+---------------
+Serialized finding text must never contain \"verified savings\" (or close
+guaranteed-savings claims). Construction refuses those phrases in title /
+summary / labels.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from runspecimen.errors import PathEscapeError, RunSpecimenError
+from runspecimen.onlywhen_csv import (
+    DEFAULT_NOVEMBER_CHARGES_RELPATH,
+    HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR,
+    HANDOFF_NOVEMBER_SUM_EUR,
+    ChargeRow,
+    ChargesAnalysis,
+    OnlyWhenCsvError,
+    analyze_charges_csv_text,
+    analyze_fixture_pack,
+    load_csv_text_nofollow,
+)
+from runspecimen.onlywhen_schemas import (
+    OnlyWhenSchemaError,
+    validate_onlywhen_relpath,
+)
+from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT
+from runspecimen.paths import validate_id
+
+CURRENT_FINDING_SCHEMA_VERSION = 1
+SUPPORTED_FINDING_SCHEMA_VERSIONS = frozenset({1})
+
+SCHEMA_KIND_FINDING = "onlywhen.finding"
+
+FINDING_KIND_MONTHLY_TOTAL = "monthly_total"
+FINDING_KIND_MERCHANT_OBSERVATION = "merchant_observation"
+FINDING_KIND_UNCERTAIN_MERCHANT_MATCH = "uncertain_merchant_match"
+KNOWN_FINDING_KINDS = frozenset(
+    {
+        FINDING_KIND_MONTHLY_TOTAL,
+        FINDING_KIND_MERCHANT_OBSERVATION,
+        FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+    }
+)
+
+# Visible certainty labels (F06: estimates and uncertain merchant matches
+# must be labeled; arithmetic from cited rows is "observed").
+CERTAINTY_OBSERVED = "observed"
+CERTAINTY_ESTIMATE = "estimate"
+CERTAINTY_UNCERTAIN_MERCHANT_MATCH = "uncertain_merchant_match"
+KNOWN_CERTAINTIES = frozenset(
+    {
+        CERTAINTY_OBSERVED,
+        CERTAINTY_ESTIMATE,
+        CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+    }
+)
+
+LABEL_UNCERTAIN_MERCHANT_MATCH = "uncertain_merchant_match"
+LABEL_ESTIMATE = "estimate"
+LABEL_OBSERVATION = "observation"
+
+# Phrases the serializer must never emit (case-insensitive substring).
+_FORBIDDEN_SERIALIZER_PHRASES: tuple[str, ...] = (
+    "verified savings",
+    "verified saving",
+    "guaranteed savings",
+    "guaranteed saving",
+)
+
+_MAX_STRING_CHARS = 16 * 1024
+_MAX_EVIDENCE = 256
+_MAX_STEPS = 256
+_MAX_LABELS = 32
+_CURRENCY_MINOR_QUANTUM = Decimal("0.01")
+
+_CALC_OP_ADDEND = "addend"
+_CALC_OP_SUM = "sum"
+_CALC_OP_NOTE = "note"
+_KNOWN_CALC_OPS = frozenset({_CALC_OP_ADDEND, _CALC_OP_SUM, _CALC_OP_NOTE})
+
+
+class OnlyWhenFindingError(RunSpecimenError):
+    """Finding validation or evidence-binding refused (fail closed)."""
+
+
+@dataclass(frozen=True)
+class EvidenceCitation:
+    """One cited source row that backs a finding."""
+
+    row_id: str
+    amount: Decimal
+    currency: str
+    merchant_alias: str
+    date: str
+    source_relpath: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "row_id": self.row_id,
+            "amount": _decimal_str(self.amount),
+            "currency": self.currency,
+            "merchant_alias": self.merchant_alias,
+            "date": self.date,
+            "source_relpath": self.source_relpath,
+        }
+
+
+@dataclass(frozen=True)
+class CalculationStep:
+    """One step in a finding's calculation trace."""
+
+    op: str
+    label: str
+    amount: Decimal | None = None
+    currency: str | None = None
+    row_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "op": self.op,
+            "label": self.label,
+            "amount": None if self.amount is None else _decimal_str(self.amount),
+            "currency": self.currency,
+            "row_ids": list(self.row_ids),
+        }
+
+
+@dataclass(frozen=True)
+class CalculationTrace:
+    """Deterministic arithmetic trail for a finding."""
+
+    expression: str
+    result_amount: Decimal | None
+    result_currency: str
+    steps: tuple[CalculationStep, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "expression": self.expression,
+            "result_amount": (
+                None
+                if self.result_amount is None
+                else _decimal_str(self.result_amount)
+            ),
+            "result_currency": self.result_currency,
+            "steps": [s.to_dict() for s in self.steps],
+        }
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Evidence-backed finding (observation; not verified savings)."""
+
+    schema_version: int
+    finding_id: str
+    kind: str
+    certainty: str
+    title: str
+    summary: str
+    currency: str
+    amount: Decimal | None
+    evidence: tuple[EvidenceCitation, ...]
+    calculation: CalculationTrace
+    labels: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize; refuse if forbidden savings-claim language would appear."""
+        payload = {
+            "schema_kind": SCHEMA_KIND_FINDING,
+            "schema_version": self.schema_version,
+            "finding_id": self.finding_id,
+            "kind": self.kind,
+            "certainty": self.certainty,
+            "title": self.title,
+            "summary": self.summary,
+            "currency": self.currency,
+            "amount": None if self.amount is None else _decimal_str(self.amount),
+            "evidence": [e.to_dict() for e in self.evidence],
+            "calculation": self.calculation.to_dict(),
+            "labels": list(self.labels),
+        }
+        _assert_no_forbidden_serializer_language(payload)
+        return payload
+
+
+def _decimal_str(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def _quantize_money(value: Decimal) -> Decimal:
+    try:
+        return value.quantize(_CURRENCY_MINOR_QUANTUM)
+    except InvalidOperation as exc:
+        raise OnlyWhenFindingError(
+            f"amount cannot be quantized: {value!r}"
+        ) from exc
+
+
+def _require_schema_version(schema_version: int) -> int:
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise OnlyWhenFindingError("schema_version must be a JSON integer")
+    if schema_version not in SUPPORTED_FINDING_SCHEMA_VERSIONS:
+        raise OnlyWhenFindingError(
+            f"unsupported finding schema_version: {schema_version}"
+        )
+    return schema_version
+
+
+def _require_str(obj: Any, label: str) -> str:
+    if not isinstance(obj, str) or not obj:
+        raise OnlyWhenFindingError(f"{label} must be a non-empty string")
+    if "\x00" in obj:
+        raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
+    if len(obj) > _MAX_STRING_CHARS:
+        raise OnlyWhenFindingError(
+            f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
+        )
+    return obj
+
+
+def _require_id(obj: Any, label: str) -> str:
+    value = _require_str(obj, label)
+    try:
+        return validate_id(value)
+    except PathEscapeError as exc:
+        raise OnlyWhenFindingError(f"{label} is not a path-safe id: {exc}") from exc
+
+
+def _require_decimal(obj: Any, label: str) -> Decimal:
+    if isinstance(obj, Decimal):
+        return _quantize_money(obj)
+    if isinstance(obj, bool) or not isinstance(obj, (str, int)):
+        raise OnlyWhenFindingError(f"{label} must be a decimal string or int")
+    try:
+        return _quantize_money(Decimal(str(obj)))
+    except (InvalidOperation, ValueError) as exc:
+        raise OnlyWhenFindingError(f"invalid {label}: {obj!r}") from exc
+
+
+def _require_optional_decimal(obj: Any, label: str) -> Decimal | None:
+    if obj is None:
+        return None
+    return _require_decimal(obj, label)
+
+
+def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> None:
+    unknown = sorted(set(obj) - allowed)
+    if unknown:
+        raise OnlyWhenFindingError(
+            f"{label} contains unknown field(s): {', '.join(unknown)}"
+        )
+
+
+def _text_has_forbidden_phrase(text: str) -> str | None:
+    lowered = text.casefold()
+    for phrase in _FORBIDDEN_SERIALIZER_PHRASES:
+        if phrase in lowered:
+            return phrase
+    return None
+
+
+def _assert_clean_user_text(text: str, label: str) -> str:
+    value = _require_str(text, label)
+    hit = _text_has_forbidden_phrase(value)
+    if hit is not None:
+        raise OnlyWhenFindingError(
+            f"{label} must not contain forbidden claim language {hit!r}"
+        )
+    return value
+
+
+def _walk_strings(obj: Any) -> list[str]:
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, Mapping):
+        out: list[str] = []
+        for key, value in obj.items():
+            if isinstance(key, str):
+                out.append(key)
+            out.extend(_walk_strings(value))
+        return out
+    if isinstance(obj, (list, tuple)):
+        out = []
+        for item in obj:
+            out.extend(_walk_strings(item))
+        return out
+    return []
+
+
+def _assert_no_forbidden_serializer_language(payload: Mapping[str, Any]) -> None:
+    for text in _walk_strings(payload):
+        hit = _text_has_forbidden_phrase(text)
+        if hit is not None:
+            raise OnlyWhenFindingError(
+                f"finding serializer refused forbidden claim language {hit!r}"
+            )
+
+
+def serialize_finding(finding: Finding) -> dict[str, Any]:
+    """Public serializer entry point (same rules as ``Finding.to_dict``)."""
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("serialize_finding requires a Finding")
+    return finding.to_dict()
+
+
+def finding_to_json(finding: Finding, *, indent: int | None = 2) -> str:
+    """JSON text of a finding; inherits serializer forbidden-phrase rules."""
+    return json.dumps(serialize_finding(finding), indent=indent, sort_keys=True)
+
+
+def _require_source_relpath(source_relpath: Any) -> str:
+    """Workspace-relative evidence path; string traversal fails closed."""
+    source = _require_str(source_relpath, "source_relpath")
+    try:
+        return validate_onlywhen_relpath(source, label="source_relpath")
+    except (OnlyWhenSchemaError, PathEscapeError) as exc:
+        raise OnlyWhenFindingError(f"invalid source_relpath: {exc}") from exc
+
+
+def evidence_index_from_charge_rows(
+    rows: Sequence[ChargeRow],
+    *,
+    source_relpath: str,
+) -> dict[str, EvidenceCitation]:
+    """Build a row_id → citation map from parsed charge rows."""
+    source = _require_source_relpath(source_relpath)
+    index: dict[str, EvidenceCitation] = {}
+    for row in rows:
+        if not isinstance(row, ChargeRow):
+            raise OnlyWhenFindingError("evidence rows must be ChargeRow values")
+        if row.row_id in index:
+            raise OnlyWhenFindingError(f"duplicate evidence row_id: {row.row_id}")
+        index[row.row_id] = EvidenceCitation(
+            row_id=row.row_id,
+            amount=_quantize_money(row.amount),
+            currency=row.currency.upper(),
+            merchant_alias=row.merchant_alias,
+            date=row.date,
+            source_relpath=source,
+        )
+    return index
+
+
+def assert_evidence_bound(
+    finding: Finding,
+    evidence_index: Mapping[str, EvidenceCitation] | Mapping[str, ChargeRow],
+) -> None:
+    """Fail closed unless every citation matches real evidence.
+
+    Matching requires equal ``row_id``, quantized amount, currency, and
+    merchant alias. Fabricated evidence (missing ids or mismatched fields)
+    raises ``OnlyWhenFindingError``.
+    """
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    if not finding.evidence:
+        raise OnlyWhenFindingError("finding must cite at least one evidence row")
+
+    for cite in finding.evidence:
+        raw = evidence_index.get(cite.row_id)
+        if raw is None:
+            raise OnlyWhenFindingError(
+                f"finding cites unknown evidence row_id {cite.row_id!r}"
+            )
+        if isinstance(raw, ChargeRow):
+            expected_amount = _quantize_money(raw.amount)
+            expected_currency = raw.currency.upper()
+            expected_merchant = raw.merchant_alias
+            expected_date = raw.date
+        elif isinstance(raw, EvidenceCitation):
+            expected_amount = _quantize_money(raw.amount)
+            expected_currency = raw.currency.upper()
+            expected_merchant = raw.merchant_alias
+            expected_date = raw.date
+        else:
+            raise OnlyWhenFindingError(
+                f"evidence index entry for {cite.row_id!r} has unsupported type"
+            )
+
+        if _quantize_money(cite.amount) != expected_amount:
+            raise OnlyWhenFindingError(
+                f"evidence amount mismatch for {cite.row_id}: "
+                f"cited {_decimal_str(cite.amount)} != "
+                f"actual {_decimal_str(expected_amount)}"
+            )
+        if cite.currency.upper() != expected_currency:
+            raise OnlyWhenFindingError(
+                f"evidence currency mismatch for {cite.row_id}"
+            )
+        if cite.merchant_alias != expected_merchant:
+            raise OnlyWhenFindingError(
+                f"evidence merchant mismatch for {cite.row_id}"
+            )
+        if cite.date != expected_date:
+            raise OnlyWhenFindingError(
+                f"evidence date mismatch for {cite.row_id}"
+            )
+
+    # Calculation row_ids must also be a subset of cited evidence.
+    cited = {e.row_id for e in finding.evidence}
+    for step in finding.calculation.steps:
+        for rid in step.row_ids:
+            if rid not in cited:
+                raise OnlyWhenFindingError(
+                    f"calculation cites row_id {rid!r} not present in evidence"
+                )
+
+
+def make_finding(
+    *,
+    finding_id: str,
+    kind: str,
+    certainty: str,
+    title: str,
+    summary: str,
+    currency: str,
+    amount: Decimal | None,
+    evidence: Sequence[EvidenceCitation],
+    calculation: CalculationTrace,
+    labels: Sequence[str] = (),
+    schema_version: int = CURRENT_FINDING_SCHEMA_VERSION,
+    evidence_index: Mapping[str, EvidenceCitation] | Mapping[str, ChargeRow] | None = None,
+) -> Finding:
+    """Construct a Finding; optionally bind evidence immediately."""
+    _require_schema_version(schema_version)
+    fid = _require_id(finding_id, "finding_id")
+    kind_v = _require_str(kind, "kind")
+    if kind_v not in KNOWN_FINDING_KINDS:
+        raise OnlyWhenFindingError(
+            f"unknown finding kind {kind_v!r}; known: {sorted(KNOWN_FINDING_KINDS)}"
+        )
+    certainty_v = _require_str(certainty, "certainty")
+    if certainty_v not in KNOWN_CERTAINTIES:
+        raise OnlyWhenFindingError(
+            f"unknown certainty {certainty_v!r}; known: {sorted(KNOWN_CERTAINTIES)}"
+        )
+    title_v = _assert_clean_user_text(title, "title")
+    summary_v = _assert_clean_user_text(summary, "summary")
+    currency_v = _require_str(currency, "currency").upper()
+    amount_v = None if amount is None else _quantize_money(amount)
+
+    if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
+        raise OnlyWhenFindingError("evidence must be a sequence of citations")
+    if len(evidence) > _MAX_EVIDENCE:
+        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+    if len(evidence) < 1:
+        raise OnlyWhenFindingError("evidence must cite at least one row")
+    cites = tuple(evidence)
+    for cite in cites:
+        if not isinstance(cite, EvidenceCitation):
+            raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+
+    if not isinstance(calculation, CalculationTrace):
+        raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+    _assert_clean_user_text(calculation.expression, "calculation.expression")
+    if len(calculation.steps) > _MAX_STEPS:
+        raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+    for step in calculation.steps:
+        if step.op not in _KNOWN_CALC_OPS:
+            raise OnlyWhenFindingError(f"unknown calculation op {step.op!r}")
+        _assert_clean_user_text(step.label, "calculation.step.label")
+
+    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes)):
+        raise OnlyWhenFindingError("labels must be a sequence of strings")
+    if len(labels) > _MAX_LABELS:
+        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
+    label_vals = tuple(_assert_clean_user_text(str(x), "label") for x in labels)
+
+    # Uncertain merchant matches must be visibly labeled.
+    if (
+        kind_v == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH
+        or certainty_v == CERTAINTY_UNCERTAIN_MERCHANT_MATCH
+    ):
+        if LABEL_UNCERTAIN_MERCHANT_MATCH not in label_vals:
+            label_vals = label_vals + (LABEL_UNCERTAIN_MERCHANT_MATCH,)
+        if certainty_v != CERTAINTY_UNCERTAIN_MERCHANT_MATCH:
+            raise OnlyWhenFindingError(
+                "uncertain_merchant_match findings require matching certainty"
+            )
+
+    finding = Finding(
+        schema_version=schema_version,
+        finding_id=fid,
+        kind=kind_v,
+        certainty=certainty_v,
+        title=title_v,
+        summary=summary_v,
+        currency=currency_v,
+        amount=amount_v,
+        evidence=cites,
+        calculation=calculation,
+        labels=label_vals,
+    )
+    if evidence_index is not None:
+        assert_evidence_bound(finding, evidence_index)
+    # Serializer gate also runs on construction path.
+    serialize_finding(finding)
+    return finding
+
+
+def _citation_from_charge(
+    row: ChargeRow, *, source_relpath: str
+) -> EvidenceCitation:
+    return EvidenceCitation(
+        row_id=row.row_id,
+        amount=_quantize_money(row.amount),
+        currency=row.currency.upper(),
+        merchant_alias=row.merchant_alias,
+        date=row.date,
+        source_relpath=source_relpath,
+    )
+
+
+def build_november_total_finding(
+    charges: ChargesAnalysis,
+    *,
+    source_relpath: str = DEFAULT_NOVEMBER_CHARGES_RELPATH,
+    finding_id: str = "finding-november-total-2026-11",
+) -> Finding:
+    """Build the handoff November €39 finding citing three rows (€12, €18, €9)."""
+    if not isinstance(charges, ChargesAnalysis):
+        raise OnlyWhenFindingError("charges must be a ChargesAnalysis")
+    if not charges.total.confident or charges.total.amount is None:
+        raise OnlyWhenFindingError(
+            "cannot build november total finding without a confident total"
+        )
+    if len(charges.rows) < 3:
+        raise OnlyWhenFindingError(
+            "november total finding requires at least three charge rows"
+        )
+
+    # Cite the first three EUR rows in order (fixture pack: 12, 18, 9).
+    rows = tuple(charges.rows[:3])
+    amounts = tuple(_quantize_money(r.amount) for r in rows)
+    if amounts != HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR:
+        raise OnlyWhenFindingError(
+            "november row amounts must be 12.00, 18.00, 9.00 for the handoff finding"
+        )
+    if _quantize_money(charges.total.amount) != HANDOFF_NOVEMBER_SUM_EUR:
+        raise OnlyWhenFindingError(
+            f"november total must be {HANDOFF_NOVEMBER_SUM_EUR}, "
+            f"got {charges.total.amount}"
+        )
+
+    source = _require_source_relpath(source_relpath)
+    evidence = tuple(_citation_from_charge(r, source_relpath=source) for r in rows)
+    steps = tuple(
+        CalculationStep(
+            op=_CALC_OP_ADDEND,
+            label=f"{r.merchant_alias} ({r.date})",
+            amount=_quantize_money(r.amount),
+            currency=r.currency.upper(),
+            row_ids=(r.row_id,),
+        )
+        for r in rows
+    ) + (
+        CalculationStep(
+            op=_CALC_OP_SUM,
+            label="November total",
+            amount=HANDOFF_NOVEMBER_SUM_EUR,
+            currency="EUR",
+            row_ids=tuple(r.row_id for r in rows),
+        ),
+    )
+    expression = (
+        f"{_decimal_str(amounts[0])} + {_decimal_str(amounts[1])} + "
+        f"{_decimal_str(amounts[2])} = {_decimal_str(HANDOFF_NOVEMBER_SUM_EUR)}"
+    )
+    calc = CalculationTrace(
+        expression=expression,
+        result_amount=HANDOFF_NOVEMBER_SUM_EUR,
+        result_currency="EUR",
+        steps=steps,
+    )
+    index = evidence_index_from_charge_rows(rows, source_relpath=source)
+    return make_finding(
+        finding_id=finding_id,
+        kind=FINDING_KIND_MONTHLY_TOTAL,
+        certainty=CERTAINTY_OBSERVED,
+        title="November charges total €39.00",
+        summary=(
+            "Observed November total from three cited statement rows "
+            "(€12.00 + €18.00 + €9.00). Observation only — not a savings claim."
+        ),
+        currency="EUR",
+        amount=HANDOFF_NOVEMBER_SUM_EUR,
+        evidence=evidence,
+        calculation=calc,
+        labels=(LABEL_OBSERVATION,),
+        evidence_index=index,
+    )
+
+
+def build_uncertain_merchant_match_finding(
+    rows: Sequence[ChargeRow],
+    *,
+    source_relpath: str,
+    candidate_alias: str,
+    finding_id: str = "finding-uncertain-merchant-match",
+) -> Finding:
+    """Build a visibly labeled uncertain merchant-match finding.
+
+    Does **not** claim a cancellable subscription. Certainty and labels both
+    surface ``uncertain_merchant_match``.
+    """
+    if not rows:
+        raise OnlyWhenFindingError("uncertain match requires cited rows")
+    source = _require_source_relpath(source_relpath)
+    alias = _require_str(candidate_alias, "candidate_alias")
+    cites = tuple(_citation_from_charge(r, source_relpath=source) for r in rows)
+    amount = _quantize_money(sum((r.amount for r in rows), Decimal("0.00")))
+    currency = rows[0].currency.upper()
+    if any(r.currency.upper() != currency for r in rows):
+        raise OnlyWhenFindingError(
+            "uncertain merchant match refuses mixed-currency aggregation"
+        )
+    steps = tuple(
+        CalculationStep(
+            op=_CALC_OP_ADDEND,
+            label=f"candidate row {r.row_id}",
+            amount=_quantize_money(r.amount),
+            currency=r.currency.upper(),
+            row_ids=(r.row_id,),
+        )
+        for r in rows
+    ) + (
+        CalculationStep(
+            op=_CALC_OP_NOTE,
+            label=(
+                f"Merchant match to {alias!r} is uncertain; "
+                "confirm with the merchant before treating as a subscription"
+            ),
+            amount=None,
+            currency=None,
+            row_ids=tuple(r.row_id for r in rows),
+        ),
+    )
+    calc = CalculationTrace(
+        expression=f"uncertain match → {_decimal_str(amount)} {currency}",
+        result_amount=amount,
+        result_currency=currency,
+        steps=steps,
+    )
+    index = evidence_index_from_charge_rows(rows, source_relpath=source)
+    return make_finding(
+        finding_id=finding_id,
+        kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+        certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+        title=f"Possible match for {alias} (uncertain)",
+        summary=(
+            f"Rows resemble {alias}, but the merchant match is uncertain. "
+            "Labeled estimate/observation only — not a verified cancellation "
+            "or savings claim."
+        ),
+        currency=currency,
+        amount=amount,
+        evidence=cites,
+        calculation=calc,
+        labels=(LABEL_UNCERTAIN_MERCHANT_MATCH, LABEL_ESTIMATE, LABEL_OBSERVATION),
+        evidence_index=index,
+    )
+
+
+def november_finding_from_workspace(
+    workspace: Path | str,
+    *,
+    november_relpath: str = DEFAULT_NOVEMBER_CHARGES_RELPATH,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+    finding_id: str = "finding-november-total-2026-11",
+) -> Finding:
+    """Load November charges via nofollow read and build the €39 finding."""
+    try:
+        text = load_csv_text_nofollow(
+            workspace, november_relpath, byte_limit=byte_limit
+        )
+    except OnlyWhenCsvError as exc:
+        raise OnlyWhenFindingError(str(exc)) from exc
+    charges = analyze_charges_csv_text(text)
+    return build_november_total_finding(
+        charges,
+        source_relpath=november_relpath,
+        finding_id=finding_id,
+    )
+
+
+def findings_from_fixture_pack(
+    workspace: Path | str,
+    *,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> tuple[Finding, ...]:
+    """Analyze the synthetic fixture pack and emit bound findings.
+
+    Emits the November total finding. Does not invent rows outside the pack.
+    """
+    try:
+        pack = analyze_fixture_pack(workspace, byte_limit=byte_limit)
+    except OnlyWhenCsvError as exc:
+        raise OnlyWhenFindingError(str(exc)) from exc
+    november = build_november_total_finding(
+        pack.charges,
+        source_relpath=DEFAULT_NOVEMBER_CHARGES_RELPATH,
+    )
+    return (november,)
+
+
+_FINDING_ALLOWED_KEYS = {
+    "schema_kind",
+    "schema_version",
+    "finding_id",
+    "kind",
+    "certainty",
+    "title",
+    "summary",
+    "currency",
+    "amount",
+    "evidence",
+    "calculation",
+    "labels",
+}
+
+_EVIDENCE_ALLOWED_KEYS = {
+    "row_id",
+    "amount",
+    "currency",
+    "merchant_alias",
+    "date",
+    "source_relpath",
+}
+
+_CALC_ALLOWED_KEYS = {
+    "expression",
+    "result_amount",
+    "result_currency",
+    "steps",
+}
+
+_STEP_ALLOWED_KEYS = {
+    "op",
+    "label",
+    "amount",
+    "currency",
+    "row_ids",
+}
+
+
+def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
+    """Validate a finding mapping (unknown fields fail closed)."""
+    if not isinstance(obj, Mapping):
+        raise OnlyWhenFindingError("finding must be an object")
+    _reject_unknown(obj, _FINDING_ALLOWED_KEYS, "finding")
+    kind = obj.get("schema_kind")
+    if kind != SCHEMA_KIND_FINDING:
+        raise OnlyWhenFindingError(
+            f"schema_kind must be {SCHEMA_KIND_FINDING!r}"
+        )
+    schema_version = _require_schema_version(obj.get("schema_version"))
+
+    raw_evidence = obj.get("evidence")
+    if not isinstance(raw_evidence, list):
+        raise OnlyWhenFindingError("evidence must be an array")
+    if len(raw_evidence) > _MAX_EVIDENCE:
+        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+    evidence: list[EvidenceCitation] = []
+    for item in raw_evidence:
+        if not isinstance(item, Mapping):
+            raise OnlyWhenFindingError("evidence entry must be an object")
+        _reject_unknown(item, _EVIDENCE_ALLOWED_KEYS, "evidence")
+        evidence.append(
+            EvidenceCitation(
+                row_id=_require_str(item.get("row_id"), "evidence.row_id"),
+                amount=_require_decimal(item.get("amount"), "evidence.amount"),
+                currency=_require_str(item.get("currency"), "evidence.currency").upper(),
+                merchant_alias=_require_str(
+                    item.get("merchant_alias"), "evidence.merchant_alias"
+                ),
+                date=_require_str(item.get("date"), "evidence.date"),
+                source_relpath=_require_source_relpath(item.get("source_relpath")),
+            )
+        )
+
+    raw_calc = obj.get("calculation")
+    if not isinstance(raw_calc, Mapping):
+        raise OnlyWhenFindingError("calculation must be an object")
+    _reject_unknown(raw_calc, _CALC_ALLOWED_KEYS, "calculation")
+    raw_steps = raw_calc.get("steps")
+    if not isinstance(raw_steps, list):
+        raise OnlyWhenFindingError("calculation.steps must be an array")
+    if len(raw_steps) > _MAX_STEPS:
+        raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+    steps: list[CalculationStep] = []
+    for step in raw_steps:
+        if not isinstance(step, Mapping):
+            raise OnlyWhenFindingError("calculation.step must be an object")
+        _reject_unknown(step, _STEP_ALLOWED_KEYS, "calculation.step")
+        raw_ids = step.get("row_ids", [])
+        if not isinstance(raw_ids, list):
+            raise OnlyWhenFindingError("calculation.step.row_ids must be an array")
+        row_ids = tuple(_require_str(x, "calculation.step.row_id") for x in raw_ids)
+        currency_raw = step.get("currency")
+        currency = (
+            None
+            if currency_raw is None
+            else _require_str(currency_raw, "calculation.step.currency").upper()
+        )
+        steps.append(
+            CalculationStep(
+                op=_require_str(step.get("op"), "calculation.step.op"),
+                label=_require_str(step.get("label"), "calculation.step.label"),
+                amount=_require_optional_decimal(
+                    step.get("amount"), "calculation.step.amount"
+                ),
+                currency=currency,
+                row_ids=row_ids,
+            )
+        )
+    calc = CalculationTrace(
+        expression=_require_str(raw_calc.get("expression"), "calculation.expression"),
+        result_amount=_require_optional_decimal(
+            raw_calc.get("result_amount"), "calculation.result_amount"
+        ),
+        result_currency=_require_str(
+            raw_calc.get("result_currency"), "calculation.result_currency"
+        ).upper(),
+        steps=tuple(steps),
+    )
+
+    raw_labels = obj.get("labels", [])
+    if not isinstance(raw_labels, list):
+        raise OnlyWhenFindingError("labels must be an array")
+
+    return make_finding(
+        schema_version=schema_version,
+        finding_id=_require_id(obj.get("finding_id"), "finding_id"),
+        kind=_require_str(obj.get("kind"), "kind"),
+        certainty=_require_str(obj.get("certainty"), "certainty"),
+        title=_require_str(obj.get("title"), "title"),
+        summary=_require_str(obj.get("summary"), "summary"),
+        currency=_require_str(obj.get("currency"), "currency"),
+        amount=_require_optional_decimal(obj.get("amount"), "amount"),
+        evidence=evidence,
+        calculation=calc,
+        labels=tuple(str(x) for x in raw_labels),
+    )
