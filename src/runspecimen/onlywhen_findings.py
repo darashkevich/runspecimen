@@ -22,7 +22,6 @@ summary / labels.
 from __future__ import annotations
 
 import json
-import re
 import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -81,13 +80,86 @@ LABEL_UNCERTAIN_MERCHANT_MATCH = "uncertain_merchant_match"
 LABEL_ESTIMATE = "estimate"
 LABEL_OBSERVATION = "observation"
 
-# Phrases the serializer must never emit (case-insensitive substring).
+# Human-readable forbidden claim phrases (for error messages).
 _FORBIDDEN_SERIALIZER_PHRASES: tuple[str, ...] = (
     "verified savings",
     "verified saving",
     "guaranteed savings",
     "guaranteed saving",
 )
+
+# Alphanumeric skeletons of the forbidden phrases (after NFKD / confusable
+# folding / non-alnum strip). Matched as substrings of the claim skeleton.
+_BANNED_CLAIM_SKELETONS: tuple[tuple[str, str], ...] = (
+    ("verifiedsavings", "verified savings"),
+    ("verifiedsaving", "verified saving"),
+    ("guaranteedsavings", "guaranteed savings"),
+    ("guaranteedsaving", "guaranteed saving"),
+)
+
+# Minimal Cyrillic / Greek → Latin lookalike map (plus a few common forms).
+# Applied after NFKD and Mn/Me stripping, before casefold + alnum filter.
+_CONFUSABLE_TO_LATIN: dict[str, str] = {
+    # Cyrillic lowercase
+    "а": "a",
+    "е": "e",
+    "ё": "e",
+    "о": "o",
+    "р": "p",
+    "с": "c",
+    "у": "y",
+    "х": "x",
+    "і": "i",
+    "ї": "i",
+    "ј": "j",
+    "ѕ": "s",
+    "һ": "h",
+    "ѵ": "v",
+    "ѡ": "w",
+    "ｇ": "g",  # fullwidth often handled by NFKD; keep explicit fallbacks light
+    # Cyrillic uppercase
+    "А": "A",
+    "Е": "E",
+    "Ё": "E",
+    "О": "O",
+    "Р": "P",
+    "С": "C",
+    "У": "Y",
+    "Х": "X",
+    "І": "I",
+    "Ї": "I",
+    "Ј": "J",
+    "Ѕ": "S",
+    "Ѵ": "V",
+    # Greek lowercase
+    "α": "a",
+    "ε": "e",
+    "ο": "o",
+    "ρ": "p",
+    "τ": "t",
+    "υ": "y",
+    "ι": "i",
+    "ν": "v",
+    "η": "n",
+    "κ": "k",
+    "χ": "x",
+    "ѕ": "s",
+    "β": "b",
+    "μ": "u",
+    # Greek uppercase
+    "Α": "A",
+    "Ε": "E",
+    "Ο": "O",
+    "Ρ": "P",
+    "Τ": "T",
+    "Υ": "Y",
+    "Ι": "I",
+    "Ν": "V",
+    "Η": "N",
+    "Κ": "K",
+    "Χ": "X",
+    "Β": "B",
+}
 
 _MAX_STRING_CHARS = 16 * 1024
 _MAX_EVIDENCE = 256
@@ -116,6 +188,33 @@ class EvidenceCitation:
     date: str
     source_relpath: str
 
+    def __post_init__(self) -> None:
+        # Validate source at construction (not only on deserialize/bind).
+        try:
+            normalized = validate_onlywhen_relpath(
+                self.source_relpath, label="source_relpath"
+            )
+        except (OnlyWhenSchemaError, PathEscapeError, TypeError, ValueError) as exc:
+            raise OnlyWhenFindingError(f"invalid source_relpath: {exc}") from exc
+        if not isinstance(self.source_relpath, str) or not self.source_relpath:
+            raise OnlyWhenFindingError("source_relpath must be a non-empty string")
+        if normalized != self.source_relpath:
+            object.__setattr__(self, "source_relpath", normalized)
+        for label, value in (
+            ("row_id", self.row_id),
+            ("merchant_alias", self.merchant_alias),
+            ("date", self.date),
+            ("currency", self.currency),
+            ("source_relpath", self.source_relpath),
+        ):
+            if not isinstance(value, str):
+                raise OnlyWhenFindingError(f"{label} must be a string")
+            hit = _text_has_forbidden_phrase(value)
+            if hit is not None:
+                raise OnlyWhenFindingError(
+                    f"{label} must not contain forbidden claim language {hit!r}"
+                )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "row_id": self.row_id,
@@ -137,6 +236,27 @@ class CalculationStep:
     currency: str | None = None
     row_ids: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.label, str) or not self.label:
+            raise OnlyWhenFindingError("calculation.step.label must be a non-empty string")
+        hit = _text_has_forbidden_phrase(self.label)
+        if hit is not None:
+            raise OnlyWhenFindingError(
+                f"calculation.step.label must not contain forbidden claim "
+                f"language {hit!r}"
+            )
+        if self.currency is not None:
+            if not isinstance(self.currency, str) or not self.currency:
+                raise OnlyWhenFindingError(
+                    "calculation.step.currency must be a non-empty string when set"
+                )
+            hit = _text_has_forbidden_phrase(self.currency)
+            if hit is not None:
+                raise OnlyWhenFindingError(
+                    f"calculation.step.currency must not contain forbidden claim "
+                    f"language {hit!r}"
+                )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "op": self.op,
@@ -155,6 +275,28 @@ class CalculationTrace:
     result_amount: Decimal | None
     result_currency: str
     steps: tuple[CalculationStep, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.expression, str) or not self.expression:
+            raise OnlyWhenFindingError(
+                "calculation.expression must be a non-empty string"
+            )
+        hit = _text_has_forbidden_phrase(self.expression)
+        if hit is not None:
+            raise OnlyWhenFindingError(
+                f"calculation.expression must not contain forbidden claim "
+                f"language {hit!r}"
+            )
+        if not isinstance(self.result_currency, str) or not self.result_currency:
+            raise OnlyWhenFindingError(
+                "calculation.result_currency must be a non-empty string"
+            )
+        hit = _text_has_forbidden_phrase(self.result_currency)
+        if hit is not None:
+            raise OnlyWhenFindingError(
+                f"calculation.result_currency must not contain forbidden claim "
+                f"language {hit!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,8 +327,45 @@ class Finding:
     calculation: CalculationTrace
     labels: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # Enforce on direct construction and dataclasses.replace(), not only
+        # make_finding / assert_evidence_bound.
+        if not isinstance(self.evidence, tuple):
+            raise OnlyWhenFindingError("evidence must be a tuple of citations")
+        if not self.evidence:
+            raise OnlyWhenFindingError("finding must cite at least one evidence row")
+        _assert_unique_citation_row_ids(self.evidence)
+        for label, value in (
+            ("finding_id", self.finding_id),
+            ("kind", self.kind),
+            ("certainty", self.certainty),
+            ("title", self.title),
+            ("summary", self.summary),
+            ("currency", self.currency),
+        ):
+            if not isinstance(value, str) or not value:
+                raise OnlyWhenFindingError(f"{label} must be a non-empty string")
+            hit = _text_has_forbidden_phrase(value)
+            if hit is not None:
+                raise OnlyWhenFindingError(
+                    f"{label} must not contain forbidden claim language {hit!r}"
+                )
+        if not isinstance(self.labels, tuple):
+            raise OnlyWhenFindingError("labels must be a tuple of strings")
+        for lab in self.labels:
+            if not isinstance(lab, str) or not lab:
+                raise OnlyWhenFindingError("label must be a non-empty string")
+            hit = _text_has_forbidden_phrase(lab)
+            if hit is not None:
+                raise OnlyWhenFindingError(
+                    f"label must not contain forbidden claim language {hit!r}"
+                )
+        if not isinstance(self.calculation, CalculationTrace):
+            raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize; refuse if forbidden savings-claim language would appear."""
+        _assert_unique_citation_row_ids(self.evidence)
         payload = {
             "schema_kind": SCHEMA_KIND_FINDING,
             "schema_version": self.schema_version,
@@ -273,29 +452,40 @@ def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> No
         )
 
 
-def _normalize_claim_text(text: str) -> str:
-    """Normalize text before forbidden-phrase checks.
+def claim_text_skeleton(text: str) -> str:
+    """Build an alphanumeric claim skeleton for forbidden-phrase matching.
 
-    Applies NFKC, strips Unicode format (category ``Cf``) characters
-    including zero-width spaces, collapses all Unicode whitespace to a
-    single ASCII space, then casefolds. Defeats NBSP / tab / double-space /
-    ZWSP obfuscation of savings-claim language.
+    Pipeline (fail closed on non-str):
+    1. NFKD
+    2. Drop combining marks (Unicode categories ``Mn`` / ``Me``)
+    3. Map Cyrillic / Greek lookalikes to Latin (``_CONFUSABLE_TO_LATIN``)
+    4. Casefold
+    5. Remove every non-alphanumeric character
+
+    Hyphen / underscore / dot joins, soft hyphen / ZWNBSP separators, NBSP,
+    ZWSP, and similar obfuscations collapse into the same skeleton.
     """
     if not isinstance(text, str):
         raise OnlyWhenFindingError("claim text must be a string")
-    normalized = unicodedata.normalize("NFKC", text)
-    stripped = "".join(
-        ch for ch in normalized if unicodedata.category(ch) != "Cf"
-    )
-    spaced = "".join(" " if ch.isspace() else ch for ch in stripped)
-    collapsed = re.sub(r" +", " ", spaced).strip()
-    return collapsed.casefold()
+    decomposed = unicodedata.normalize("NFKD", text)
+    mapped_chars: list[str] = []
+    for ch in decomposed:
+        if unicodedata.category(ch) in {"Mn", "Me"}:
+            continue
+        mapped_chars.append(_CONFUSABLE_TO_LATIN.get(ch, ch))
+    folded = "".join(mapped_chars).casefold()
+    return "".join(ch for ch in folded if ch.isalnum())
+
+
+# Alias retained for older call sites / tests that named the whitespace normalizer.
+def _normalize_claim_text(text: str) -> str:
+    return claim_text_skeleton(text)
 
 
 def _text_has_forbidden_phrase(text: str) -> str | None:
-    normalized = _normalize_claim_text(text)
-    for phrase in _FORBIDDEN_SERIALIZER_PHRASES:
-        if phrase in normalized:
+    skeleton = claim_text_skeleton(text)
+    for banned_skeleton, phrase in _BANNED_CLAIM_SKELETONS:
+        if banned_skeleton in skeleton:
             return phrase
     return None
 
@@ -356,6 +546,8 @@ def serialize_finding(finding: Finding) -> dict[str, Any]:
     """Public serializer entry point (same rules as ``Finding.to_dict``)."""
     if not isinstance(finding, Finding):
         raise OnlyWhenFindingError("serialize_finding requires a Finding")
+    # Defense in depth: re-check uniqueness even if construction was bypassed.
+    _assert_unique_citation_row_ids(finding.evidence)
     return finding.to_dict()
 
 

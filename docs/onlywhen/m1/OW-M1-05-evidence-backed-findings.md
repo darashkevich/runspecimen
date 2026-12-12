@@ -38,10 +38,15 @@ Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 
 ## Serializer language gate
 
-Forbidden claim phrases (``verified savings`` / ``guaranteed savings`` and
-singular forms) are checked after **NFKC**, stripping Unicode format (``Cf``)
-characters, collapsing all Unicode whitespace, and casefold — including nested
-serialized fields and deserialization.
+Forbidden claim phrases are matched on an alphanumeric **skeleton**: NFKD →
+drop combining marks (``Mn``/``Me``) → map Cyrillic/Greek lookalikes to Latin →
+casefold → strip every non-alphanumeric character. Refuse if the skeleton
+contains ``verifiedsavings`` / ``verifiedsaving`` / ``guaranteedsavings`` /
+``guaranteedsaving``. Applies on construction (``Finding`` /
+``EvidenceCitation`` / calculation types ``__post_init__``), serialization, and
+deserialization — including nested fields. Hyphen/underscore/dot joins, soft
+hyphen / ZWNBSP separators, NBSP/ZWSP, combining marks, and common homoglyphs
+collapse into the same skeleton.
 
 ## API
 
