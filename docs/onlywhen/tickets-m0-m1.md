@@ -2,7 +2,8 @@
 
 **Status:** M0 architecture / ADRs / docker runtime accepted 2026-12-09 (live
 Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
-OW-M1-02 deterministic policy engine landed  
+OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
+ingestion landed  
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -155,11 +156,13 @@ grants authority.
 
 **Deliverable:** Copy selected files into session snapshot store; hash; size bounds;
 symlink/path escape tests.  
+**Module:** `src/runspecimen/onlywhen_snapshots.py`  
+**Doc:** `m1/OW-M1-03-immutable-snapshot-ingestion.md`  
 **Acceptance**
 
-- [ ] Source file unchanged after import
-- [ ] Escape / symlink fixtures fail closed
-- [ ] Grant lists only selected paths
+- [x] Source file unchanged after import
+- [x] Escape / symlink fixtures fail closed
+- [x] Grant lists only selected paths
 
 **Size:** M · **Depends on:** OW-M1-01
 

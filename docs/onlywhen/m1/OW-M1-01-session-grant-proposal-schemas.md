@@ -41,9 +41,10 @@ First-pack `operation` / `permitted_operations` values are a closed set
 (`budget_limit_patch`, `read_snapshot`, `rehearse_budget_patch`); unknown
 names fail closed. Broader allow / propose-only / deny policy is OW-M1-02.
 
-`Proposal.target.path` is stored as a non-empty string here.
-**Path traversal / symlink escape validation is deferred to OW-M1-03**
-(immutable snapshot ingestion).
+`Proposal.target.path` is a clean relative POSIX path
+(`validate_onlywhen_relpath` in `onlywhen_schemas.py`). Symlink / hardlink /
+escape checks against a workspace are in OW-M1-03
+(`assert_proposal_target_path_safe` in `onlywhen_snapshots.py`).
 
 ## Proposal revision → authorization invalidation
 
@@ -76,6 +77,7 @@ Tests: `tests/test_onlywhen_schemas.py` (no model calls).
 
 - Deterministic allow / propose-only / deny policy pack (OW-M1-02) —
   see [`OW-M1-02-deterministic-policy-engine.md`](OW-M1-02-deterministic-policy-engine.md)
-- Snapshot ingestion / path escape enforcement (OW-M1-03)
+- Snapshot ingestion / FS path escape enforcement (OW-M1-03) —
+  see [`OW-M1-03-immutable-snapshot-ingestion.md`](OW-M1-03-immutable-snapshot-ingestion.md)
 - Binding into live `approve` / dashboard UI (later M1 tickets)
 - Weakening coverage or Docker-proof refusals

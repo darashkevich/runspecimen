@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
@@ -265,6 +265,58 @@ def _parse_model_destination(raw: Any, label: str) -> ModelDestination | None:
     )
 
 
+def validate_onlywhen_relpath(value: str, *, label: str = "path") -> str:
+    """Fail-closed relative POSIX path (OW-M1-03; used by ``target.path``).
+
+    Rejects absolute paths, drive/UNC forms, backslashes, ``.`` / ``..``
+    components, empty segments, and leading/trailing whitespace. Symlink and
+    filesystem checks require a workspace and live in
+    ``onlywhen_snapshots.assert_proposal_target_path_safe``.
+    """
+    if not isinstance(value, str) or not value:
+        raise OnlyWhenSchemaError(f"{label} must be a non-empty string")
+    if "\x00" in value:
+        raise OnlyWhenSchemaError(f"{label} must not contain NUL bytes")
+    if value != value.strip():
+        raise OnlyWhenSchemaError(
+            f"{label} must not have leading/trailing whitespace"
+        )
+    if "\\" in value:
+        raise OnlyWhenSchemaError(
+            f"{label} must use POSIX separators (no backslash)"
+        )
+    if value.startswith("/"):
+        raise OnlyWhenSchemaError(
+            f"{label} must be a relative path (got absolute)"
+        )
+    if len(value) >= 2 and value[1] == ":":
+        raise OnlyWhenSchemaError(
+            f"{label} must be a relative path (got drive path)"
+        )
+    if value.startswith("//"):
+        raise OnlyWhenSchemaError(
+            f"{label} must be a relative path (got UNC-style)"
+        )
+    posix = PurePosixPath(value)
+    if posix.is_absolute():
+        raise OnlyWhenSchemaError(f"{label} must be a relative path")
+    parts = posix.parts
+    if not parts:
+        raise OnlyWhenSchemaError(f"{label} must be a non-empty relative path")
+    for part in parts:
+        if part in {"", ".", ".."}:
+            raise OnlyWhenSchemaError(
+                f"{label} must not contain '.' or '..' path components"
+            )
+    normalized = posix.as_posix()
+    if normalized != value:
+        raise OnlyWhenSchemaError(
+            f"{label} must be a clean relative POSIX path "
+            f"(got {value!r}; normalized {normalized!r})"
+        )
+    return normalized
+
+
 @dataclass(frozen=True)
 class ProposalTarget:
     """Exact target file for a typed proposal (path + content hash)."""
@@ -280,7 +332,7 @@ def _parse_target(raw: Any, label: str) -> ProposalTarget:
     obj = _require_dict(raw, label)
     _reject_unknown(obj, {"path", "sha256"}, label)
     return ProposalTarget(
-        path=_require_str(obj.get("path"), f"{label}.path"),
+        path=validate_onlywhen_relpath(obj.get("path"), label=f"{label}.path"),
         sha256=_require_sha256_hex(obj.get("sha256"), f"{label}.sha256"),
     )
 

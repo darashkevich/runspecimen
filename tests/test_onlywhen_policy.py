@@ -111,6 +111,39 @@ class OnlyWhenPolicyEngineTests(unittest.TestCase):
                 self.assertEqual(result.reason, REASON_DENY_UNKNOWN_OPERATION)
                 self.assertTrue(decision_is_denied(result))
 
+    def test_case_whitespace_hyphen_operation_variants_never_allow(self) -> None:
+        """P3: case/whitespace/hyphen variants deny or raise; never allow."""
+        variants = (
+            "READ_SNAPSHOT",
+            "Read_Snapshot",
+            " read_snapshot",
+            "read_snapshot ",
+            " read_snapshot ",
+            "read-snapshot",
+            "READ-SNAPSHOT",
+            "rehearse-budget-patch",
+            "REHEARSE_BUDGET_PATCH",
+            " budget_limit_patch",
+            "budget_limit_patch ",
+            "budget-limit-patch",
+            "Budget_Limit_Patch",
+        )
+        for operation in variants:
+            with self.subTest(operation=repr(operation)):
+                try:
+                    result = evaluate_operation(operation, "res-1")
+                except OnlyWhenPolicyError:
+                    # Whitespace-only / empty after validation may raise; also OK.
+                    continue
+                self.assertEqual(
+                    result.decision,
+                    DECISION_DENY,
+                    msg=f"variant {operation!r} must not allow",
+                )
+                self.assertNotEqual(result.decision, DECISION_ALLOW)
+                self.assertNotEqual(result.decision, DECISION_PROPOSE_ONLY)
+                self.assertTrue(decision_is_denied(result))
+
     def test_payment_shell_network_ops_deny(self) -> None:
         cases = (
             ("payment_charge", REASON_DENY_PAYMENT),

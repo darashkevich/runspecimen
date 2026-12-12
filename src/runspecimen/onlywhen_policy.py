@@ -38,8 +38,9 @@ DECISIONS = frozenset({DECISION_ALLOW, DECISION_PROPOSE_ONLY, DECISION_DENY})
 FIRST_POLICY_PACK_ID = "first-pack-v1"
 FIRST_POLICY_PACK_REVISION = "1"
 
-# Resource kinds recognized by the first pack (unknown kinds still evaluate
-# by operation alone when the id is valid; kinds are recorded for audits).
+# Resource kinds recognized by the first pack. Unknown kinds fail closed in
+# parse_policy_resource (OnlyWhenPolicyError); they do not evaluate by
+# operation alone. Known kinds are recorded on PolicyResource for audits.
 RESOURCE_KIND_SNAPSHOT = "snapshot"
 RESOURCE_KIND_BUDGET_FILE = "budget_file"
 RESOURCE_KIND_BUDGET_REHEARSAL_COPY = "budget_rehearsal_copy"
