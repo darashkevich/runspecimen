@@ -22,6 +22,8 @@ summary / labels.
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -271,10 +273,29 @@ def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> No
         )
 
 
+def _normalize_claim_text(text: str) -> str:
+    """Normalize text before forbidden-phrase checks.
+
+    Applies NFKC, strips Unicode format (category ``Cf``) characters
+    including zero-width spaces, collapses all Unicode whitespace to a
+    single ASCII space, then casefolds. Defeats NBSP / tab / double-space /
+    ZWSP obfuscation of savings-claim language.
+    """
+    if not isinstance(text, str):
+        raise OnlyWhenFindingError("claim text must be a string")
+    normalized = unicodedata.normalize("NFKC", text)
+    stripped = "".join(
+        ch for ch in normalized if unicodedata.category(ch) != "Cf"
+    )
+    spaced = "".join(" " if ch.isspace() else ch for ch in stripped)
+    collapsed = re.sub(r" +", " ", spaced).strip()
+    return collapsed.casefold()
+
+
 def _text_has_forbidden_phrase(text: str) -> str | None:
-    lowered = text.casefold()
+    normalized = _normalize_claim_text(text)
     for phrase in _FORBIDDEN_SERIALIZER_PHRASES:
-        if phrase in lowered:
+        if phrase in normalized:
             return phrase
     return None
 
@@ -287,6 +308,21 @@ def _assert_clean_user_text(text: str, label: str) -> str:
             f"{label} must not contain forbidden claim language {hit!r}"
         )
     return value
+
+
+def _assert_unique_citation_row_ids(
+    evidence: Sequence[EvidenceCitation],
+) -> None:
+    """Refuse duplicate citation ``row_id`` values (no double-counting)."""
+    seen: set[str] = set()
+    for cite in evidence:
+        if not isinstance(cite, EvidenceCitation):
+            raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+        if cite.row_id in seen:
+            raise OnlyWhenFindingError(
+                f"duplicate evidence citation row_id: {cite.row_id!r}"
+            )
+        seen.add(cite.row_id)
 
 
 def _walk_strings(obj: Any) -> list[str]:
@@ -367,14 +403,25 @@ def assert_evidence_bound(
 ) -> None:
     """Fail closed unless every citation matches real evidence.
 
-    Matching requires equal ``row_id``, quantized amount, currency, and
-    merchant alias. Fabricated evidence (missing ids or mismatched fields)
-    raises ``OnlyWhenFindingError``.
+    Policy
+    ------
+    * Citation ``row_id`` values on the finding must be unique (no
+      double-counting the same row).
+    * Each citation must resolve in ``evidence_index`` by ``row_id``.
+    * Matching requires equal quantized amount, currency, merchant alias,
+      **and date**.
+    * Index values must be ``EvidenceCitation`` entries so each citation
+      binds to its exact ``source_relpath`` (wrong-file attribution refuses).
+      Bare ``ChargeRow`` index values are refused because they cannot bind
+      source.
+    * Fabricated evidence (missing ids or mismatched fields) raises
+      ``OnlyWhenFindingError``.
     """
     if not isinstance(finding, Finding):
         raise OnlyWhenFindingError("finding must be a Finding")
     if not finding.evidence:
         raise OnlyWhenFindingError("finding must cite at least one evidence row")
+    _assert_unique_citation_row_ids(finding.evidence)
 
     for cite in finding.evidence:
         raw = evidence_index.get(cite.row_id)
@@ -383,20 +430,26 @@ def assert_evidence_bound(
                 f"finding cites unknown evidence row_id {cite.row_id!r}"
             )
         if isinstance(raw, ChargeRow):
-            expected_amount = _quantize_money(raw.amount)
-            expected_currency = raw.currency.upper()
-            expected_merchant = raw.merchant_alias
-            expected_date = raw.date
-        elif isinstance(raw, EvidenceCitation):
-            expected_amount = _quantize_money(raw.amount)
-            expected_currency = raw.currency.upper()
-            expected_merchant = raw.merchant_alias
-            expected_date = raw.date
-        else:
+            raise OnlyWhenFindingError(
+                "evidence index values must be EvidenceCitation to bind "
+                f"source_relpath (row_id {cite.row_id!r})"
+            )
+        if not isinstance(raw, EvidenceCitation):
             raise OnlyWhenFindingError(
                 f"evidence index entry for {cite.row_id!r} has unsupported type"
             )
 
+        expected_amount = _quantize_money(raw.amount)
+        expected_currency = raw.currency.upper()
+        expected_merchant = raw.merchant_alias
+        expected_date = raw.date
+        expected_source = raw.source_relpath
+
+        if cite.source_relpath != expected_source:
+            raise OnlyWhenFindingError(
+                f"evidence source_relpath mismatch for {cite.row_id}: "
+                f"cited {cite.source_relpath!r} != actual {expected_source!r}"
+            )
         if _quantize_money(cite.amount) != expected_amount:
             raise OnlyWhenFindingError(
                 f"evidence amount mismatch for {cite.row_id}: "
@@ -469,6 +522,7 @@ def make_finding(
     for cite in cites:
         if not isinstance(cite, EvidenceCitation):
             raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+    _assert_unique_citation_row_ids(cites)
 
     if not isinstance(calculation, CalculationTrace):
         raise OnlyWhenFindingError("calculation must be a CalculationTrace")

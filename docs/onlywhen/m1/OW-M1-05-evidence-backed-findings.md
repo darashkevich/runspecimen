@@ -22,15 +22,26 @@ calls. No network. No source mutation.
 
 ## Evidence binding
 
-Every citation must resolve to a real evidence row (``row_id`` + quantized
-amount + currency + merchant + date). Fabricated row ids or mismatched fields
-fail closed via ``assert_evidence_bound``. Calculation ``row_ids`` must be a
-subset of cited evidence.
+Every citation must resolve to a real ``EvidenceCitation`` evidence-index
+entry. Matching requires equal ``row_id``, quantized amount, currency,
+merchant, **date**, and exact ``source_relpath`` (wrong-file attribution
+refuses). Citation ``row_id`` values on a finding must be **unique** (no
+double-counting). Bare ``ChargeRow`` index values are refused because they
+cannot bind source. Fabricated row ids or mismatched fields fail closed via
+``assert_evidence_bound``. Calculation ``row_ids`` must be a subset of cited
+evidence.
 
 Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 ``onlywhen_snapshots.read_workspace_relpath_bytes`` (held dir fds,
 ``O_NOFOLLOW``, hardlink refusal). Citation ``source_relpath`` values pass
 ``validate_onlywhen_relpath`` (string traversal fail-closed).
+
+## Serializer language gate
+
+Forbidden claim phrases (``verified savings`` / ``guaranteed savings`` and
+singular forms) are checked after **NFKC**, stripping Unicode format (``Cf``)
+characters, collapsing all Unicode whitespace, and casefold — including nested
+serialized fields and deserialization.
 
 ## API
 
