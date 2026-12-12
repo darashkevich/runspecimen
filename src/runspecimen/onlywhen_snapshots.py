@@ -15,7 +15,9 @@ Fail closed
 * Destinations created with ``O_CREAT|O_EXCL|O_NOFOLLOW`` relative to a held
   parent dir fd (``os.mkdir(..., dir_fd=...)`` then reopen nofollow).
 * Oversized files (per-file or total) refuse.
-* Multi-select failure rolls back copies from that ingest (all-or-nothing).
+* Multi-select failure rolls back copies from that ingest (all-or-nothing)
+  via held parent dir fds + inode checks — never path-based ``unlink``
+  (intermediate symlink swaps must not delete outside victims).
 * Selections that collide after Unicode NFC + casefold refuse.
 * Platforms without ``dir_fd`` / ``O_DIRECTORY`` / ``O_NOFOLLOW`` refuse.
 
@@ -426,6 +428,34 @@ def _after_parent_dir_opened(kind: str, parent_path: Path, leaf_name: str) -> No
     return None
 
 
+@dataclass
+class CreatedStoreCopy:
+    """One store leaf created during ingest, tracked for dirfd-safe rollback."""
+
+    workspace: Path
+    parent_rel_parts: tuple[str, ...]
+    leaf_name: str
+    parent_fd: int | None
+    leaf_dev: int
+    leaf_ino: int
+    dest_path: Path
+
+    def release(self) -> None:
+        """Close the held parent dir fd (idempotent)."""
+        fd = self.parent_fd
+        self.parent_fd = None
+        _close_quiet(fd)
+
+
+def _after_copy_created(copy: CreatedStoreCopy) -> None:
+    """Test seam after a successful dirfd copy (before later selections / manifest).
+
+    Production is a no-op. Tests monkeypatch this to swap ``snapshots`` or
+    ``<resource_id>`` to an outside symlink so rollback must not path-unlink.
+    """
+    return None
+
+
 @contextmanager
 def _held_dir_walk(
     root: Path,
@@ -702,17 +732,18 @@ def _copy_source_to_store_dirfd(
     resource_id: str,
     *,
     byte_limit: int,
-) -> tuple[str, int, Path]:
-    """Copy source → store using dirfd walks; return (sha256, size, dest_path).
+) -> tuple[str, int, CreatedStoreCopy]:
+    """Copy source → store using dirfd walks; return (sha256, size, copy).
 
     Never mutates the source. Destination leaf is ``O_CREAT|O_EXCL|O_NOFOLLOW``
-    relative to a held parent dir fd under ``store_root``.
+    relative to a held parent dir fd under ``store_root``. The returned
+    ``CreatedStoreCopy`` holds a dup'd parent dir fd + leaf inode identity for
+    path-safe rollback (never path-based unlink).
     """
     basename = PurePosixPath(source_rel).name
     dest_path = store_root / resource_id / basename
     store_rel_to_ws = dest_path.relative_to(workspace).as_posix()
 
-    # --- Source: open via dirfd, hash while streaming into dest ---
     src_parts = PurePosixPath(source_rel).parts
     *src_dirs, src_leaf = src_parts
     abs_src = workspace.joinpath(*src_parts)
@@ -721,8 +752,10 @@ def _copy_source_to_store_dirfd(
         store_root.relative_to(workspace).as_posix()
     ).parts + (resource_id,)
 
-    # Open source parent + leaf, then dest parent + create leaf, while holding
-    # both parent dir fds. Nested walks keep both fd chains alive.
+    created: CreatedStoreCopy | None = None
+    digest_hex = ""
+    total = 0
+
     with _held_dir_walk(
         workspace, src_dirs, create=False, label=source_rel
     ) as (src_parent_fd, src_parent_path):
@@ -798,7 +831,6 @@ def _copy_source_to_store_dirfd(
                             "snapshot destination must not share inode "
                             f"with source: {dest_path}"
                         )
-                    # Final TOCTOU check before success.
                     _confirm_parent_path_matches_fd(
                         dest_parent_path, dest_parent_fd
                     )
@@ -806,6 +838,23 @@ def _copy_source_to_store_dirfd(
                         src_parent_path, src_parent_fd
                     )
                     os.fsync(out_fd)
+                    # Dup parent dir fd for rollback before the walk closes it.
+                    try:
+                        parent_keep = os.dup(dest_parent_fd)
+                    except OSError as exc:
+                        raise OnlyWhenSnapshotError(
+                            "cannot retain parent dir fd for rollback"
+                        ) from exc
+                    created = CreatedStoreCopy(
+                        workspace=workspace,
+                        parent_rel_parts=tuple(dest_rel_parts),
+                        leaf_name=basename,
+                        parent_fd=parent_keep,
+                        leaf_dev=out_info.st_dev,
+                        leaf_ino=out_info.st_ino,
+                        dest_path=dest_path,
+                    )
+                    digest_hex = digest.hexdigest()
                 except Exception:
                     _close_quiet(out_fd)
                     _unlink_leaf(dest_parent_fd, basename)
@@ -815,7 +864,9 @@ def _copy_source_to_store_dirfd(
         finally:
             _close_quiet(in_fd)
 
-    return digest.hexdigest(), total, dest_path
+    if created is None:
+        raise OnlyWhenSnapshotError("internal: copy produced no CreatedStoreCopy")
+    return digest_hex, total, created
 
 
 def _hash_source_rel(
@@ -829,23 +880,108 @@ def _hash_source_rel(
         _close_quiet(fd)
 
 
-def _rollback_created(paths: Sequence[Path]) -> None:
-    """Best-effort remove copies created during a failed ingest call."""
-    for path in reversed(list(paths)):
+def _unlink_verified_via_dirfd(
+    parent_fd: int,
+    leaf_name: str,
+    leaf_dev: int,
+    leaf_ino: int,
+    *,
+    label: str,
+) -> None:
+    """Unlink ``leaf_name`` under ``parent_fd`` only if inode still matches."""
+    try:
+        info = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd stat unsupported on this platform (fail closed)"
+        ) from exc
+    except OSError as exc:
+        raise OnlyWhenSnapshotError(
+            f"rollback cannot lstat {label}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise OnlyWhenSnapshotError(
+            f"rollback refuses symlink at {label} (leave in place)"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise OnlyWhenSnapshotError(
+            f"rollback refuses non-regular at {label} (leave in place)"
+        )
+    if (info.st_dev, info.st_ino) != (leaf_dev, leaf_ino):
+        raise OnlyWhenSnapshotError(
+            f"rollback inode mismatch at {label} (leave in place)"
+        )
+    try:
+        os.unlink(leaf_name, dir_fd=parent_fd)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd unlink unsupported on this platform (fail closed)"
+        ) from exc
+    except OSError as exc:
+        raise OnlyWhenSnapshotError(
+            f"rollback unlink failed for {label}: {exc}"
+        ) from exc
+
+
+def _rollback_one_created(copy: CreatedStoreCopy) -> str | None:
+    """Remove one created leaf via held dir fd (or nofollow re-walk).
+
+    Returns a report string when the orphan is left in place; ``None`` on
+    successful removal. Never uses path-based ``unlink`` / ``is_file``.
+    """
+    label = f"{'/'.join(copy.parent_rel_parts)}/{copy.leaf_name}"
+    parent_fd = copy.parent_fd
+    if parent_fd is not None:
         try:
-            if path.is_symlink():
-                path.unlink(missing_ok=True)
-            elif path.is_file():
-                path.unlink(missing_ok=True)
-        except OSError:
+            _unlink_verified_via_dirfd(
+                parent_fd,
+                copy.leaf_name,
+                copy.leaf_dev,
+                copy.leaf_ino,
+                label=label,
+            )
+            return None
+        except OnlyWhenSnapshotError:
+            # Fall through to re-walk; held fd may be stale after extreme races.
             pass
-        # Remove empty resource dir if we created it for this copy.
-        try:
-            parent = path.parent
-            if parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-        except OSError:
-            pass
+
+    # Held fd unavailable or refused: re-walk nofollow; refuse on symlink /
+    # inode mismatch (leave orphan in place and report).
+    try:
+        with _held_dir_walk(
+            copy.workspace,
+            copy.parent_rel_parts,
+            create=False,
+            label=f"rollback:{label}",
+        ) as (walk_fd, walk_path):
+            _confirm_parent_path_matches_fd(walk_path, walk_fd)
+            _unlink_verified_via_dirfd(
+                walk_fd,
+                copy.leaf_name,
+                copy.leaf_dev,
+                copy.leaf_ino,
+                label=label,
+            )
+        return None
+    except OnlyWhenSnapshotError as exc:
+        return f"left orphan in place at {label}: {exc}"
+    except OSError as exc:
+        return f"left orphan in place at {label}: {exc}"
+
+
+def _rollback_created(copies: Sequence[CreatedStoreCopy]) -> list[str]:
+    """Dirfd-safe rollback of copies from a failed ingest call.
+
+    Removes real orphan inodes via held parent fds. Never follows intermediate
+    symlinks to delete outside victims. Returns reports for orphans left in
+    place when verification fails.
+    """
+    reports: list[str] = []
+    for copy in reversed(list(copies)):
+        note = _rollback_one_created(copy)
+        if note is not None:
+            reports.append(note)
+    return reports
 
 
 def ingest_selected_snapshots(
@@ -936,7 +1072,7 @@ def ingest_selected_snapshots(
 
     entries: list[SnapshotEntry] = []
     grants: list[DataGrant] = []
-    created: list[Path] = []
+    created: list[CreatedStoreCopy] = []
     total_bytes = 0
 
     try:
@@ -952,14 +1088,15 @@ def ingest_selected_snapshots(
                 ws, item.source_relpath, byte_limit=per_file
             )
 
-            digest, size, dest = _copy_source_to_store_dirfd(
+            digest, size, copy = _copy_source_to_store_dirfd(
                 ws,
                 item.source_relpath,
                 store_root,
                 item.resource_id,
                 byte_limit=per_file,
             )
-            created.append(dest)
+            created.append(copy)
+            _after_copy_created(copy)
 
             if digest != before_hash or size != before_size:
                 raise OnlyWhenSnapshotError(
@@ -981,7 +1118,7 @@ def ingest_selected_snapshots(
                     f"{item.source_relpath}"
                 )
 
-            store_rel = dest.relative_to(ws).as_posix()
+            store_rel = copy.dest_path.relative_to(ws).as_posix()
             grant_id = f"grant-{item.resource_id}"
             try:
                 grant = parse_data_grant(
@@ -1026,9 +1163,17 @@ def ingest_selected_snapshots(
         )
         _write_manifest(store_root, result)
         return result
-    except Exception:
-        _rollback_created(created)
+    except Exception as exc:
+        reports = _rollback_created(created)
+        if reports:
+            detail = "; ".join(reports)
+            raise OnlyWhenSnapshotError(
+                f"{exc}; rollback: {detail}"
+            ) from exc
         raise
+    finally:
+        for copy in created:
+            copy.release()
 
 
 def _write_manifest(store_root: Path, result: SnapshotIngestResult) -> None:

@@ -673,7 +673,182 @@ class OnlyWhenSnapshotIngestTests(unittest.TestCase):
                 assert_proposal_target_path_safe(self.ws, "budgets/budget.json")
         self.assertIn("toctou", str(ctx.exception).lower())
 
+    def _make_outside_victim(self, *, leaf_name: str, nested_resource: str | None = None) -> Path:
+        outside = Path(self._tmpdir.name + f"-victim-{leaf_name.replace('.', '_')}")
+        outside.mkdir(exist_ok=True)
+        if nested_resource is None:
+            victim = outside / leaf_name
+        else:
+            nest = outside / nested_resource
+            nest.mkdir(parents=True, exist_ok=True)
+            victim = nest / leaf_name
+        victim.write_bytes(b"VICTIM-DO-NOT-DELETE\n")
+
+        def _cleanup() -> None:
+            if nested_resource is not None:
+                nest = outside / nested_resource
+                (nest / leaf_name).unlink(missing_ok=True)
+                try:
+                    nest.rmdir()
+                except OSError:
+                    pass
+            (outside / leaf_name).unlink(missing_ok=True)
+            try:
+                outside.rmdir()
+            except OSError:
+                pass
+
+        self.addCleanup(_cleanup)
+        return outside
+
+    def test_rollback_after_resource_dir_symlink_swap(self) -> None:
+        """P1: resource_id swapped to outside symlink; rollback must not delete victim."""
+        leaf = "november-charges.csv"
+        outside = self._make_outside_victim(leaf_name=leaf)
+        victim = outside / leaf
+        victim_before = victim.read_bytes()
+        real_copy_holder: list[Path] = []
+
+        def after_copy(copy: onlywhen_snapshots.CreatedStoreCopy) -> None:
+            parent = copy.dest_path.parent
+            real = parent.with_name(parent.name + ".real")
+            if parent.exists() and not parent.is_symlink():
+                parent.rename(real)
+                real_copy_holder.append(real / copy.leaf_name)
+            if parent.exists() or parent.is_symlink():
+                if parent.is_symlink():
+                    parent.unlink()
+            parent.symlink_to(outside)
+
+        evil = self.ws / "fixtures" / "statements" / "evil.csv"
+        evil.symlink_to(self.nov.name)
+
+        with mock.patch.object(
+            onlywhen_snapshots, "_after_copy_created", side_effect=after_copy
+        ):
+            with self.assertRaises(OnlyWhenSnapshotError):
+                ingest_selected_snapshots(
+                    self.ws,
+                    "sess-rollback-resource",
+                    [
+                        SnapshotFileSelection(
+                            "stmt-november-charges",
+                            "fixtures/statements/november-charges.csv",
+                        ),
+                        SnapshotFileSelection(
+                            "stmt-evil",
+                            "fixtures/statements/evil.csv",
+                        ),
+                    ],
+                )
+
+        self.assertEqual(victim.read_bytes(), victim_before)
+        # Real orphan removed via held dir fd (path may be under *.real).
+        for path in real_copy_holder:
+            self.assertFalse(
+                path.exists(),
+                msg=f"real store copy should be removed: {path}",
+            )
+
+    def test_rollback_after_snapshots_root_symlink_swap(self) -> None:
+        """P1: snapshots root swapped to outside mirror; victim untouched."""
+        leaf = "november-charges.csv"
+        resource = "stmt-november-charges"
+        outside = self._make_outside_victim(
+            leaf_name=leaf, nested_resource=resource
+        )
+        victim = outside / resource / leaf
+        victim_before = victim.read_bytes()
+        real_copy_holder: list[Path] = []
+
+        def after_copy(copy: onlywhen_snapshots.CreatedStoreCopy) -> None:
+            snapshots = session_snapshot_root(self.ws, "sess-rollback-snapshots")
+            real = snapshots.with_name(snapshots.name + ".real")
+            if snapshots.exists() and not snapshots.is_symlink():
+                snapshots.rename(real)
+                real_copy_holder.append(
+                    real / resource / leaf
+                )
+            if snapshots.exists() or snapshots.is_symlink():
+                if snapshots.is_symlink():
+                    snapshots.unlink()
+            snapshots.symlink_to(outside)
+
+        evil = self.ws / "fixtures" / "statements" / "evil2.csv"
+        evil.symlink_to(self.nov.name)
+
+        with mock.patch.object(
+            onlywhen_snapshots, "_after_copy_created", side_effect=after_copy
+        ):
+            with self.assertRaises(OnlyWhenSnapshotError):
+                ingest_selected_snapshots(
+                    self.ws,
+                    "sess-rollback-snapshots",
+                    [
+                        SnapshotFileSelection(
+                            resource,
+                            "fixtures/statements/november-charges.csv",
+                        ),
+                        SnapshotFileSelection(
+                            "stmt-evil2",
+                            "fixtures/statements/evil2.csv",
+                        ),
+                    ],
+                )
+
+        self.assertEqual(victim.read_bytes(), victim_before)
+        for path in real_copy_holder:
+            self.assertFalse(
+                path.exists(),
+                msg=f"real store copy should be removed: {path}",
+            )
+
+    def test_rollback_when_manifest_control_plane_refuses(self) -> None:
+        """P1: after copy, snapshots→symlink makes manifest write refuse; safe rollback."""
+        leaf = "november-charges.csv"
+        resource = "stmt-november-charges"
+        outside = self._make_outside_victim(
+            leaf_name=leaf, nested_resource=resource
+        )
+        victim = outside / resource / leaf
+        victim_before = victim.read_bytes()
+        real_copy_holder: list[Path] = []
+
+        def after_copy(copy: onlywhen_snapshots.CreatedStoreCopy) -> None:
+            snapshots = session_snapshot_root(self.ws, "sess-rollback-manifest")
+            real = snapshots.with_name(snapshots.name + ".real")
+            if snapshots.exists() and not snapshots.is_symlink():
+                snapshots.rename(real)
+                real_copy_holder.append(real / resource / leaf)
+            if snapshots.exists() or snapshots.is_symlink():
+                if snapshots.is_symlink():
+                    snapshots.unlink()
+            snapshots.symlink_to(outside)
+
+        with mock.patch.object(
+            onlywhen_snapshots, "_after_copy_created", side_effect=after_copy
+        ):
+            with self.assertRaises((OnlyWhenSnapshotError, Exception)):
+                ingest_selected_snapshots(
+                    self.ws,
+                    "sess-rollback-manifest",
+                    [
+                        SnapshotFileSelection(
+                            resource,
+                            "fixtures/statements/november-charges.csv",
+                        ),
+                    ],
+                )
+
+        self.assertEqual(victim.read_bytes(), victim_before)
+        for path in real_copy_holder:
+            self.assertFalse(
+                path.exists(),
+                msg=f"real store copy should be removed: {path}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
