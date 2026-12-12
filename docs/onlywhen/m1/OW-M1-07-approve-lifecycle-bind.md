@@ -10,8 +10,10 @@ OW-M1-03 path safety / dirfd patterns, OW-M1-05 findings validators via proposal
 
 Generate a pinned RunSpecimen **contract** for the handoff typed budget patch,
 surface the exact `runspecimen approve --workspace … --contract …` command,
-document the **human** Terminal step, and automate **only** `preflight` → `run`
-(then a leased dirfd promote) after a human-created approval.
+document the **human** Terminal step, and automate **only** `preflight` →
+`run` → `postflight` (then a leased dirfd promote of validated applied bytes)
+after a human-created approval. Promote-only resume is
+`promote_authorized_budget_patch` (no new approval; idempotent).
 
 Production approve still requires an interactive TTY and the exact phrase
 `APPROVE`. No web / API / non-interactive approve path. Agents never type
@@ -35,8 +37,9 @@ protected-mode coverage refusals or the read-only dashboard.
 1. Open a real Terminal or PTY on this Mac (not a pipe, script, or agent).
 2. Run the exact command from `BudgetApproveBinding.tty_approve_command`.
 3. Type `APPROVE` exactly when prompted. Agents must never type or pipe it.
-4. After approval settles, OnlyWhen may automate `preflight` then `run`, then
-   promote the applied output onto the live target under lease.
+4. After approval settles, OnlyWhen may automate `preflight` → `run` →
+   `postflight`, then promote validated applied bytes onto the live target
+   under lease.
 
 `HUMAN_APPROVE_STEPS` in the module is fixed product prose, not agent text.
 
@@ -69,6 +72,7 @@ Pinned writers (no caller-chosen destinations):
 | `onlywhen/bindings/apply_typed_budget_patch.py` | Reviewed executor |
 | `onlywhen/bindings/budget-limit-patch.contract.json` | Contract |
 | `onlywhen/applied/budget-applied.json` | Engine asserted output (created by `run`) |
+| `onlywhen/applied/budget-applied.bound-sha256` | Bound applied digest + proposal/contract/before digests (written under promote lease before replace) |
 | `budget.json` | Live target — **untouched by prepare**; replaced only by post-approval promote |
 
 ## Post-approval harness
@@ -80,10 +84,24 @@ Pinned writers (no caller-chosen destinations):
   (`PLANTED_OR_EDITED_APPROVAL` otherwise).
 - Re-checks authorization reference + contract hash + expiry + live digest.
 - Runs `preflight` then `run` (writes pinned applied output only).
-- **Promotes** applied → live under workspace lease via M1-03 dirfd
-  exclusive-create + `rename` (never path-based `unlink`).
+- Runs (or honors) contract **postflight** (`json_equals` /
+  `source_unchanged`) **before** any live replace.
+- **Promotes** under workspace lease: dirfd `O_NOFOLLOW` + fstat read of
+  applied bytes once → validate financial after-state + bind to
+  proposal/contract/before digests → write those exact validated bytes via
+  exclusive-create + write-loop + fsync + `rename` + parent dir fsync
+  (never path-based `unlink`; never re-read the applied path for the write).
+- On any promote failure before rename succeeds, live stays byte-identical
+  to the authorized before-state.
 - Asserts live `budget.json` financially equals `budget-after.json`.
 - Does not mint verified Activity (OW-M1-08 / Outcome Check).
+
+`promote_authorized_budget_patch` (promote-only resume):
+
+- Needs **no new approval**; requires phase `completed` or `postflighted`.
+- Re-runs/honors postflight, then re-verifies the same binding under lease
+  (applied bytes match bound digest; live still equals before digest).
+- Idempotent: refuses double promote once live financially equals after.
 
 ## Tests
 
@@ -97,6 +115,9 @@ Pinned writers (no caller-chosen destinations):
 - Non-destructive prepare: wrong digest / policy deny / expiry / abandon /
   mid-prepare interrupt each leave live intact
 - Double prepare after failure never loses a unique input capture marker
+- Promote safety: live edit between approval and promote refused; tampered
+  applied refused with live intact; promote failure then successful resume;
+  double promote refused; crash between run and promote resumed
 
 ## Non-goals (this ticket)
 

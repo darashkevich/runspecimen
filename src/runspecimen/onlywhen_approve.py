@@ -9,9 +9,15 @@ human-created approval.
 ``budget.json``: it copies before-state into a pinned input capture, never
 moves or unlinks the live file, and finishes digest / financial validation
 before writing binding artifacts. The engine writes a separate pinned applied
-output; ``run_budget_patch_after_approval`` promotes that output onto the live
-target under the workspace lease via dirfd (M1-03 pattern) only after a
-human-created approval.
+output; ``run_budget_patch_after_approval`` runs ``postflight`` then promotes
+that output onto the live target under the workspace lease via dirfd (M1-03
+pattern) only after a human-created approval. Promote reads applied bytes once
+under the lease (``O_NOFOLLOW`` + fstat), validates them against the expected
+after-state and the bound proposal/contract/before digests **before** any
+replace, then writes those exact validated bytes (write-loop + fsync + parent
+dir fsync). ``promote_authorized_budget_patch`` is the promote-only resume
+seam after ``run`` reaches ``completed`` / ``postflighted`` (no new approval;
+idempotent; refuses double promote).
 
 Production approve still requires an interactive TTY and the exact phrase
 ``APPROVE``. This module never types or pipes ``APPROVE``, never adds a web /
@@ -46,6 +52,7 @@ from runspecimen.errors import (
     ApprovalError,
     LeaseError,
     PathEscapeError,
+    PostflightError,
     PreflightError,
     RunSpecimenError,
 )
@@ -56,6 +63,7 @@ from runspecimen.onlywhen_budget import (
     APPROVAL_METHOD_LOCAL_TTY,
     OnlyWhenBudgetError,
     TypedBudgetPatch,
+    apply_typed_budget_patch,
     assert_proposal_matches_patch,
     budget_documents_financially_equal,
     handoff_subscriptions_limit_patch,
@@ -91,8 +99,10 @@ from runspecimen.onlywhen_snapshots import (
 )
 import runspecimen.onlywhen_snapshots as _snaps
 from runspecimen.paths import ensure_dir, resolve_workspace, run_state_dir
+from runspecimen.postflight import postflight
 from runspecimen.preflight import preflight
 from runspecimen.run import run_contract
+from runspecimen.state import load_state
 
 CURRENT_APPROVE_BIND_SCHEMA_VERSION = 1
 SUPPORTED_APPROVE_BIND_SCHEMA_VERSIONS = frozenset({1})
@@ -109,9 +119,13 @@ DEFAULT_EXECUTOR_RELPATH = "onlywhen/bindings/apply_typed_budget_patch.py"
 DEFAULT_LIVE_INPUT_RELPATH = "onlywhen/bindings/live-budget-input.json"
 # Engine asserted output (outside source roots). Promoted to live after run.
 DEFAULT_APPLIED_OUTPUT_RELPATH = "onlywhen/applied/budget-applied.json"
+DEFAULT_APPLIED_DIGEST_RELPATH = "onlywhen/applied/budget-applied.bound-sha256"
 DEFAULT_LIVE_BUDGET_RELPATH = "budget.json"
 
 _PROMOTE_TEMP_LEAF = ".budget.json.onlywhen-promote"
+_APPLIED_DIGEST_LEAF = "budget-applied.bound-sha256"
+_APPLIED_OUTPUT_LEAF = "budget-applied.json"
+_APPLIED_DIR_PARTS: tuple[str, ...] = ("onlywhen", "applied")
 
 EXECUTOR_IDENTITY = "onlywhen.typed-budget-patch.v1"
 DEFAULT_CAMPAIGN_ID = "onlywhen-budget"
@@ -321,7 +335,7 @@ class BudgetApproveBinding:
 
 @dataclass(frozen=True)
 class AuthorizedRunResult:
-    """Result of post-approval preflight → run → promote (dry integration)."""
+    """Result of post-approval preflight → run → postflight → promote."""
 
     schema_version: int
     proposal_id: str
@@ -354,6 +368,7 @@ __all__ = [
     "BudgetApproveBinding",
     "CONFIRM_PHRASE",
     "CURRENT_APPROVE_BIND_SCHEMA_VERSION",
+    "DEFAULT_APPLIED_DIGEST_RELPATH",
     "DEFAULT_APPLIED_OUTPUT_RELPATH",
     "DEFAULT_BINDING_DIR_RELPATH",
     "DEFAULT_CAMPAIGN_ID",
@@ -370,6 +385,7 @@ __all__ = [
     "SCHEMA_KIND_APPROVE_BINDING",
     "format_tty_approve_command",
     "prepare_budget_approve_binding",
+    "promote_authorized_budget_patch",
     "run_budget_patch_after_approval",
 ]
 
@@ -582,28 +598,215 @@ def _dirfd_unlink_temp_if_present(parent_fd: int, leaf_name: str) -> None:
         raise OnlyWhenApproveError(f"promote temp cleanup refused: {exc}") from exc
 
 
-def _promote_applied_to_live(
+def _write_all_fsync(fd: int, data: bytes) -> None:
+    """Write every byte (loop on partial writes) and fsync the file."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OnlyWhenApproveError("promote write made no progress")
+        view = view[written:]
+    os.fsync(fd)
+
+
+def _read_leaf_bytes_dirfd(
     workspace: Path,
+    dir_parts: tuple[str, ...],
+    leaf_name: str,
     *,
-    expected_live_sha256: str,
+    byte_limit: int,
+    label: str,
+) -> bytes:
+    """Read a regular leaf via dirfd ``O_NOFOLLOW`` + fstat (caller holds lease)."""
+    path_label = workspace.joinpath(*dir_parts, leaf_name)
+    try:
+        with _snaps._held_dir_walk(
+            workspace, dir_parts, create=False, label=label
+        ) as (parent_fd, _parent_path):
+            try:
+                fd = _snaps._open_leaf_readonly(
+                    parent_fd, leaf_name, path_label=path_label
+                )
+            except OnlyWhenSnapshotError as exc:
+                raise OnlyWhenApproveError(
+                    f"{label} unreadable: {exc}"
+                ) from exc
+            try:
+                _snaps._assert_regular_fd_safe(
+                    fd, path_label, allow_hardlink=False
+                )
+                return _snaps._read_fd_bounded(
+                    fd, byte_limit=byte_limit, path_label=path_label
+                )
+            finally:
+                _snaps._close_quiet(fd)
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"{label} path refused: {exc}") from exc
+
+
+def _validate_applied_bytes(
+    applied_bytes: bytes,
+    *,
+    workspace: Path,
+    binding: BudgetApproveBinding,
     byte_limit: int,
 ) -> None:
-    """Atomically replace live ``budget.json`` with applied output under lease.
-
-    Uses the M1-03 dirfd walk + exclusive create + ``rename`` pattern. Never
-    path-based ``unlink``. Live file must still match the authorized input
-    digest at promote time (fail closed on concurrent change).
-    """
+    """Validate applied payload before any live replace (fail closed)."""
     try:
-        applied_bytes = read_workspace_relpath_bytes(
-            workspace, DEFAULT_APPLIED_OUTPUT_RELPATH, byte_limit=byte_limit
+        applied_doc = parse_budget_document(
+            json.loads(applied_bytes.decode("utf-8"))
+        )
+        after_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise OnlyWhenApproveError(
+            f"applied output failed validation: {exc}"
+        ) from exc
+    if not budget_documents_financially_equal(applied_doc, after_doc):
+        raise OnlyWhenApproveError(
+            "applied output does not financially match expected after-state; "
+            "refuse promote (live unchanged)"
+        )
+    # Bind to authorized before digest: applied must be the handoff patch of that before.
+    try:
+        input_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_LIVE_INPUT_RELPATH, byte_limit=byte_limit
+        )
+    except OnlyWhenBudgetError as exc:
+        raise OnlyWhenApproveError(f"live-budget input unreadable: {exc}") from exc
+    patched = apply_typed_budget_patch(
+        input_doc, handoff_subscriptions_limit_patch()
+    )
+    if not budget_documents_financially_equal(applied_doc, patched):
+        raise OnlyWhenApproveError(
+            "applied output is not the handoff patch of the authorized before "
+            "capture; refuse promote (live unchanged)"
+        )
+    if binding.live_input_sha256.lower() != _sha256_hex(
+        read_workspace_relpath_bytes(
+            workspace, DEFAULT_LIVE_INPUT_RELPATH, byte_limit=byte_limit
+        )
+    ):
+        raise OnlyWhenApproveError(
+            "authorized before capture digest mismatch; refuse promote"
+        )
+
+
+def _applied_bind_payload(
+    applied_bytes: bytes, binding: BudgetApproveBinding
+) -> dict[str, Any]:
+    """Canonical bind record: applied digest + proposal/contract/before digests."""
+    return {
+        "schema_kind": "onlywhen.budget_applied_bind",
+        "schema_version": 1,
+        "applied_sha256": _sha256_hex(applied_bytes),
+        "contract_hash": binding.contract_hash.lower(),
+        "proposal_id": binding.proposal_id,
+        "proposal_revision": binding.proposal_revision,
+        "live_input_sha256": binding.live_input_sha256.lower(),
+    }
+
+
+def _bind_or_verify_applied_digest(
+    applied_parent_fd: int,
+    applied_bytes: bytes,
+    *,
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    require_existing: bool = False,
+) -> str:
+    """Bind applied digest under the applied dirfd, or verify an existing bind."""
+    expected = _applied_bind_payload(applied_bytes, binding)
+    digest = expected["applied_sha256"]
+    digest_label = workspace.joinpath(*_APPLIED_DIR_PARTS, _APPLIED_DIGEST_LEAF)
+    try:
+        existing_info = os.stat(
+            _APPLIED_DIGEST_LEAF, dir_fd=applied_parent_fd, follow_symlinks=False
+        )
+    except FileNotFoundError:
+        existing_info = None
+    except OSError as exc:
+        raise OnlyWhenApproveError(
+            f"cannot inspect applied digest bind: {exc}"
+        ) from exc
+
+    if existing_info is not None:
+        if stat.S_ISLNK(existing_info.st_mode) or not stat.S_ISREG(
+            existing_info.st_mode
+        ):
+            raise OnlyWhenApproveError(
+                "applied digest bind is not a regular file; refuse promote"
+            )
+        fd = _snaps._open_leaf_readonly(
+            applied_parent_fd, _APPLIED_DIGEST_LEAF, path_label=digest_label
+        )
+        try:
+            _snaps._assert_regular_fd_safe(
+                fd, digest_label, allow_hardlink=False
+            )
+            raw = _snaps._read_fd_bounded(
+                fd, byte_limit=4096, path_label=digest_label
+            )
+        finally:
+            _snaps._close_quiet(fd)
+        try:
+            bound = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OnlyWhenApproveError(
+                f"applied digest bind is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(bound, dict):
+            raise OnlyWhenApproveError(
+                "applied digest bind must be a JSON object; refuse promote"
+            )
+        for key, value in expected.items():
+            if bound.get(key) != value:
+                raise OnlyWhenApproveError(
+                    "applied output bytes do not match the bound digest / "
+                    "proposal/contract/before binding; refuse promote "
+                    "(live unchanged)"
+                )
+        return digest
+
+    if require_existing:
+        raise OnlyWhenApproveError(
+            "applied digest bind missing; refuse promote resume without a "
+            "prior validated bind"
+        )
+
+    payload = (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    try:
+        fd = _snaps._create_leaf_exclusive(
+            applied_parent_fd, _APPLIED_DIGEST_LEAF, path_label=digest_label
         )
     except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(f"applied output unreadable: {exc}") from exc
+        raise OnlyWhenApproveError(
+            f"cannot bind applied digest: {exc}"
+        ) from exc
+    try:
+        _write_all_fsync(fd, payload)
+    finally:
+        _snaps._close_quiet(fd)
+    return digest
 
+
+def _promote_under_lease(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    *,
+    byte_limit: int,
+    require_existing_bind: bool = False,
+) -> str:
+    """Read/validate applied under lease, then rename exact bytes onto live.
+
+    On any failure before rename succeeds, live remains byte-identical to the
+    authorized before-state. Returns the bound applied sha256.
+    """
     try:
         with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
-            # Re-check live still matches the authorized before-state capture.
             try:
                 assert_proposal_target_path_safe(
                     workspace, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
@@ -615,11 +818,62 @@ def _promote_applied_to_live(
             live_now = read_workspace_relpath_bytes(
                 workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
             )
-            if _sha256_hex(live_now) != expected_live_sha256.lower():
+            live_digest = _sha256_hex(live_now)
+            try:
+                live_doc = parse_budget_document(
+                    json.loads(live_now.decode("utf-8"))
+                )
+                after_doc = load_budget_document_nofollow(
+                    workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+                )
+            except (
+                OnlyWhenBudgetError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ) as exc:
+                raise OnlyWhenApproveError(str(exc)) from exc
+
+            # Double-promote: live already after-state → refuse (idempotent).
+            if budget_documents_financially_equal(live_doc, after_doc):
+                raise OnlyWhenApproveError(
+                    "live budget already matches after-state; "
+                    "refuse double promote"
+                )
+            if live_digest != binding.live_input_sha256.lower():
                 raise OnlyWhenApproveError(
                     "live budget changed since authorize binding; refuse promote"
                 )
 
+            # Read applied once via dirfd O_NOFOLLOW + fstat under this lease.
+            applied_bytes = _read_leaf_bytes_dirfd(
+                workspace,
+                _APPLIED_DIR_PARTS,
+                _APPLIED_OUTPUT_LEAF,
+                byte_limit=byte_limit,
+                label="applied-output",
+            )
+            _validate_applied_bytes(
+                applied_bytes,
+                workspace=workspace,
+                binding=binding,
+                byte_limit=byte_limit,
+            )
+
+            with _snaps._held_dir_walk(
+                workspace,
+                _APPLIED_DIR_PARTS,
+                create=False,
+                label="onlywhen-bind-applied-digest",
+            ) as (applied_fd, _applied_path):
+                bound_digest = _bind_or_verify_applied_digest(
+                    applied_fd,
+                    applied_bytes,
+                    workspace=workspace,
+                    binding=binding,
+                    require_existing=require_existing_bind,
+                )
+
+            # Write exactly the validated in-memory bytes (no re-read path).
             with _snaps._held_dir_walk(
                 workspace,
                 (),
@@ -637,8 +891,7 @@ def _promote_applied_to_live(
                         f"cannot create promote temp leaf: {exc}"
                     ) from exc
                 try:
-                    os.write(tmp_fd, applied_bytes)
-                    os.fsync(tmp_fd)
+                    _write_all_fsync(tmp_fd, applied_bytes)
                 finally:
                     _snaps._close_quiet(tmp_fd)
                 try:
@@ -653,7 +906,6 @@ def _promote_applied_to_live(
                         "dir_fd rename unsupported on this platform (fail closed)"
                     ) from exc
                 except OSError as exc:
-                    # Best-effort dirfd cleanup of temp; leave live untouched.
                     try:
                         _dirfd_unlink_temp_if_present(root_fd, _PROMOTE_TEMP_LEAF)
                     except OnlyWhenApproveError:
@@ -661,6 +913,19 @@ def _promote_applied_to_live(
                     raise OnlyWhenApproveError(
                         f"promote rename failed: {exc}"
                     ) from exc
+                try:
+                    os.fsync(root_fd)
+                except OSError:
+                    pass
+
+            live_after = read_workspace_relpath_bytes(
+                workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+            )
+            if live_after != applied_bytes:
+                raise OnlyWhenApproveError(
+                    "post-promote live bytes differ from validated applied bytes"
+                )
+            return bound_digest
     except LeaseError as exc:
         raise OnlyWhenApproveError(str(exc)) from exc
 
@@ -890,33 +1155,31 @@ def _require_chained_approval(workspace: Path, contract: Contract) -> dict[str, 
     return approval
 
 
-def run_budget_patch_after_approval(
+def _parse_proposal_arg(
+    proposal: Proposal | Mapping[str, Any],
+) -> Proposal:
+    if isinstance(proposal, Mapping):
+        try:
+            return parse_proposal(proposal)
+        except OnlyWhenSchemaError as exc:
+            raise OnlyWhenApproveError(f"invalid proposal: {exc}") from exc
+    if isinstance(proposal, Proposal):
+        return proposal
+    raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
+
+
+def _authorize_binding_context(
     workspace: Path | str,
     binding: BudgetApproveBinding,
     proposal: Proposal | Mapping[str, Any],
     *,
     now_unix: int,
-    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
-) -> AuthorizedRunResult:
-    """Run ``preflight`` then ``run``, then promote applied → live under lease.
-
-    Never calls ``approve``. Never types ``APPROVE``. Planted ``approval.json``
-    without a matching chained event cannot launch. Live ``budget.json`` is
-    replaced only here, after a successful authorized run.
-    """
+) -> tuple[Path, Contract, Path, Proposal, int]:
+    """Shared auth gate for run and promote-only resume (no new approval)."""
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
     clock = _require_unix_clock(now_unix)
-
-    if isinstance(proposal, Mapping):
-        try:
-            parsed = parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            raise OnlyWhenApproveError(f"invalid proposal: {exc}") from exc
-    elif isinstance(proposal, Proposal):
-        parsed = proposal
-    else:
-        raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
+    parsed = _parse_proposal_arg(proposal)
 
     if binding.proposal_id != parsed.proposal_id:
         raise OnlyWhenApproveError("binding proposal_id mismatch")
@@ -946,9 +1209,104 @@ def run_budget_patch_after_approval(
         raise OnlyWhenApproveError(
             "contract hash changed since binding; refuse stale authorization"
         )
-
-    # Explicit planted-approval gate (also enforced inside preflight).
     _require_chained_approval(ws, contract)
+    return ws, contract, contract_path, parsed, clock
+
+
+def _ensure_contract_postflight(
+    workspace: Path,
+    contract: Contract,
+    contract_path: Path,
+) -> None:
+    """Run contract postflight when phase is completed; honor postflighted."""
+    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    state = load_state(state_dir)
+    phase = state.get("phase")
+    if phase == "postflighted":
+        return
+    if phase != "completed":
+        raise OnlyWhenApproveError(
+            f"promote requires completed or postflighted run; phase={phase!r}"
+        )
+    try:
+        postflight(contract_path=contract_path, workspace=workspace)
+    except PostflightError as exc:
+        raise OnlyWhenApproveError(f"contract postflight refused: {exc}") from exc
+
+
+def _assert_before_fixture_untouched(
+    workspace: Path, *, byte_limit: int
+) -> None:
+    before_path = workspace / DEFAULT_BUDGET_BEFORE_RELPATH
+    if not before_path.is_file():
+        return
+    before_doc = load_budget_document_nofollow(
+        workspace, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
+    )
+    if (
+        before_doc.planned_annual_total_eur
+        != handoff_subscriptions_limit_patch().planned_annual_total_eur_before
+    ):
+        raise OnlyWhenApproveError(
+            "before fixture mutated during authorized run (fail closed)"
+        )
+
+
+def _finalize_promoted_result(
+    *,
+    parsed: Proposal,
+    binding: BudgetApproveBinding,
+    workspace: Path,
+    byte_limit: int,
+    preflight_ok: bool,
+    run_ok: bool,
+) -> AuthorizedRunResult:
+    try:
+        live_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+        )
+        after_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except OnlyWhenBudgetError as exc:
+        raise OnlyWhenApproveError(str(exc)) from exc
+    if not budget_documents_financially_equal(live_doc, after_doc):
+        raise OnlyWhenApproveError(
+            "authorized promote completed but live budget does not financially "
+            "match expected after document"
+        )
+    _assert_before_fixture_untouched(workspace, byte_limit=byte_limit)
+    return AuthorizedRunResult(
+        schema_version=CURRENT_APPROVE_BIND_SCHEMA_VERSION,
+        proposal_id=parsed.proposal_id,
+        contract_hash=binding.contract_hash,
+        live_budget_relpath=DEFAULT_LIVE_BUDGET_RELPATH,
+        matches_expected_after=True,
+        preflight_ok=preflight_ok,
+        run_ok=run_ok,
+        promoted=True,
+        contract_version=CURRENT_CONTRACT_VERSION,
+    )
+
+
+def run_budget_patch_after_approval(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> AuthorizedRunResult:
+    """Run ``preflight`` → ``run`` → ``postflight``, then promote under lease.
+
+    Never calls ``approve``. Never types ``APPROVE``. Planted ``approval.json``
+    without a matching chained event cannot launch. Live ``budget.json`` is
+    replaced only after postflight and under-lease validation of the exact
+    applied bytes (no re-read path).
+    """
+    ws, contract, contract_path, parsed, clock = _authorize_binding_context(
+        workspace, binding, proposal, now_unix=now_unix
+    )
 
     # Live must still be the authorized before-state before run/promote.
     live_before_run = read_workspace_relpath_bytes(
@@ -965,51 +1323,61 @@ def run_budget_patch_after_approval(
     except (PreflightError, ApprovalError) as exc:
         raise OnlyWhenApproveError(str(exc)) from exc
 
-    # Promote applied output → live under lease (dirfd); only destructive step.
-    _promote_applied_to_live(
-        ws,
-        expected_live_sha256=binding.live_input_sha256,
+    # Contract postflight (json_equals / source_unchanged) before any live replace.
+    _ensure_contract_postflight(ws, contract, contract_path)
+
+    # Promote: dirfd read → validate → bind → write exact validated bytes.
+    _promote_under_lease(ws, binding, byte_limit=byte_limit)
+
+    return _finalize_promoted_result(
+        parsed=parsed,
+        binding=binding,
+        workspace=ws,
         byte_limit=byte_limit,
-    )
-
-    try:
-        live_doc = load_budget_document_nofollow(
-            ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
-        )
-        after_doc = load_budget_document_nofollow(
-            ws, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
-        )
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenApproveError(str(exc)) from exc
-    matches = budget_documents_financially_equal(live_doc, after_doc)
-    if not matches:
-        raise OnlyWhenApproveError(
-            "authorized promote completed but live budget does not financially "
-            "match expected after document"
-        )
-
-    # Before fixture must remain untouched.
-    before_path = ws / DEFAULT_BUDGET_BEFORE_RELPATH
-    if before_path.is_file():
-        before_doc = load_budget_document_nofollow(
-            ws, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
-        )
-        if (
-            before_doc.planned_annual_total_eur
-            != handoff_subscriptions_limit_patch().planned_annual_total_eur_before
-        ):
-            raise OnlyWhenApproveError(
-                "before fixture mutated during authorized run (fail closed)"
-            )
-
-    return AuthorizedRunResult(
-        schema_version=CURRENT_APPROVE_BIND_SCHEMA_VERSION,
-        proposal_id=parsed.proposal_id,
-        contract_hash=binding.contract_hash,
-        live_budget_relpath=DEFAULT_LIVE_BUDGET_RELPATH,
-        matches_expected_after=True,
         preflight_ok=True,
         run_ok=True,
-        promoted=True,
-        contract_version=CURRENT_CONTRACT_VERSION,
+    )
+
+
+def promote_authorized_budget_patch(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> AuthorizedRunResult:
+    """Promote-only resume after ``run`` reached ``completed`` / ``postflighted``.
+
+    Needs no new approval. Idempotent: refuses when live already equals the
+    after-state. Re-verifies under lease that the approved run completed, the
+    applied bytes match the bound digest (created on first validated promote
+    attempt), and the live file still equals the authorized before digest.
+    """
+    ws, contract, contract_path, parsed, _clock = _authorize_binding_context(
+        workspace, binding, proposal, now_unix=now_unix
+    )
+
+    state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    state = load_state(state_dir)
+    phase = state.get("phase")
+    if phase not in {"completed", "postflighted"}:
+        raise OnlyWhenApproveError(
+            f"promote resume requires completed or postflighted run; "
+            f"phase={phase!r}"
+        )
+
+    # Honor or run contract postflight before promote.
+    _ensure_contract_postflight(ws, contract, contract_path)
+
+    # Under lease: re-verify binding, refuse double promote, write validated bytes.
+    _promote_under_lease(ws, binding, byte_limit=byte_limit)
+
+    return _finalize_promoted_result(
+        parsed=parsed,
+        binding=binding,
+        workspace=ws,
+        byte_limit=byte_limit,
+        preflight_ok=True,
+        run_ok=True,
     )

@@ -15,6 +15,10 @@ Test plan (agents must not type APPROVE)
 * ``prepare_budget_approve_binding`` is non-destructive: wrong digest, deny,
   expiry, abandon, and mid-prepare interrupt each leave the live budget
   intact; a second prepare never overwrites a differing input capture.
+* Promote safety: live edit between approval and promote refused; tampered
+  applied refused with live intact; promote failure then successful resume;
+  double promote refused; crash between run and promote resumed via
+  ``promote_authorized_budget_patch``.
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ from runspecimen.coverage_status import (  # noqa: E402
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import ApprovalError  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
+    DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
@@ -63,8 +68,11 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     OnlyWhenApproveError,
     format_tty_approve_command,
     prepare_budget_approve_binding,
+    promote_authorized_budget_patch,
     run_budget_patch_after_approval,
 )
+from runspecimen.preflight import preflight  # noqa: E402
+from runspecimen.run import run_contract  # noqa: E402
 from runspecimen.onlywhen_budget import (  # noqa: E402
     DEFAULT_BUDGET_AFTER_RELPATH,
     DEFAULT_BUDGET_BEFORE_RELPATH,
@@ -399,6 +407,131 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         )
         self.assertTrue(budget_documents_financially_equal(live, before))
         self.assertFalse((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).exists())
+
+
+class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
+    def _approve_run_stop_before_promote(self, binding, proposal):
+        """Approve + preflight + run only (phase=completed; live still before)."""
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        self.assertTrue((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).is_file())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_live_edited_between_approval_and_promote_refused(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        edited = self._unique_live_bytes()
+        self.live_path.write_bytes(edited)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"live budget.*(no longer matches|changed)",
+        )
+        self.assertEqual(self.live_path.read_bytes(), edited)
+
+    def test_tampered_applied_refused_live_intact(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        applied = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        tampered = json.loads(applied.read_text(encoding="utf-8"))
+        tampered["planned_annual_total_eur"] = "9999.00"
+        applied.write_text(
+            json.dumps(tampered, indent=2) + "\n", encoding="utf-8"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"applied|postflight|financial|match",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_promote_fails_then_retries_successfully(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        # First promote attempt: bind digest under lease, then fail rename.
+        import runspecimen.onlywhen_approve as mod
+
+        real_rename = mod.os.rename
+        calls = {"n": 0}
+
+        def _fail_once(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("injected promote rename failure")
+            return real_rename(*args, **kwargs)
+
+        with patch.object(mod.os, "rename", side_effect=_fail_once):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self.assertIn("promote rename failed", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        self.assertTrue((self.ws / DEFAULT_APPLIED_DIGEST_RELPATH).is_file())
+
+        result = promote_authorized_budget_patch(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(result.promoted)
+        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
+        after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
+        self.assertTrue(budget_documents_financially_equal(live, after))
+
+    def test_double_promote_refused(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        after_bytes = self.live_path.read_bytes()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertIn("double promote", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), after_bytes)
+
+    def test_crash_between_run_and_promote_can_resume(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        # Simulate crash: run completed, no postflight/promote yet.
+        result = promote_authorized_budget_patch(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
+        after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
+        self.assertTrue(budget_documents_financially_equal(live, after))
 
 
 class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):

@@ -50,7 +50,7 @@ Tagline: **AI proposes. You decide.**
 | [`m1/OW-M1-04-financial-csv-fixture-pack.md`](m1/OW-M1-04-financial-csv-fixture-pack.md) | Financial CSV fixture pack automation (`onlywhen_csv.py`; €39 / history vector / warning hooks) |
 | [`m1/OW-M1-05-evidence-backed-findings.md`](m1/OW-M1-05-evidence-backed-findings.md) | Evidence-backed finding objects (`onlywhen_findings.py`; cited rows + calculation trace; no “verified savings”) |
 | [`m1/OW-M1-06-budget-proposal-rehearsal.md`](m1/OW-M1-06-budget-proposal-rehearsal.md) | Typed budget patch + proposal card + non-authoritative rehearsal (`onlywhen_budget.py`) |
-| [`m1/OW-M1-07-approve-lifecycle-bind.md`](m1/OW-M1-07-approve-lifecycle-bind.md) | Bind proposal to TTY approve lifecycle; exact command + post-approval preflight/run (`onlywhen_approve.py`) |
+| [`m1/OW-M1-07-approve-lifecycle-bind.md`](m1/OW-M1-07-approve-lifecycle-bind.md) | Bind proposal to TTY approve lifecycle; exact command + post-approval preflight/run/postflight + leased promote resume (`onlywhen_approve.py`) |
 | [`windows-port-status.md`](windows-port-status.md) | Live W0 status from #120 (`filelock.py`, `windows-engine` CI); complements OW-002 |
 | [`adrs/`](adrs/) | Architecture Decision Records OW-001 … OW-004 |
 | [`fixtures/`](fixtures/) | Synthetic statement / budget sample files for the first flow |
