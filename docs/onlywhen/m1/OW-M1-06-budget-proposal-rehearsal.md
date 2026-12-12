@@ -19,7 +19,8 @@ marks Activity as verified.
 No model calls. No network. Never mutates the real before-file from the
 rehearsal path. Does not weaken TTY `APPROVE`, the read-only dashboard, or
 protected-mode coverage refusals. Agents never type `APPROVE` or pass
-`--human-invoked`. Live approve binding is OW-M1-07.
+`--human-invoked`. Live approve binding: see
+[`OW-M1-07-approve-lifecycle-bind.md`](OW-M1-07-approve-lifecycle-bind.md).
 
 ## Acceptance (handoff / ticket)
 
@@ -91,7 +92,7 @@ stored or accepted as raw split fields (`proposal_card_from_dict` refuses
 `OutcomeCheckSuccess` via `activity_view_from_outcome_check_success`, which
 mints a module-private `_OutcomeCheckSeal`. Direct `ActivityView` /
 `dataclasses.replace` cannot forge verified. Outcome Check wiring is
-OW-M1-07 / OW-M1-08. Threat-model **T10**.
+OW-M1-08 (Outcome Check wiring). Threat-model **T10**.
 
 ## Rehearsal pin / write surface
 
@@ -132,7 +133,7 @@ regression.
 
 ## Non-goals (this ticket)
 
-- Binding proposals into live `approve` (OW-M1-07)
+- Binding proposals into live `approve` (done in OW-M1-07)
 - Full Activity authorize → execute → verify machine (OW-M1-08)
 - Stop / revoke session (OW-M1-09)
 - Private Answers minimization (OW-M1-10)
