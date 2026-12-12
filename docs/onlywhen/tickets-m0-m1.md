@@ -3,7 +3,7 @@
 **Status:** M0 architecture / ADRs / docker runtime accepted 2026-12-09 (live
 Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
 OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
-ingestion landed  
+ingestion landed; OW-M1-09 stop / revoke session semantics landed  
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -232,11 +232,13 @@ executing → executed → verified (+ terminal failures).
 ### OW-M1-09 — Stop / revoke session semantics
 
 **Deliverable:** End session revokes new grants; reports in-flight honestly.  
+**Module:** `src/runspecimen/onlywhen_session.py`  
+**Doc:** `m1/OW-M1-09-stop-revoke-session.md`  
 **Acceptance**
 
-- [ ] Post-revoke snapshot read denied
-- [ ] In-flight flag set when executor already started
-- [ ] No silent authority increase after trial/expiry (hook for later trial work)
+- [x] Post-revoke snapshot read denied
+- [x] In-flight flag set when executor already started
+- [x] No silent authority increase after trial/expiry (hook for later trial work)
 
 **Size:** S–M · **Depends on:** OW-M1-03
 
