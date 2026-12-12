@@ -29,15 +29,21 @@ are `assert_proposal_target_path_safe`.
 | Check | Behavior |
 |---|---|
 | Absolute / `..` / `.` / backslash / unclean path | refuse |
-| Symlink source or path component | refuse (`lstat` / `O_NOFOLLOW`) |
+| Symlink source or path component | refuse (**dirfd** walk: `O_DIRECTORY\|O_NOFOLLOW` per component; leaf `O_NOFOLLOW`) |
+| Parent-dir symlink TOCTOU after walk | refuse (re-`lstat` vs held dir fd before leaf open) |
 | Directory / fifo / device / socket | refuse |
 | Hardlinked source (`st_nlink > 1`) | refuse |
 | Per-file or total byte limit exceeded | refuse |
 | Destination escapes store root | refuse |
 | Source digest changes during ingest | refuse |
+| Multi-select partial failure | roll back copies from that call (all-or-nothing) |
+| NFC + casefold selection collision | refuse |
+| Platform without `dir_fd` / `O_DIRECTORY` / `O_NOFOLLOW` | refuse |
 
 Copies are content clones (new inode). Destinations must not share an inode
-with the source.
+with the source. Dest dirs are created with `os.mkdir(..., dir_fd=...)` then
+reopened nofollow; dest leaves use `O_CREAT\|O_EXCL\|O_NOFOLLOW` relative to
+the held parent dir fd.
 
 ## API
 
