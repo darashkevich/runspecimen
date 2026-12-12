@@ -39,6 +39,7 @@ from runspecimen.onlywhen_private_answers import (  # noqa: E402
     MinimizedDisclosureItem,
     OnlyWhenPrivateAnswersError,
     PrivateAnswerPreview,
+    amount_looks_like_pan_magnitude,
     assert_cloud_mode_disclosed,
     assert_no_account_identifiers,
     assert_preview_not_transmitted,
@@ -250,8 +251,8 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
             with self.assertRaises(OnlyWhenPrivateAnswersError):
                 assert_no_account_identifiers(sample, label="period_kind")
 
-    def test_scanner_normalizes_non_pd_separator_lookalikes(self) -> None:
-        """P3: U+2212 / middle-dot family / fullwidth hyphen must not hide PANs."""
+    def test_scanner_treats_all_non_alnum_as_separators_after_nfkc(self) -> None:
+        """P3: NFKC products and Po/Pc splitters must not hide PAN digit runs."""
         samples = (
             "4111\u22121111\u22121111\u22121111",  # MINUS SIGN
             "4111\u00b71111\u00b71111\u00b71111",  # MIDDLE DOT
@@ -259,6 +260,13 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
             "4111\u30fb1111\u30fb1111\u30fb1111",  # KATAKANA MIDDLE DOT
             "4111\uff0d1111\uff0d1111\uff0d1111",  # FULLWIDTH HYPHEN-MINUS
             "4111\u22191111\u22191111\u22191111",  # BULLET OPERATOR
+            "4111\u20241111\u20241111\u20241111",  # ONE DOT LEADER → '.' via NFKC
+            "4111\uff0e1111\uff0e1111\uff0e1111",  # FULLWIDTH FULL STOP → '.'
+            "4111/1111/1111/1111",
+            "4111_1111_1111_1111",
+            "4111*1111*1111*1111",
+            "4111\\1111\\1111\\1111",
+            "4111\uff0f1111\uff0f1111\uff0f1111",  # FULLWIDTH SOLIDUS → '/'
         )
         for sample in samples:
             self.assertTrue(
@@ -267,6 +275,27 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
             )
             with self.assertRaises(OnlyWhenPrivateAnswersError):
                 assert_no_account_identifiers(sample, label="query")
+
+    def test_nfkc_dot_leader_preview_id_refused_for_cloud_disclosure(self) -> None:
+        """Regression: U+2024 must not sneak a PAN past preview_id → cloud."""
+        charges = _november_charges()
+        pan = "4111\u20241111\u20241111\u20241111"
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id=pan,
+                period_label="2026-11",
+                model_destination=ModelDestination(
+                    kind="cloud", label="Example Cloud Model"
+                ),
+            )
+        # Local construction also refuses the same preview_id.
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id=pan,
+                period_label="2026-11",
+            )
 
     def test_pan_magnitude_amount_refused_at_construction(self) -> None:
         """P3: PAN-magnitude amounts fail in __post_init__, not only to_dict."""
@@ -278,6 +307,20 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
                 currency="EUR",
             )
         self.assertIn("amount", str(ctx.exception))
+        self.assertTrue(amount_looks_like_pan_magnitude(Decimal("4111111111111111.00")))
+
+    def test_large_money_amount_not_false_positive_as_pan(self) -> None:
+        """P3: ≥8 digit money (e.g. 10000000.00) uses magnitude, not text scan."""
+        self.assertFalse(amount_looks_like_pan_magnitude(Decimal("10000000.00")))
+        self.assertFalse(text_looks_like_account_identifier("12.00"))
+        item = MinimizedDisclosureItem(
+            disclosure_alias="Merchant A",
+            period_kind="Monthly",
+            amount=Decimal("10000000.00"),
+            currency="EUR",
+        )
+        self.assertEqual(item.to_dict()["amount"], "10000000.00")
+        assert_no_account_identifiers(item.to_dict(), label="minimized_item")
 
     def test_envelope_fields_are_account_scanned(self) -> None:
         """P3: T7 envelope strings (not only items) are walked for account ids."""

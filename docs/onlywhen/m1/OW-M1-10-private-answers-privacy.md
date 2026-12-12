@@ -59,18 +59,19 @@ Minimized item fields are closed/typed in `__post_init__` and on deserialize:
 |---|---|
 | `disclosure_alias` | `^Merchant [A-Z]{1,2}$` (raw merchant / email / path refused) |
 | `period_kind` | Closed enum (`Monthly` in the first pack) |
-| `amount` | Finite `Decimal` (no float) |
+| `amount` | Finite `Decimal` (no float). No general amount cap. PAN-sized integer magnitudes (≥13 digits, e.g. stuffed card numbers) are refused by magnitude rules — not by scanning the serialized amount as an 8+ digit text run (so `10000000.00` stays valid money). |
 | `currency` | ISO 4217 via `onlywhen_findings` currency validator |
 
 Payload keys must **exactly** equal the allowlist at each nesting level
 (no soft/NFKC key matching). Homoglyph / ZWSP key variants fail closed.
-Account-id scanning remains defence in depth (NFKC, strip Cf/soft hyphen,
-map Pd dashes and non-Pd separator lookalikes such as U+2212 / U+00B7 /
-U+2027 / U+30FB, refuse 8+ digit runs after dropping separators). The full
-preview envelope (query, period_label, preview_id, kept_local,
-model_destination.label, items) is walked; PAN-magnitude amounts are refused
-at construction. Attached Findings are local-only — never cloud disclosure /
-cloud destination (evidence carries raw merchants and paths).
+Account-id scanning remains defence in depth: NFKC, then treat **every
+non-alphanumeric** character as a digit-group separator (Unicode P*/S*/Z*/Cf
+and NFKC products such as `.` from U+2024 / U+FF0E), then refuse 8+ digit
+runs. The full preview envelope (query, period_label, preview_id, kept_local,
+model_destination.label, items) is walked; `amount` uses the magnitude rule
+above at construction and on payload walk. Attached Findings are local-only —
+never cloud disclosure / cloud destination (evidence carries raw merchants and
+paths).
 
 ## Cloud disclosure (no send path)
 
