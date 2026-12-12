@@ -4,7 +4,9 @@
 Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
 OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
 ingestion landed; OW-M1-04 financial CSV fixture pack automation landed;
-OW-M1-05 evidence-backed finding objects landed  
+OW-M1-05 evidence-backed finding objects landed; OW-M1-06 budget proposal +
+rehearsal landed; OW-M1-07 approve lifecycle dry integration landed  
+
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -215,12 +217,14 @@ symlink/path escape tests.
 document human step; automate only preflight/run **after** a human-created
 approval in test harness that uses the real TTY gate or documented test doubles
 **without** weakening production gates.  
+**Module:** `src/runspecimen/onlywhen_approve.py`  
+**Doc:** `m1/OW-M1-07-approve-lifecycle-bind.md`  
 **Acceptance**
 
-- [ ] Production approve path still requires interactive TTY + `APPROVE`
-- [ ] Dashboard remains read-only in regression
-- [ ] Planted approval without chained event cannot launch
-- [ ] Test plan states agents must not type `APPROVE`
+- [x] Production approve path still requires interactive TTY + `APPROVE`
+- [x] Dashboard remains read-only in regression
+- [x] Planted approval without chained event cannot launch
+- [x] Test plan states agents must not type `APPROVE`
 
 **Size:** M–L · **Depends on:** OW-M1-06
 
