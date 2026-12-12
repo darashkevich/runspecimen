@@ -665,6 +665,51 @@ def _open_source_fd(
     return leaf_fd, abs_path
 
 
+def _read_fd_bounded(fd: int, *, byte_limit: int, path_label: Path) -> bytes:
+    """Read an already-opened regular-file fd with a hard byte ceiling."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        block = os.read(fd, _CHUNK)
+        if not block:
+            break
+        total += len(block)
+        if total > byte_limit:
+            raise OnlyWhenSnapshotError(
+                f"source exceeds per-file byte_limit ({byte_limit}): {path_label}"
+            )
+        chunks.append(block)
+    return b"".join(chunks)
+
+
+def read_workspace_relpath_bytes(
+    workspace: Path | str,
+    relpath: str,
+    *,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> bytes:
+    """Read a workspace-relative regular file via dirfd ``O_NOFOLLOW`` walk.
+
+    Used by Analyze-only CSV automation (OW-M1-04) so statement reads share
+    the same escape / symlink / hardlink refusals as snapshot ingestion.
+    Never follows path components; never writes the source.
+    """
+    _require_dir_fd_support()
+    limit = _require_positive_limit(byte_limit, "byte_limit")
+    ws = resolve_workspace(workspace)
+    rel = _relpath_or_snapshot_error(relpath, label="relpath")
+    try:
+        ensure_within(ws, Path(rel), label="relpath")
+    except PathEscapeError as exc:
+        raise OnlyWhenSnapshotError(str(exc)) from exc
+    fd, abs_path = _open_source_fd(ws, rel, kind="read")
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        return _read_fd_bounded(fd, byte_limit=limit, path_label=abs_path)
+    finally:
+        _close_quiet(fd)
+
+
 def assert_proposal_target_path_safe(
     workspace: Path | str,
     path_str: str,

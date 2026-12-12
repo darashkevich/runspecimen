@@ -49,6 +49,8 @@ the held parent dir fd.
 
 - `ingest_selected_snapshots(workspace, session_id, selections, …) → SnapshotIngestResult`
 - `assert_proposal_target_path_safe(workspace, path_str, …) → Path`
+- `read_workspace_relpath_bytes(workspace, relpath, …) → bytes` — Analyze-only
+  dirfd read (shared with OW-M1-04)
 - `list_granted_origins(result)` — only selected paths
 - Defaults: 1 MiB per file, 8 MiB total (`DEFAULT_*_BYTE_LIMIT`)
 
@@ -65,7 +67,8 @@ tests live in `tests/test_onlywhen_policy.py` (PR #126 P3).
 
 ## Non-goals (this ticket)
 
-- CSV arithmetic automation (OW-M1-04)
+- CSV arithmetic automation (OW-M1-04) —
+  see [`OW-M1-04-financial-csv-fixture-pack.md`](OW-M1-04-financial-csv-fixture-pack.md)
 - Binding proposals into live `approve` (OW-M1-07)
 - Weakening coverage, Docker-proof refusals, TTY `APPROVE`, or the read-only
   dashboard. Agents never type `APPROVE` or pass `--human-invoked`.
