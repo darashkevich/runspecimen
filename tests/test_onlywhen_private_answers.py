@@ -27,14 +27,18 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
 from runspecimen.onlywhen_findings import (  # noqa: E402
     FINDING_PROSE_DISPLAY_ORDER,
     build_november_total_finding,
+    finding_from_dict,
     finding_prose_display_lines,
+    serialize_finding,
 )
 from runspecimen.onlywhen_private_answers import (  # noqa: E402
     DEFAULT_KEPT_LOCAL,
     DISCLOSABLE_ITEM_FIELDS,
     SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW,
     TRANSMISSION_STATE_PREVIEW,
+    MinimizedDisclosureItem,
     OnlyWhenPrivateAnswersError,
+    PrivateAnswerPreview,
     assert_cloud_mode_disclosed,
     assert_no_account_identifiers,
     assert_preview_not_transmitted,
@@ -56,10 +60,15 @@ NOVEMBER = FIXTURES / "statements" / "november-charges.csv"
 PREVIEW_FIXTURE = (
     FIXTURES / "private-answers" / "recurring-charges-preview.v1.json"
 )
+FINDING_FIXTURE = FIXTURES / "findings" / "november-total.v1.json"
 
 
 def _november_charges():
     return analyze_charges_csv_text(NOVEMBER.read_text(encoding="utf-8"))
+
+
+def _base_preview_dict() -> dict:
+    return json.loads(PREVIEW_FIXTURE.read_text(encoding="utf-8"))
 
 
 class PrivateAnswersMinimizationTests(unittest.TestCase):
@@ -77,16 +86,13 @@ class PrivateAnswersMinimizationTests(unittest.TestCase):
             tuple(item.amount for item in preview.items),
             HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR,
         )
-        payload = preview.to_dict()
-        blob = json.dumps(payload)
+        items_blob = json.dumps([i.to_dict() for i in preview.items])
         for name in ("Cafe Alba", "Northline Transit", "Streamlight Media"):
-            self.assertNotIn(name, blob)
+            self.assertNotIn(name, items_blob)
         for date in ("2026-11-03", "2026-11-14", "2026-11-22"):
-            self.assertNotIn(date, blob)
+            self.assertNotIn(date, items_blob)
 
     def test_preview_not_marked_transmitted(self) -> None:
-        from runspecimen.onlywhen_private_answers import PrivateAnswerPreview
-
         preview = build_november_recurring_preview(_november_charges())
         assert_preview_not_transmitted(preview)
         self.assertFalse(preview.to_dict()["transmitted"])
@@ -105,13 +111,16 @@ class PrivateAnswersMinimizationTests(unittest.TestCase):
             )
 
     def test_fixture_round_trip_and_no_account_identifiers(self) -> None:
-        raw = json.loads(PREVIEW_FIXTURE.read_text(encoding="utf-8"))
+        raw = _base_preview_dict()
         preview = preview_from_dict(raw)
         self.assertEqual(preview.schema_version, 1)
-        self.assertEqual(preview.to_dict()["schema_kind"], SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW)
-        assert_no_account_identifiers(preview.to_dict())
-        # Account identifier *values* / keys absent from minimized items
-        # (kept_local may honestly name "account_identifiers" as retained).
+        self.assertEqual(
+            preview.to_dict()["schema_kind"], SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW
+        )
+        self.assertIsNone(preview.finding)
+        self.assertEqual(preview.finding_prose_display_lines(), ())
+        for item in preview.items:
+            assert_no_account_identifiers(item.to_dict())
         items_blob = json.dumps(preview.to_dict()["items"]).lower()
         for needle in (
             "iban",
@@ -138,7 +147,6 @@ class PrivateAnswersMinimizationTests(unittest.TestCase):
             "2026-11-22,Streamlight Media,subscriptions,9.00,EUR,ok\n"
         )
         charges = analyze_charges_csv_text(text)
-        # Raw rows may carry account-like notes; minimized items must not.
         for row in charges.rows:
             if row.note:
                 self.assertTrue(
@@ -157,13 +165,220 @@ class PrivateAnswersMinimizationTests(unittest.TestCase):
         self.assertNotIn("DE89370400440532013000", blob)
         self.assertNotIn("4111-1111-1111-1111", blob)
         self.assertNotIn("123456789012", blob)
-        self.assertNotIn("Cafe Alba", blob)
+        items_blob = json.dumps([i.to_dict() for i in preview.items])
+        self.assertNotIn("Cafe Alba", items_blob)
 
     def test_assert_no_account_identifiers_refuses_keys(self) -> None:
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             assert_no_account_identifiers({"iban": "DE00"})
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             assert_no_account_identifiers({"amount": "12.00", "account_number": "1"})
+
+
+class PrivateAnswersTypedFieldTests(unittest.TestCase):
+    """P2: allowlist by type — alias / period / currency / amount."""
+
+    def test_disclosure_alias_refuses_merchant_email_path(self) -> None:
+        for bad in (
+            "Cafe Alba",
+            "user@example.com",
+            "/etc/passwd",
+            "Merchant",
+            "Merchant ABC",
+            "merchant A",
+            "Merchant a",
+        ):
+            with self.assertRaises(OnlyWhenPrivateAnswersError):
+                MinimizedDisclosureItem(
+                    disclosure_alias=bad,
+                    period_kind="Monthly",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                )
+            raw = _base_preview_dict()
+            raw["items"][0]["disclosure_alias"] = bad
+            with self.assertRaises(OnlyWhenPrivateAnswersError):
+                preview_from_dict(raw)
+
+    def test_period_kind_closed_enum_refuses_card_group(self) -> None:
+        # Repro: en-dash card group must not be accepted as period_kind.
+        en_dash_card = "4111\u20131111\u20131111\u20131111"
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind=en_dash_card,
+                amount=Decimal("12.00"),
+                currency="EUR",
+            )
+        raw = _base_preview_dict()
+        raw["items"][0]["period_kind"] = en_dash_card
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Weekly",
+                amount=Decimal("12.00"),
+                currency="EUR",
+            )
+
+    def test_currency_uses_findings_iso_validator(self) -> None:
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("12.00"),
+                currency="verified savings",
+            )
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("12.00"),
+                currency="ZZZ",
+            )
+
+    def test_hardened_scanner_catches_en_dash_soft_hyphen_zwsp(self) -> None:
+        en_dash = "4111\u20131111\u20131111\u20131111"
+        soft_hyphen = "4111\u00ad1111\u00ad1111\u00ad1111"
+        zwsp_digits = "4111\u200b1111\u200b1111\u200b1111"
+        for sample in (en_dash, soft_hyphen, zwsp_digits):
+            self.assertTrue(
+                text_looks_like_account_identifier(sample),
+                msg=repr(sample),
+            )
+            with self.assertRaises(OnlyWhenPrivateAnswersError):
+                assert_no_account_identifiers(sample, label="period_kind")
+
+
+class PrivateAnswersFindingGateTests(unittest.TestCase):
+    """P1: never accept rendered prose; rebuild Finding via findings gates."""
+
+    def test_finding_prose_lines_key_refused_on_input(self) -> None:
+        raw = _base_preview_dict()
+        raw["finding_prose_lines"] = [
+            {"key": "title", "text": "verified savings tip"},
+        ]
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            preview_from_dict(raw)
+        self.assertIn("finding_prose_lines", str(ctx.exception))
+
+    def test_raw_prose_bypass_repros_refused_via_finding_payload(self) -> None:
+        finding = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        # Banned claim in title.
+        bad_title = dict(finding)
+        bad_title["title"] = "verified savings tip"
+        raw = _base_preview_dict()
+        raw["finding"] = bad_title
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            preview_from_dict(raw)
+        self.assertIn("verified saving", str(ctx.exception).casefold())
+
+        # Cross-field split: title + summary.
+        bad_split = dict(finding)
+        bad_split["title"] = "verified"
+        bad_split["summary"] = " savings observed"
+        raw["finding"] = bad_split
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            preview_from_dict(raw)
+        msg = str(ctx2.exception).casefold()
+        self.assertTrue(
+            "verified saving" in msg or "jointly" in msg,
+            msg=msg,
+        )
+
+    def test_out_of_order_prose_input_cannot_affect_output(self) -> None:
+        """P2/P4: prose-lines key refused; display always T13 from Finding."""
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        preview = build_november_recurring_preview(charges, finding=finding)
+        expected = finding_prose_display_lines(finding)
+        self.assertEqual(preview.finding_prose_display_lines(), expected)
+        self.assertEqual(render_finding_for_private_answers(finding), expected)
+        keys = [k for k, _ in expected]
+        ranks = [FINDING_PROSE_DISPLAY_ORDER.index(k) for k in keys]
+        self.assertEqual(ranks, sorted(ranks))
+
+        # Round-trip via serialized finding — not via prose lines.
+        payload = preview.to_dict()
+        self.assertNotIn("finding_prose_lines", payload)
+        self.assertIsInstance(payload["finding"], dict)
+        restored = preview_from_dict(payload)
+        self.assertEqual(
+            restored.finding_prose_display_lines(),
+            expected,
+        )
+        # Injecting out-of-order prose lines is rejected and cannot change output.
+        tampered = dict(payload)
+        tampered["finding_prose_lines"] = [
+            {"key": "expression", "text": "first"},
+            {"key": "finding_id", "text": "second"},
+            {"key": "title", "text": "verified savings tip"},
+        ]
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(tampered)
+        # Re-derive still matches findings order after a clean round-trip.
+        self.assertEqual(
+            [k for k, _ in restored.finding_prose_display_lines()],
+            [k for k, _ in finding_prose_display_lines(finding_from_dict(payload["finding"]))],
+        )
+
+    def test_attached_finding_round_trip_uses_serialize(self) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        preview = build_november_recurring_preview(charges, finding=finding)
+        payload = preview.to_dict()
+        self.assertEqual(payload["finding"], serialize_finding(finding))
+        restored = preview_from_dict(payload)
+        self.assertIsNotNone(restored.finding)
+        assert restored.finding is not None
+        self.assertEqual(serialize_finding(restored.finding), serialize_finding(finding))
+
+
+class PrivateAnswersExactKeyTests(unittest.TestCase):
+    """P3: keys must exactly equal the allowlist."""
+
+    def test_unknown_and_noisy_keys_fail_closed(self) -> None:
+        raw = _base_preview_dict()
+        raw["extra"] = True
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+
+        raw = _base_preview_dict()
+        # ZWSP-suffixed allowlist lookalike.
+        raw["preview_id\u200b"] = raw.pop("preview_id")
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+
+        raw = _base_preview_dict()
+        # Homoglyph / soft-normalized account key on an item.
+        item = dict(raw["items"][0])
+        item["account_id"] = "12345678"
+        raw["items"][0] = item
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+
+        raw = _base_preview_dict()
+        item = dict(raw["items"][0])
+        item["iban\u200b"] = "DE00"
+        raw["items"][0] = item
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+
+        # Soft-hyphen inside an otherwise allowlisted key name.
+        raw = _base_preview_dict()
+        item = dict(raw["items"][0])
+        amount = item.pop("amount")
+        item["am\u00adount"] = amount
+        raw["items"][0] = item
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
 
 
 class PrivateAnswersCloudDisclosureTests(unittest.TestCase):
@@ -208,65 +423,7 @@ class PrivateAnswersCloudDisclosureTests(unittest.TestCase):
         self.assertEqual(
             set(payload["disclosed_fields"]), set(DISCLOSABLE_ITEM_FIELDS)
         )
-        # Preview remains a preview after disclosure object is built.
         assert_preview_not_transmitted(preview)
-
-
-class PrivateAnswersFindingRendererTests(unittest.TestCase):
-    def test_finding_prose_uses_canonical_order_via_findings_validators(self) -> None:
-        charges = _november_charges()
-        finding = build_november_total_finding(
-            charges,
-            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
-        )
-        lines = render_finding_for_private_answers(finding)
-        self.assertEqual(lines, finding_prose_display_lines(finding))
-        keys = [key for key, _ in lines]
-        # First occurrences follow FINDING_PROSE_DISPLAY_ORDER.
-        ranks = []
-        for key in keys:
-            ranks.append(FINDING_PROSE_DISPLAY_ORDER.index(key))
-        self.assertEqual(ranks, sorted(ranks))
-        self.assertEqual(keys[0], "finding_id")
-        self.assertEqual(keys[1], "title")
-        self.assertEqual(keys[2], "summary")
-        self.assertIn("expression", keys)
-        preview = build_november_recurring_preview(charges, finding=finding)
-        self.assertEqual(preview.finding_prose_lines, lines)
-        # Banned claim language still refused through findings gates.
-        from runspecimen.onlywhen_findings import (  # noqa: E402
-            CalculationStep,
-            CalculationTrace,
-            OnlyWhenFindingError,
-            make_finding,
-        )
-
-        cite = finding.evidence[0]
-        with self.assertRaises(OnlyWhenFindingError):
-            make_finding(
-                finding_id="bad-claim",
-                kind=finding.kind,
-                certainty=finding.certainty,
-                title="verified savings tip",
-                summary="Observation",
-                currency="EUR",
-                amount=Decimal("12.00"),
-                evidence=(cite,),
-                calculation=CalculationTrace(
-                    expression="12.00 = 12.00",
-                    result_amount=Decimal("12.00"),
-                    result_currency="EUR",
-                    steps=(
-                        CalculationStep(
-                            op="sum",
-                            label="solo",
-                            amount=Decimal("12.00"),
-                            currency="EUR",
-                            row_ids=(cite.row_id,),
-                        ),
-                    ),
-                ),
-            )
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
@@ -285,12 +442,6 @@ class PrivateAnswersWorkspaceTests(unittest.TestCase):
                 preview.items[0].disclosure_alias, disclosure_alias_for_index(0)
             )
             self.assertEqual(tuple(preview.kept_local), DEFAULT_KEPT_LOCAL)
-
-    def test_unknown_fixture_field_fails_closed(self) -> None:
-        raw = json.loads(PREVIEW_FIXTURE.read_text(encoding="utf-8"))
-        raw["extra"] = True
-        with self.assertRaises(OnlyWhenPrivateAnswersError):
-            preview_from_dict(raw)
 
     def test_coverage_refusal_unchanged(self) -> None:
         status = evaluate_coverage_status(

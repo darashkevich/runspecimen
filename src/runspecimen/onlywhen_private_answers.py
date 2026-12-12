@@ -1,25 +1,31 @@
 """OnlyWhen Private Answers privacy defaults (OW-M1-10).
 
-Local minimization preview for Private Answers: field allowlist, stable
+Local minimization preview for Private Answers: typed field allowlist, stable
 merchant aliases, preview ≠ transmitted, and cloud-mode disclosure that
 fails closed without an explicit destination + disclosed fields.
+
+Structural privacy (review fix): allowlist by type — do not rely on
+detecting bad free-form values. Minimized item fields are closed/typed;
+payload keys must exactly match the allowlist at each nesting level.
 
 No model calls. No network in the default local path. Never writes user
 sources. Does not weaken TTY ``APPROVE``, the read-only dashboard, or
 protected-mode coverage refusals. Agents never type ``APPROVE`` or pass
 ``--human-invoked``.
 
-User-visible finding prose attached to a preview is re-validated through
-``onlywhen_findings`` (``serialize_finding`` / ``finding_prose_display_lines``)
-and rendered in threat-model T13 canonical order.
+Attached findings are carried as a serialized Finding payload and rebuilt
+via ``onlywhen_findings.finding_from_dict`` (full prose / joint gates).
+Display lines are always derived with ``finding_prose_display_lines`` in
+T13 order — never deserialized from the preview document.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -34,6 +40,8 @@ from runspecimen.onlywhen_findings import (
     FINDING_PROSE_DISPLAY_ORDER,
     Finding,
     OnlyWhenFindingError,
+    _require_currency_code,
+    finding_from_dict,
     finding_prose_display_lines,
     serialize_finding,
 )
@@ -52,8 +60,7 @@ SCHEMA_KIND_CLOUD_DISCLOSURE = "onlywhen.private_answer_cloud_disclosure"
 TRANSMISSION_STATE_PREVIEW = "preview"
 KNOWN_TRANSMISSION_STATES = frozenset({TRANSMISSION_STATE_PREVIEW})
 
-# Fields that may appear on a minimized disclosure item (handoff Private
-# Answers preview: alias letter, period kind, amount/currency only).
+# Typed disclosable item fields (closed shapes; no free-form strings).
 DISCLOSABLE_ITEM_FIELDS = frozenset(
     {
         "disclosure_alias",
@@ -62,6 +69,12 @@ DISCLOSABLE_ITEM_FIELDS = frozenset(
         "currency",
     }
 )
+
+PERIOD_KIND_MONTHLY = "Monthly"
+KNOWN_PERIOD_KINDS = frozenset({PERIOD_KIND_MONTHLY})
+
+# Generator emits Merchant A … Merchant Z; deserialize accepts A–ZZ.
+DISCLOSURE_ALIAS_RE = re.compile(r"^Merchant [A-Z]{1,2}$")
 
 # Honest "kept on device" inventory shown with every local preview.
 DEFAULT_KEPT_LOCAL = (
@@ -73,7 +86,37 @@ DEFAULT_KEPT_LOCAL = (
     "unrelated_purchases",
 )
 
-# Field / key names that never leave a minimized payload.
+_PREVIEW_ALLOWED_KEYS = frozenset(
+    {
+        "schema_kind",
+        "schema_version",
+        "preview_id",
+        "query",
+        "period_label",
+        "transmission_state",
+        "transmitted",
+        "disclosed_fields",
+        "kept_local",
+        "items",
+        "model_destination",
+        "finding",
+    }
+)
+
+_CLOUD_DISCLOSURE_ALLOWED_KEYS = frozenset(
+    {
+        "schema_kind",
+        "schema_version",
+        "preview_id",
+        "destination",
+        "disclosed_fields",
+        "transmitted",
+    }
+)
+
+_MODEL_DESTINATION_ALLOWED_KEYS = frozenset({"kind", "label"})
+
+# Exact banned account-key names (defence in depth on value trees).
 _ACCOUNT_IDENTIFIER_KEYS = frozenset(
     {
         "account",
@@ -91,14 +134,10 @@ _ACCOUNT_IDENTIFIER_KEYS = frozenset(
     }
 )
 
-# Conservative patterns for account-like values (IBAN / long digit runs /
-# dotted card groups). Redaction is minimization, not anonymity (T7).
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b", re.IGNORECASE)
-_LONG_DIGIT_RE = re.compile(r"\b\d{8,19}\b")
-_CARD_GROUP_RE = re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b")
 
 DEFAULT_RECURRING_QUERY = "What are my recurring charges?"
-DEFAULT_PERIOD_KIND = "Monthly"
+DEFAULT_PERIOD_KIND = PERIOD_KIND_MONTHLY
 DEFAULT_NOVEMBER_PERIOD_LABEL = "2026-11"
 
 _MAX_STRING_CHARS = 16 * 1024
@@ -128,11 +167,53 @@ def _require_bool(obj: Any, label: str) -> bool:
     return obj
 
 
+def _strip_format_controls(text: str) -> str:
+    """Drop Cf / soft hyphen after the caller applies NFKC."""
+    out: list[str] = []
+    for ch in text:
+        if ch == "\u00ad":  # soft hyphen
+            continue
+        if unicodedata.category(ch) == "Cf":
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _key_noise_stripped(key: str) -> str:
+    """NFKC + strip format controls / soft hyphen (for exact-key defence)."""
+    return _strip_format_controls(unicodedata.normalize("NFKC", key))
+
+
 def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> None:
-    unknown = sorted(set(obj) - allowed)
+    """Require keys to exactly equal the allowlist (no soft matching).
+
+    Homoglyph / ZWSP / soft-hyphen key variants fail closed: they are not
+    exact allowlist members, and any key whose noise-stripped form differs
+    from the literal key is refused even if somehow listed.
+    """
+    if not isinstance(obj, Mapping):
+        raise OnlyWhenPrivateAnswersError(f"{label} must be an object")
+    unknown: list[str] = []
+    noisy: list[str] = []
+    for key in obj:
+        if not isinstance(key, str):
+            raise OnlyWhenPrivateAnswersError(
+                f"{label} keys must be strings (got {type(key).__name__})"
+            )
+        stripped = _key_noise_stripped(key)
+        if key not in allowed:
+            unknown.append(key)
+            continue
+        if stripped != key:
+            noisy.append(key)
     if unknown:
         raise OnlyWhenPrivateAnswersError(
-            f"{label} contains unknown field(s): {', '.join(unknown)}"
+            f"{label} contains unknown field(s): {', '.join(sorted(unknown))}"
+        )
+    if noisy:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} contains format/zero-width noise in key(s): "
+            f"{', '.join(sorted(noisy))}"
         )
 
 
@@ -144,6 +225,50 @@ def _quantize_money(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"))
 
 
+def _require_period_kind(obj: Any, label: str = "period_kind") -> str:
+    value = _require_str(obj, label)
+    if value not in KNOWN_PERIOD_KINDS:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must be one of {sorted(KNOWN_PERIOD_KINDS)}; got {value!r}"
+        )
+    return value
+
+
+def _require_disclosure_alias(obj: Any, label: str = "disclosure_alias") -> str:
+    value = _require_str(obj, label)
+    if DISCLOSURE_ALIAS_RE.fullmatch(value) is None:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must match {DISCLOSURE_ALIAS_RE.pattern} "
+            f"(got {value!r}); raw merchant names / emails / paths are refused"
+        )
+    return value
+
+
+def _require_iso_currency(obj: Any, label: str = "currency") -> str:
+    """ISO 4217 via onlywhen_findings' currency validator."""
+    try:
+        return _require_currency_code(obj, label)
+    except OnlyWhenFindingError as exc:
+        raise OnlyWhenPrivateAnswersError(str(exc)) from exc
+
+
+def _require_money_decimal(obj: Any, label: str = "amount") -> Decimal:
+    if isinstance(obj, bool) or not isinstance(obj, (Decimal, int, str)):
+        # Reject float (binary rounding) and bool (subclass of int).
+        if isinstance(obj, float):
+            raise OnlyWhenPrivateAnswersError(f"{label} must not be a float")
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must be a Decimal, int, or decimal string"
+        )
+    try:
+        value = obj if isinstance(obj, Decimal) else Decimal(str(obj))
+    except (InvalidOperation, ValueError) as exc:
+        raise OnlyWhenPrivateAnswersError(f"{label} is not a decimal") from exc
+    if not value.is_finite():
+        raise OnlyWhenPrivateAnswersError(f"{label} must be finite")
+    return _quantize_money(value)
+
+
 def disclosure_alias_for_index(index: int) -> str:
     """Stable Merchant A / B / C … alias for minimized disclosure."""
     if index < 0 or index > 25:
@@ -153,15 +278,29 @@ def disclosure_alias_for_index(index: int) -> str:
     return f"Merchant {chr(ord('A') + index)}"
 
 
+def _normalize_for_account_scan(text: str) -> str:
+    """NFKC → strip Cf/soft-hyphen → map every Pd dash to ASCII '-'."""
+    text = unicodedata.normalize("NFKC", text)
+    text = _strip_format_controls(text)
+    out: list[str] = []
+    for ch in text:
+        if unicodedata.category(ch) == "Pd":
+            out.append("-")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def text_looks_like_account_identifier(text: str) -> bool:
-    """True when ``text`` matches conservative account-id patterns."""
+    """Defence-in-depth account-id detector (typed fields are the primary gate)."""
     if not isinstance(text, str) or not text:
         return False
-    if _IBAN_RE.search(text):
+    normalized = _normalize_for_account_scan(text)
+    # After dropping separators, refuse any run of 8+ digits.
+    no_seps = re.sub(r"[-\s]", "", normalized)
+    if re.search(r"\d{8,}", no_seps):
         return True
-    if _CARD_GROUP_RE.search(text):
-        return True
-    if _LONG_DIGIT_RE.search(text):
+    if _IBAN_RE.search(normalized):
         return True
     return False
 
@@ -181,8 +320,11 @@ def assert_no_account_identifiers(
     if isinstance(payload, Mapping):
         for key, value in payload.items():
             key_s = str(key)
-            key_norm = key_s.strip().lower().replace("-", "_").replace(" ", "_")
-            if key_norm in _ACCOUNT_IDENTIFIER_KEYS:
+            stripped = _key_noise_stripped(key_s)
+            if (
+                key_s in _ACCOUNT_IDENTIFIER_KEYS
+                or stripped in _ACCOUNT_IDENTIFIER_KEYS
+            ):
                 raise OnlyWhenPrivateAnswersError(
                     f"{label} must not include account identifier field {key_s!r}"
                 )
@@ -192,7 +334,6 @@ def assert_no_account_identifiers(
         for i, item in enumerate(payload):
             assert_no_account_identifiers(item, label=f"{label}[{i}]")
         return
-    # Numbers / bools / None are fine; other types fail closed.
     if payload is None or isinstance(payload, (int, float, bool, Decimal)):
         return
     raise OnlyWhenPrivateAnswersError(
@@ -202,7 +343,7 @@ def assert_no_account_identifiers(
 
 @dataclass(frozen=True)
 class MinimizedDisclosureItem:
-    """One allowlisted disclosure row (alias + amount; no raw merchant)."""
+    """One typed disclosure row (alias + amount; no raw merchant)."""
 
     disclosure_alias: str
     period_kind: str
@@ -210,16 +351,19 @@ class MinimizedDisclosureItem:
     currency: str
 
     def __post_init__(self) -> None:
-        alias = _require_str(self.disclosure_alias, "disclosure_alias")
-        period = _require_str(self.period_kind, "period_kind")
-        currency = _require_str(self.currency, "currency").upper()
+        alias = _require_disclosure_alias(self.disclosure_alias, "disclosure_alias")
+        period = _require_period_kind(self.period_kind, "period_kind")
+        currency = _require_iso_currency(self.currency, "currency")
         if not isinstance(self.amount, Decimal):
             raise OnlyWhenPrivateAnswersError("amount must be a Decimal")
         amount = _quantize_money(self.amount)
+        if not amount.is_finite():
+            raise OnlyWhenPrivateAnswersError("amount must be finite")
         object.__setattr__(self, "disclosure_alias", alias)
         object.__setattr__(self, "period_kind", period)
         object.__setattr__(self, "currency", currency)
         object.__setattr__(self, "amount", amount)
+        # Defence in depth on typed strings (should already be closed-form).
         assert_no_account_identifiers(alias, label="disclosure_alias")
         assert_no_account_identifiers(period, label="period_kind")
 
@@ -230,11 +374,7 @@ class MinimizedDisclosureItem:
             "amount": _decimal_str(self.amount),
             "currency": self.currency,
         }
-        unknown = set(raw) - DISCLOSABLE_ITEM_FIELDS
-        if unknown:
-            raise OnlyWhenPrivateAnswersError(
-                f"minimized item leaked non-allowlisted fields: {sorted(unknown)}"
-            )
+        _reject_unknown(raw, set(DISCLOSABLE_ITEM_FIELDS), "minimized_item")
         assert_no_account_identifiers(raw, label="minimized_item")
         return raw
 
@@ -253,7 +393,7 @@ class PrivateAnswerPreview:
     kept_local: tuple[str, ...]
     items: tuple[MinimizedDisclosureItem, ...]
     model_destination: ModelDestination | None
-    finding_prose_lines: tuple[tuple[str, str], ...] = ()
+    finding: Finding | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version not in SUPPORTED_PRIVATE_ANSWER_SCHEMA_VERSIONS:
@@ -270,7 +410,6 @@ class PrivateAnswerPreview:
                 f"known: {sorted(KNOWN_TRANSMISSION_STATES)}"
             )
         transmitted = _require_bool(self.transmitted, "transmitted")
-        # Local default path: preview is never a transmission.
         if state == TRANSMISSION_STATE_PREVIEW and transmitted:
             raise OnlyWhenPrivateAnswersError(
                 "preview transmission_state must not set transmitted=true "
@@ -308,33 +447,32 @@ class PrivateAnswerPreview:
             raise OnlyWhenPrivateAnswersError(
                 "model_destination must be ModelDestination or None"
             )
-        if not isinstance(self.finding_prose_lines, tuple):
-            raise OnlyWhenPrivateAnswersError(
-                "finding_prose_lines must be a tuple of (key, text) pairs"
-            )
-        for i, pair in enumerate(self.finding_prose_lines):
-            if (
-                not isinstance(pair, tuple)
-                or len(pair) != 2
-                or not isinstance(pair[0], str)
-                or not isinstance(pair[1], str)
-            ):
+        if self.finding is not None:
+            if not isinstance(self.finding, Finding):
                 raise OnlyWhenPrivateAnswersError(
-                    f"finding_prose_lines[{i}] must be a (str, str) pair"
+                    "finding must be a Finding or None"
                 )
-            if pair[0] not in FINDING_PROSE_DISPLAY_ORDER:
+            # Re-run findings gates (construction already did; defence in depth).
+            try:
+                serialize_finding(self.finding)
+            except OnlyWhenFindingError as exc:
                 raise OnlyWhenPrivateAnswersError(
-                    f"finding_prose_lines[{i}] key {pair[0]!r} is outside "
-                    f"canonical order {FINDING_PROSE_DISPLAY_ORDER}"
-                )
+                    f"attached finding failed findings validation: {exc}"
+                ) from exc
         object.__setattr__(self, "preview_id", preview_id)
         object.__setattr__(self, "query", query)
         object.__setattr__(self, "period_label", period)
         object.__setattr__(self, "transmission_state", state)
         object.__setattr__(self, "transmitted", transmitted)
 
+    def finding_prose_display_lines(self) -> tuple[tuple[str, str], ...]:
+        """T13 display lines derived from the attached Finding (never stored)."""
+        if self.finding is None:
+            return ()
+        return render_finding_for_private_answers(self.finding)
+
     def to_dict(self) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "schema_kind": SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW,
             "schema_version": self.schema_version,
             "preview_id": self.preview_id,
@@ -350,12 +488,16 @@ class PrivateAnswerPreview:
                 if self.model_destination is None
                 else self.model_destination.to_dict()
             ),
-            "finding_prose_lines": [
-                {"key": key, "text": text} for key, text in self.finding_prose_lines
-            ],
+            "finding": (
+                None if self.finding is None else serialize_finding(self.finding)
+            ),
         }
+        _reject_unknown(payload, set(_PREVIEW_ALLOWED_KEYS), "private_answer_preview")
         assert_preview_not_transmitted(self)
-        assert_no_account_identifiers(payload, label="private_answer_preview")
+        # Minimized items must stay free of account ids; finding evidence is
+        # separately gated by onlywhen_findings and may cite merchant aliases.
+        for i, item in enumerate(payload["items"]):
+            assert_no_account_identifiers(item, label=f"items[{i}]")
         return payload
 
 
@@ -402,10 +544,13 @@ class CloudDisclosure:
             "preview_id": self.preview_id,
             "destination": self.destination.to_dict(),
             "disclosed_fields": list(self.disclosed_fields),
-            # Disclosure is consent metadata — not a transmission receipt.
             "transmitted": False,
         }
-        assert_no_account_identifiers(payload, label="cloud_disclosure")
+        _reject_unknown(payload, set(_CLOUD_DISCLOSURE_ALLOWED_KEYS), "cloud_disclosure")
+        assert_no_account_identifiers(
+            {k: v for k, v in payload.items() if k != "destination"},
+            label="cloud_disclosure",
+        )
         return payload
 
 
@@ -414,7 +559,7 @@ def _parse_optional_model_destination(raw: Any) -> ModelDestination | None:
         return None
     if not isinstance(raw, Mapping):
         raise OnlyWhenPrivateAnswersError("model_destination must be an object")
-    _reject_unknown(raw, {"kind", "label"}, "model_destination")
+    _reject_unknown(raw, set(_MODEL_DESTINATION_ALLOWED_KEYS), "model_destination")
     kind = _require_str(raw.get("kind"), "model_destination.kind")
     if kind not in MODEL_DESTINATION_KINDS:
         raise OnlyWhenPrivateAnswersError(
@@ -501,21 +646,18 @@ def render_finding_for_private_answers(
             "render_finding_for_private_answers requires a Finding"
         )
     try:
-        # Defence in depth: serializer gates before display.
         serialize_finding(finding)
         lines = finding_prose_display_lines(finding)
     except OnlyWhenFindingError as exc:
         raise OnlyWhenPrivateAnswersError(
             f"finding prose failed OnlyWhen findings validation: {exc}"
         ) from exc
-    # Confirm order groups match the canonical constant.
     seen_keys = [key for key, _ in lines]
     allowed = set(FINDING_PROSE_DISPLAY_ORDER)
     if any(key not in allowed for key in seen_keys):
         raise OnlyWhenPrivateAnswersError(
             "finding renderer emitted keys outside canonical prose order"
         )
-    # Relative order of first occurrences must follow FINDING_PROSE_DISPLAY_ORDER.
     first_index = {key: FINDING_PROSE_DISPLAY_ORDER.index(key) for key in allowed}
     last_rank = -1
     for key in seen_keys:
@@ -539,17 +681,17 @@ def minimize_charge_rows(
         raise OnlyWhenPrivateAnswersError("rows must be a sequence of ChargeRow")
     if len(rows) > _MAX_ITEMS:
         raise OnlyWhenPrivateAnswersError(f"rows exceeds max length {_MAX_ITEMS}")
+    period = _require_period_kind(period_kind, "period_kind")
     items: list[MinimizedDisclosureItem] = []
     for index, row in enumerate(rows):
         if not isinstance(row, ChargeRow):
             raise OnlyWhenPrivateAnswersError("rows must be ChargeRow values")
-        # Raw merchant names / dates / notes / account-bearing notes stay local.
         items.append(
             MinimizedDisclosureItem(
                 disclosure_alias=disclosure_alias_for_index(index),
-                period_kind=period_kind,
+                period_kind=period,
                 amount=_quantize_money(row.amount),
-                currency=row.currency.upper(),
+                currency=_require_iso_currency(row.currency, "currency"),
             )
         )
     return tuple(items)
@@ -586,17 +728,14 @@ def build_local_preview(
     if dest is None:
         dest = ModelDestination(kind="local", label="On this Mac")
     if dest.kind == "cloud":
-        # Preview may name a cloud intent, but building it does not transmit.
-        # Explicit disclosure is a separate object.
         pass
     elif dest.kind not in MODEL_DESTINATION_KINDS:
         raise OnlyWhenPrivateAnswersError(
             f"unknown model destination kind {dest.kind!r}"
         )
 
-    finding_lines: tuple[tuple[str, str], ...] = ()
-    if finding is not None:
-        finding_lines = render_finding_for_private_answers(finding)
+    if finding is not None and not isinstance(finding, Finding):
+        raise OnlyWhenPrivateAnswersError("finding must be a Finding or None")
 
     preview = PrivateAnswerPreview(
         schema_version=CURRENT_PRIVATE_ANSWER_SCHEMA_VERSION,
@@ -609,10 +748,11 @@ def build_local_preview(
         kept_local=kept,
         items=items,
         model_destination=dest,
-        finding_prose_lines=finding_lines,
+        finding=finding,
     )
     assert_preview_not_transmitted(preview)
-    assert_no_account_identifiers(preview.to_dict(), label="local_preview")
+    for i, item in enumerate(preview.items):
+        assert_no_account_identifiers(item.to_dict(), label=f"items[{i}]")
     return preview
 
 
@@ -642,7 +782,6 @@ def build_cloud_disclosure(
         disclosed_fields=tuple(fields),
         preview_id=preview.preview_id,
     )
-    # Still not transmitted — OW-M1-10 has no network send path.
     if disclosure.to_dict().get("transmitted") is not False:
         raise OnlyWhenPrivateAnswersError(
             "cloud disclosure must keep transmitted=false"
@@ -689,27 +828,21 @@ def preview_to_json(preview: PrivateAnswerPreview, *, indent: int | None = 2) ->
 
 
 def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
-    """Parse a preview document; unknown fields fail closed."""
+    """Parse a preview document; unknown fields fail closed.
+
+    Rendered ``finding_prose_lines`` are **never** accepted. Attach a
+    serialized Finding under ``finding``; display lines are derived only via
+    ``finding_prose_display_lines`` after ``finding_from_dict``.
+    """
     if not isinstance(obj, Mapping):
         raise OnlyWhenPrivateAnswersError("preview payload must be an object")
-    _reject_unknown(
-        obj,
-        {
-            "schema_kind",
-            "schema_version",
-            "preview_id",
-            "query",
-            "period_label",
-            "transmission_state",
-            "transmitted",
-            "disclosed_fields",
-            "kept_local",
-            "items",
-            "model_destination",
-            "finding_prose_lines",
-        },
-        "private_answer_preview",
-    )
+    if "finding_prose_lines" in obj:
+        raise OnlyWhenPrivateAnswersError(
+            "finding_prose_lines is not accepted on input; carry a serialized "
+            "Finding under 'finding' and derive display via "
+            "finding_prose_display_lines (T13 order)"
+        )
+    _reject_unknown(obj, set(_PREVIEW_ALLOWED_KEYS), "private_answer_preview")
     kind = _require_str(obj.get("schema_kind"), "schema_kind")
     if kind != SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW:
         raise OnlyWhenPrivateAnswersError(
@@ -733,23 +866,18 @@ def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
         if not isinstance(raw, Mapping):
             raise OnlyWhenPrivateAnswersError(f"items[{i}] must be an object")
         _reject_unknown(raw, set(DISCLOSABLE_ITEM_FIELDS), f"items[{i}]")
-        amount_raw = raw.get("amount")
-        try:
-            amount = Decimal(str(amount_raw))
-        except Exception as exc:  # noqa: BLE001 — fail closed on bad amount
-            raise OnlyWhenPrivateAnswersError(
-                f"items[{i}].amount is not a decimal"
-            ) from exc
         items.append(
             MinimizedDisclosureItem(
-                disclosure_alias=_require_str(
+                disclosure_alias=_require_disclosure_alias(
                     raw.get("disclosure_alias"), f"items[{i}].disclosure_alias"
                 ),
-                period_kind=_require_str(
+                period_kind=_require_period_kind(
                     raw.get("period_kind"), f"items[{i}].period_kind"
                 ),
-                amount=amount,
-                currency=_require_str(raw.get("currency"), f"items[{i}].currency"),
+                amount=_require_money_decimal(raw.get("amount"), f"items[{i}].amount"),
+                currency=_require_iso_currency(
+                    raw.get("currency"), f"items[{i}].currency"
+                ),
             )
         )
 
@@ -766,22 +894,17 @@ def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
         _require_str(x, f"kept_local[{i}]") for i, x in enumerate(kept_raw)
     )
 
-    finding_lines_raw = obj.get("finding_prose_lines", [])
-    if not isinstance(finding_lines_raw, list):
-        raise OnlyWhenPrivateAnswersError("finding_prose_lines must be an array")
-    finding_lines: list[tuple[str, str]] = []
-    for i, entry in enumerate(finding_lines_raw):
-        if not isinstance(entry, Mapping):
+    finding_obj: Finding | None = None
+    finding_raw = obj.get("finding")
+    if finding_raw is not None:
+        if not isinstance(finding_raw, Mapping):
+            raise OnlyWhenPrivateAnswersError("finding must be an object or null")
+        try:
+            finding_obj = finding_from_dict(finding_raw)
+        except OnlyWhenFindingError as exc:
             raise OnlyWhenPrivateAnswersError(
-                f"finding_prose_lines[{i}] must be an object"
-            )
-        _reject_unknown(entry, {"key", "text"}, f"finding_prose_lines[{i}]")
-        finding_lines.append(
-            (
-                _require_str(entry.get("key"), f"finding_prose_lines[{i}].key"),
-                _require_str(entry.get("text"), f"finding_prose_lines[{i}].text"),
-            )
-        )
+                f"finding payload failed findings validation: {exc}"
+            ) from exc
 
     dest = _parse_optional_model_destination(obj.get("model_destination"))
 
@@ -798,8 +921,9 @@ def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
         kept_local=kept,
         items=tuple(items),
         model_destination=dest,
-        finding_prose_lines=tuple(finding_lines),
+        finding=finding_obj,
     )
     assert_preview_not_transmitted(preview)
-    assert_no_account_identifiers(preview.to_dict(), label="private_answer_preview")
+    for i, item in enumerate(preview.items):
+        assert_no_account_identifiers(item.to_dict(), label=f"items[{i}]")
     return preview
