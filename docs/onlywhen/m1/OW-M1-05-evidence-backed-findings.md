@@ -106,6 +106,8 @@ scope** for this ticket and is not required to refuse.
 - ``november_finding_from_workspace`` / ``findings_from_fixture_pack``
 - ``assert_evidence_bound`` / ``serialize_finding`` / ``finding_from_dict``
 - ``finding_to_json`` / ``claim_text_skeleton``
+- ``finding_prose_render_sequence`` / ``assert_user_visible_finding_text``
+  (T13 display order + shared prose gate for card/UI callers)
 
 Unknown fields on ``finding_from_dict`` fail closed (no silent strip).
 

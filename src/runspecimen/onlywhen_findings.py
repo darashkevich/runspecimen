@@ -867,6 +867,53 @@ def finding_to_json(finding: Finding, *, indent: int | None = 2) -> str:
     return json.dumps(serialize_finding(finding), indent=indent, sort_keys=True)
 
 
+def finding_prose_render_sequence(
+    finding: Finding,
+) -> tuple[tuple[str, str], ...]:
+    """Canonical user-visible finding prose order (threat-model T13).
+
+    Returns ``(field_name, text)`` pairs in display order:
+    ``finding_id``, ``title``, ``summary``, each ``labels`` entry,
+    ``calculation.expression``, then each step ``label``. Callers / UI
+    renderers must display prose in this order. Runs the same prose gates
+    as ``serialize_finding`` before returning.
+    """
+    payload = serialize_finding(finding)
+    ordered: list[tuple[str, str]] = []
+    for key in ("finding_id", "title", "summary"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            ordered.append((key, value))
+    labels = payload.get("labels", [])
+    if isinstance(labels, list):
+        for index, lab in enumerate(labels):
+            if isinstance(lab, str):
+                ordered.append((f"labels[{index}]", lab))
+    calc = payload.get("calculation")
+    if isinstance(calc, Mapping):
+        expression = calc.get("expression")
+        if isinstance(expression, str):
+            ordered.append(("calculation.expression", expression))
+        steps = calc.get("steps", [])
+        if isinstance(steps, list):
+            for index, step in enumerate(steps):
+                if isinstance(step, Mapping):
+                    step_label = step.get("label")
+                    if isinstance(step_label, str):
+                        ordered.append((f"calculation.steps[{index}].label", step_label))
+    return tuple(ordered)
+
+
+def assert_user_visible_finding_text(text: str, *, label: str = "text") -> str:
+    """Validate free-text that will appear as finding/card prose.
+
+    Reuses the OW-M1-05 allowlist + claim-skeleton gates. Prefer attaching
+    full ``Finding`` objects via ``serialize_finding`` / 
+    ``finding_prose_render_sequence`` when possible.
+    """
+    return _assert_prose_text(text, label)
+
+
 def _require_source_relpath(source_relpath: Any) -> str:
     """Workspace-relative evidence path; string traversal fails closed."""
     source = _require_str(source_relpath, "source_relpath")
