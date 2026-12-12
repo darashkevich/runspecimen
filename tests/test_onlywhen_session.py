@@ -30,15 +30,23 @@ from runspecimen.onlywhen_schemas import (  # noqa: E402
     parse_session,
 )
 from runspecimen.onlywhen_snapshots import (  # noqa: E402
+    OnlyWhenSnapshotError,
+    REVOKE_TOMBSTONE_FILENAME,
     SnapshotFileSelection,
     ingest_selected_snapshots,
+    session_has_revoke_tombstone,
+    session_snapshot_root,
 )
 import runspecimen.onlywhen_session as onlywhen_session  # noqa: E402
+import runspecimen.onlywhen_snapshots as onlywhen_snapshots  # noqa: E402
 from runspecimen.onlywhen_session import (  # noqa: E402
     AUTHORITY_CAPABILITIES,
     CONTROL_FILENAME,
     OnlyWhenSessionError,
+    REASON_AUTHORITY_CEILING,
     REASON_AUTHORITY_INCREASE_REFUSED,
+    REASON_INCONSISTENT_REVOCATION,
+    REASON_REVOCATION_TERMINAL,
     REASON_SESSION_EXPIRED,
     REASON_SESSION_REVOKED,
     SESSION_FILENAME,
@@ -221,14 +229,16 @@ class OnlyWhenSessionStopRevokeTests(unittest.TestCase):
                 session_expired=True,
             )
 
-        # While active, increase is allowed by the hook (validated names only).
-        grown = evaluate_authority_after_trial_or_expiry(
-            previous,
-            {"read_snapshot", "analyze_only", "propose_changes"},
-            trial_expired=False,
-            session_expired=False,
-        )
-        self.assertIn("propose_changes", grown)
+        # Human grant flow is out of scope: ceiling may only shrink even while
+        # "active" caller flags claim otherwise.
+        with self.assertRaises(OnlyWhenSessionError) as ctx2:
+            evaluate_authority_after_trial_or_expiry(
+                previous,
+                {"read_snapshot", "analyze_only", "propose_changes"},
+                trial_expired=False,
+                session_expired=False,
+            )
+        self.assertIn(REASON_AUTHORITY_INCREASE_REFUSED, str(ctx2.exception))
 
     def test_apply_authority_ceiling_refuses_after_session_expiry(self) -> None:
         persist_session(
@@ -522,6 +532,215 @@ class OnlyWhenSessionStopRevokeTests(unittest.TestCase):
         # No executable approve wiring.
         self.assertNotIn("approve_contract", src)
         self.assertNotIn("CONFIRM_PHRASE", src)
+
+    # --- QA DO-NOT-SHIP regressions (PR #131 @39315c8) ---
+
+    def test_p1_persist_cannot_undo_revoke_or_expand_ceiling(self) -> None:
+        """P1: after end_session, persist must not clear revoke / re-add grants / raise ceiling."""
+        persist_session(
+            self.ws,
+            self.session,
+            authority_ceiling=("read_snapshot", "analyze_only"),
+        )
+        self._ingest()
+        end_session(self.ws, self.session.session_id, now_unix=self.now + 1)
+        self.assertTrue(session_has_revoke_tombstone(self.ws, self.session.session_id))
+
+        revived = Session(
+            schema_version=self.session.schema_version,
+            session_id=self.session.session_id,
+            user_id=self.session.user_id,
+            agent=self.session.agent,
+            mode="propose_changes",
+            runtime_identity=self.session.runtime_identity,
+            policy_revision=self.session.policy_revision,
+            model_destination=self.session.model_destination,
+            grant_ids=("grant-stmt-november-charges",),
+            started_at_unix=self.session.started_at_unix,
+            expires_at_unix=self.session.expires_at_unix,
+            revoked_at_unix=None,
+            contract_version=self.session.contract_version,
+        )
+        with self.assertRaises(OnlyWhenSessionError) as ctx:
+            persist_session(self.ws, revived)
+        self.assertIn(REASON_REVOCATION_TERMINAL, str(ctx.exception))
+
+        with self.assertRaises(OnlyWhenSessionError):
+            read_session_snapshot(
+                self.ws,
+                self.session.session_id,
+                "stmt-november-charges",
+                now_unix=self.now + 2,
+            )
+
+        # Even a revoked persist that tries to expand the ceiling fails.
+        still_revoked = Session(
+            schema_version=self.session.schema_version,
+            session_id=self.session.session_id,
+            user_id=self.session.user_id,
+            agent=self.session.agent,
+            mode="propose_changes",
+            runtime_identity=self.session.runtime_identity,
+            policy_revision=self.session.policy_revision,
+            model_destination=self.session.model_destination,
+            grant_ids=(),
+            started_at_unix=self.session.started_at_unix,
+            expires_at_unix=self.session.expires_at_unix,
+            revoked_at_unix=self.now + 1,
+            contract_version=self.session.contract_version,
+        )
+        with self.assertRaises(OnlyWhenSessionError) as ctx2:
+            persist_session(self.ws, still_revoked)  # default ceiling expands
+        self.assertIn(REASON_AUTHORITY_INCREASE_REFUSED, str(ctx2.exception))
+
+    def test_p2_store_layer_blocks_open_and_reingest_after_revoke(self) -> None:
+        """P2: tombstone gates _open_source_fd and ingest_selected_snapshots."""
+        persist_session(self.ws, self.session)
+        self._ingest()
+        store = session_snapshot_root(self.ws, self.session.session_id)
+        entry_rel = None
+        for path in store.rglob("*.csv"):
+            entry_rel = path.relative_to(self.ws).as_posix()
+            break
+        self.assertIsNotNone(entry_rel)
+        end_session(self.ws, self.session.session_id, now_unix=self.now + 1)
+
+        with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+            onlywhen_snapshots._open_source_fd(
+                self.ws, entry_rel, kind="snapshot-store"
+            )
+        self.assertIn("revoked", str(ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenSnapshotError) as ctx2:
+            ingest_selected_snapshots(
+                self.ws,
+                self.session.session_id,
+                [
+                    SnapshotFileSelection(
+                        "stmt-november-charges-again",
+                        "fixtures/statements/november-charges.csv",
+                    ),
+                ],
+            )
+        self.assertIn("revoked", str(ctx2.exception).lower())
+        self.assertEqual(self.nov.read_bytes(), self.nov_before)
+
+    def test_p2_authority_ceiling_without_read_snapshot_denies(self) -> None:
+        """P2: shrinking ceiling to drop read_snapshot denies reads."""
+        persist_session(
+            self.ws,
+            self.session,
+            authority_ceiling=("read_snapshot", "analyze_only"),
+        )
+        self._ingest()
+        apply_authority_ceiling(
+            self.ws,
+            self.session.session_id,
+            ("analyze_only",),
+            now_unix=self.now,
+        )
+        control = load_session_control(self.ws, self.session.session_id)
+        ok, reason = session_allows_snapshot_read(
+            self.session, control, now_unix=self.now
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, REASON_AUTHORITY_CEILING)
+        with self.assertRaises(OnlyWhenSessionError) as ctx:
+            read_session_snapshot(
+                self.ws,
+                self.session.session_id,
+                "stmt-november-charges",
+                now_unix=self.now,
+            )
+        self.assertIn(REASON_AUTHORITY_CEILING, str(ctx.exception))
+
+    def test_p2_invalid_now_unix_fail_closed(self) -> None:
+        """P2: negative / non-int / non-finite clocks are refused."""
+        persist_session(self.ws, self.session)
+        for bad in (-1, -100, True, 1.5, float("nan"), float("inf"), "100"):
+            with self.assertRaises(OnlyWhenSessionError):
+                end_session(self.ws, self.session.session_id, now_unix=bad)  # type: ignore[arg-type]
+            with self.assertRaises(OnlyWhenSessionError):
+                assert_snapshot_read_allowed(
+                    self.ws, self.session.session_id, now_unix=bad  # type: ignore[arg-type]
+                )
+
+    def test_p2_detectable_tamper_of_session_control_denies(self) -> None:
+        """P2: clearing revoke bits while tombstone remains → inconsistent deny."""
+        persist_session(self.ws, self.session)
+        self._ingest()
+        end_session(self.ws, self.session.session_id, now_unix=self.now + 1)
+        tomb = session_dir(self.ws, self.session.session_id) / REVOKE_TOMBSTONE_FILENAME
+        self.assertTrue(tomb.is_file())
+
+        # Same-user rewrite of session+control to look active (tombstone left).
+        forged_session = self.session.to_dict()
+        forged_session["revoked_at_unix"] = None
+        forged_session["grant_ids"] = ["grant-stmt-november-charges"]
+        (session_dir(self.ws, self.session.session_id) / SESSION_FILENAME).write_text(
+            json.dumps(forged_session), encoding="utf-8"
+        )
+        forged_control = {
+            "schema_kind": "onlywhen.session_control",
+            "schema_version": 1,
+            "session_id": self.session.session_id,
+            "grants_revoked": False,
+            "revoked_at_unix": None,
+            "executor_started": False,
+            "in_flight": False,
+            "in_flight_reported_at_unix": None,
+            "authority_ceiling": ["read_snapshot", "analyze_only"],
+            "contract_version": 1,
+        }
+        (session_dir(self.ws, self.session.session_id) / CONTROL_FILENAME).write_text(
+            json.dumps(forged_control), encoding="utf-8"
+        )
+
+        with self.assertRaises(OnlyWhenSessionError) as ctx:
+            load_session(self.ws, self.session.session_id)
+        self.assertIn(REASON_INCONSISTENT_REVOCATION, str(ctx.exception))
+
+        with self.assertRaises(OnlyWhenSessionError) as ctx2:
+            load_session_control(self.ws, self.session.session_id)
+        self.assertIn(REASON_INCONSISTENT_REVOCATION, str(ctx2.exception))
+
+        # Store-layer gate still closed via tombstone.
+        with self.assertRaises((OnlyWhenSessionError, OnlyWhenSnapshotError)):
+            read_session_snapshot(
+                self.ws,
+                self.session.session_id,
+                "stmt-november-charges",
+                now_unix=self.now + 2,
+            )
+
+    def test_p3_inclusive_expiry_and_derived_evaluate_flags(self) -> None:
+        """P3: now == expires denies; evaluate derives expiry from session."""
+        persist_session(
+            self.ws,
+            self.session,
+            authority_ceiling=("read_snapshot", "analyze_only"),
+        )
+        self._ingest()
+        with self.assertRaises(OnlyWhenSessionError) as ctx:
+            read_session_snapshot(
+                self.ws,
+                self.session.session_id,
+                "stmt-november-charges",
+                now_unix=self.session.expires_at_unix,
+            )
+        self.assertIn(REASON_SESSION_EXPIRED, str(ctx.exception))
+
+        # Caller claims not expired, but session+now say expired → still only-shrink
+        # and refuse increase (derived).
+        with self.assertRaises(OnlyWhenSessionError):
+            evaluate_authority_after_trial_or_expiry(
+                ("read_snapshot", "analyze_only"),
+                ("read_snapshot", "analyze_only", "cloud_model"),
+                trial_expired=False,
+                session_expired=False,
+                session=self.session,
+                now_unix=self.session.expires_at_unix,
+            )
 
 
 if __name__ == "__main__":

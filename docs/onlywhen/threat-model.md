@@ -50,6 +50,11 @@ exclusivity, or that a gateway alone isolates an unrestricted host agent.
 6. Cloud disclosure: exact fields / destination shown before transmission;
    redaction is minimization, not anonymity.
 7. Stop / End session revokes new access; in-flight effects reported honestly.
+   OW-M1-09 enforces terminal revoke via create-once `revoked.tombstone`,
+   store-layer ingest/read gates, and fail-closed loads when session/control
+   disagree with the tombstone. **E2 residual remains:** a same-user attacker
+   who deletes the tombstone and rewrites a fully consistent active control
+   plane can forge local state (see T8 / §4).
 
 ---
 
@@ -77,6 +82,7 @@ exclusivity, or that a gateway alone isolates an unrestricted host agent.
 | T6 | Double execution / crash retry commits twice | Lease + recovery / abandon semantics; typed idempotent local patch | External systems without idempotency (out of first scope) |
 | T7 | Cloud model exfiltration inside allowlisted domain | Disclose fields; local-only mode disables cloud; minimize Private Answers payload | Content inside allowed request |
 | T8 | Same-user forges `approval.json` + event chain | Detect inconsistent planted approvals; optional Ed25519 with key unavailable to agent | Full rewrite of evidence still possible (E2) |
+| T8b | Same-user rewrites OnlyWhen session/control after End session | Create-once `revoked.tombstone`; store ingest/read refuse; inconsistent session/control vs tombstone deny (OW-M1-09) | Deleting tombstone **and** rewriting a consistent active tree still possible (E2) |
 | T9 | Companion LAN MITM | Default loopback; LAN requires TLS + fingerprint pin; no public control plane | Weak operator pairing hygiene |
 | T10 | Marking pending change “verified” from UI alone | Separate Activity states; green only after `verify` | Copy/marketing mistakes — review gates |
 | T11 | Spreadsheet formula injection in exports | Treat CSV as data; neutralize formula-leading cells on export | User opens hostile file outside app |
