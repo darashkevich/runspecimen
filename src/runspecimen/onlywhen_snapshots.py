@@ -7,27 +7,35 @@ selected paths. Never writes to source paths. No model calls. No network.
 Fail closed
 -----------
 * Path escape / ``..`` / absolute paths refuse.
-* Symlinks refused (``O_NOFOLLOW`` / ``lstat`` / ``fstat``).
+* Symlinks refused via **dirfd** component walks (``O_DIRECTORY|O_NOFOLLOW``
+  per directory component; leaf ``O_NOFOLLOW``). Leaf-only ``O_NOFOLLOW`` is
+  not enough — parent-component symlink TOCTOU is closed by holding dir fds.
 * Devices, fifos, sockets, and directories refuse.
 * Hardlinked sources (``st_nlink > 1``) refuse (alias / TOCTOU).
-* Destinations resolve under the session store root; create with
-  ``O_CREAT|O_EXCL|O_NOFOLLOW``.
+* Destinations created with ``O_CREAT|O_EXCL|O_NOFOLLOW`` relative to a held
+  parent dir fd (``os.mkdir(..., dir_fd=...)`` then reopen nofollow).
 * Oversized files (per-file or total) refuse.
+* Multi-select failure rolls back copies from that ingest (all-or-nothing).
+* Selections that collide after Unicode NFC + casefold refuse.
+* Platforms without ``dir_fd`` / ``O_DIRECTORY`` / ``O_NOFOLLOW`` refuse.
 
 Proposal ``target.path`` string traversal rules live in
 ``onlywhen_schemas.validate_onlywhen_relpath`` (wired into ``_parse_target``);
 filesystem symlink / hardlink checks for targets are
-``assert_proposal_target_path_safe`` here (OW-M1-01 deferred path work).
+``assert_proposal_target_path_safe`` here (same dirfd walk).
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat
+import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.onlywhen_schemas import (
@@ -39,9 +47,7 @@ from runspecimen.onlywhen_schemas import (
     validate_onlywhen_relpath,
 )
 from runspecimen.paths import (
-    ensure_dir,
     ensure_within,
-    open_regular_nofollow,
     resolve_workspace,
     validate_id,
     workspace_state_root,
@@ -188,7 +194,82 @@ def _require_positive_limit(value: int, label: str) -> int:
     return value
 
 
-def _assert_regular_fd_safe(fd: int, path: Path, *, allow_hardlink: bool = False) -> os.stat_result:
+def _fold_key(value: str) -> str:
+    """APFS-aware collision key: Unicode NFC then casefold."""
+    return unicodedata.normalize("NFC", value).casefold()
+
+
+def _assert_no_fold_collisions(parsed: Sequence[SnapshotFileSelection]) -> None:
+    """Refuse selections that collide after casefold + NFC (origins or store)."""
+    origin_keys: dict[str, str] = {}
+    resource_keys: dict[str, str] = {}
+    store_keys: dict[str, str] = {}
+    for item in parsed:
+        okey = _fold_key(item.source_relpath)
+        if okey in origin_keys:
+            raise OnlyWhenSnapshotError(
+                "selections collide after NFC+casefold on source_relpath: "
+                f"{origin_keys[okey]!r} vs {item.source_relpath!r}"
+            )
+        origin_keys[okey] = item.source_relpath
+
+        rkey = _fold_key(item.resource_id)
+        if rkey in resource_keys:
+            raise OnlyWhenSnapshotError(
+                "selections collide after NFC+casefold on resource_id: "
+                f"{resource_keys[rkey]!r} vs {item.resource_id!r}"
+            )
+        resource_keys[rkey] = item.resource_id
+
+        basename = PurePosixPath(item.source_relpath).name
+        skey = _fold_key(f"{item.resource_id}/{basename}")
+        if skey in store_keys:
+            raise OnlyWhenSnapshotError(
+                "selections collide after NFC+casefold on store path: "
+                f"{store_keys[skey]!r} vs {item.resource_id}/{basename}"
+            )
+        store_keys[skey] = f"{item.resource_id}/{basename}"
+
+
+def _require_dir_fd_support() -> None:
+    """Fail closed unless POSIX dir_fd + O_DIRECTORY + O_NOFOLLOW exist."""
+    if os.name != "posix":
+        raise OnlyWhenSnapshotError(
+            "snapshot ingestion requires POSIX dir_fd path walks"
+        )
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise OnlyWhenSnapshotError(
+            "snapshot ingestion requires O_DIRECTORY and O_NOFOLLOW"
+        )
+
+
+def _cloexec(flags: int) -> int:
+    if hasattr(os, "O_CLOEXEC"):
+        return flags | os.O_CLOEXEC
+    return flags
+
+
+def _close_quiet(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _assert_fd_is_dir(fd: int, *, label: str) -> os.stat_result:
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OnlyWhenSnapshotError(f"{label} is not a directory")
+    if stat.S_ISLNK(info.st_mode):
+        raise OnlyWhenSnapshotError(f"{label} is a symlink")
+    return info
+
+
+def _assert_regular_fd_safe(
+    fd: int, path: Path, *, allow_hardlink: bool = False
+) -> os.stat_result:
     """Refuse non-regular / symlink / multi-link fds after open."""
     info = os.fstat(fd)
     mode = info.st_mode
@@ -196,7 +277,9 @@ def _assert_regular_fd_safe(fd: int, path: Path, *, allow_hardlink: bool = False
         raise OnlyWhenSnapshotError(f"refusing symlink: {path}")
     if not stat.S_ISREG(mode):
         if stat.S_ISDIR(mode):
-            raise OnlyWhenSnapshotError(f"refusing directory (not a regular file): {path}")
+            raise OnlyWhenSnapshotError(
+                f"refusing directory (not a regular file): {path}"
+            )
         if stat.S_ISFIFO(mode):
             raise OnlyWhenSnapshotError(f"refusing fifo: {path}")
         if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
@@ -211,30 +294,345 @@ def _assert_regular_fd_safe(fd: int, path: Path, *, allow_hardlink: bool = False
     return info
 
 
-def _lstat_refuse_special(path: Path) -> os.stat_result:
-    """Pre-open lstat refuse for symlink / non-regular / hardlink."""
+def _open_root_dir(root: Path) -> int:
+    """Open ``root`` as a directory without following a final symlink."""
+    _require_dir_fd_support()
+    if root.is_symlink():
+        raise OnlyWhenSnapshotError(f"refusing symlink root: {root}")
+    flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        info = os.lstat(path)
-    except FileNotFoundError as exc:
-        raise OnlyWhenSnapshotError(f"source does not exist: {path}") from exc
+        fd = os.open(str(root), flags)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+            raise OnlyWhenSnapshotError(f"refusing symlink root: {root}") from exc
+        raise OnlyWhenSnapshotError(f"cannot open root directory: {root}") from exc
+    try:
+        _assert_fd_is_dir(fd, label=f"root {root}")
+    except Exception:
+        _close_quiet(fd)
+        raise
+    return fd
+
+
+def _open_dir_component(parent_fd: int, name: str, *, label: str) -> int:
+    """Open one directory component relative to ``parent_fd`` (nofollow)."""
+    # Nofollow lstat first: a symlink yields ENOTDIR under O_DIRECTORY on some
+    # kernels; classify it explicitly as a symlink refusal.
+    try:
+        pre = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd stat unsupported on this platform (fail closed)"
+        ) from exc
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err == errno.ENOENT:
+            raise OnlyWhenSnapshotError(
+                f"missing or non-directory component {name!r} ({label})"
+            ) from exc
+        raise OnlyWhenSnapshotError(
+            f"cannot lstat directory component {name!r} ({label})"
+        ) from exc
+    if stat.S_ISLNK(pre.st_mode):
+        raise OnlyWhenSnapshotError(
+            f"refusing symlink directory component {name!r} ({label})"
+        )
+    if not stat.S_ISDIR(pre.st_mode):
+        raise OnlyWhenSnapshotError(
+            f"missing or non-directory component {name!r} ({label})"
+        )
+
+    flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd opens unsupported on this platform (fail closed)"
+        ) from exc
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err in {errno.ELOOP, errno.EPERM}:
+            raise OnlyWhenSnapshotError(
+                f"refusing symlink directory component {name!r} ({label})"
+            ) from exc
+        if err in {errno.ENOENT, errno.ENOTDIR}:
+            raise OnlyWhenSnapshotError(
+                f"missing or non-directory component {name!r} ({label})"
+            ) from exc
+        raise OnlyWhenSnapshotError(
+            f"cannot open directory component {name!r} ({label})"
+        ) from exc
+    try:
+        _assert_fd_is_dir(fd, label=f"component {name!r} ({label})")
+    except Exception:
+        _close_quiet(fd)
+        raise
+    return fd
+
+
+def _mkdir_and_open_dir_component(parent_fd: int, name: str, *, label: str) -> int:
+    """Create ``name`` under ``parent_fd`` if needed; return nofollow dir fd."""
+    try:
+        return _open_dir_component(parent_fd, name, label=label)
+    except OnlyWhenSnapshotError:
+        pass
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd mkdir unsupported on this platform (fail closed)"
+        ) from exc
+    except FileExistsError:
+        # Exists but was not openable as a nofollow directory (symlink/file).
+        return _open_dir_component(parent_fd, name, label=label)
+    except OSError as exc:
+        if getattr(exc, "errno", None) == errno.EEXIST:
+            return _open_dir_component(parent_fd, name, label=label)
+        raise OnlyWhenSnapshotError(
+            f"cannot create directory component {name!r} ({label})"
+        ) from exc
+    return _open_dir_component(parent_fd, name, label=label)
+
+
+def _confirm_parent_path_matches_fd(parent_path: Path, parent_fd: int) -> None:
+    """Detect parent-dir symlink / retarget TOCTOU after the dir fd is held."""
+    try:
+        path_info = os.lstat(parent_path)
+    except OSError as exc:
+        raise OnlyWhenSnapshotError(
+            f"parent path vanished during walk (TOCTOU): {parent_path}"
+        ) from exc
+    if stat.S_ISLNK(path_info.st_mode):
+        raise OnlyWhenSnapshotError(
+            f"parent path became a symlink (TOCTOU): {parent_path}"
+        )
+    if not stat.S_ISDIR(path_info.st_mode):
+        raise OnlyWhenSnapshotError(
+            f"parent path is no longer a directory (TOCTOU): {parent_path}"
+        )
+    fd_info = os.fstat(parent_fd)
+    if (path_info.st_dev, path_info.st_ino) != (fd_info.st_dev, fd_info.st_ino):
+        raise OnlyWhenSnapshotError(
+            f"parent path retargeted (TOCTOU): {parent_path}"
+        )
+
+
+def _after_parent_dir_opened(kind: str, parent_path: Path, leaf_name: str) -> None:
+    """Test seam for deterministic parent-dir symlink swap races.
+
+    Production is a no-op. Tests monkeypatch this to replace ``parent_path``
+    with a symlink after the parent dir fd is held and before the leaf open.
+    """
+    return None
+
+
+@contextmanager
+def _held_dir_walk(
+    root: Path,
+    dir_parts: Sequence[str],
+    *,
+    create: bool,
+    label: str,
+) -> Iterator[tuple[int, Path]]:
+    """Yield ``(parent_fd, parent_path)`` for the directory holding the leaf.
+
+    Opens ``root`` then each component with ``O_DIRECTORY|O_NOFOLLOW`` (and
+    ``os.mkdir(..., dir_fd=...)`` when ``create``). All dir fds are closed on
+    exit. The yielded ``parent_fd`` remains valid until the context exits.
+    """
+    root_fd = _open_root_dir(root)
+    owned: list[int] = [root_fd]
+    try:
+        current_fd = root_fd
+        current_path = root
+        for name in dir_parts:
+            if create:
+                child = _mkdir_and_open_dir_component(
+                    current_fd, name, label=label
+                )
+            else:
+                child = _open_dir_component(current_fd, name, label=label)
+            owned.append(child)
+            current_fd = child
+            current_path = current_path / name
+        yield current_fd, current_path
+    finally:
+        for fd in reversed(owned):
+            _close_quiet(fd)
+
+
+def _lstatat(parent_fd: int, name: str, *, path_label: Path) -> os.stat_result:
+    """``fstatat``-style nofollow lookup relative to ``parent_fd``."""
+    try:
+        return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd stat unsupported on this platform (fail closed)"
+        ) from exc
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err == errno.ENOENT:
+            raise OnlyWhenSnapshotError(f"source does not exist: {path_label}") from exc
+        raise OnlyWhenSnapshotError(
+            f"cannot lstat path component {name!r}: {path_label}"
+        ) from exc
+
+
+def _refuse_special_lstat(info: os.stat_result, path_label: Path) -> None:
     mode = info.st_mode
     if stat.S_ISLNK(mode):
-        raise OnlyWhenSnapshotError(f"refusing symlink: {path}")
+        raise OnlyWhenSnapshotError(f"refusing symlink: {path_label}")
     if not stat.S_ISREG(mode):
         if stat.S_ISDIR(mode):
-            raise OnlyWhenSnapshotError(f"refusing directory (not a regular file): {path}")
+            raise OnlyWhenSnapshotError(
+                f"refusing directory (not a regular file): {path_label}"
+            )
         if stat.S_ISFIFO(mode):
-            raise OnlyWhenSnapshotError(f"refusing fifo: {path}")
+            raise OnlyWhenSnapshotError(f"refusing fifo: {path_label}")
         if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
-            raise OnlyWhenSnapshotError(f"refusing device node: {path}")
+            raise OnlyWhenSnapshotError(f"refusing device node: {path_label}")
         if stat.S_ISSOCK(mode):
-            raise OnlyWhenSnapshotError(f"refusing socket: {path}")
-        raise OnlyWhenSnapshotError(f"refusing non-regular file: {path}")
+            raise OnlyWhenSnapshotError(f"refusing socket: {path_label}")
+        raise OnlyWhenSnapshotError(f"refusing non-regular file: {path_label}")
     if info.st_nlink > 1:
         raise OnlyWhenSnapshotError(
-            f"refusing hardlinked source (st_nlink={info.st_nlink}): {path}"
+            f"refusing hardlinked source (st_nlink={info.st_nlink}): {path_label}"
         )
-    return info
+
+
+def _open_leaf_readonly(parent_fd: int, name: str, *, path_label: Path) -> int:
+    # Refuse fifo/device/symlink via nofollow lstat *before* open so a fifo
+    # cannot block O_RDONLY forever.
+    _refuse_special_lstat(
+        _lstatat(parent_fd, name, path_label=path_label), path_label
+    )
+    flags = _cloexec(os.O_RDONLY | os.O_NOFOLLOW)
+    if hasattr(os, "O_NONBLOCK"):
+        # Extra safety if a fifo appears between lstat and open.
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd opens unsupported on this platform (fail closed)"
+        ) from exc
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err in {errno.ELOOP, errno.EPERM}:
+            raise OnlyWhenSnapshotError(f"refusing symlink: {path_label}") from exc
+        if err in {errno.ENOENT, errno.ENXIO}:
+            raise OnlyWhenSnapshotError(f"source does not exist: {path_label}") from exc
+        raise OnlyWhenSnapshotError(
+            f"cannot open regular file without following a link: {path_label}"
+        ) from exc
+    try:
+        _assert_regular_fd_safe(fd, path_label, allow_hardlink=False)
+        # Clear O_NONBLOCK for subsequent reads on platforms that set it.
+        if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+    except Exception:
+        _close_quiet(fd)
+        raise
+    return fd
+
+
+def _create_leaf_exclusive(parent_fd: int, name: str, *, path_label: Path) -> int:
+    # If the name already exists (including as a fifo/symlink), refuse before create.
+    try:
+        _lstatat(parent_fd, name, path_label=path_label)
+    except OnlyWhenSnapshotError as exc:
+        if "does not exist" not in str(exc):
+            raise
+    else:
+        raise OnlyWhenSnapshotError(
+            f"snapshot destination already exists: {path_label}"
+        )
+    flags = _cloexec(os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
+    try:
+        fd = os.open(name, flags, 0o644, dir_fd=parent_fd)
+    except TypeError as exc:
+        raise OnlyWhenSnapshotError(
+            "dir_fd opens unsupported on this platform (fail closed)"
+        ) from exc
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err in {errno.ELOOP, errno.EPERM}:
+            raise OnlyWhenSnapshotError(
+                f"refusing symlink destination: {path_label}"
+            ) from exc
+        if err == errno.EEXIST:
+            raise OnlyWhenSnapshotError(
+                f"snapshot destination already exists: {path_label}"
+            ) from exc
+        raise OnlyWhenSnapshotError(
+            f"cannot create snapshot destination: {path_label}"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OnlyWhenSnapshotError(
+                f"snapshot destination is not a regular file: {path_label}"
+            )
+    except Exception:
+        _close_quiet(fd)
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+def _unlink_leaf(parent_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except TypeError:
+        pass
+    except OSError:
+        pass
+
+
+def _hash_fd(fd: int, *, byte_limit: int, path_label: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        block = os.read(fd, _CHUNK)
+        if not block:
+            break
+        total += len(block)
+        if total > byte_limit:
+            raise OnlyWhenSnapshotError(
+                f"source exceeds per-file byte_limit ({byte_limit}): {path_label}"
+            )
+        digest.update(block)
+    return digest.hexdigest(), total
+
+
+def _open_source_fd(
+    workspace: Path, rel: str, *, kind: str = "source"
+) -> tuple[int, Path]:
+    """Dirfd-walk ``rel`` under ``workspace``; return (leaf_fd, abs_path)."""
+    parts = PurePosixPath(rel).parts
+    if not parts:
+        raise OnlyWhenSnapshotError(f"{kind} path is empty")
+    *dir_parts, leaf = parts
+    abs_path = workspace.joinpath(*parts)
+    leaf_fd: int | None = None
+    with _held_dir_walk(
+        workspace, dir_parts, create=False, label=rel
+    ) as (parent_fd, parent_path):
+        _after_parent_dir_opened(kind, parent_path, leaf)
+        _confirm_parent_path_matches_fd(parent_path, parent_fd)
+        opened = _open_leaf_readonly(parent_fd, leaf, path_label=abs_path)
+        try:
+            _confirm_parent_path_matches_fd(parent_path, parent_fd)
+        except OnlyWhenSnapshotError:
+            _close_quiet(opened)
+            raise
+        leaf_fd = opened
+    if leaf_fd is None:
+        raise OnlyWhenSnapshotError(f"internal: dir walk produced no fd for {rel}")
+    return leaf_fd, abs_path
 
 
 def assert_proposal_target_path_safe(
@@ -243,142 +641,211 @@ def assert_proposal_target_path_safe(
     *,
     must_exist: bool = False,
 ) -> Path:
-    """Resolve ``Proposal.target.path`` under workspace; refuse escape / symlink.
+    """Resolve ``Proposal.target.path`` under workspace via dirfd walk.
 
-    String-level rules match ``validate_onlywhen_relpath``. When the path
-    exists, it must be a regular file opened without following links. Hardlink
-    refusal applies to existing targets the same way as snapshot sources.
+    String-level rules match ``validate_onlywhen_relpath``. Existing targets
+    must open as regular files without following links. Hardlink refusal
+    applies to existing targets the same way as snapshot sources.
     """
     ws = resolve_workspace(workspace)
     rel = _relpath_or_snapshot_error(path_str, label="target.path")
+    parts = PurePosixPath(rel).parts
+    *dir_parts, leaf = parts
+    abs_path = ws.joinpath(*parts)
     try:
-        abs_path = ensure_within(ws, Path(rel), label="target.path")
+        ensure_within(ws, abs_path, label="target.path")
     except PathEscapeError as exc:
         raise OnlyWhenSnapshotError(str(exc)) from exc
 
-    # Refuse symlink components on the relative chain under the workspace.
-    cursor = ws
-    for part in PurePosixPath(rel).parts:
-        cursor = cursor / part
-        if cursor.is_symlink():
-            raise OnlyWhenSnapshotError(
-                f"target.path refuses symlink component: {cursor}"
-            )
-
-    if abs_path.exists() or abs_path.is_symlink():
-        if abs_path.is_symlink():
-            raise OnlyWhenSnapshotError(f"target.path refuses symlink: {abs_path}")
-        _lstat_refuse_special(abs_path)
-        fd = open_regular_nofollow(abs_path, os.O_RDONLY)
+    with _held_dir_walk(
+        ws, dir_parts, create=False, label=f"target.path:{rel}"
+    ) as (parent_fd, parent_path):
+        _after_parent_dir_opened("target", parent_path, leaf)
+        _confirm_parent_path_matches_fd(parent_path, parent_fd)
         try:
-            _assert_regular_fd_safe(fd, abs_path, allow_hardlink=False)
+            leaf_fd = _open_leaf_readonly(parent_fd, leaf, path_label=abs_path)
+        except OnlyWhenSnapshotError as exc:
+            if must_exist:
+                raise
+            msg = str(exc).lower()
+            if "does not exist" in msg or "missing" in msg:
+                # Leaf absent is OK when must_exist is False; still refuse
+                # if a symlink occupies the name (caught as refusing symlink).
+                return abs_path
+            raise
+        try:
+            _assert_regular_fd_safe(leaf_fd, abs_path, allow_hardlink=False)
+            _confirm_parent_path_matches_fd(parent_path, parent_fd)
         finally:
-            os.close(fd)
-    elif must_exist:
-        raise OnlyWhenSnapshotError(f"target.path does not exist: {abs_path}")
+            _close_quiet(leaf_fd)
     return abs_path
 
 
-def _copy_source_to_store(
-    src: Path,
-    dest: Path,
+def _ensure_store_tree(workspace: Path, store_rel_parts: Sequence[str]) -> Path:
+    """Create ``workspace/store_rel_parts`` via dirfd mkdir walk; return path."""
+    if not store_rel_parts:
+        raise OnlyWhenSnapshotError("store path is empty")
+    with _held_dir_walk(
+        workspace,
+        store_rel_parts,
+        create=True,
+        label="/".join(store_rel_parts),
+    ) as (_fd, path):
+        _confirm_parent_path_matches_fd(path, _fd)
+    return workspace.joinpath(*store_rel_parts)
+
+
+def _copy_source_to_store_dirfd(
+    workspace: Path,
+    source_rel: str,
+    store_root: Path,
+    resource_id: str,
     *,
     byte_limit: int,
-) -> tuple[str, int]:
-    """Copy ``src`` → ``dest`` with nofollow opens; return (sha256, size).
+) -> tuple[str, int, Path]:
+    """Copy source → store using dirfd walks; return (sha256, size, dest_path).
 
-    Never mutates ``src``. Destination must not already exist (``O_EXCL``).
+    Never mutates the source. Destination leaf is ``O_CREAT|O_EXCL|O_NOFOLLOW``
+    relative to a held parent dir fd under ``store_root``.
     """
-    _lstat_refuse_special(src)
-    ensure_dir(dest.parent)
-    if dest.exists() or dest.is_symlink():
-        raise OnlyWhenSnapshotError(f"snapshot destination already exists: {dest}")
+    basename = PurePosixPath(source_rel).name
+    dest_path = store_root / resource_id / basename
+    store_rel_to_ws = dest_path.relative_to(workspace).as_posix()
 
-    flags_in = os.O_RDONLY
-    if hasattr(os, "O_CLOEXEC"):
-        flags_in |= os.O_CLOEXEC
-    in_fd = open_regular_nofollow(src, flags_in)
-    try:
-        _assert_regular_fd_safe(in_fd, src, allow_hardlink=False)
-        flags_out = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_CLOEXEC"):
-            flags_out |= os.O_CLOEXEC
-        if hasattr(os, "O_NOFOLLOW"):
-            flags_out |= os.O_NOFOLLOW
+    # --- Source: open via dirfd, hash while streaming into dest ---
+    src_parts = PurePosixPath(source_rel).parts
+    *src_dirs, src_leaf = src_parts
+    abs_src = workspace.joinpath(*src_parts)
+
+    dest_rel_parts = PurePosixPath(
+        store_root.relative_to(workspace).as_posix()
+    ).parts + (resource_id,)
+
+    # Open source parent + leaf, then dest parent + create leaf, while holding
+    # both parent dir fds. Nested walks keep both fd chains alive.
+    with _held_dir_walk(
+        workspace, src_dirs, create=False, label=source_rel
+    ) as (src_parent_fd, src_parent_path):
+        _after_parent_dir_opened("source", src_parent_path, src_leaf)
+        _confirm_parent_path_matches_fd(src_parent_path, src_parent_fd)
+        in_fd = _open_leaf_readonly(
+            src_parent_fd, src_leaf, path_label=abs_src
+        )
         try:
-            out_fd = os.open(str(dest), flags_out, 0o644)
-        except OSError as exc:
-            raise OnlyWhenSnapshotError(
-                f"cannot create snapshot destination: {dest}"
-            ) from exc
-        try:
-            out_info = os.fstat(out_fd)
-            if not stat.S_ISREG(out_info.st_mode):
-                raise OnlyWhenSnapshotError(
-                    f"snapshot destination is not a regular file: {dest}"
+            _confirm_parent_path_matches_fd(src_parent_path, src_parent_fd)
+            with _held_dir_walk(
+                workspace,
+                dest_rel_parts,
+                create=True,
+                label=store_rel_to_ws,
+            ) as (dest_parent_fd, dest_parent_path):
+                _after_parent_dir_opened(
+                    "dest", dest_parent_path, basename
                 )
-            digest = hashlib.sha256()
-            total = 0
-            while True:
-                block = os.read(in_fd, _CHUNK)
-                if not block:
-                    break
-                total += len(block)
-                if total > byte_limit:
-                    raise OnlyWhenSnapshotError(
-                        f"source exceeds per-file byte_limit ({byte_limit}): {src}"
+                _confirm_parent_path_matches_fd(
+                    dest_parent_path, dest_parent_fd
+                )
+                out_fd = _create_leaf_exclusive(
+                    dest_parent_fd, basename, path_label=dest_path
+                )
+                try:
+                    _confirm_parent_path_matches_fd(
+                        dest_parent_path, dest_parent_fd
                     )
-                digest.update(block)
-                written = 0
-                while written < len(block):
-                    n = os.write(out_fd, block[written:])
-                    if n <= 0:
+                    digest = hashlib.sha256()
+                    total = 0
+                    while True:
+                        block = os.read(in_fd, _CHUNK)
+                        if not block:
+                            break
+                        total += len(block)
+                        if total > byte_limit:
+                            raise OnlyWhenSnapshotError(
+                                f"source exceeds per-file byte_limit "
+                                f"({byte_limit}): {abs_src}"
+                            )
+                        digest.update(block)
+                        written = 0
+                        while written < len(block):
+                            n = os.write(out_fd, block[written:])
+                            if n <= 0:
+                                raise OnlyWhenSnapshotError(
+                                    f"short write while copying to {dest_path}"
+                                )
+                            written += n
+                    recheck = os.fstat(in_fd)
+                    if (
+                        not stat.S_ISREG(recheck.st_mode)
+                        or recheck.st_nlink > 1
+                    ):
                         raise OnlyWhenSnapshotError(
-                            f"short write while copying to {dest}"
+                            f"source changed during copy (fail closed): {abs_src}"
                         )
-                    written += n
-            # Re-check source inode after copy (TOCTOU: type/nlink swap).
-            recheck = os.fstat(in_fd)
-            if not stat.S_ISREG(recheck.st_mode) or recheck.st_nlink > 1:
-                raise OnlyWhenSnapshotError(
-                    f"source changed during copy (fail closed): {src}"
-                )
-            os.fsync(out_fd)
-        except Exception:
-            os.close(out_fd)
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(out_fd)
-    finally:
-        os.close(in_fd)
+                    out_info = os.fstat(out_fd)
+                    if out_info.st_nlink != 1 or not stat.S_ISREG(
+                        out_info.st_mode
+                    ):
+                        raise OnlyWhenSnapshotError(
+                            "snapshot destination is not a single-link "
+                            f"regular file: {dest_path}"
+                        )
+                    in_info = os.fstat(in_fd)
+                    if (
+                        out_info.st_dev == in_info.st_dev
+                        and out_info.st_ino == in_info.st_ino
+                    ):
+                        raise OnlyWhenSnapshotError(
+                            "snapshot destination must not share inode "
+                            f"with source: {dest_path}"
+                        )
+                    # Final TOCTOU check before success.
+                    _confirm_parent_path_matches_fd(
+                        dest_parent_path, dest_parent_fd
+                    )
+                    _confirm_parent_path_matches_fd(
+                        src_parent_path, src_parent_fd
+                    )
+                    os.fsync(out_fd)
+                except Exception:
+                    _close_quiet(out_fd)
+                    _unlink_leaf(dest_parent_fd, basename)
+                    raise
+                else:
+                    _close_quiet(out_fd)
+        finally:
+            _close_quiet(in_fd)
 
-    # Destination must remain a distinct regular file (not a link to source).
-    dest_info = os.lstat(dest)
-    if dest_info.st_nlink != 1 or not stat.S_ISREG(dest_info.st_mode):
+    return digest.hexdigest(), total, dest_path
+
+
+def _hash_source_rel(
+    workspace: Path, rel: str, *, byte_limit: int
+) -> tuple[str, int]:
+    fd, abs_path = _open_source_fd(workspace, rel, kind="source")
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        return _hash_fd(fd, byte_limit=byte_limit, path_label=abs_path)
+    finally:
+        _close_quiet(fd)
+
+
+def _rollback_created(paths: Sequence[Path]) -> None:
+    """Best-effort remove copies created during a failed ingest call."""
+    for path in reversed(list(paths)):
         try:
-            dest.unlink(missing_ok=True)
+            if path.is_symlink():
+                path.unlink(missing_ok=True)
+            elif path.is_file():
+                path.unlink(missing_ok=True)
         except OSError:
             pass
-        raise OnlyWhenSnapshotError(
-            f"snapshot destination is not a single-link regular file: {dest}"
-        )
-    src_info = os.lstat(src)
-    if (
-        dest_info.st_dev == src_info.st_dev
-        and dest_info.st_ino == src_info.st_ino
-    ):
+        # Remove empty resource dir if we created it for this copy.
         try:
-            dest.unlink(missing_ok=True)
+            parent = path.parent
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
         except OSError:
             pass
-        raise OnlyWhenSnapshotError(
-            f"snapshot destination must not share inode with source: {dest}"
-        )
-    return digest.hexdigest(), total
 
 
 def ingest_selected_snapshots(
@@ -399,8 +866,10 @@ def ingest_selected_snapshots(
 
     The grant list contains **only** the selected origins that were ingested.
     Source files are never written. Fail closed on escape / symlink / special
-    files / hardlinks / size bounds.
+    files / hardlinks / size bounds. Multi-select failures roll back copies
+    created in this call (all-or-nothing).
     """
+    _require_dir_fd_support()
     if isinstance(schema_version, bool) or not isinstance(schema_version, int):
         raise OnlyWhenSnapshotError("schema_version must be a JSON integer")
     if schema_version not in SUPPORTED_SNAPSHOT_SCHEMA_VERSIONS:
@@ -424,8 +893,16 @@ def ingest_selected_snapshots(
 
     ws = resolve_workspace(workspace)
     sid = validate_id(session_id)
-    store_root = session_snapshot_root(ws, sid)
-    ensure_dir(store_root)
+
+    # Create store root via dirfd walk under the workspace.
+    store_rel_parts = (
+        ".runspecimen",
+        ONLYWHEN_STATE_SUBDIR,
+        SESSIONS_DIRNAME,
+        sid,
+        SNAPSHOTS_DIRNAME,
+    )
+    store_root = _ensure_store_tree(ws, store_rel_parts)
     try:
         ensure_within(ws, store_root, label="snapshot store root")
     except PathEscapeError as exc:
@@ -455,143 +932,103 @@ def ingest_selected_snapshots(
             )
         seen_resources.add(item.resource_id)
         seen_origins.add(item.source_relpath)
+    _assert_no_fold_collisions(parsed)
 
     entries: list[SnapshotEntry] = []
     grants: list[DataGrant] = []
+    created: list[Path] = []
     total_bytes = 0
-    # Capture source digests before copy to prove sources were not written.
-    source_before: dict[str, tuple[str, int]] = {}
 
-    for item in parsed:
-        try:
-            src = ensure_within(ws, Path(item.source_relpath), label="source_relpath")
-        except PathEscapeError as exc:
-            raise OnlyWhenSnapshotError(str(exc)) from exc
-
-        # Refuse symlink components on the relative chain.
-        cursor = ws
-        for part in PurePosixPath(item.source_relpath).parts:
-            cursor = cursor / part
-            if cursor.is_symlink():
-                raise OnlyWhenSnapshotError(
-                    f"refusing symlink path component: {cursor}"
-                )
-
-        before_hash, before_size = _hash_source_nofollow(src, byte_limit=per_file)
-        source_before[item.source_relpath] = (before_hash, before_size)
-
-        basename = PurePosixPath(item.source_relpath).name
-        # resource_id is already validate_id-safe; nest under store root.
-        dest_dir = store_root / item.resource_id
-        ensure_dir(dest_dir)
-        try:
-            ensure_within(store_root, dest_dir, label="snapshot resource dir")
-        except PathEscapeError as exc:
-            raise OnlyWhenSnapshotError(str(exc)) from exc
-        dest = dest_dir / basename
-        try:
-            ensure_within(store_root, dest, label="snapshot destination")
-        except PathEscapeError as exc:
-            raise OnlyWhenSnapshotError(str(exc)) from exc
-
-        digest, size = _copy_source_to_store(src, dest, byte_limit=per_file)
-        if digest != before_hash or size != before_size:
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise OnlyWhenSnapshotError(
-                f"source digest changed during ingest (fail closed): {src}"
-            )
-        total_bytes += size
-        if total_bytes > total_limit:
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise OnlyWhenSnapshotError(
-                f"selections exceed total_byte_limit ({total_limit})"
-            )
-
-        # Prove source unchanged after copy.
-        after_hash, after_size = _hash_source_nofollow(src, byte_limit=per_file)
-        if after_hash != before_hash or after_size != before_size:
-            raise OnlyWhenSnapshotError(
-                f"source file changed during ingest (fail closed): {src}"
-            )
-
-        store_rel = dest.relative_to(ws).as_posix()
-        grant_id = f"grant-{item.resource_id}"
-        try:
-            grant = parse_data_grant(
-                {
-                    "schema_kind": SCHEMA_KIND_DATA_GRANT,
-                    "schema_version": 1,
-                    "grant_id": grant_id,
-                    "resource_id": item.resource_id,
-                    "snapshot_sha256": digest,
-                    "origin": item.source_relpath,
-                    "permitted_operations": list(ops),
-                    "sensitivity": sensitivity,
-                    "row_limit": row_limit,
-                    "byte_limit": per_file,
-                    "retention": retention,
-                    "allowed_destinations": list(allowed_destinations),
-                    "contract_version": 1,
-                }
-            )
-        except OnlyWhenSchemaError as exc:
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise OnlyWhenSnapshotError(f"grant construction failed: {exc}") from exc
-        entries.append(
-            SnapshotEntry(
-                resource_id=item.resource_id,
-                origin=item.source_relpath,
-                store_relpath=store_rel,
-                snapshot_sha256=digest,
-                byte_size=size,
-                grant_id=grant.grant_id,
-            )
-        )
-        grants.append(grant)
-
-    result = SnapshotIngestResult(
-        schema_version=schema_version,
-        session_id=sid,
-        store_root_relpath=store_root.relative_to(ws).as_posix(),
-        entries=tuple(entries),
-        grants=tuple(grants),
-    )
-    _write_manifest(store_root, result)
-    return result
-
-
-def _hash_source_nofollow(src: Path, *, byte_limit: int) -> tuple[str, int]:
-    _lstat_refuse_special(src)
-    flags = os.O_RDONLY
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
-    fd = open_regular_nofollow(src, flags)
     try:
-        _assert_regular_fd_safe(fd, src, allow_hardlink=False)
-        digest = hashlib.sha256()
-        total = 0
-        while True:
-            block = os.read(fd, _CHUNK)
-            if not block:
-                break
-            total += len(block)
-            if total > byte_limit:
-                raise OnlyWhenSnapshotError(
-                    f"source exceeds per-file byte_limit ({byte_limit}): {src}"
+        for item in parsed:
+            try:
+                ensure_within(
+                    ws, Path(item.source_relpath), label="source_relpath"
                 )
-            digest.update(block)
-        return digest.hexdigest(), total
-    finally:
-        os.close(fd)
+            except PathEscapeError as exc:
+                raise OnlyWhenSnapshotError(str(exc)) from exc
+
+            before_hash, before_size = _hash_source_rel(
+                ws, item.source_relpath, byte_limit=per_file
+            )
+
+            digest, size, dest = _copy_source_to_store_dirfd(
+                ws,
+                item.source_relpath,
+                store_root,
+                item.resource_id,
+                byte_limit=per_file,
+            )
+            created.append(dest)
+
+            if digest != before_hash or size != before_size:
+                raise OnlyWhenSnapshotError(
+                    "source digest changed during ingest (fail closed): "
+                    f"{item.source_relpath}"
+                )
+            total_bytes += size
+            if total_bytes > total_limit:
+                raise OnlyWhenSnapshotError(
+                    f"selections exceed total_byte_limit ({total_limit})"
+                )
+
+            after_hash, after_size = _hash_source_rel(
+                ws, item.source_relpath, byte_limit=per_file
+            )
+            if after_hash != before_hash or after_size != before_size:
+                raise OnlyWhenSnapshotError(
+                    "source file changed during ingest (fail closed): "
+                    f"{item.source_relpath}"
+                )
+
+            store_rel = dest.relative_to(ws).as_posix()
+            grant_id = f"grant-{item.resource_id}"
+            try:
+                grant = parse_data_grant(
+                    {
+                        "schema_kind": SCHEMA_KIND_DATA_GRANT,
+                        "schema_version": 1,
+                        "grant_id": grant_id,
+                        "resource_id": item.resource_id,
+                        "snapshot_sha256": digest,
+                        "origin": item.source_relpath,
+                        "permitted_operations": list(ops),
+                        "sensitivity": sensitivity,
+                        "row_limit": row_limit,
+                        "byte_limit": per_file,
+                        "retention": retention,
+                        "allowed_destinations": list(allowed_destinations),
+                        "contract_version": 1,
+                    }
+                )
+            except OnlyWhenSchemaError as exc:
+                raise OnlyWhenSnapshotError(
+                    f"grant construction failed: {exc}"
+                ) from exc
+            entries.append(
+                SnapshotEntry(
+                    resource_id=item.resource_id,
+                    origin=item.source_relpath,
+                    store_relpath=store_rel,
+                    snapshot_sha256=digest,
+                    byte_size=size,
+                    grant_id=grant.grant_id,
+                )
+            )
+            grants.append(grant)
+
+        result = SnapshotIngestResult(
+            schema_version=schema_version,
+            session_id=sid,
+            store_root_relpath=store_root.relative_to(ws).as_posix(),
+            entries=tuple(entries),
+            grants=tuple(grants),
+        )
+        _write_manifest(store_root, result)
+        return result
+    except Exception:
+        _rollback_created(created)
+        raise
 
 
 def _write_manifest(store_root: Path, result: SnapshotIngestResult) -> None:
@@ -601,9 +1038,7 @@ def _write_manifest(store_root: Path, result: SnapshotIngestResult) -> None:
     from runspecimen.atomic import atomic_write_json
 
     manifest_path = store_root / MANIFEST_FILENAME
-    # atomic_write_json expects a path under a writable dir; store_root is ours.
     payload = result.to_dict()
-    # Ensure JSON-serializable and fail closed on unexpected types.
     json.dumps(payload, sort_keys=True)
     atomic_write_json(manifest_path, payload)
 

@@ -7,7 +7,9 @@ import os
 import sys
 import tempfile
 import unittest
+import unicodedata
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import ROOT, SRC
 
@@ -25,6 +27,7 @@ from runspecimen.onlywhen_schemas import (  # noqa: E402
     parse_proposal,
     validate_onlywhen_relpath,
 )
+import runspecimen.onlywhen_snapshots as onlywhen_snapshots  # noqa: E402
 from runspecimen.onlywhen_snapshots import (  # noqa: E402
     DEFAULT_PER_FILE_BYTE_LIMIT,
     MANIFEST_FILENAME,
@@ -419,6 +422,258 @@ class OnlyWhenSnapshotIngestTests(unittest.TestCase):
         )
         self.assertFalse(status_after.protected_session_badge)
 
+    def test_static_intermediate_dir_symlink_fails_closed(self) -> None:
+        """A symlink as a non-leaf path component must refuse (dirfd walk)."""
+        real_dir = self.ws / "fixtures" / "statements"
+        link_dir = self.ws / "fixtures" / "via-link"
+        link_dir.symlink_to(real_dir.name)
+        with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+            ingest_selected_snapshots(
+                self.ws,
+                "sess-mid-symlink",
+                [
+                    SnapshotFileSelection(
+                        "stmt-via-link",
+                        "fixtures/via-link/november-charges.csv",
+                    ),
+                ],
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "symlink" in msg or "toctou" in msg,
+            msg=str(ctx.exception),
+        )
+        store = session_snapshot_root(self.ws, "sess-mid-symlink")
+        if store.exists():
+            copies = list(store.rglob("*.csv"))
+            self.assertEqual(copies, [])
+
+    def test_nfc_casefold_selection_collision_refused(self) -> None:
+        # Casefold collision on distinct paths (Linux is case-sensitive).
+        upper = self.ws / "fixtures" / "statements" / "Nov.csv"
+        lower = self.ws / "fixtures" / "statements" / "nov.csv"
+        upper.write_text("a,1\n", encoding="utf-8")
+        lower.write_text("b,2\n", encoding="utf-8")
+        with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+            ingest_selected_snapshots(
+                self.ws,
+                "sess-casefold",
+                [
+                    SnapshotFileSelection("stmt-a", "fixtures/statements/Nov.csv"),
+                    SnapshotFileSelection("stmt-b", "fixtures/statements/nov.csv"),
+                ],
+            )
+        self.assertIn("nfc+casefold", str(ctx.exception).lower())
+
+        # Unicode NFC vs NFD collision on the same logical name.
+        nfd_name = "cafe" + "\u0301" + ".csv"  # e + combining acute
+        nfc_name = unicodedata.normalize("NFC", nfd_name)
+        self.assertNotEqual(nfd_name, nfc_name)
+        nfd_path = self.ws / "fixtures" / "statements" / nfd_name
+        nfc_path = self.ws / "fixtures" / "statements" / nfc_name
+        nfd_path.write_text("nfd,1\n", encoding="utf-8")
+        if not nfc_path.exists():
+            nfc_path.write_text("nfc,1\n", encoding="utf-8")
+        with self.assertRaises(OnlyWhenSnapshotError) as ctx2:
+            ingest_selected_snapshots(
+                self.ws,
+                "sess-nfc",
+                [
+                    SnapshotFileSelection(
+                        "stmt-nfd",
+                        f"fixtures/statements/{nfd_name}",
+                    ),
+                    SnapshotFileSelection(
+                        "stmt-nfc",
+                        f"fixtures/statements/{nfc_name}",
+                    ),
+                ],
+            )
+        self.assertIn("nfc+casefold", str(ctx2.exception).lower())
+
+    def test_multi_select_failure_rolls_back_earlier_copies(self) -> None:
+        """P3: all-or-nothing — prior copies from this call are removed."""
+        evil = self.ws / "fixtures" / "statements" / "evil.csv"
+        evil.symlink_to(self.nov.name)
+        with self.assertRaises(OnlyWhenSnapshotError):
+            ingest_selected_snapshots(
+                self.ws,
+                "sess-rollback",
+                [
+                    SnapshotFileSelection(
+                        "stmt-november-charges",
+                        "fixtures/statements/november-charges.csv",
+                    ),
+                    SnapshotFileSelection(
+                        "stmt-evil",
+                        "fixtures/statements/evil.csv",
+                    ),
+                ],
+            )
+        store = session_snapshot_root(self.ws, "sess-rollback")
+        copies = list(store.rglob("*.csv")) if store.exists() else []
+        self.assertEqual(copies, [], msg=f"leftover copies: {copies}")
+        self.assertEqual(self.nov.read_bytes(), self.nov_before)
+
+    def test_parent_dir_symlink_swap_on_read_fails_closed(self) -> None:
+        """TOCTOU: swap source parent to symlink after dirfd held → refuse."""
+        outside = Path(self._tmpdir.name + "-foreign-src")
+        outside.mkdir()
+        foreign = outside / "november-charges.csv"
+        foreign.write_bytes(b"FOREIGN-SOURCE-CONTENT\n")
+
+        def _cleanup() -> None:
+            foreign.unlink(missing_ok=True)
+            try:
+                outside.rmdir()
+            except OSError:
+                pass
+
+        self.addCleanup(_cleanup)
+
+        def swap(kind: str, parent_path: Path, leaf_name: str) -> None:
+            if kind != "source":
+                return
+            if parent_path.name != "statements":
+                return
+            real = parent_path.with_name(parent_path.name + ".real")
+            if parent_path.exists() and not parent_path.is_symlink():
+                parent_path.rename(real)
+            if parent_path.exists() or parent_path.is_symlink():
+                parent_path.unlink()
+            parent_path.symlink_to(outside)
+
+        with mock.patch.object(
+            onlywhen_snapshots, "_after_parent_dir_opened", side_effect=swap
+        ):
+            with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+                ingest_selected_snapshots(
+                    self.ws,
+                    "sess-toctou-read",
+                    [
+                        SnapshotFileSelection(
+                            "stmt-november-charges",
+                            "fixtures/statements/november-charges.csv",
+                        ),
+                    ],
+                )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "toctou" in msg or "symlink" in msg,
+            msg=str(ctx.exception),
+        )
+        store = session_snapshot_root(self.ws, "sess-toctou-read")
+        if store.exists():
+            for path in store.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(b"FOREIGN-SOURCE-CONTENT", path.read_bytes())
+        # Foreign tree must not gain store writes either.
+        self.assertEqual(list(outside.iterdir()), [foreign])
+
+    def test_parent_dir_symlink_swap_on_write_fails_closed(self) -> None:
+        """TOCTOU: swap dest parent to symlink after dirfd held → refuse."""
+        outside = Path(self._tmpdir.name + "-foreign-dest")
+        outside.mkdir()
+        marker = outside / "preexisting.txt"
+        marker.write_text("keep\n", encoding="utf-8")
+
+        def _cleanup() -> None:
+            for child in list(outside.iterdir()):
+                child.unlink(missing_ok=True)
+            try:
+                outside.rmdir()
+            except OSError:
+                pass
+
+        self.addCleanup(_cleanup)
+        before_outside = {p.name for p in outside.iterdir()}
+
+        def swap(kind: str, parent_path: Path, leaf_name: str) -> None:
+            if kind != "dest":
+                return
+            # Dest parent is .../snapshots/<resource_id>
+            if parent_path.name != "stmt-november-charges":
+                return
+            real = parent_path.with_name(parent_path.name + ".real")
+            if parent_path.exists() and not parent_path.is_symlink():
+                parent_path.rename(real)
+            if parent_path.exists() or parent_path.is_symlink():
+                if parent_path.is_symlink() or parent_path.is_file():
+                    parent_path.unlink()
+                else:
+                    # Should not happen; fail closed in test setup.
+                    parent_path.rename(real)
+            parent_path.symlink_to(outside)
+
+        with mock.patch.object(
+            onlywhen_snapshots, "_after_parent_dir_opened", side_effect=swap
+        ):
+            with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+                ingest_selected_snapshots(
+                    self.ws,
+                    "sess-toctou-write",
+                    [
+                        SnapshotFileSelection(
+                            "stmt-november-charges",
+                            "fixtures/statements/november-charges.csv",
+                        ),
+                    ],
+                )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "toctou" in msg or "symlink" in msg,
+            msg=str(ctx.exception),
+        )
+        after_outside = {p.name for p in outside.iterdir()}
+        self.assertEqual(
+            after_outside,
+            before_outside,
+            msg=f"wrote outside store: {after_outside - before_outside}",
+        )
+        self.assertEqual(marker.read_text(encoding="utf-8"), "keep\n")
+        # No successful grant/manifest for the aborted ingest.
+        store = session_snapshot_root(self.ws, "sess-toctou-write")
+        if store.exists():
+            self.assertFalse((store / MANIFEST_FILENAME).exists())
+
+    def test_target_path_parent_symlink_swap_fails_closed(self) -> None:
+        target_dir = self.ws / "budgets"
+        target_dir.mkdir()
+        (target_dir / "budget.json").write_text('{"limit": 35}\n', encoding="utf-8")
+        outside = Path(self._tmpdir.name + "-foreign-target")
+        outside.mkdir()
+        (outside / "budget.json").write_text('{"limit": 999}\n', encoding="utf-8")
+
+        def _cleanup() -> None:
+            for child in list(outside.iterdir()):
+                child.unlink(missing_ok=True)
+            try:
+                outside.rmdir()
+            except OSError:
+                pass
+
+        self.addCleanup(_cleanup)
+
+        def swap(kind: str, parent_path: Path, leaf_name: str) -> None:
+            if kind != "target":
+                return
+            if parent_path.name != "budgets":
+                return
+            real = parent_path.with_name(parent_path.name + ".real")
+            if parent_path.exists() and not parent_path.is_symlink():
+                parent_path.rename(real)
+            if parent_path.exists() or parent_path.is_symlink():
+                parent_path.unlink()
+            parent_path.symlink_to(outside)
+
+        with mock.patch.object(
+            onlywhen_snapshots, "_after_parent_dir_opened", side_effect=swap
+        ):
+            with self.assertRaises(OnlyWhenSnapshotError) as ctx:
+                assert_proposal_target_path_safe(self.ws, "budgets/budget.json")
+        self.assertIn("toctou", str(ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()
+
