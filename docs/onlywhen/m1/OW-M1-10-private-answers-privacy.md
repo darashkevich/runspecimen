@@ -65,7 +65,12 @@ Minimized item fields are closed/typed in `__post_init__` and on deserialize:
 Payload keys must **exactly** equal the allowlist at each nesting level
 (no soft/NFKC key matching). Homoglyph / ZWSP key variants fail closed.
 Account-id scanning remains defence in depth (NFKC, strip Cf/soft hyphen,
-map Pd dashes, refuse 8+ digit runs after dropping separators).
+map Pd dashes and non-Pd separator lookalikes such as U+2212 / U+00B7 /
+U+2027 / U+30FB, refuse 8+ digit runs after dropping separators). The full
+preview envelope (query, period_label, preview_id, kept_local,
+model_destination.label, items) is walked; PAN-magnitude amounts are refused
+at construction. Attached Findings are local-only — never cloud disclosure /
+cloud destination (evidence carries raw merchants and paths).
 
 ## Cloud disclosure (no send path)
 
