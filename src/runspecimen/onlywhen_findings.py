@@ -24,14 +24,15 @@ split across fields. Joint checks (construct / serialize / deserialize):
 prose-only concat in **canonical render order**
 (``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
 step labels) plus every contiguous sliding window of that list;
-(4) ordered pairs over the payload-walk strings. Renderers must display
-prose in that canonical order via ``finding_prose_display_lines`` /
-``FINDING_PROSE_DISPLAY_ORDER``. Reassembly across 3+ non-adjacent,
-out-of-render-order fields is an accepted residual. Mentions such as
-\"Not verified savings\" are intentionally refused. Digits-for-letters
-obfuscation is a documented non-goal. Evidence-derived citation strings
-(merchant names, dates, row ids) are exempt from the allowlist because they
-are bound to source rows and are not free prose.
+(4) ordered pairs over that same canonical prose list (not dict key
+order). Renderers must display prose in that canonical order via
+``finding_prose_display_lines`` / ``FINDING_PROSE_DISPLAY_ORDER``.
+Accepted residuals: reassembly across 3+ non-adjacent out-of-render-order
+fields, and in-order non-contiguous splits with a gap field. Mentions
+such as \"Not verified savings\" are intentionally refused.
+Digits-for-letters obfuscation is a documented non-goal. Evidence-derived
+citation strings (merchant names, dates, row ids) are exempt from the
+allowlist because they are bound to source rows and are not free prose.
 """
 
 from __future__ import annotations
@@ -695,10 +696,12 @@ def _joint_forbidden_phrase_hit(
     2. Full no-separator concat of every non-evidence payload-walk string.
     3. Prose-only concat in canonical render order, plus every contiguous
        sliding window of that prose list.
-    4. Ordered pairs over the payload-walk strings.
+    4. Ordered pairs over the canonical prose list (``finding_id``,
+       ``title``, ``summary``, labels, expression, step labels) — never
+       dict insertion / JSON key order.
 
-    Residual (accepted): reassembly across 3+ fields that are non-adjacent
-    **and** out of canonical render order.
+    Residual (accepted): reassembly across 3+ non-adjacent out-of-render-
+    order fields, and in-order non-contiguous splits with a gap field.
     """
     if payload_strings:
         hit = _text_has_forbidden_phrase("".join(payload_strings))
@@ -708,7 +711,7 @@ def _joint_forbidden_phrase_hit(
         hit = _contiguous_window_forbidden_hit(prose_strings)
         if hit is not None:
             return hit
-    return _ordered_pairs_forbidden_hit(payload_strings)
+    return _ordered_pairs_forbidden_hit(prose_strings)
 
 
 def _assert_prose_text(text: Any, label: str) -> str:
@@ -795,7 +798,7 @@ def _assert_finding_prose_gates(finding: Finding) -> None:
     Free prose (title / summary / labels / calculation expression / step
     labels) still gets allowlist + per-field skeleton. Joint checks then
     cover full payload-walk concat, canonical prose windows, and ordered
-    pairs (see ``_joint_forbidden_phrase_hit``).
+    pairs over the canonical prose list (see ``_joint_forbidden_phrase_hit``).
     """
     _assert_prose_text(finding.title, "title")
     _assert_prose_text(finding.summary, "summary")
