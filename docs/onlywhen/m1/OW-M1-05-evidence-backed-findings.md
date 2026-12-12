@@ -34,19 +34,44 @@ evidence.
 Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 ``onlywhen_snapshots.read_workspace_relpath_bytes`` (held dir fds,
 ``O_NOFOLLOW``, hardlink refusal). Citation ``source_relpath`` values pass
-``validate_onlywhen_relpath`` (string traversal fail-closed).
+``validate_onlywhen_relpath`` (string traversal fail-closed) at
+``EvidenceCitation`` construction.
 
-## Serializer language gate
+## Prose / serializer language gate
 
-Forbidden claim phrases are matched on an alphanumeric **skeleton**: NFKD →
-drop combining marks (``Mn``/``Me``) → map Cyrillic/Greek lookalikes to Latin →
-casefold → strip every non-alphanumeric character. Refuse if the skeleton
-contains ``verifiedsavings`` / ``verifiedsaving`` / ``guaranteedsavings`` /
-``guaranteedsaving``. Applies on construction (``Finding`` /
-``EvidenceCitation`` / calculation types ``__post_init__``), serialization, and
-deserialization — including nested fields. Hyphen/underscore/dot joins, soft
-hyphen / ZWNBSP separators, NBSP/ZWSP, combining marks, and common homoglyphs
-collapse into the same skeleton.
+Free-text prose fields (`title`, `summary`, `labels`, calculation
+`expression` / step `labels`) are gated structurally (not a confusable arms
+race):
+
+1. **Allowlist (after NFKC):** only ASCII printable, the euro sign (`€`), and
+   **letters** from Latin-1 Supplement / Latin Extended-A. Anything else
+   (small caps, IPA, Armenian, Cyrillic, Greek, math alphanumerics, bidi /
+   format controls, etc.) fails closed.
+2. **Skeleton check (on top):** NFKD → drop `Mn`/`Me` → optional Cyrillic/Greek
+   lookalike map → casefold → strip non-alnum. Refuse if the skeleton contains
+   `verifiedsavings` / `verifiedsaving` / `guaranteedsavings` /
+   `guaranteedsaving`.
+3. **Cross-field:** the same skeleton check runs on the concatenation of all
+   prose fields joined with **no** separator, so splits such as
+   `title='verified'` + `summary='savings observed'` refuse.
+
+Evidence-derived citation strings (merchant names, dates, row ids, currencies)
+are **exempt from the allowlist** because they are bound to source CSV rows and
+must not be treated as free prose.
+
+### Intentional fail-closed mentions
+
+Findings must **never** mention the banned claim phrases at all. Mentions such
+as “Not verified savings” or “Unverified savings tip” are **refused on
+purpose** (their skeletons still contain the banned substring). Benign text
+that does not form the contiguous banned skeleton — e.g. merchant names,
+amounts, and “We verified the savings account” (words separated by other
+letters) — still passes.
+
+### Known non-goal
+
+**Digits-for-letters** obfuscation (e.g. `ver1fied sav1ngs`) is **out of
+scope** for this ticket and is not required to refuse.
 
 ## API
 
@@ -56,7 +81,7 @@ collapse into the same skeleton.
 - ``build_uncertain_merchant_match_finding(rows, ...)`` — labeled uncertain match
 - ``november_finding_from_workspace`` / ``findings_from_fixture_pack``
 - ``assert_evidence_bound`` / ``serialize_finding`` / ``finding_from_dict``
-- ``finding_to_json``
+- ``finding_to_json`` / ``claim_text_skeleton``
 
 Unknown fields on ``finding_from_dict`` fail closed (no silent strip).
 
@@ -70,6 +95,7 @@ Unknown fields on ``finding_from_dict`` fail closed (no silent strip).
 
 ## Non-goals (this ticket)
 
+- Digits-for-letters claim obfuscation (documented above)
 - Budget proposal / rehearsal (OW-M1-06)
 - Binding proposals into live ``approve`` (OW-M1-07)
 - Private Answers minimization (OW-M1-10)
@@ -81,4 +107,6 @@ Unknown fields on ``finding_from_dict`` fail closed (no silent strip).
 ## Tests
 
 ``tests/test_onlywhen_findings.py`` (no model calls), including adversarial
-fabricated-evidence refusals and symlink / path-escape filesystem boundaries.
+fabricated-evidence refusals, symlink / path-escape filesystem boundaries,
+allowlist / skeleton / cross-field prose gates, and intentional fail-closed
+mention tests.
