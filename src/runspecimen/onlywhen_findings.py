@@ -29,6 +29,7 @@ are bound to source rows and are not free prose.
 from __future__ import annotations
 
 import json
+import re
 import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -104,6 +105,37 @@ _BANNED_CLAIM_SKELETONS: tuple[tuple[str, str], ...] = (
     ("guaranteedsaving", "guaranteed saving"),
 )
 
+# Latin-1 / Extended-A letters that often do **not** decompose under NFKD to
+# ASCII base letters. Applied in the skeleton step only (allowlist still
+# permits them as free-text letters).
+_LATIN_BASE_FOLD: dict[str, str] = {
+    "ø": "o",
+    "Ø": "o",
+    "đ": "d",
+    "Đ": "d",
+    "ð": "d",
+    "Ð": "d",
+    "ł": "l",
+    "Ł": "l",
+    "ß": "ss",
+    "æ": "ae",
+    "Æ": "ae",
+    "œ": "oe",
+    "Œ": "oe",
+    "ħ": "h",
+    "Ħ": "h",
+    "ı": "i",
+    "ŀ": "l",
+    "Ŀ": "l",
+    "þ": "th",
+    "Þ": "th",
+    "ŧ": "t",
+    "Ŧ": "t",
+    "ĸ": "k",
+    "ŋ": "n",
+    "Ŋ": "n",
+}
+
 # Minimal Cyrillic / Greek → Latin lookalike map (plus a few common forms).
 # Applied after NFKD and Mn/Me stripping, before casefold + alnum filter.
 _CONFUSABLE_TO_LATIN: dict[str, str] = {
@@ -173,6 +205,56 @@ _MAX_EVIDENCE = 256
 _MAX_STEPS = 256
 _MAX_LABELS = 32
 _CURRENCY_MINOR_QUANTUM = Decimal("0.01")
+
+# ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
+_ISO4217_CODE_RE = re.compile(r"^[A-Z]{3}$")
+KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
+    {
+        "EUR",
+        "USD",
+        "GBP",
+        "CHF",
+        "JPY",
+        "CAD",
+        "AUD",
+        "NZD",
+        "SEK",
+        "NOK",
+        "DKK",
+        "PLN",
+        "CZK",
+        "HUF",
+        "RON",
+        "BGN",
+        "ISK",
+        "TRY",
+        "CNY",
+        "HKD",
+        "SGD",
+        "KRW",
+        "INR",
+        "BRL",
+        "MXN",
+        "ZAR",
+        "AED",
+        "SAR",
+        "ILS",
+        "THB",
+    }
+)
+
+# Evidence citation string keys exempt from payload-wide skeleton walks
+# (bound to source CSV rows; not free prose).
+_EVIDENCE_SKELETON_EXEMPT_KEYS = frozenset(
+    {
+        "row_id",
+        "merchant_alias",
+        "date",
+        "currency",
+        "source_relpath",
+        "amount",
+    }
+)
 
 _CALC_OP_ADDEND = "addend"
 _CALC_OP_SUM = "sum"
@@ -307,14 +389,21 @@ class Finding:
         if not self.evidence:
             raise OnlyWhenFindingError("finding must cite at least one evidence row")
         _assert_unique_citation_row_ids(self.evidence)
-        # Controlled identifiers / enums: allowlist only (not cross-field prose).
-        for label, value in (
-            ("finding_id", self.finding_id),
-            ("kind", self.kind),
-            ("certainty", self.certainty),
-            ("currency", self.currency),
-        ):
-            _assert_prose_allowlist_only(value, label)
+        _assert_prose_allowlist_only(self.finding_id, "finding_id")
+        kind_v = _require_str(self.kind, "kind")
+        if kind_v not in KNOWN_FINDING_KINDS:
+            raise OnlyWhenFindingError(
+                f"unknown finding kind {kind_v!r}; known: {sorted(KNOWN_FINDING_KINDS)}"
+            )
+        certainty_v = _require_str(self.certainty, "certainty")
+        if certainty_v not in KNOWN_CERTAINTIES:
+            raise OnlyWhenFindingError(
+                f"unknown certainty {certainty_v!r}; "
+                f"known: {sorted(KNOWN_CERTAINTIES)}"
+            )
+        currency_v = _require_currency_code(self.currency, "currency")
+        if currency_v != self.currency:
+            object.__setattr__(self, "currency", currency_v)
         if not isinstance(self.labels, tuple):
             raise OnlyWhenFindingError("labels must be a tuple of strings")
         if not isinstance(self.calculation, CalculationTrace):
@@ -325,7 +414,7 @@ class Finding:
         """Serialize; refuse disallowed prose / forbidden claim skeletons."""
         _assert_unique_citation_row_ids(self.evidence)
         _assert_finding_prose_gates(self)
-        return {
+        payload = {
             "schema_kind": SCHEMA_KIND_FINDING,
             "schema_version": self.schema_version,
             "finding_id": self.finding_id,
@@ -339,6 +428,9 @@ class Finding:
             "calculation": self.calculation.to_dict(),
             "labels": list(self.labels),
         }
+        # Defence in depth: payload-wide skeleton walk (evidence strings exempt).
+        _assert_payload_skeleton_except_evidence(payload)
+        return payload
 
 
 def _decimal_str(value: Decimal) -> str:
@@ -444,13 +536,29 @@ def _assert_prose_allowlist_only(text: Any, label: str) -> str:
     return value
 
 
+def _require_currency_code(obj: Any, label: str = "currency") -> str:
+    """Require an uppercase ISO 4217 alphabetic code from the known set."""
+    value = _require_str(obj, label).upper()
+    if not _ISO4217_CODE_RE.fullmatch(value):
+        raise OnlyWhenFindingError(
+            f"{label} must be an ISO 4217 alphabetic code (three A-Z letters)"
+        )
+    if value not in KNOWN_ISO4217_CODES:
+        raise OnlyWhenFindingError(
+            f"unknown {label} code {value!r}; known: {sorted(KNOWN_ISO4217_CODES)}"
+        )
+    return value
+
+
 def claim_text_skeleton(text: str) -> str:
     """Build an alphanumeric claim skeleton for forbidden-phrase matching.
 
     Pipeline (fail closed on non-str):
     1. NFKD
     2. Drop combining marks (Unicode categories ``Mn`` / ``Me``)
-    3. Map Cyrillic / Greek lookalikes to Latin (``_CONFUSABLE_TO_LATIN``)
+    3. Fold Latin-1 / Extended-A base lookalikes (``_LATIN_BASE_FOLD``,
+       e.g. ``ø→o``, ``ß→ss``) then Cyrillic / Greek lookalikes
+       (``_CONFUSABLE_TO_LATIN``)
     4. Casefold
     5. Remove every non-alphanumeric character
 
@@ -469,7 +577,10 @@ def claim_text_skeleton(text: str) -> str:
     for ch in decomposed:
         if unicodedata.category(ch) in {"Mn", "Me"}:
             continue
-        mapped_chars.append(_CONFUSABLE_TO_LATIN.get(ch, ch))
+        folded_ch = _LATIN_BASE_FOLD.get(ch)
+        if folded_ch is None:
+            folded_ch = _CONFUSABLE_TO_LATIN.get(ch, ch)
+        mapped_chars.append(folded_ch)
     folded = "".join(mapped_chars).casefold()
     return "".join(ch for ch in folded if ch.isalnum())
 
@@ -533,6 +644,50 @@ def _assert_finding_prose_gates(finding: Finding) -> None:
             f"finding prose fields jointly contain forbidden claim language "
             f"{hit!r}"
         )
+
+
+def _assert_payload_skeleton_except_evidence(payload: Mapping[str, Any]) -> None:
+    """Skeleton-check every string in a finding payload except evidence rows.
+
+    Defence in depth so a future field cannot leak a banned claim phrase.
+    Evidence citation strings (merchant / date / row_id / source / currency /
+    amount) stay exempt because they are bound to source CSV rows.
+    """
+    if not isinstance(payload, Mapping):
+        raise OnlyWhenFindingError("finding payload must be an object")
+
+    def _walk(obj: Any, *, under_evidence_item: bool, parent_key: str | None) -> None:
+        if isinstance(obj, str):
+            if under_evidence_item and parent_key in _EVIDENCE_SKELETON_EXEMPT_KEYS:
+                return
+            hit = _text_has_forbidden_phrase(obj)
+            if hit is not None:
+                raise OnlyWhenFindingError(
+                    f"finding payload contains forbidden claim language {hit!r}"
+                )
+            return
+        if isinstance(obj, Mapping):
+            for key, value in obj.items():
+                key_s = key if isinstance(key, str) else None
+                _walk(
+                    value,
+                    under_evidence_item=under_evidence_item,
+                    parent_key=key_s,
+                )
+            return
+        if isinstance(obj, (list, tuple)):
+            for item in obj:
+                # Evidence array elements: mark nested citation fields exempt.
+                nested_evidence = under_evidence_item
+                if parent_key == "evidence" and isinstance(item, Mapping):
+                    nested_evidence = True
+                _walk(
+                    item,
+                    under_evidence_item=nested_evidence,
+                    parent_key=parent_key,
+                )
+
+    _walk(payload, under_evidence_item=False, parent_key=None)
 
 
 def _assert_unique_citation_row_ids(
@@ -709,7 +864,7 @@ def make_finding(
         )
     title_v = _assert_clean_user_text(title, "title")
     summary_v = _assert_clean_user_text(summary, "summary")
-    currency_v = _require_str(currency, "currency").upper()
+    currency_v = _require_currency_code(currency, "currency")
     amount_v = None if amount is None else _quantize_money(amount)
 
     if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
@@ -1022,6 +1177,8 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
     _reject_unknown(obj, _FINDING_ALLOWED_KEYS, "finding")
+    # Defence in depth on deserialize (evidence citation strings exempt).
+    _assert_payload_skeleton_except_evidence(obj)
     kind = obj.get("schema_kind")
     if kind != SCHEMA_KIND_FINDING:
         raise OnlyWhenFindingError(
@@ -1109,7 +1266,7 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
         certainty=_require_str(obj.get("certainty"), "certainty"),
         title=_require_str(obj.get("title"), "title"),
         summary=_require_str(obj.get("summary"), "summary"),
-        currency=_require_str(obj.get("currency"), "currency"),
+        currency=_require_currency_code(obj.get("currency"), "currency"),
         amount=_require_optional_decimal(obj.get("amount"), "amount"),
         evidence=evidence,
         calculation=calc,
