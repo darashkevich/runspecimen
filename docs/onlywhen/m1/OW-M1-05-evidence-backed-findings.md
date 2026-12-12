@@ -122,7 +122,8 @@ Unknown fields on ``finding_from_dict`` fail closed (no silent strip).
 - Digits-for-letters claim obfuscation (documented above)
 - Budget proposal / rehearsal (OW-M1-06)
 - Binding proposals into live ``approve`` (OW-M1-07)
-- Private Answers minimization (OW-M1-10)
+- Private Answers minimization (OW-M1-10) —
+  see [`OW-M1-10-private-answers-privacy.md`](OW-M1-10-private-answers-privacy.md)
 - Policy ``resource.kind`` / path binding (open P3 from OW-M1-02; this ticket
   does not evaluate policy decisions)
 - Weakening coverage, Docker-proof refusals, TTY ``APPROVE``, or the read-only
