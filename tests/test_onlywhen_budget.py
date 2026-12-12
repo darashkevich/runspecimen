@@ -439,6 +439,15 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenBudgetError):
             activity_view_from_dict(forged_unknown)
 
+    def test_activity_state_is_verified_revalidates_seal(self) -> None:
+        # P3: flag flips via object.__setattr__ are not trusted without seal.
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        opened = open_proposal_card(card, now_unix=1)
+        object.__setattr__(opened, "state", ACTIVITY_STATE_VERIFIED)
+        object.__setattr__(opened, "verified", True)
+        self.assertFalse(activity_state_is_verified(opened))
+
 
 class OnlyWhenBudgetFixturePackTests(unittest.TestCase):
     def test_checked_in_rehearsal_starts_at_35(self) -> None:

@@ -42,26 +42,38 @@ protected-mode / Docker-proof refusals.
 2. Requires chained `promote_started` **and** `promote_completed` for this
    authorization (`lookup_promote_events_for_binding`).
 3. Requires live `budget.json` financially equals `budget-after.json`.
-4. Runs OnlyWhen live Outcome Check over the certificate **plus** the
-   allowlisted promote trail (live provenance, bound approval, output
-   digests, event-chain integrity).
-5. Mints a module-private live `OutcomeCheckSuccess` (private marker) and
+4. Calls engine ``verify_run_receipt`` (live provenance) — the engine's
+   issuance ordering accepts the **exact** bound trailing promote rule
+   (zero events, or `promote_started`, or `promote_started` then
+   `promote_completed`, each bound to run / approval / proposal / contract /
+   before+after digests).
+5. Re-reads live `budget.json` under the workspace lease via dirfd
+   `O_NOFOLLOW` + fstat and re-checks financial equality + after-digest
+   binding **immediately before** minting (TOCTOU close).
+6. Mints a module-private live `OutcomeCheckSuccess` (private marker) and
    seals `ActivityView(state=verified, verified=True)`.
 
 On verify failure after `promote_completed`: returns `executed` with
 `needs_reconciliation=True` (side effect remains visible).  
 `promote_started` without `promote_completed`: returns `outcome_unknown`
-with reconciliation required.
+with reconciliation required. A mid-verify live swap also returns
+`executed` + reconciliation (never seals verified).
 
-### Engine verify vs OnlyWhen Outcome Check (known deviation)
+### Engine trailing promote rule
 
-Engine `verify_run_receipt` requires the **final** event to be
-`certificate_issued`. M1-07 appends `promote_started` /
-`promote_completed` **after** issuance. OnlyWhen Outcome Check therefore
-verifies issuance ordering and then allows **only** that promote trail
-after `certificate_issued`. Plain CLI `runspecimen verify` against a
-promoted budget run still fails closed on the trailing promote events —
-documented honestly; Activity sealing uses the OnlyWhen check.
+`certificate._verify_issuance_ordering` / `verify_run_receipt` accept, after
+the matching `certificate_issued`, **only**:
+
+- zero events (plain engine receipts; final event remains `certificate_issued`), or
+- exactly `promote_started`, or
+- exactly `promote_started` then `promote_completed`
+
+Each promote event must bind `run_id`, approval event hash, proposal id /
+revision, contract digest, and before/after digests. `promote_completed`
+must hash-chain-reference its `promote_started` with identical bindings.
+Refuse: extras/duplicates, reordered trail, legacy
+`onlywhen_budget_promoted`, foreign bindings, unknown fields, or any other
+type. OnlyWhen does **not** fork this checker — it calls the engine.
 
 ## Closed public mint (T10)
 
@@ -92,14 +104,22 @@ documented honestly; Activity sealing uses the OnlyWhen check.
 - Live verify seals verified after promote; bare OutcomeCheckSuccess refused
 - `promote_started` without completed → `outcome_unknown` + reconciliation
 - Verify failure after promote → `executed` + reconciliation; live intact
+- Mid-verify live swap → never seals verified (`executed` + reconciliation)
 - Dashboard read-only + coverage refusal regressions
+- Engine certificate trailing-promote tests: plain / started / started+completed
+  / refuse reorder·duplicate·legacy·foreign·extra
+
+## Residuals
+
+- **E2 / in-process:** `activity_state_is_verified` re-validates the private
+  `_outcome_seal`, but a same-user process that can rewrite Python objects
+  in memory can still forge views. Disk evidence still requires the live
+  Outcome Check path. Same class as rewriting `.runspecimen/` evidence.
 
 ## Non-goals (this ticket)
 
 - Stop / revoke session (OW-M1-09)
 - Private Answers minimization (OW-M1-10)
-- Changing engine `verify_run_receipt` final-event rule (OnlyWhen check
-  documents the promote-trail allowance instead)
 - Native non-TTY approve redesign
 - Weakening coverage, Docker-proof refusals, TTY `APPROVE`, or the read-only
   dashboard

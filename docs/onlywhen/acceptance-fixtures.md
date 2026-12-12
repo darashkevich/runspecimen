@@ -98,7 +98,7 @@ observations, not guaranteed savings or cancellable-subscription claims.
 **And** green verified copy appears only after live verify success  
 **And** verify failure leaves executed side effect visible as needing reconciliation  
 **And** unknown promote paths set `outcome_unknown` + `needs_reconciliation`  
-*(Note: engine CLI `verify` still requires final event `certificate_issued`; OnlyWhen check allowlists the post-cert promote trail — see OW-M1-08.)*
+**And** engine `runspecimen verify` / `verify_run_receipt` accepts the exact bound trailing promote rule (zero / `promote_started` / `promote_started`+`promote_completed`) — see OW-M1-08 / `docs/SCHEMA_COMPATIBILITY.md`
 
 ### A7 — Negative / adversarial
 

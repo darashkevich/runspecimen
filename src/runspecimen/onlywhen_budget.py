@@ -1449,16 +1449,36 @@ def open_proposal_card(
 
 
 def activity_state_is_verified(view: ActivityView) -> bool:
-    """True only for an explicit verified Activity state (not card-opened)."""
+    """True only for a seal-backed verified Activity (not card-opened).
+
+    Re-validates the module-private ``_outcome_seal`` against the view fields
+    so a same-process ``object.__setattr__`` / ``__new__`` flag flip is not
+    trusted (threat-model T10 / E2-class residual: a same-user process that can
+    rewrite Python objects can still forge in-memory views; disk evidence still
+    requires the live Outcome Check path).
+    """
     if not isinstance(view, ActivityView):
         raise OnlyWhenBudgetError("view must be an ActivityView")
     if view.state not in ACTIVITY_STATES:
         raise OnlyWhenBudgetError(f"unknown activity state: {view.state!r}")
-    return (
-        view.state == ACTIVITY_STATE_VERIFIED
-        and view.verified is True
-        and view.needs_reconciliation is False
-    )
+    if view.state != ACTIVITY_STATE_VERIFIED:
+        return False
+    if view.verified is not True or view.needs_reconciliation is not False:
+        return False
+    seal = getattr(view, "_outcome_seal", None)
+    if (
+        not isinstance(seal, _OutcomeCheckSeal)
+        or seal._marker is not _OUTCOME_SEAL_MARKER
+        or seal.proposal_id != view.proposal_id
+        or seal.contract_version != view.contract_version
+        or seal.verify_receipt_sha256 != view.verify_receipt_sha256
+        or seal.promote_completed_event_hash != view.promote_completed_event_hash
+        or seal.contract_hash != view.contract_hash
+        or seal.campaign_id != view.campaign_id
+        or seal.run_id != view.run_id
+    ):
+        return False
+    return True
 
 
 def _mint_live_outcome_check_success(

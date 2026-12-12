@@ -307,7 +307,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         proposal, binding = self._prepare_approve_and_promote()
 
         with patch(
-            "runspecimen.onlywhen_activity._verify_budget_outcome_receipt",
+            "runspecimen.onlywhen_activity.verify_run_receipt",
             side_effect=CertificateError("injected verify failure"),
         ):
             view = verify_and_seal_budget_activity(
@@ -320,6 +320,32 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
         after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
         self.assertTrue(budget_documents_financially_equal(live, after))
+
+    def test_live_swap_mid_verify_never_seals_verified(self) -> None:
+        # P2-2 TOCTOU: swap live after engine verify, before mint → reconcile.
+        proposal, binding = self._prepare_approve_and_promote()
+        before_bytes = self.live_bytes
+        real_verify = __import__(
+            "runspecimen.certificate", fromlist=["verify_run_receipt"]
+        ).verify_run_receipt
+
+        def _verify_then_swap(*args, **kwargs):
+            result = real_verify(*args, **kwargs)
+            self.live_path.write_bytes(before_bytes)
+            return result
+
+        with patch(
+            "runspecimen.onlywhen_activity.verify_run_receipt",
+            side_effect=_verify_then_swap,
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertEqual(self.live_path.read_bytes(), before_bytes)
 
     def test_transition_record_tracks_authorize_execute_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
