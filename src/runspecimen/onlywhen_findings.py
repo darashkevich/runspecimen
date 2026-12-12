@@ -243,8 +243,9 @@ KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
     }
 )
 
-# Evidence citation string keys exempt from payload-wide skeleton walks
-# (bound to source CSV rows; not free prose).
+# Evidence citation string keys exempt from payload-wide skeleton walks /
+# cross-field concat (bound to source CSV rows; not free prose).
+# Note: evidence ``currency`` is still ISO-4217 validated at construction.
 _EVIDENCE_SKELETON_EXEMPT_KEYS = frozenset(
     {
         "row_id",
@@ -255,6 +256,9 @@ _EVIDENCE_SKELETON_EXEMPT_KEYS = frozenset(
         "amount",
     }
 )
+
+# Strict finding_id pattern (lowercase path-safe id, length-capped).
+_FINDING_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 _CALC_OP_ADDEND = "addend"
 _CALC_OP_SUM = "sum"
@@ -295,13 +299,15 @@ class EvidenceCitation:
             ("row_id", self.row_id),
             ("merchant_alias", self.merchant_alias),
             ("date", self.date),
-            ("currency", self.currency),
             ("source_relpath", self.source_relpath),
         ):
             if not isinstance(value, str) or not value:
                 raise OnlyWhenFindingError(f"{label} must be a non-empty string")
             if "\x00" in value:
                 raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
+        currency_v = _require_currency_code(self.currency, "evidence.currency")
+        if currency_v != self.currency:
+            object.__setattr__(self, "currency", currency_v)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -327,7 +333,11 @@ class CalculationStep:
     def __post_init__(self) -> None:
         _assert_prose_text(self.label, "calculation.step.label")
         if self.currency is not None:
-            _assert_prose_text(self.currency, "calculation.step.currency")
+            currency_v = _require_currency_code(
+                self.currency, "calculation.step.currency"
+            )
+            if currency_v != self.currency:
+                object.__setattr__(self, "currency", currency_v)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -350,7 +360,11 @@ class CalculationTrace:
 
     def __post_init__(self) -> None:
         _assert_prose_text(self.expression, "calculation.expression")
-        _assert_prose_text(self.result_currency, "calculation.result_currency")
+        currency_v = _require_currency_code(
+            self.result_currency, "calculation.result_currency"
+        )
+        if currency_v != self.result_currency:
+            object.__setattr__(self, "result_currency", currency_v)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -389,7 +403,9 @@ class Finding:
         if not self.evidence:
             raise OnlyWhenFindingError("finding must cite at least one evidence row")
         _assert_unique_citation_row_ids(self.evidence)
-        _assert_prose_allowlist_only(self.finding_id, "finding_id")
+        finding_id_v = _require_finding_id(self.finding_id, "finding_id")
+        if finding_id_v != self.finding_id:
+            object.__setattr__(self, "finding_id", finding_id_v)
         kind_v = _require_str(self.kind, "kind")
         if kind_v not in KNOWN_FINDING_KINDS:
             raise OnlyWhenFindingError(
@@ -414,21 +430,8 @@ class Finding:
         """Serialize; refuse disallowed prose / forbidden claim skeletons."""
         _assert_unique_citation_row_ids(self.evidence)
         _assert_finding_prose_gates(self)
-        payload = {
-            "schema_kind": SCHEMA_KIND_FINDING,
-            "schema_version": self.schema_version,
-            "finding_id": self.finding_id,
-            "kind": self.kind,
-            "certainty": self.certainty,
-            "title": self.title,
-            "summary": self.summary,
-            "currency": self.currency,
-            "amount": None if self.amount is None else _decimal_str(self.amount),
-            "evidence": [e.to_dict() for e in self.evidence],
-            "calculation": self.calculation.to_dict(),
-            "labels": list(self.labels),
-        }
-        # Defence in depth: payload-wide skeleton walk (evidence strings exempt).
+        payload = _finding_payload_dict(self)
+        # Defence in depth: payload-wide skeleton walk + joint concat.
         _assert_payload_skeleton_except_evidence(payload)
         return payload
 
@@ -550,6 +553,16 @@ def _require_currency_code(obj: Any, label: str = "currency") -> str:
     return value
 
 
+def _require_finding_id(obj: Any, label: str = "finding_id") -> str:
+    """Require a path-safe lowercase finding id (length-capped)."""
+    value = _require_id(obj, label)
+    if not _FINDING_ID_RE.fullmatch(value):
+        raise OnlyWhenFindingError(
+            f"{label} must match {_FINDING_ID_RE.pattern} (got {value!r})"
+        )
+    return value
+
+
 def claim_text_skeleton(text: str) -> str:
     """Build an alphanumeric claim skeleton for forbidden-phrase matching.
 
@@ -598,6 +611,34 @@ def _text_has_forbidden_phrase(text: str) -> str | None:
     return None
 
 
+def _joint_forbidden_phrase_hit(strings: list[str]) -> str | None:
+    """Forbidden phrase across the generic non-evidence string set.
+
+    Checks (1) the no-separator concatenation of every collected string in
+    walk order, and (2) every ordered pair of those strings. Pairwise joins
+    catch two-field splits when other payload fields sit between them
+    (e.g. ``finding_id='verified'`` + ``title='savings observed'`` with
+    ``kind`` / ``certainty`` intervening in the full concat).
+    """
+    if not strings:
+        return None
+    hit = _text_has_forbidden_phrase("".join(strings))
+    if hit is not None:
+        return hit
+    for i in range(len(strings)):
+        left = strings[i]
+        if not left:
+            continue
+        for j in range(i + 1, len(strings)):
+            right = strings[j]
+            if not right:
+                continue
+            hit = _text_has_forbidden_phrase(left + right)
+            if hit is not None:
+                return hit
+    return None
+
+
 def _assert_prose_text(text: Any, label: str) -> str:
     """Allowlist + per-field skeleton check for free-text prose."""
     value = _assert_prose_allowlist_only(text, label)
@@ -614,57 +655,43 @@ def _assert_clean_user_text(text: str, label: str) -> str:
     return _assert_prose_text(text, label)
 
 
-def _collect_finding_prose(finding: Finding) -> list[tuple[str, str]]:
-    """Free-text prose fields (excludes evidence-derived citation strings)."""
-    parts: list[tuple[str, str]] = [
-        ("title", finding.title),
-        ("summary", finding.summary),
-        ("calculation.expression", finding.calculation.expression),
-    ]
-    for index, lab in enumerate(finding.labels):
-        parts.append((f"labels[{index}]", lab))
-    for index, step in enumerate(finding.calculation.steps):
-        parts.append((f"calculation.steps[{index}].label", step.label))
-    return parts
+def _finding_payload_dict(finding: Finding) -> dict[str, Any]:
+    """Raw serialized finding mapping (no gate checks)."""
+    return {
+        "schema_kind": SCHEMA_KIND_FINDING,
+        "schema_version": finding.schema_version,
+        "finding_id": finding.finding_id,
+        "kind": finding.kind,
+        "certainty": finding.certainty,
+        "title": finding.title,
+        "summary": finding.summary,
+        "currency": finding.currency,
+        "amount": None if finding.amount is None else _decimal_str(finding.amount),
+        "evidence": [e.to_dict() for e in finding.evidence],
+        "calculation": finding.calculation.to_dict(),
+        "labels": list(finding.labels),
+    }
 
 
-def _assert_finding_prose_gates(finding: Finding) -> None:
-    """Per-field allowlist+skeleton, then cross-field skeleton on concat.
+def _iter_non_evidence_payload_strings(
+    payload: Mapping[str, Any],
+) -> list[str]:
+    """Collect every string in ``payload`` except evidence-exempt citation fields.
 
-    Prose fields are joined with **no** separator so splits such as
-    ``title='verified'`` + ``summary='savings observed'`` still refuse.
-    """
-    parts = _collect_finding_prose(finding)
-    for label, value in parts:
-        _assert_prose_text(value, label)
-    concat = "".join(value for _, value in parts)
-    hit = _text_has_forbidden_phrase(concat)
-    if hit is not None:
-        raise OnlyWhenFindingError(
-            f"finding prose fields jointly contain forbidden claim language "
-            f"{hit!r}"
-        )
-
-
-def _assert_payload_skeleton_except_evidence(payload: Mapping[str, Any]) -> None:
-    """Skeleton-check every string in a finding payload except evidence rows.
-
-    Defence in depth so a future field cannot leak a banned claim phrase.
-    Evidence citation strings (merchant / date / row_id / source / currency /
-    amount) stay exempt because they are bound to source CSV rows.
+    Used for per-string skeleton checks and for the generic cross-field
+    concatenation (no separator), so finding_id / kind / certainty / currencies
+    / labels / expression / title / summary / step labels / any future field
+    cannot be omitted from the joint check.
     """
     if not isinstance(payload, Mapping):
         raise OnlyWhenFindingError("finding payload must be an object")
+    collected: list[str] = []
 
     def _walk(obj: Any, *, under_evidence_item: bool, parent_key: str | None) -> None:
         if isinstance(obj, str):
             if under_evidence_item and parent_key in _EVIDENCE_SKELETON_EXEMPT_KEYS:
                 return
-            hit = _text_has_forbidden_phrase(obj)
-            if hit is not None:
-                raise OnlyWhenFindingError(
-                    f"finding payload contains forbidden claim language {hit!r}"
-                )
+            collected.append(obj)
             return
         if isinstance(obj, Mapping):
             for key, value in obj.items():
@@ -677,7 +704,6 @@ def _assert_payload_skeleton_except_evidence(payload: Mapping[str, Any]) -> None
             return
         if isinstance(obj, (list, tuple)):
             for item in obj:
-                # Evidence array elements: mark nested citation fields exempt.
                 nested_evidence = under_evidence_item
                 if parent_key == "evidence" and isinstance(item, Mapping):
                     nested_evidence = True
@@ -688,6 +714,56 @@ def _assert_payload_skeleton_except_evidence(payload: Mapping[str, Any]) -> None
                 )
 
     _walk(payload, under_evidence_item=False, parent_key=None)
+    return collected
+
+
+def _assert_finding_prose_gates(finding: Finding) -> None:
+    """Per-field free-prose gates, then generic cross-field skeleton concat.
+
+    Free prose (title / summary / labels / calculation expression / step
+    labels) still gets allowlist + per-field skeleton. The joint skeleton
+    check concatenates **every** non-evidence-exempt string from the
+    serialized payload (including finding_id, kind, certainty, currencies,
+    and any future fields) with **no** separator.
+    """
+    _assert_prose_text(finding.title, "title")
+    _assert_prose_text(finding.summary, "summary")
+    _assert_prose_text(finding.calculation.expression, "calculation.expression")
+    for index, lab in enumerate(finding.labels):
+        _assert_prose_text(lab, f"labels[{index}]")
+    for index, step in enumerate(finding.calculation.steps):
+        _assert_prose_text(step.label, f"calculation.steps[{index}].label")
+
+    payload = _finding_payload_dict(finding)
+    strings = _iter_non_evidence_payload_strings(payload)
+    hit = _joint_forbidden_phrase_hit(strings)
+    if hit is not None:
+        raise OnlyWhenFindingError(
+            f"finding fields jointly contain forbidden claim language {hit!r}"
+        )
+
+
+def _assert_payload_skeleton_except_evidence(payload: Mapping[str, Any]) -> None:
+    """Skeleton-check every non-evidence-exempt string in a finding payload.
+
+    Defence in depth so a future field cannot leak a banned claim phrase.
+    Evidence citation strings stay exempt (bound to source CSV rows); evidence
+    ``currency`` is still ISO-validated at construction. Also runs the
+    generic joint check (full concat + ordered pairs) over the same string set.
+    """
+    strings = _iter_non_evidence_payload_strings(payload)
+    for text in strings:
+        hit = _text_has_forbidden_phrase(text)
+        if hit is not None:
+            raise OnlyWhenFindingError(
+                f"finding payload contains forbidden claim language {hit!r}"
+            )
+    hit = _joint_forbidden_phrase_hit(strings)
+    if hit is not None:
+        raise OnlyWhenFindingError(
+            f"finding payload fields jointly contain forbidden claim language "
+            f"{hit!r}"
+        )
 
 
 def _assert_unique_citation_row_ids(
@@ -851,7 +927,7 @@ def make_finding(
 ) -> Finding:
     """Construct a Finding; optionally bind evidence immediately."""
     _require_schema_version(schema_version)
-    fid = _require_id(finding_id, "finding_id")
+    fid = _require_finding_id(finding_id, "finding_id")
     kind_v = _require_str(kind, "kind")
     if kind_v not in KNOWN_FINDING_KINDS:
         raise OnlyWhenFindingError(
@@ -1200,7 +1276,9 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
             EvidenceCitation(
                 row_id=_require_str(item.get("row_id"), "evidence.row_id"),
                 amount=_require_decimal(item.get("amount"), "evidence.amount"),
-                currency=_require_str(item.get("currency"), "evidence.currency").upper(),
+                currency=_require_currency_code(
+                    item.get("currency"), "evidence.currency"
+                ),
                 merchant_alias=_require_str(
                     item.get("merchant_alias"), "evidence.merchant_alias"
                 ),
@@ -1231,7 +1309,9 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
         currency = (
             None
             if currency_raw is None
-            else _require_str(currency_raw, "calculation.step.currency").upper()
+            else _require_currency_code(
+                currency_raw, "calculation.step.currency"
+            )
         )
         steps.append(
             CalculationStep(
@@ -1249,9 +1329,9 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
         result_amount=_require_optional_decimal(
             raw_calc.get("result_amount"), "calculation.result_amount"
         ),
-        result_currency=_require_str(
+        result_currency=_require_currency_code(
             raw_calc.get("result_currency"), "calculation.result_currency"
-        ).upper(),
+        ),
         steps=tuple(steps),
     )
 
@@ -1261,7 +1341,7 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
 
     return make_finding(
         schema_version=schema_version,
-        finding_id=_require_id(obj.get("finding_id"), "finding_id"),
+        finding_id=_require_finding_id(obj.get("finding_id"), "finding_id"),
         kind=_require_str(obj.get("kind"), "kind"),
         certainty=_require_str(obj.get("certainty"), "certainty"),
         title=_require_str(obj.get("title"), "title"),

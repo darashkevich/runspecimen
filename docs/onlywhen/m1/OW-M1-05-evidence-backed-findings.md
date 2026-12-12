@@ -52,19 +52,27 @@ race):
    casefold → strip non-alnum. Refuse if the skeleton contains
    `verifiedsavings` / `verifiedsaving` / `guaranteedsavings` /
    `guaranteedsaving`.
-3. **Cross-field:** the same skeleton check runs on the concatenation of all
-   prose fields joined with **no** separator, so splits such as
-   `title='verified'` + `summary='savings observed'` refuse.
-4. **Payload walk:** serialize/deserialize also skeleton-checks every string
-   in the finding payload except evidence citation strings (defence in depth).
+3. **Cross-field (generic):** the same skeleton check runs over **every**
+   non-evidence-exempt string from the serialized payload (including
+   `finding_id`, `kind`, `certainty`, currencies, labels, expression, title,
+   summary, step labels, and any future field): full no-separator concat plus
+   every ordered pair — so splits such as `title='verified'` +
+   `summary='savings observed'` or `finding_id='verified'` +
+   `title='savings observed'` refuse even when other fields sit between them.
+4. **Payload walk:** serialize/deserialize also skeleton-checks every
+   non-evidence-exempt string (and the same joint concat) for defence in depth.
 
-`Finding.currency` is an ISO 4217 alphabetic code (`^[A-Z]{3}$`) from a known
-first-pack set including `EUR` — not free prose. `kind` / `certainty` are
-enforced as closed enums on every construction path (`__post_init__` included).
+Every currency field (`Finding.currency`, `CalculationTrace.result_currency`,
+`CalculationStep.currency` when set, `EvidenceCitation.currency`) must be an
+ISO 4217 alphabetic code (`^[A-Z]{3}$`) from the known first-pack set including
+`EUR`. `kind` / `certainty` are closed enums on every construction path.
+`finding_id` must match `^[a-z0-9][a-z0-9._-]{0,63}$` (and the path-safe id
+rules).
 
-Evidence-derived citation strings (merchant names, dates, row ids, currencies)
-are **exempt from the allowlist and payload skeleton walk** because they are
-bound to source CSV rows and must not be treated as free prose.
+Evidence-derived citation strings (merchant names, dates, row ids, source
+paths, amounts — and evidence currency after ISO validation) are **exempt from
+the allowlist and payload skeleton walk** because they are bound to source CSV
+rows and must not be treated as free prose.
 
 ### Intentional fail-closed mentions
 

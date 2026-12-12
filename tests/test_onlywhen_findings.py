@@ -380,6 +380,117 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         self.assertIn("jointly", str(ctx.exception).lower())
         self.assertIn("verified saving", str(ctx.exception).casefold())
 
+    def test_cross_field_includes_result_currency_and_finding_id(self) -> None:
+        """P2: omitted fields cannot split banned phrases across the payload."""
+        cite, calc, _source = _solo_cite_and_calc()
+        # title + result_currency: 'savings' is not ISO — refuse currency.
+        with self.assertRaises(OnlyWhenFindingError) as cur_ctx:
+            make_finding(
+                finding_id="finding-cross-currency",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="verified",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=CalculationTrace(
+                    expression="12.00 = 12.00",
+                    result_amount=Decimal("12.00"),
+                    result_currency="savings",
+                    steps=calc.steps,
+                ),
+            )
+        self.assertIn("currency", str(cur_ctx.exception).lower())
+
+        # Deserialize: ISO alone (title unchanged) → currency error.
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw["calculation"]["result_currency"] = "savings"
+        with self.assertRaises(OnlyWhenFindingError) as deser_ctx:
+            finding_from_dict(raw)
+        self.assertIn("currency", str(deser_ctx.exception).lower())
+
+        # title + result_currency also refuse (payload walk may fire first).
+        raw_joint = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw_joint["title"] = "verified"
+        raw_joint["calculation"]["result_currency"] = "savings"
+        with self.assertRaises(OnlyWhenFindingError):
+            finding_from_dict(raw_joint)
+
+        # step.currency must also be ISO (construct + deserialize).
+        with self.assertRaises(OnlyWhenFindingError):
+            CalculationStep(
+                op="sum",
+                label="solo",
+                amount=Decimal("12.00"),
+                currency="savings",
+                row_ids=(cite.row_id,),
+            )
+        raw_step = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw_step["calculation"]["steps"][0]["currency"] = "savings"
+        with self.assertRaises(OnlyWhenFindingError) as step_ctx:
+            finding_from_dict(raw_step)
+        self.assertIn("currency", str(step_ctx.exception).lower())
+
+        # finding_id + title jointly form the banned skeleton.
+        with self.assertRaises(OnlyWhenFindingError) as id_ctx:
+            make_finding(
+                finding_id="verified",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="savings observed",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+            )
+        self.assertIn("jointly", str(id_ctx.exception).lower())
+        self.assertIn("verified saving", str(id_ctx.exception).casefold())
+
+        raw_id = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw_id["finding_id"] = "verified"
+        raw_id["title"] = "savings observed"
+        with self.assertRaises(OnlyWhenFindingError) as id_deser:
+            finding_from_dict(raw_id)
+        self.assertIn("jointly", str(id_deser.exception).lower())
+
+    def test_evidence_currency_must_be_iso4217(self) -> None:
+        """P3: evidence[].currency cannot be 'verified savings'."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="verified savings",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=(
+                    "docs/onlywhen/fixtures/statements/november-charges.csv"
+                ),
+            )
+        self.assertIn("currency", str(ctx.exception).lower())
+
+        raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        raw["evidence"][0]["currency"] = "verified savings"
+        with self.assertRaises(OnlyWhenFindingError):
+            finding_from_dict(raw)
+
+    def test_finding_id_strict_pattern(self) -> None:
+        """P3: finding_id must match the strict lowercase id pattern."""
+        cite, calc, _source = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError):
+            make_finding(
+                finding_id="Verified",  # uppercase not allowed
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+            )
+
     def test_currency_must_be_iso4217_not_prose(self) -> None:
         """P2 regression: currency='verified savings' must not serialize."""
         cite, calc, _source = _solo_cite_and_calc()
