@@ -62,6 +62,9 @@ ONLYWHEN_STATE_SUBDIR = "onlywhen"
 SESSIONS_DIRNAME = "sessions"
 SNAPSHOTS_DIRNAME = "snapshots"
 MANIFEST_FILENAME = "snapshot_manifest.json"
+# Create-once revocation marker (OW-M1-09). Written by onlywhen_session.end_session;
+# ingest and store opens refuse when present. Never unlinked by engine APIs.
+REVOKE_TOMBSTONE_FILENAME = "revoked.tombstone"
 
 # Conservative first-pack bounds for Analyze-only CSV / JSON inputs.
 DEFAULT_PER_FILE_BYTE_LIMIT = 1 * 1024 * 1024
@@ -151,6 +154,75 @@ def session_snapshot_root(workspace: Path, session_id: str) -> Path:
         / sid
         / SNAPSHOTS_DIRNAME
     )
+
+
+def session_revoke_tombstone_path(workspace: Path, session_id: str) -> Path:
+    """Path of the create-once revoke tombstone for ``session_id``."""
+    sid = validate_id(session_id)
+    return onlywhen_state_root(workspace) / SESSIONS_DIRNAME / sid / REVOKE_TOMBSTONE_FILENAME
+
+
+def session_has_revoke_tombstone(workspace: Path, session_id: str) -> bool:
+    """True when a revoke tombstone regular file exists (dirfd / nofollow)."""
+    _require_dir_fd_support()
+    sid = validate_id(session_id)
+    rel_parts = (
+        ".runspecimen",
+        ONLYWHEN_STATE_SUBDIR,
+        SESSIONS_DIRNAME,
+        sid,
+    )
+    try:
+        with _held_dir_walk(
+            workspace, rel_parts, create=False, label="/".join(rel_parts)
+        ) as (parent_fd, parent_path):
+            _confirm_parent_path_matches_fd(parent_path, parent_fd)
+            try:
+                info = _lstatat(
+                    parent_fd, REVOKE_TOMBSTONE_FILENAME, path_label=parent_path
+                )
+            except OnlyWhenSnapshotError as exc:
+                msg = str(exc).lower()
+                if "does not exist" in msg or "missing" in msg:
+                    return False
+                raise
+            if stat.S_ISLNK(info.st_mode):
+                # Symlink tombstone name is hostile; treat as revoked/closed.
+                return True
+            return stat.S_ISREG(info.st_mode)
+    except OnlyWhenSnapshotError as exc:
+        msg = str(exc).lower()
+        if "missing" in msg or "does not exist" in msg:
+            return False
+        # Other failures (symlink parents, etc.) fail closed as revoked.
+        return True
+
+
+def assert_session_store_not_revoked(workspace: Path, session_id: str) -> None:
+    """Refuse snapshot ingest / store use when the session was ended."""
+    sid = validate_id(session_id)
+    if session_has_revoke_tombstone(workspace, sid):
+        raise OnlyWhenSnapshotError(
+            f"session {sid!r} is revoked; snapshot store closed for ingest/read"
+        )
+
+
+def _session_id_from_onlywhen_store_rel(rel: str) -> str | None:
+    """Return session id when ``rel`` is under a session snapshot store."""
+    parts = PurePosixPath(rel).parts
+    # .runspecimen/onlywhen/sessions/<sid>/snapshots/...
+    if (
+        len(parts) >= 5
+        and parts[0] == ".runspecimen"
+        and parts[1] == ONLYWHEN_STATE_SUBDIR
+        and parts[2] == SESSIONS_DIRNAME
+        and parts[4] == SNAPSHOTS_DIRNAME
+    ):
+        try:
+            return validate_id(parts[3])
+        except PathEscapeError:
+            return None
+    return None
 
 
 def _relpath_or_snapshot_error(value: str, *, label: str) -> str:
@@ -641,10 +713,17 @@ def _hash_fd(fd: int, *, byte_limit: int, path_label: Path) -> tuple[str, int]:
 def _open_source_fd(
     workspace: Path, rel: str, *, kind: str = "source"
 ) -> tuple[int, Path]:
-    """Dirfd-walk ``rel`` under ``workspace``; return (leaf_fd, abs_path)."""
+    """Dirfd-walk ``rel`` under ``workspace``; return (leaf_fd, abs_path).
+
+    When ``rel`` addresses an OnlyWhen session snapshot store copy, refuse if
+    that session's revoke tombstone is present (OW-M1-09 store-layer gate).
+    """
     parts = PurePosixPath(rel).parts
     if not parts:
         raise OnlyWhenSnapshotError(f"{kind} path is empty")
+    store_sid = _session_id_from_onlywhen_store_rel(rel)
+    if store_sid is not None:
+        assert_session_store_not_revoked(workspace, store_sid)
     *dir_parts, leaf = parts
     abs_path = workspace.joinpath(*parts)
     leaf_fd: int | None = None
@@ -653,9 +732,14 @@ def _open_source_fd(
     ) as (parent_fd, parent_path):
         _after_parent_dir_opened(kind, parent_path, leaf)
         _confirm_parent_path_matches_fd(parent_path, parent_fd)
+        # Re-check tombstone after parent walk (TOCTOU vs end_session).
+        if store_sid is not None:
+            assert_session_store_not_revoked(workspace, store_sid)
         opened = _open_leaf_readonly(parent_fd, leaf, path_label=abs_path)
         try:
             _confirm_parent_path_matches_fd(parent_path, parent_fd)
+            if store_sid is not None:
+                assert_session_store_not_revoked(workspace, store_sid)
         except OnlyWhenSnapshotError:
             _close_quiet(opened)
             raise
@@ -1029,6 +1113,8 @@ def ingest_selected_snapshots(
 
     ws = resolve_workspace(workspace)
     sid = validate_id(session_id)
+    # OW-M1-09: revoked sessions cannot re-ingest into the store.
+    assert_session_store_not_revoked(ws, sid)
 
     # Create store root via dirfd walk under the workspace.
     store_rel_parts = (
@@ -1039,6 +1125,8 @@ def ingest_selected_snapshots(
         SNAPSHOTS_DIRNAME,
     )
     store_root = _ensure_store_tree(ws, store_rel_parts)
+    # Re-check after mkdir walk in case revoke raced with store creation.
+    assert_session_store_not_revoked(ws, sid)
     try:
         ensure_within(ws, store_root, label="snapshot store root")
     except PathEscapeError as exc:
