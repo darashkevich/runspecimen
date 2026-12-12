@@ -39,10 +39,8 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     REHEARSAL_LABEL_NON_AUTHORITATIVE,
     ActivityView,
     OnlyWhenBudgetError,
-    OutcomeCheckSuccess,
     TypedBudgetPatch,
     activity_state_is_verified,
-    activity_view_from_outcome_check_success,
     apply_typed_budget_patch,
     assert_proposal_matches_patch,
     budget_documents_financially_equal,
@@ -364,17 +362,8 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
         self.assertTrue(view.card_opened)
         self.assertFalse(view.verified)
+        self.assertFalse(view.needs_reconciliation)
         self.assertFalse(activity_state_is_verified(view))
-
-        verified = activity_view_from_outcome_check_success(
-            OutcomeCheckSuccess(
-                proposal_id=card.proposal_id,
-                verify_receipt_sha256="a" * 64,
-            )
-        )
-        self.assertEqual(verified.state, ACTIVITY_STATE_VERIFIED)
-        self.assertTrue(activity_state_is_verified(verified))
-        self.assertNotEqual(view.state, verified.state)
 
     def test_open_refuses_expired_card(self) -> None:
         # P3(a): expires_at_unix <= now_unix refuses.
@@ -389,18 +378,25 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         view = open_proposal_card(card, now_unix=card.expires_at_unix - 1)
         self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
 
-    def test_verified_requires_outcome_check_success_object(self) -> None:
-        # P3(b): no public bool forge API.
+    def test_public_outcome_check_success_mint_is_closed(self) -> None:
+        # OW-M1-08: bare OutcomeCheckSuccess / public mint path closed.
+        self.assertNotIn(
+            "activity_view_from_outcome_check_success", budget_mod.__all__
+        )
+        self.assertNotIn("OutcomeCheckSuccess", budget_mod.__all__)
         self.assertFalse(
             hasattr(budget_mod, "mark_activity_verified_after_outcome_check")
         )
-        with self.assertRaises(OnlyWhenBudgetError):
-            activity_view_from_outcome_check_success(True)  # type: ignore[arg-type]
-        with self.assertRaises(OnlyWhenBudgetError):
-            OutcomeCheckSuccess(
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.OutcomeCheckSuccess(
                 proposal_id="prop-budget-subs-limit",
-                verify_receipt_sha256="not-a-digest",
+                verify_receipt_sha256="a" * 64,
+                promote_completed_event_hash="b" * 64,
+                contract_hash="c" * 64,
+                campaign_id="onlywhen-budget",
+                run_id="budget-patch-r1",
             )
+        self.assertIn("live", str(ctx.exception).lower())
 
     def test_constructor_and_replace_cannot_forge_verified(self) -> None:
         # P3: ActivityView(state=verified) / dataclasses.replace without seal.
@@ -427,17 +423,21 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
             )
         self.assertIn("sealed", str(ctx.exception).lower())
 
-        # Seal minted only via OutcomeCheckSuccess path still works.
-        sealed = activity_view_from_outcome_check_success(
-            OutcomeCheckSuccess(
-                proposal_id=card.proposal_id,
-                verify_receipt_sha256="b" * 64,
-            )
-        )
-        self.assertTrue(activity_state_is_verified(sealed))
-        # Mismatched seal/proposal via replace still refuses.
+        # Deserialize cannot restore verified; unknown keys refuse.
+        from runspecimen.onlywhen_budget import activity_view_from_dict
+
+        round_trip = activity_view_from_dict(opened.to_dict())
+        self.assertEqual(round_trip.state, ACTIVITY_STATE_CARD_OPENED)
+        self.assertFalse(round_trip.verified)
+        forged = opened.to_dict()
+        forged["state"] = ACTIVITY_STATE_VERIFIED
+        forged["verified"] = True
         with self.assertRaises(OnlyWhenBudgetError):
-            dataclasses.replace(sealed, proposal_id="forged-other-id")
+            activity_view_from_dict(forged)
+        forged_unknown = opened.to_dict()
+        forged_unknown["extra"] = "nope"
+        with self.assertRaises(OnlyWhenBudgetError):
+            activity_view_from_dict(forged_unknown)
 
 
 class OnlyWhenBudgetFixturePackTests(unittest.TestCase):

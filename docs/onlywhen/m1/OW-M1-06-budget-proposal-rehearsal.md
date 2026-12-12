@@ -88,11 +88,10 @@ stored or accepted as raw split fields (`proposal_card_from_dict` refuses
 
 `open_proposal_card(card, *, now_unix=…)` returns `ActivityView` with
 `state=card_opened`, `verified=False`, and refuses expired cards
-(`expires_at_unix <= now_unix`). Green verified requires a typed
-`OutcomeCheckSuccess` via `activity_view_from_outcome_check_success`, which
-mints a module-private `_OutcomeCheckSeal`. Direct `ActivityView` /
-`dataclasses.replace` cannot forge verified. Outcome Check wiring is
-OW-M1-08 (Outcome Check wiring). Threat-model **T10**.
+(`expires_at_unix <= now_unix`). Green verified requires a **live** Outcome
+Check seal from OW-M1-08 `verify_and_seal_budget_activity` (public
+`OutcomeCheckSuccess` mint is closed). Direct `ActivityView` /
+`dataclasses.replace` cannot forge verified. Threat-model **T10**.
 
 ## Rehearsal pin / write surface
 
@@ -117,7 +116,8 @@ amounts. Policy still decides by **operation table only** (open M1-02 P3)
 - `patch_from_proposal` / `assert_proposal_matches_patch`
 - `build_proposal_card` / `ProposalCard` / `proposal_card_from_dict`
 - `open_proposal_card` / `ActivityView` / `activity_state_is_verified`
-- `OutcomeCheckSuccess` / `activity_view_from_outcome_check_success`
+- Live verified seal: see OW-M1-08 `verify_and_seal_budget_activity`
+  (public `OutcomeCheckSuccess` mint closed)
 - `rehearse_budget_patch_on_copy` / `RehearsalResult`
 - `_seed_rehearsal_copy_from_before` (private test helper; not in `__all__`)
 
@@ -134,7 +134,7 @@ regression.
 ## Non-goals (this ticket)
 
 - Binding proposals into live `approve` (done in OW-M1-07)
-- Full Activity authorize → execute → verify machine (OW-M1-08)
+- Full Activity authorize → execute → verify machine (done in OW-M1-08)
 - Stop / revoke session (OW-M1-09)
 - Private Answers minimization (OW-M1-10)
 - Policy `resource.kind` / path binding for authority (open P3 from OW-M1-02;

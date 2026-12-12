@@ -91,12 +91,14 @@ observations, not guaranteed savings or cancellable-subscription claims.
 
 ### A6 — Outcome Check
 
-**Given** executed run  
-**When** `postflight` + `verify` (Outcome Check) complete  
+**Given** executed run (OW-M1-07 promote_completed)  
+**When** OnlyWhen live Outcome Check (`verify_and_seal_budget_activity`) completes  
 **Then** Activity shows distinct states: authorized → executed → **verified**  
-**And** receipt binds contract/output hashes  
-**And** green verified copy appears only after verify success  
-**And** verify failure leaves executed side effect visible as needing reconciliation
+**And** receipt binds contract/output hashes + promote_completed event hash  
+**And** green verified copy appears only after live verify success  
+**And** verify failure leaves executed side effect visible as needing reconciliation  
+**And** unknown promote paths set `outcome_unknown` + `needs_reconciliation`  
+*(Note: engine CLI `verify` still requires final event `certificate_issued`; OnlyWhen check allowlists the post-cert promote trail — see OW-M1-08.)*
 
 ### A7 — Negative / adversarial
 
