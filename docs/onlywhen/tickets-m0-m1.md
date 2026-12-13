@@ -1,7 +1,8 @@
 # OnlyWhen ordered M0 / M1 build tickets
 
 **Status:** M0 architecture / ADRs / docker runtime accepted 2026-12-09 (live
-Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed  
+Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
+OW-M1-02 deterministic policy engine landed  
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -140,11 +141,13 @@ mapped onto contract `version: 1` bindings.
 
 **Deliverable:** Pure functions: operation + resource → decision; LLM output never
 grants authority.  
+**Module:** `src/runspecimen/onlywhen_policy.py`  
+**Doc:** `m1/OW-M1-02-deterministic-policy-engine.md`  
 **Acceptance**
 
-- [ ] Table-driven tests for known ops
-- [ ] Unknown ops → deny
-- [ ] Payment / shell / unrestricted network ops → deny in first policy pack
+- [x] Table-driven tests for known ops
+- [x] Unknown ops → deny
+- [x] Payment / shell / unrestricted network ops → deny in first policy pack
 
 **Size:** M · **Depends on:** OW-M1-01
 
