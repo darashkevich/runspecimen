@@ -56,6 +56,7 @@ inputs fail closed, coverage refusal regression (no model calls).
 
 ## Non-goals (this ticket)
 
-- Snapshot ingestion / path escape (OW-M1-03)
+- Snapshot ingestion / path escape (OW-M1-03) —
+  see [`OW-M1-03-immutable-snapshot-ingestion.md`](OW-M1-03-immutable-snapshot-ingestion.md)
 - Binding proposals into live `approve` (OW-M1-07)
 - Weakening coverage or Docker-proof refusals
