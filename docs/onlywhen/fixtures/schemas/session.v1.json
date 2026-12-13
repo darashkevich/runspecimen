@@ -1,0 +1,25 @@
+{
+  "schema_kind": "onlywhen.session",
+  "schema_version": 1,
+  "session_id": "sess-nov-2026-demo",
+  "user_id": "user-yahor-local",
+  "agent": {
+    "identity": "onlywhen.sample-agent",
+    "version": "0.1.0-sample"
+  },
+  "mode": "propose_changes",
+  "runtime_identity": "docker-protected-pending-proof",
+  "policy_revision": "onlywhen.policy.pack.v1",
+  "model_destination": {
+    "kind": "local",
+    "label": "On this Mac"
+  },
+  "grant_ids": [
+    "grant-november-charges",
+    "grant-monthly-totals"
+  ],
+  "started_at_unix": 1764800000,
+  "expires_at_unix": 1764886400,
+  "revoked_at_unix": null,
+  "contract_version": 1
+}
