@@ -63,20 +63,26 @@ deserialize, and again at ``assert_evidence_bound`` using index amounts):
 ### Prose money-figure parser
 
 Structural whole-token parse (not form-by-form patches); ASCII digits
-``[0-9]`` only. A money token is:
+``[0-9]`` only. Money scanning uses the **same NFKC-normalized text** as
+the prose allowlist. A money token is:
 
 ``[sign?] [currency?] [sign?] NUMBER [sign?] [currency?] [sign?]``
 
 with matched parentheses as a wrapping sign. **Any sign** in the expanded
-token (ASCII ``-``, Unicode minus, en/em dash, or tight ``(…)`` wrap)
-**refuses** — amounts are non-negative.
+token **refuses** — amounts are non-negative. Sign characters are derived
+from Unicode (all ``Pd`` dashes, ``U+2212``, and any code point whose NFKC
+form is ``-`` or ``+``), not a hand list — so fullwidth / compatibility
+hyphens cannot bypass detection. Infix ``+`` between amounts
+(``12.00 + 18.00``) is arithmetic, not a trailing sign.
 
 - **Currency markers:** known ISO 4217 letter codes adjacent to the
-  number (``EUR`` / ``JPY`` / ``CHF`` / …), symbols ``€`` / ``$`` / ``£``,
-  and letter-glued dollars (``US$``, ``CA$``, ``A$``, ``HK$``, ``NZ$``).
-  When a marker is present it must match ``finding.currency`` (including
-  after mapping symbols / prefixes). Markers are not dropped to a bare
-  amount when glued to letters.
+  number (``EUR`` / ``JPY`` / ``CHF`` / …), unknown **uppercase**
+  3-letter tokens (``XYZ``, ``BTC``) which **refuse**, symbols ``€`` /
+  ``$`` / ``£`` / ``¥`` / ``₹`` / ``₩``, and letter-glued dollars
+  (``US$``, ``CA$``, ``A$``, ``HK$``, ``NZ$``). When a marker is present
+  it must match ``finding.currency`` (including after mapping symbols /
+  prefixes). Markers are not dropped to a bare amount when glued to
+  letters; mixed markers raise ``OnlyWhenFindingError``.
 - **Bare two-decimal** forms (``.`` or ``,``) and **bare grouped
   integers** (``1 234``, ``1,234``) count when they are not part of a
   date, version context, or identifier token; they must match a

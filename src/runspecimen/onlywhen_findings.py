@@ -789,9 +789,16 @@ def _assert_finding_arithmetic_invariant(
 #   [sign?] [currency?] [sign?] NUMBER [sign?] [currency?] [sign?]
 # with parentheses as wrapping signs. Any sign anywhere in the expanded
 # token refuses (domain is non-negative). Currency markers include known
-# ISO 4217 letter codes, ``€`` / ``$`` / ``£``, and letter-glued dollars
+# ISO 4217 letter codes, unknown uppercase 3-letter tokens (refuse),
+# ``€`` / ``$`` / ``£`` / ``¥`` / ``₹`` / ``₩``, and letter-glued dollars
 # (``US$``, ``CA$``, ``A$``, ``HK$``, ``NZ$``). When a marker is present it
-# must match ``finding.currency``.
+# must match ``finding.currency`` (unknown markers refuse).
+#
+# Money scanning runs on the **same NFKC-normalized text** the prose
+# allowlist checks, so fullwidth / compatibility hyphens cannot bypass
+# sign detection. Sign characters are derived from Unicode (all ``Pd``
+# dashes, ``U+2212``, and any code point whose NFKC form is ``-`` or
+# ``+``) — not a hand-maintained shortlist.
 #
 # A span counts as money when the expanded token has a currency marker, or
 # the number is two-decimal / grouped. Patterns use ASCII digits ``[0-9]``
@@ -799,18 +806,40 @@ def _assert_finding_arithmetic_invariant(
 # contexts are excluded.
 _PROSE_GROUP_CHARS = "\u00a0\u2009\u202f'\u2019\u2018"
 _PROSE_GROUP_CLASS = r"\s\u00a0\u2009\u202f'\u2019\u2018.,"
-# ASCII hyphen-minus, Unicode minus, en dash, em dash.
-_PROSE_SIGN_CHARS = frozenset("-\u2212\u2013\u2014")
+
+
+def _derive_prose_sign_chars() -> frozenset[str]:
+    """All dash/plus-like signs: Unicode ``Pd``, ``U+2212``, NFKC→``-``/``+``."""
+    signs: set[str] = {"\u2212"}
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        ch = chr(cp)
+        if unicodedata.category(ch) == "Pd":
+            signs.add(ch)
+        nfkc = unicodedata.normalize("NFKC", ch)
+        if nfkc in {"-", "+"}:
+            signs.add(ch)
+    return frozenset(signs)
+
+
+_PROSE_SIGN_CHARS: frozenset[str] = _derive_prose_sign_chars()
 _PROSE_CURRENCY_SYMBOL_TO_CODE: dict[str, str] = {
     "€": "EUR",
     "$": "USD",
     "£": "GBP",
+    "¥": "JPY",
+    "₹": "INR",
+    "₩": "KRW",
     "US$": "USD",
     "CA$": "CAD",
     "A$": "AUD",
     "HK$": "HKD",
     "NZ$": "NZD",
 }
+_PROSE_CURRENCY_SYMBOLS: frozenset[str] = frozenset(
+    {"€", "$", "£", "¥", "₹", "₩"}
+)
 # Longest-first letter-glued dollar prefixes (ASCII letters + ``$``).
 _PROSE_PREFIXED_DOLLARS: tuple[str, ...] = ("US$", "CA$", "HK$", "NZ$", "A$", "$")
 # ASCII digits only — do not use ``\d`` (would match Arabic-Indic etc.).
@@ -838,7 +867,7 @@ def _ascii_digit_str(value: str) -> bool:
 
 
 def _map_prose_currency_marker(marker: str) -> str:
-    """Map a prose currency marker to an ISO code."""
+    """Map a prose currency marker to an ISO code; unknown markers refuse."""
     key = marker.strip()
     mapped = _PROSE_CURRENCY_SYMBOL_TO_CODE.get(key)
     if mapped is None:
@@ -960,6 +989,14 @@ def _prose_number_is_money_shaped(body: str) -> bool:
     return False
 
 
+def _prose_letter_code_is_marker(code: str) -> bool:
+    """True when a 3-letter token is a currency marker (known or unknown UPPER)."""
+    if code.upper() in KNOWN_ISO4217_CODES:
+        return True
+    # Unknown uppercase ISO-looking tokens must not degrade to bare money.
+    return len(code) == 3 and code.isalpha() and code.isupper()
+
+
 def _prose_currency_at(text: str, index: int, *, facing: str) -> tuple[str, int, int] | None:
     """Match a currency marker touching ``index``.
 
@@ -976,10 +1013,10 @@ def _prose_currency_at(text: str, index: int, *, facing: str) -> tuple[str, int,
                 raw = rest[: len(prefix)]
                 # Letter-glued dollars may sit after letters (``US$``).
                 return raw, index, index + len(prefix)
-        if rest[:1] in {"€", "£"}:
+        if rest[:1] in _PROSE_CURRENCY_SYMBOLS:
             return rest[0], index, index + 1
         match = _PROSE_ISO_CODE_RE.match(rest)
-        if match and match.group(0).upper() in KNOWN_ISO4217_CODES:
+        if match and _prose_letter_code_is_marker(match.group(0)):
             # Letter codes need a left boundary (not mid-word).
             if index > 0 and text[index - 1].isalpha():
                 return None
@@ -1003,13 +1040,12 @@ def _prose_currency_at(text: str, index: int, *, facing: str) -> tuple[str, int,
             # are handled below. Prefixed dollars intentionally allow a
             # letter run that is part of the marker itself only.
             return chunk, start, index
-    if index >= 1 and text[index - 1] in {"€", "£", "$"}:
+    if index >= 1 and text[index - 1] in _PROSE_CURRENCY_SYMBOLS:
         return text[index - 1], index - 1, index
     if index >= 3:
         chunk = text[index - 3 : index]
-        if (
-            _PROSE_ISO_CODE_RE.fullmatch(chunk)
-            and chunk.upper() in KNOWN_ISO4217_CODES
+        if _PROSE_ISO_CODE_RE.fullmatch(chunk) and _prose_letter_code_is_marker(
+            chunk
         ):
             start = index - 3
             if start > 0 and text[start - 1].isalpha():
@@ -1037,8 +1073,14 @@ def _expand_prose_money_token(
     markers: list[str] = []
 
     def _is_id_glued_hyphen(pos: int) -> bool:
-        """True when ``text[pos]`` is ``-`` glued to an identifier on the left."""
-        if pos < 0 or pos >= len(text) or text[pos] != "-":
+        """True when ``text[pos]`` is a dash-like sign glued to an identifier."""
+        if pos < 0 or pos >= len(text):
+            return False
+        ch = text[pos]
+        # Only hyphen-like signs participate in identifier glue; ``+`` does not.
+        if ch not in _PROSE_SIGN_CHARS:
+            return False
+        if unicodedata.normalize("NFKC", ch) != "-":
             return False
         return pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_")
 
@@ -1069,6 +1111,16 @@ def _expand_prose_money_token(
             break
         cursor = probe - 1
         if text[cursor] in _PROSE_SIGN_CHARS:
+            # Infix ``+`` between amounts (``12.00 + 18.00``) is not a sign.
+            if unicodedata.normalize("NFKC", text[cursor]) == "+":
+                prev = cursor - 1
+                while prev >= 0 and (
+                    text[prev] == " "
+                    or ord(text[prev]) in {0x00A0, 0x2009, 0x202F}
+                ):
+                    prev -= 1
+                if prev >= 0 and text[prev].isdigit():
+                    break
             if _is_id_glued_hyphen(cursor):
                 # ``EUR-12.00``: hyphen after a currency marker is a sign,
                 # not identifier glue (unlike ``charge-99.00``).
@@ -1106,6 +1158,19 @@ def _expand_prose_money_token(
         if cursor >= len(text):
             break
         if text[cursor] in _PROSE_SIGN_CHARS:
+            # Infix ``+`` before another *amount* is arithmetic, not a
+            # trailing money sign. ``12.00+EUR`` (marker, no following number)
+            # remains a signed money token.
+            if unicodedata.normalize("NFKC", text[cursor]) == "+":
+                after = _skip_space_right(cursor + 1)
+                if after < len(text) and text[after].isdigit():
+                    break
+                nxt = _prose_currency_at(text, after, facing="right")
+                if nxt is not None:
+                    _raw, _cs, ce = nxt
+                    probe_num = _skip_space_right(ce)
+                    if probe_num < len(text) and text[probe_num].isdigit():
+                        break
             signed = True
             end = cursor + 1
             growing = True
@@ -1140,9 +1205,14 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
 
     Builds structural money tokens around ASCII number candidates: optional
     signs and currency markers on either side (any order). Any sign refuses.
+
+    Scans the **NFKC-normalized** form of ``text`` (same surface as the prose
+    allowlist) so compatibility hyphens cannot bypass sign detection.
     """
     if not isinstance(text, str) or not text:
         return []
+
+    text = unicodedata.normalize("NFKC", text)
 
     excluded = [(m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)]
     covered: list[tuple[int, int]] = []
@@ -1165,9 +1235,11 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
         # Identifier-glued hyphen before the number (charge-99.00): not money.
         # Exception: hyphen after a currency marker (EUR-12.00) is a sign —
         # leave that to token expansion.
-        if num_start > 0 and text[num_start - 1] == "-":
+        if num_start > 0 and text[num_start - 1] in _PROSE_SIGN_CHARS:
             hy = num_start - 1
-            if hy > 0 and (text[hy - 1].isalnum() or text[hy - 1] == "_"):
+            if unicodedata.normalize("NFKC", text[hy]) == "-" and hy > 0 and (
+                text[hy - 1].isalnum() or text[hy - 1] == "_"
+            ):
                 cur_hit = _prose_currency_at(text, hy, facing="left")
                 if cur_hit is None or cur_hit[2] != hy:
                     continue
@@ -1221,7 +1293,7 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             if len(codes) != 1:
                 raise OnlyWhenFindingError(
                     "free prose money figure mixes currency markers "
-                    f"in {token_text!r}"
+                    f"in {text[token_start:token_end]!r}"
                 )
             currency = next(iter(codes))
 

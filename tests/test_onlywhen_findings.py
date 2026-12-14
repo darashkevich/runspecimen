@@ -45,6 +45,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     EvidenceCitation,
     Finding,
     OnlyWhenFindingError,
+    _PROSE_SIGN_CHARS,
     _money_figures_in_text,
     assert_evidence_bound,
     build_november_total_finding,
@@ -2608,6 +2609,126 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
             labels=("observation",),
         )
         self.assertIsNone(ok.amount)
+
+    def test_matrix_raises_only_onlywhen_finding_error(self) -> None:
+        """Matrix inputs must raise OnlyWhenFindingError — never NameError/etc."""
+        samples = [
+            "-€12.00",
+            "EUR-12.00",
+            "12.00-",
+            "(12.00)",
+            "€12.00$",
+            "EUR12.00USD",
+            "US$12.00",
+            "JPY 12.00",
+            "XYZ 12.00",
+            "BTC12.00",
+            "¥12.00",
+            "Paid －€12.00",
+            "Paid ﹣€12.00",
+            "Paid US$－12.00",
+            "charge-99.00",
+            "EUR 12.00",
+            "(€12.00 + €18.00 + €9.00)",
+        ]
+        for text in samples:
+            with self.subTest(text=text):
+                try:
+                    _money_figures_in_text(text)
+                except OnlyWhenFindingError:
+                    pass
+                except Exception as exc:  # noqa: BLE001 — assert type
+                    self.fail(
+                        f"{text!r} raised {type(exc).__name__}: {exc}"
+                    )
+
+    def test_p2a_nfkc_and_derived_sign_codepoints_refuse(self) -> None:
+        """P2-A: every Pd / NFKC→-/+ sign refuses at marker positions."""
+        # Explicit compatibility hyphens that NFKC-fold to ASCII '-'.
+        for text in (
+            "Paid －€12.00",
+            "Paid ﹣€12.00",
+            "Paid US$－12.00",
+            "Paid JPY－12.00",
+            "Paid USD－12.00",
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    _money_figures_in_text(text)
+                self.assertIn("signed", str(ctx.exception).lower())
+
+        marker_styles = (
+            ("euro", "€", "12.00", None),  # prefix symbol
+            ("dollar", "$", "12.00", None),
+            ("us_dollar", "US$", "12.00", None),
+            ("eur_prefix", "EUR", "12.00", " "),  # optional space insert
+            ("jpy_prefix", "JPY", "12.00", " "),
+            ("eur_suffix", None, "12.00", "EUR"),  # suffix marker
+        )
+        # Property: every derived sign codepoint at each position refuses.
+        self.assertGreater(len(_PROSE_SIGN_CHARS), 10)
+        for sign in sorted(_PROSE_SIGN_CHARS, key=ord):
+            for style, pre, num, mid_or_suf in marker_styles:
+                if style == "eur_suffix":
+                    unsigned = f"{num} {mid_or_suf}"
+                    before = f"{sign}{unsigned}"
+                    between = f"{num}{sign}{mid_or_suf}"
+                    after = f"{unsigned}{sign}"
+                elif mid_or_suf == " ":
+                    unsigned = f"{pre} {num}"
+                    before = f"{sign}{unsigned}"
+                    between = f"{pre}{sign}{num}"
+                    after = f"{unsigned}{sign}"
+                else:
+                    unsigned = f"{pre}{num}"
+                    before = f"{sign}{unsigned}"
+                    between = f"{pre}{sign}{num}"
+                    after = f"{unsigned}{sign}"
+                for pos, body in (
+                    ("before", before),
+                    ("between", between),
+                    ("after", after),
+                ):
+                    with self.subTest(
+                        sign=f"U+{ord(sign):04X}", style=style, pos=pos
+                    ):
+                        with self.assertRaises(OnlyWhenFindingError) as ctx:
+                            _money_figures_in_text(body)
+                        msg = str(ctx.exception).lower()
+                        self.assertTrue(
+                            "signed" in msg or "currency" in msg,
+                            msg=f"{body!r} -> {ctx.exception}",
+                        )
+
+    def test_p2b_mixed_currency_markers_raise_onlywhen_error(self) -> None:
+        """P2-B: mixed markers must OnlyWhenFindingError (not NameError)."""
+        for text in ("€12.00$", "EUR12.00USD", "US$12.00€"):
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    _money_figures_in_text(text)
+                self.assertNotIsInstance(ctx.exception, NameError)
+                self.assertIn("currency", str(ctx.exception).lower())
+
+    def test_p3_residual_unknown_codes_and_yen_symbols(self) -> None:
+        """P3-residual: unknown UPPER codes refuse; ¥/₹/₩ bind (not bare)."""
+        for text in ("XYZ 12.00", "BTC12.00", "AAA 12.00"):
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    _money_figures_in_text(text)
+                self.assertIn("unrecognized", str(ctx.exception).lower())
+
+        self.assertEqual(
+            _money_figures_in_text("¥12.00"),
+            [(Decimal("12.00"), "JPY")],
+        )
+        self.assertEqual(
+            _money_figures_in_text("₹12.00"),
+            [(Decimal("12.00"), "INR")],
+        )
+        self.assertEqual(
+            _money_figures_in_text("₩12.00"),
+            [(Decimal("12.00"), "KRW")],
+        )
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
