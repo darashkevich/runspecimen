@@ -11,6 +11,9 @@ Handoff arithmetic (authoritative):
 - Proposed limit **€40** leaves €1 headroom
 - Planned annual total moves **€1,200 → €1,205** (planning only; no money movement)
 
+Automated by OW-M1-04 (`src/runspecimen/onlywhen_csv.py`,
+`tests/test_onlywhen_csv.py`).
+
 Files:
 
 | File | Role |

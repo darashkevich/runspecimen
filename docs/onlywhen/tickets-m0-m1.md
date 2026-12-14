@@ -3,7 +3,7 @@
 **Status:** M0 architecture / ADRs / docker runtime accepted 2026-12-09 (live
 Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
 OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
-ingestion landed  
+ingestion landed; OW-M1-04 financial CSV fixture pack automation landed  
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -169,12 +169,14 @@ symlink/path escape tests.
 ### OW-M1-04 — Financial CSV fixture pack automation
 
 **Deliverable:** Tests over `docs/onlywhen/fixtures/` arithmetic.  
+**Module:** `src/runspecimen/onlywhen_csv.py`  
+**Doc:** `m1/OW-M1-04-financial-csv-fixture-pack.md`  
 **Acceptance**
 
-- [ ] Nov rows sum to €39.00
-- [ ] History vector matches handoff
-- [ ] Duplicate / locale / refund warning hooks defined (even if parsers stubbed)
-- [ ] Mixed-currency without FX → visible warning, not confident total
+- [x] Nov rows sum to €39.00
+- [x] History vector matches handoff
+- [x] Duplicate / locale / refund warning hooks defined (even if parsers stubbed)
+- [x] Mixed-currency without FX → visible warning, not confident total
 
 **Size:** S · **Depends on:** OW-M1-03
 
