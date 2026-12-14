@@ -22,14 +22,22 @@ import os
 import stat
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
-from runspecimen.atomic import atomic_write_json
+from runspecimen.atomic import atomic_write_bytes_via_dir_fd
 from runspecimen.errors import PathEscapeError, RunSpecimenError
+from runspecimen.onlywhen_csv import (
+    OnlyWhenCsvError,
+    analyze_charges_csv_text,
+    load_csv_text_nofollow,
+)
 from runspecimen.onlywhen_findings import (
     Finding,
     OnlyWhenFindingError,
+    assert_evidence_bound,
+    assert_user_visible_finding_text,
+    evidence_index_from_charge_rows,
     finding_from_dict,
     finding_prose_display_lines as _finding_prose_display_lines,
     serialize_finding,
@@ -56,6 +64,9 @@ from runspecimen.onlywhen_snapshots import (
     OnlyWhenSnapshotError,
     assert_proposal_target_path_safe,
     read_workspace_relpath_bytes,
+)
+from runspecimen.onlywhen_snapshots import (  # noqa: PLC2701 — reuse nofollow dir walks
+    _held_dir_walk,
 )
 from runspecimen.paths import resolve_workspace
 
@@ -345,6 +356,13 @@ class TypedBudgetPatch:
     contract_version: int
 
     def __post_init__(self) -> None:
+        currency = _require_str(self.currency, "currency").upper()
+        if currency != HANDOFF_CURRENCY:
+            raise OnlyWhenBudgetError(
+                f"first-pack typed patch currency must be {HANDOFF_CURRENCY!r}; "
+                f"got {currency!r}"
+            )
+        object.__setattr__(self, "currency", currency)
         object.__setattr__(
             self,
             "limit_eur_before",
@@ -393,6 +411,7 @@ class TypedBudgetPatch:
         """Proposal.canonical_arguments shape (agent prose cannot replace)."""
         return {
             "category_id": self.category_id,
+            "currency": self.currency,
             "limit_eur_before": _decimal_str(self.limit_eur_before),
             "limit_eur_after": _decimal_str(self.limit_eur_after),
             "planned_annual_total_eur_before": _decimal_str(
@@ -506,6 +525,18 @@ class ProposalCard:
                     f"findings[{index}] failed findings validators: {exc}"
                 ) from exc
 
+        # Cross-finding T13: joint skeleton over the card's rendered line
+        # sequence (adjacent findings can otherwise form banned claims).
+        card_lines: list[tuple[str, str]] = []
+        for finding in rebuilt:
+            try:
+                card_lines.extend(_finding_prose_display_lines(finding))
+            except OnlyWhenFindingError as exc:
+                raise OnlyWhenBudgetError(
+                    f"finding prose display failed: {exc}"
+                ) from exc
+        _assert_card_rendered_claim_skeleton(card_lines)
+
         object.__setattr__(self, "proposal_id", proposal_id)
         object.__setattr__(self, "proposal_revision", revision)
         object.__setattr__(self, "target_path", target_path)
@@ -520,16 +551,10 @@ class ProposalCard:
         """Evidence links derived from attached findings (not free-form)."""
         out: list[ProposalCardEvidence] = []
         for finding in self.findings:
-            payload = serialize_finding(finding)
-            digest = _sha256_hex(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
-                    "utf-8"
-                )
-            )
             out.append(
                 ProposalCardEvidence(
                     finding_id=finding.finding_id,
-                    content_sha256=digest,
+                    content_sha256=_finding_content_digest(finding),
                 )
             )
         return tuple(out)
@@ -544,6 +569,7 @@ class ProposalCard:
                 raise OnlyWhenBudgetError(
                     f"finding prose display failed: {exc}"
                 ) from exc
+        _assert_card_rendered_claim_skeleton(lines)
         return tuple(lines)
 
     def to_dict(self) -> dict[str, Any]:
@@ -807,7 +833,14 @@ def _quantize_money(value: Decimal) -> Decimal:
     except (InvalidOperation, AttributeError) as exc:
         raise OnlyWhenBudgetError(f"invalid money value: {value!r}") from exc
     # Defense in depth: quantize must not reintroduce non-finites.
-    return _assert_finite_money(quantized, "money")
+    quantized = _assert_finite_money(quantized, "money")
+    # Exact-cent gate: refuse sub-cent inputs that would otherwise round
+    # (e.g. 40.004 displaying as 40.00 while applying a different value).
+    if value != quantized:
+        raise OnlyWhenBudgetError(
+            f"money must be an exact cent amount (sub-cent refused): {value!r}"
+        )
+    return quantized
 
 
 def _require_limit_or_total_money(obj: Any, label: str) -> Decimal:
@@ -840,7 +873,10 @@ def _require_money(
             text = _require_str(obj, label)
             try:
                 quantized = _quantize_money(Decimal(text))
-            except (InvalidOperation, OnlyWhenBudgetError) as exc:
+            except OnlyWhenBudgetError:
+                # Preserve exact-cent / non-finite messages (do not wrap).
+                raise
+            except InvalidOperation as exc:
                 raise OnlyWhenBudgetError(f"invalid {label}: {text!r}") from exc
         else:
             raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
@@ -862,6 +898,202 @@ def _require_relpath(path_str: Any, label: str) -> str:
 
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _finding_content_digest(finding: Finding) -> str:
+    payload = serialize_finding(finding)
+    return _sha256_hex(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+
+
+def _assert_card_rendered_claim_skeleton(
+    lines: Sequence[tuple[str, str]],
+) -> None:
+    """Joint T13 check over the card's actual rendered line sequence.
+
+    Per-finding gates already cover one Finding. Proposal cards concatenate
+    multiple findings' display lines; banned claims must not form across
+    adjacent findings (e.g. step label \"Verified\" + finding_id \"savings\").
+    """
+    texts = [text for _field, text in lines]
+    n = len(texts)
+    for start in range(n):
+        for end in range(start + 1, n + 1):
+            joined = "".join(texts[start:end])
+            try:
+                assert_user_visible_finding_text(
+                    joined, label="card.finding_prose"
+                )
+            except OnlyWhenFindingError as exc:
+                raise OnlyWhenBudgetError(
+                    "card finding prose jointly contains forbidden claim "
+                    f"language: {exc}"
+                ) from exc
+
+
+def _budget_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    return (
+        json.dumps(
+            dict(payload), indent=2, sort_keys=False, separators=(",", ": ")
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def _patch_from_before_after(
+    before_after: Mapping[str, Any],
+    *,
+    contract_version: int,
+) -> TypedBudgetPatch:
+    """Build a typed patch from a card ``before_after`` object."""
+    _reject_unknown(
+        before_after,
+        {
+            "limit_eur",
+            "planned_annual_total_eur",
+            "category_id",
+            "currency",
+        },
+        "before_after",
+    )
+    limit = before_after.get("limit_eur")
+    annual = before_after.get("planned_annual_total_eur")
+    if not isinstance(limit, Mapping) or not isinstance(annual, Mapping):
+        raise OnlyWhenBudgetError("before_after limit/annual must be objects")
+    _reject_unknown(limit, {"before", "after"}, "before_after.limit_eur")
+    _reject_unknown(
+        annual, {"before", "after"}, "before_after.planned_annual_total_eur"
+    )
+    return parse_typed_budget_patch(
+        {
+            "schema_kind": SCHEMA_KIND_TYPED_BUDGET_PATCH,
+            "schema_version": CURRENT_BUDGET_SCHEMA_VERSION,
+            "category_id": before_after.get("category_id"),
+            "currency": before_after.get("currency", HANDOFF_CURRENCY),
+            "limit_eur_before": limit.get("before"),
+            "limit_eur_after": limit.get("after"),
+            "planned_annual_total_eur_before": annual.get("before"),
+            "planned_annual_total_eur_after": annual.get("after"),
+            "contract_version": contract_version,
+        }
+    )
+
+
+def _assert_card_evidence_digests(
+    findings: Sequence[Finding],
+    evidence_raw: Any,
+) -> None:
+    """Require card ``evidence`` digests to match attached findings."""
+    if not isinstance(evidence_raw, list):
+        raise OnlyWhenBudgetError("evidence must be an array")
+    expected = [
+        {
+            "finding_id": finding.finding_id,
+            "content_sha256": _finding_content_digest(finding),
+        }
+        for finding in findings
+    ]
+    if len(evidence_raw) != len(expected):
+        raise OnlyWhenBudgetError(
+            "evidence length must match attached findings "
+            f"(got {len(evidence_raw)}, expected {len(expected)})"
+        )
+    actual: list[dict[str, str]] = []
+    for index, item in enumerate(evidence_raw):
+        if not isinstance(item, Mapping):
+            raise OnlyWhenBudgetError(f"evidence[{index}] must be an object")
+        _reject_unknown(item, {"finding_id", "content_sha256"}, f"evidence[{index}]")
+        finding_id = _require_str(item.get("finding_id"), f"evidence[{index}].finding_id")
+        digest = _require_str(
+            item.get("content_sha256"), f"evidence[{index}].content_sha256"
+        )
+        if len(digest) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest.lower()
+        ):
+            raise OnlyWhenBudgetError(
+                f"evidence[{index}].content_sha256 must be a 64-char hex digest"
+            )
+        actual.append(
+            {"finding_id": finding_id, "content_sha256": digest.lower()}
+        )
+    if actual != expected:
+        raise OnlyWhenBudgetError(
+            "evidence digests must match attached findings "
+            "(stale or fabricated reconstruction refused)"
+        )
+
+
+def _load_evidence_index_for_findings(
+    workspace: Path | str,
+    findings: Sequence[Finding],
+    *,
+    byte_limit: int,
+) -> dict[str, Any]:
+    """Load CSV evidence indexes for every source_relpath cited on findings."""
+    sources: set[str] = set()
+    for finding in findings:
+        for cite in finding.evidence:
+            sources.add(cite.source_relpath)
+    merged: dict[str, Any] = {}
+    for source in sorted(sources):
+        try:
+            text = load_csv_text_nofollow(
+                workspace, source, byte_limit=byte_limit
+            )
+        except OnlyWhenCsvError as exc:
+            raise OnlyWhenBudgetError(
+                f"evidence source read refused for {source!r}: {exc}"
+            ) from exc
+        analysis = analyze_charges_csv_text(text)
+        index = evidence_index_from_charge_rows(
+            analysis.rows, source_relpath=source
+        )
+        for row_id, citation in index.items():
+            if row_id in merged and merged[row_id] != citation:
+                raise OnlyWhenBudgetError(
+                    f"conflicting evidence index entries for row_id {row_id!r}"
+                )
+            merged[row_id] = citation
+    return merged
+
+
+def _bind_card_findings(
+    findings: Sequence[Finding],
+    *,
+    evidence_index: Mapping[str, Any] | None,
+    workspace: Path | str | None,
+    byte_limit: int,
+) -> None:
+    """Require onlywhen_findings evidence binding for card findings."""
+    if not findings:
+        return
+    index: Mapping[str, Any] | None = evidence_index
+    if index is None:
+        if workspace is None:
+            raise OnlyWhenBudgetError(
+                "proposal card reconstruction with findings requires "
+                "evidence_index or workspace for evidence binding"
+            )
+        index = _load_evidence_index_for_findings(
+            workspace, findings, byte_limit=byte_limit
+        )
+    for index_i, finding in enumerate(findings):
+        try:
+            assert_evidence_bound(finding, index)
+        except OnlyWhenFindingError as exc:
+            raise OnlyWhenBudgetError(
+                f"findings[{index_i}] evidence binding failed: {exc}"
+            ) from exc
+
+
+def _after_rehearsal_sources_loaded(workspace: Path) -> None:
+    """Test seam after safe reads / before the dir_fd atomic write.
+
+    Production is a no-op. Tests monkeypatch this to swap ``fixtures/`` for an
+    outside symlink between read and write (P1 TOCTOU).
+    """
+    return None
 
 
 def handoff_subscriptions_limit_patch() -> TypedBudgetPatch:
@@ -1101,11 +1333,14 @@ def patch_from_proposal(proposal: Proposal) -> TypedBudgetPatch:
             f"got {proposal.operation!r}"
         )
     args = dict(proposal.canonical_arguments)
+    if "currency" not in args:
+        raise OnlyWhenBudgetError(
+            "proposal.canonical_arguments must include currency "
+            f"(first pack requires {HANDOFF_CURRENCY!r})"
+        )
     args.setdefault("schema_kind", SCHEMA_KIND_TYPED_BUDGET_PATCH)
     args.setdefault("schema_version", CURRENT_BUDGET_SCHEMA_VERSION)
     args.setdefault("contract_version", proposal.contract_version)
-    if "currency" not in args:
-        args["currency"] = HANDOFF_CURRENCY
     return parse_typed_budget_patch(args)
 
 
@@ -1197,8 +1432,19 @@ def build_proposal_card(
     )
 
 
-def proposal_card_from_dict(raw: Mapping[str, Any] | dict[str, Any]) -> ProposalCard:
-    """Rebuild a proposal card; raw ``finding_prose`` input is refused."""
+def proposal_card_from_dict(
+    raw: Mapping[str, Any] | dict[str, Any],
+    *,
+    evidence_index: Mapping[str, Any] | None = None,
+    workspace: Path | str | None = None,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> ProposalCard:
+    """Rebuild a proposal card; raw ``finding_prose`` input is refused.
+
+    When findings are present, reconstruction requires evidence binding
+    (``evidence_index`` or ``workspace`` CSV loads) and verifying the card
+    ``evidence`` digests match the attached findings.
+    """
     if not isinstance(raw, Mapping):
         raise OnlyWhenBudgetError("proposal card must be an object")
     if "finding_prose" in raw:
@@ -1234,27 +1480,27 @@ def proposal_card_from_dict(raw: Mapping[str, Any] | dict[str, Any]) -> Proposal
         raise OnlyWhenBudgetError("target must be an object")
     _reject_unknown(target, {"path", "sha256"}, "target")
 
+    contract_version = _require_int(raw.get("contract_version"), "contract_version")
     patch_raw = raw.get("patch")
-    if patch_raw is None and isinstance(raw.get("before_after"), Mapping):
-        before_after = raw["before_after"]
-        limit = before_after.get("limit_eur")
-        annual = before_after.get("planned_annual_total_eur")
-        if not isinstance(limit, Mapping) or not isinstance(annual, Mapping):
-            raise OnlyWhenBudgetError("before_after limit/annual must be objects")
-        patch_raw = {
-            "schema_kind": SCHEMA_KIND_TYPED_BUDGET_PATCH,
-            "schema_version": CURRENT_BUDGET_SCHEMA_VERSION,
-            "category_id": before_after.get("category_id"),
-            "currency": before_after.get("currency", HANDOFF_CURRENCY),
-            "limit_eur_before": limit.get("before"),
-            "limit_eur_after": limit.get("after"),
-            "planned_annual_total_eur_before": annual.get("before"),
-            "planned_annual_total_eur_after": annual.get("after"),
-            "contract_version": raw.get("contract_version", CURRENT_CONTRACT_VERSION),
-        }
-    if not isinstance(patch_raw, Mapping):
-        raise OnlyWhenBudgetError("patch must be an object")
-    typed = parse_typed_budget_patch(patch_raw)
+    before_after = raw.get("before_after")
+    typed_from_before_after: TypedBudgetPatch | None = None
+    if isinstance(before_after, Mapping):
+        typed_from_before_after = _patch_from_before_after(
+            before_after, contract_version=contract_version
+        )
+    if patch_raw is None:
+        if typed_from_before_after is None:
+            raise OnlyWhenBudgetError("patch must be an object")
+        typed = typed_from_before_after
+    else:
+        if not isinstance(patch_raw, Mapping):
+            raise OnlyWhenBudgetError("patch must be an object")
+        typed = parse_typed_budget_patch(patch_raw)
+        if typed_from_before_after is not None and typed != typed_from_before_after:
+            raise OnlyWhenBudgetError(
+                "before_after must match patch money/category/currency "
+                "(conflicting card representations refused)"
+            )
 
     findings_raw = raw.get("findings", [])
     if not isinstance(findings_raw, list):
@@ -1270,6 +1516,26 @@ def proposal_card_from_dict(raw: Mapping[str, Any] | dict[str, Any]) -> Proposal
                 f"findings[{index}] failed findings validators: {exc}"
             ) from exc
 
+    if findings:
+        if "evidence" not in raw:
+            raise OnlyWhenBudgetError(
+                "proposal card with findings requires evidence digests "
+                "for reconstruction binding"
+            )
+        _assert_card_evidence_digests(findings, raw.get("evidence"))
+        _bind_card_findings(
+            findings,
+            evidence_index=evidence_index,
+            workspace=workspace,
+            byte_limit=byte_limit,
+        )
+    elif "evidence" in raw:
+        evidence_raw = raw.get("evidence")
+        if not isinstance(evidence_raw, list) or evidence_raw:
+            raise OnlyWhenBudgetError(
+                "evidence must be an empty array when findings are absent"
+            )
+
     return ProposalCard(
         schema_version=_require_schema_version(
             _require_int(raw.get("schema_version"), "schema_version")
@@ -1283,7 +1549,7 @@ def proposal_card_from_dict(raw: Mapping[str, Any] | dict[str, Any]) -> Proposal
         approval_method=_require_str(raw.get("approval_method"), "approval_method"),
         operation=_require_str(raw.get("operation"), "operation"),
         rehearsal_authoritative=bool(raw.get("rehearsal_authoritative", False)),
-        contract_version=_require_int(raw.get("contract_version"), "contract_version"),
+        contract_version=contract_version,
         findings=tuple(findings),
     )
 
@@ -1476,15 +1742,44 @@ def _assert_rehearsal_write_destination_safe(
 def _atomic_write_rehearsal_json(
     workspace: Path,
     payload: Mapping[str, Any],
+    *,
+    byte_limit: int | None = None,
 ) -> Path:
-    """Atomically write JSON only to the pinned rehearsal copy path."""
+    """Atomically write JSON only to the pinned rehearsal copy path.
+
+    Writes relative to a held, ``O_NOFOLLOW``-verified parent directory fd
+    (openat / exclusive temp leaf / ``os.replace`` with dir fds / dir fsync)
+    so a parent-component symlink swap after the safe reads cannot redirect
+    the write outside the workspace.
+    """
     dest = _assert_rehearsal_write_destination_safe(
         workspace, DEFAULT_BUDGET_REHEARSAL_RELPATH
     )
+    data = _budget_json_bytes(payload)
+    if byte_limit is not None and len(data) > byte_limit:
+        raise OnlyWhenBudgetError(
+            f"rehearsal output exceeds per-file byte_limit ({byte_limit}); "
+            "refusing before mutation"
+        )
+
+    rel = DEFAULT_BUDGET_REHEARSAL_RELPATH
+    parts = PurePosixPath(rel).parts
+    *dir_parts, leaf = parts
     try:
-        atomic_write_json(dest, dict(payload), sort_keys=False)
-    except PathEscapeError as exc:
-        raise OnlyWhenBudgetError(f"rehearsal write refused: {exc}") from exc
+        with _held_dir_walk(
+            workspace, dir_parts, create=False, label=rel
+        ) as (parent_fd, _parent_path):
+            try:
+                atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
+            except PathEscapeError as exc:
+                raise OnlyWhenBudgetError(f"rehearsal write refused: {exc}") from exc
+            except OSError as exc:
+                raise OnlyWhenBudgetError(
+                    f"rehearsal write refused: {exc}"
+                ) from exc
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenBudgetError(f"rehearsal write path refused: {exc}") from exc
+
     # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
     _assert_rehearsal_write_destination_safe(
         workspace, DEFAULT_BUDGET_REHEARSAL_RELPATH
@@ -1586,9 +1881,17 @@ def rehearse_budget_patch_on_copy(
     )
     before_digest = _sha256_hex(before_bytes)
 
+    before_doc = load_budget_document_nofollow(
+        ws, before, byte_limit=byte_limit
+    )
     current = load_budget_document_nofollow(
         ws, rehearsal, byte_limit=byte_limit
     )
+    if not budget_documents_financially_equal(current, before_doc):
+        raise OnlyWhenBudgetError(
+            "rehearsal copy must financially match before-file before patch "
+            "(stale or divergent copy refused)"
+        )
     updated = apply_typed_budget_patch(current, typed)
     expected = load_budget_document_nofollow(
         ws, expected_after, byte_limit=byte_limit
@@ -1599,8 +1902,20 @@ def rehearse_budget_patch_on_copy(
             "rehearsal result does not financially match expected after document"
         )
 
-    # Write only the pinned rehearsal path (alias / hardlink / symlink refuse).
-    _atomic_write_rehearsal_json(ws, updated.to_dict())
+    # Pre-compute output bytes and refuse before mutating when over limit.
+    out_payload = updated.to_dict()
+    out_bytes = _budget_json_bytes(out_payload)
+    if len(out_bytes) > byte_limit:
+        raise OnlyWhenBudgetError(
+            f"rehearsal output exceeds per-file byte_limit ({byte_limit}); "
+            "refusing before mutation"
+        )
+
+    # Test seam: swap fixtures/ → outside symlink between read and write.
+    _after_rehearsal_sources_loaded(ws)
+
+    # Write only the pinned rehearsal path via held dir fd (alias / symlink refuse).
+    _atomic_write_rehearsal_json(ws, out_payload, byte_limit=byte_limit)
 
     # Re-read before-file; must be unchanged.
     after_before_bytes = read_workspace_relpath_bytes(
@@ -1619,7 +1934,6 @@ def rehearse_budget_patch_on_copy(
         raise OnlyWhenBudgetError(
             "written rehearsal copy does not match expected after document"
         )
-
     return RehearsalResult(
         schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
         rehearsal_relpath=rehearsal,
@@ -1671,5 +1985,13 @@ def _seed_rehearsal_copy_from_before(
         categories=source.categories,
         notes=source.notes,
     )
-    _atomic_write_rehearsal_json(ws, seeded.to_dict())
+    out_payload = seeded.to_dict()
+    out_bytes = _budget_json_bytes(out_payload)
+    if len(out_bytes) > byte_limit:
+        raise OnlyWhenBudgetError(
+            f"rehearsal seed output exceeds per-file byte_limit ({byte_limit}); "
+            "refusing before mutation"
+        )
+    _after_rehearsal_sources_loaded(ws)
+    _atomic_write_rehearsal_json(ws, out_payload, byte_limit=byte_limit)
     return seeded

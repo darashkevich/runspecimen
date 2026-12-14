@@ -57,8 +57,12 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     rehearse_budget_patch_on_copy,
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
+    CalculationStep,
+    CalculationTrace,
+    LABEL_OBSERVATION,
     finding_prose_display_lines,
     findings_from_fixture_pack,
+    make_finding,
     serialize_finding,
 )
 from runspecimen.onlywhen_schemas import (  # noqa: E402
@@ -475,7 +479,7 @@ class OnlyWhenProposalCardTests(unittest.TestCase):
             {"field": "labels", "text": "ings"},
         ]
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
-            proposal_card_from_dict(payload)
+            proposal_card_from_dict(payload, workspace=ROOT)
         self.assertIn("finding_prose is not accepted", str(ctx.exception))
 
         # Happy path still derives prose; concatenated display must not form
@@ -644,6 +648,351 @@ class OnlyWhenBudgetFixturePackTests(unittest.TestCase):
     def test_nofollow_load_from_repo_fixtures(self) -> None:
         doc = load_budget_document_nofollow(ROOT, DEFAULT_BUDGET_BEFORE_RELPATH)
         self.assertEqual(doc.category("subscriptions").limit_eur, Decimal("35.00"))
+
+
+class OnlyWhenBudgetP1SymlinkSwapTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        budget = self.ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.before_bytes = (
+            self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        ).read_bytes()
+        self.external = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.external, ignore_errors=True))
+
+    def _swap_fixtures_to_external(self, workspace: Path) -> Path:
+        fixtures = workspace / "docs" / "onlywhen" / "fixtures"
+        external_fixtures = self.external / "fixtures"
+        shutil.copytree(fixtures, external_fixtures)
+        # Plant a marker file that must remain untouched if write is redirected.
+        marker = (
+            external_fixtures / "budget" / "budget-rehearsal-copy.json"
+        )
+        marker_before = marker.read_bytes()
+        shutil.rmtree(fixtures)
+        os.symlink(external_fixtures, fixtures)
+        return marker_before
+
+    def test_rehearsal_symlink_swap_does_not_write_external(self) -> None:
+        marker_path = (
+            self.external / "fixtures" / "budget" / "budget-rehearsal-copy.json"
+        )
+
+        def _swap(_ws: Path) -> None:
+            self._swap_fixtures_to_external(self.ws)
+            self.assertTrue(
+                (self.ws / "docs" / "onlywhen" / "fixtures").is_symlink()
+            )
+
+        # Capture external marker after swap setup path prepares it mid-call.
+        original_hook = budget_mod._after_rehearsal_sources_loaded
+        external_bytes_after_swap: dict[str, bytes] = {}
+
+        def _hook(ws: Path) -> None:
+            _swap(ws)
+            external_bytes_after_swap["bytes"] = (
+                self.external
+                / "fixtures"
+                / "budget"
+                / "budget-rehearsal-copy.json"
+            ).read_bytes()
+
+        budget_mod._after_rehearsal_sources_loaded = _hook  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(
+                budget_mod, "_after_rehearsal_sources_loaded", original_hook
+            )
+        )
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            rehearse_budget_patch_on_copy(self.ws)
+
+        self.assertIn("bytes", external_bytes_after_swap)
+        self.assertEqual(
+            (
+                self.external
+                / "fixtures"
+                / "budget"
+                / "budget-rehearsal-copy.json"
+            ).read_bytes(),
+            external_bytes_after_swap["bytes"],
+        )
+        # Real before-file under the original tree must remain unchanged if still
+        # reachable; after swap the workspace before path is the external copy.
+        self.assertEqual(marker_path.read_bytes(), external_bytes_after_swap["bytes"])
+
+    def test_seed_symlink_swap_does_not_write_external(self) -> None:
+        # Fresh workspace without rehearsal leaf so seed must create it.
+        ws2 = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws2, ignore_errors=True))
+        budget = ws2 / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+
+        external_bytes_after_swap: dict[str, bytes] = {}
+        original_hook = budget_mod._after_rehearsal_sources_loaded
+
+        def _hook(ws: Path) -> None:
+            fixtures = ws / "docs" / "onlywhen" / "fixtures"
+            external_fixtures = self.external / "seed-fixtures"
+            if external_fixtures.exists():
+                shutil.rmtree(external_fixtures)
+            shutil.copytree(fixtures, external_fixtures)
+            # Ensure external rehearsal path exists as a marker target.
+            ext_reh = external_fixtures / "budget" / "budget-rehearsal-copy.json"
+            if not ext_reh.exists():
+                ext_reh.write_text('{"marker":true}\n', encoding="utf-8")
+            external_bytes_after_swap["bytes"] = ext_reh.read_bytes()
+            shutil.rmtree(fixtures)
+            os.symlink(external_fixtures, fixtures)
+
+        budget_mod._after_rehearsal_sources_loaded = _hook  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(
+                budget_mod, "_after_rehearsal_sources_loaded", original_hook
+            )
+        )
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._seed_rehearsal_copy_from_before(ws2)
+
+        self.assertEqual(
+            (
+                self.external
+                / "seed-fixtures"
+                / "budget"
+                / "budget-rehearsal-copy.json"
+            ).read_bytes(),
+            external_bytes_after_swap["bytes"],
+        )
+
+
+class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
+    def test_cross_finding_verified_savings_refused(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        steps = list(base.calculation.steps)
+        last = steps[-1]
+        steps[-1] = CalculationStep(
+            op=last.op,
+            label="Verified",
+            amount=last.amount,
+            currency=last.currency,
+            row_ids=last.row_ids,
+        )
+        calc_a = CalculationTrace(
+            expression=base.calculation.expression,
+            result_amount=base.calculation.result_amount,
+            result_currency=base.calculation.result_currency,
+            steps=tuple(steps),
+        )
+        finding_a = make_finding(
+            finding_id="finding-a-step",
+            kind=base.kind,
+            certainty=base.certainty,
+            title="Observation A",
+            summary="Observation only.",
+            currency="EUR",
+            amount=base.amount,
+            evidence=base.evidence,
+            calculation=calc_a,
+            labels=(LABEL_OBSERVATION,),
+        )
+        finding_b = make_finding(
+            finding_id="savings",
+            kind=base.kind,
+            certainty=base.certainty,
+            title="Observation B",
+            summary="Observation only.",
+            currency="EUR",
+            amount=base.amount,
+            evidence=base.evidence,
+            calculation=base.calculation,
+            labels=(LABEL_OBSERVATION,),
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding_a, finding_b))
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"forbidden claim|verified savings|joint",
+        )
+
+    def test_reconstruction_refuses_fabricated_citation(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        findings = findings_from_fixture_pack(ROOT)
+        card = build_proposal_card(proposal, findings=findings)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        stale_evidence = list(payload["evidence"])
+        # Fabricate first citation id; keep card-level digests + calc row ids.
+        payload["findings"][0]["evidence"][0] = dict(
+            payload["findings"][0]["evidence"][0]
+        )
+        payload["findings"][0]["evidence"][0]["row_id"] = "charge-999"
+        payload["evidence"] = stale_evidence
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"evidence|digest|binding|fabricat",
+        )
+
+        # Even with matching fresh digests, binding must refuse unknown row.
+        payload2 = card.to_dict()
+        payload2.pop("finding_prose", None)
+        f0 = payload2["findings"][0]
+        orig = f0["evidence"][0]["row_id"]
+        f0["evidence"][0] = dict(f0["evidence"][0])
+        f0["evidence"][0]["row_id"] = "charge-999"
+        for step in f0["calculation"]["steps"]:
+            if "row_ids" in step:
+                step["row_ids"] = [
+                    "charge-999" if rid == orig else rid for rid in step["row_ids"]
+                ]
+        # Recompute digests as an attacker who updates them.
+        from runspecimen.onlywhen_findings import finding_from_dict
+
+        forged = finding_from_dict(f0)
+        payload2["findings"][0] = serialize_finding(forged)
+        payload2["evidence"] = [
+            {
+                "finding_id": forged.finding_id,
+                "content_sha256": budget_mod._finding_content_digest(forged),
+            }
+        ]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx2:
+            proposal_card_from_dict(payload2, workspace=ROOT)
+        self.assertRegex(str(ctx2.exception).lower(), r"binding|unknown|evidence")
+
+    def test_currency_required_in_canonical_args_and_eur_only(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        patch = handoff_subscriptions_limit_patch()
+        self.assertIn("currency", patch.canonical_arguments())
+        self.assertEqual(patch.canonical_arguments()["currency"], "EUR")
+        assert_proposal_matches_patch(proposal, patch)
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id="subscriptions",
+                currency="USD",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+
+        # Missing currency in proposal args refuses (no silent EUR default).
+        raw = proposal.to_dict()
+        args = dict(raw["canonical_arguments"])
+        args.pop("currency", None)
+        raw["canonical_arguments"] = args
+        stripped = parse_proposal(raw)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            patch_from_proposal(stripped)
+        self.assertIn("currency", str(ctx.exception).lower())
+
+    def test_sub_cent_money_refused(self) -> None:
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["limit_eur_after"] = "40.004"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            parse_typed_budget_patch(payload)
+        self.assertRegex(str(ctx.exception).lower(), r"cent|sub-cent|exact")
+
+
+class OnlyWhenBudgetP3RehearsalCardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        budget = self.ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.rehearsal_path = self.ws / DEFAULT_BUDGET_REHEARSAL_RELPATH
+        self.before_bytes = (
+            self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        ).read_bytes()
+
+    def test_stale_rehearsal_financially_diverged_refused(self) -> None:
+        # Divergent copy: same patch-before money shape but extra category.
+        stale = json.loads(self.rehearsal_path.read_text(encoding="utf-8"))
+        stale["categories"] = list(stale["categories"]) + [
+            {"id": "other", "label": "Other", "limit_eur": "10.00"}
+        ]
+        self.rehearsal_path.write_text(
+            json.dumps(stale, indent=2) + "\n", encoding="utf-8"
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws)
+        self.assertRegex(str(ctx.exception).lower(), r"stale|divergent|financial")
+        self.assertEqual(
+            (self.ws / DEFAULT_BUDGET_BEFORE_RELPATH).read_bytes(),
+            self.before_bytes,
+        )
+
+    def test_before_after_patch_conflict_refused(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        payload["patch"] = handoff_subscriptions_limit_patch().to_dict()
+        payload["patch"]["limit_eur_after"] = "999.00"
+        # before_after still shows 40.00 from to_dict().
+        self.assertEqual(payload["before_after"]["limit_eur"]["after"], "40.00")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"before_after|conflict|match",
+        )
+
+    def test_byte_limit_refuses_before_mutation(self) -> None:
+        # Allow every fixture read, but inflate only the pre-write encoding of
+        # the updated payload past byte_limit so mutation never starts.
+        after_size = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).stat().st_size
+        before_size = (self.ws / DEFAULT_BUDGET_BEFORE_RELPATH).stat().st_size
+        reh_size = self.rehearsal_path.stat().st_size
+        limit = max(after_size, before_size, reh_size)
+        real_encode = budget_mod._budget_json_bytes
+
+        def _inflate(payload: dict) -> bytes:
+            data = real_encode(payload)
+            if str(payload.get("planned_annual_total_eur")) == "1205.00":
+                return data + (b"#" * (limit + 32 - len(data)))
+            return data
+
+        budget_mod._budget_json_bytes = _inflate  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "_budget_json_bytes", real_encode)
+        )
+        before_reh = self.rehearsal_path.read_bytes()
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws, byte_limit=limit)
+        self.assertIn("before mutation", str(ctx.exception).lower())
+        self.assertEqual(self.rehearsal_path.read_bytes(), before_reh)
+        self.assertEqual(
+            (self.ws / DEFAULT_BUDGET_BEFORE_RELPATH).read_bytes(),
+            self.before_bytes,
+        )
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
