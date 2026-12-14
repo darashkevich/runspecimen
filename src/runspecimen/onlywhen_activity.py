@@ -34,10 +34,6 @@ from runspecimen.contract import load_contract
 from runspecimen.errors import CertificateError, LeaseError, RunSpecimenError
 from runspecimen.events import EventLog
 from runspecimen.lease import hold_workspace_lease
-from runspecimen.approve import (
-    APPROVAL_EVENT_MISMATCH,
-    PLANTED_OR_EDITED_APPROVAL,
-)
 from runspecimen.onlywhen_approve import (
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
@@ -45,6 +41,11 @@ from runspecimen.onlywhen_approve import (
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
+    REFUSE_CODE_AWAITING_AUTH,
+    REFUSE_CODE_CONFLICTED,
+    REFUSE_CODE_EXPIRED,
+    REFUSE_CODE_FAILED,
+    REFUSE_CODE_OUTCOME_UNKNOWN,
     BudgetApproveBinding,
     OnlyWhenApproveError,
     lookup_promote_events_for_binding,
@@ -580,35 +581,27 @@ def _activity_from_promote_lookup_error(
 ) -> ActivityView:
     """Map promote-lookup refusals onto the Activity state graph.
 
-    ``awaiting_auth`` is reserved for a genuinely unsettled approval (no
-    ``approval.json`` yet). Planted / bad-chain / contract-hash conflicts,
-    expiry, broken event logs, and other refusals map to terminal / blocked
-    states instead of pretending auth is still pending.
+    Maps on ``OnlyWhenApproveError.code`` (``REFUSE_CODE_*``), never on
+    message substrings. ``awaiting_auth`` is reserved for a genuinely
+    unsettled approval; other coded refusals become terminal / blocked.
     """
-    msg = str(exc)
-    lower = msg.lower()
     common = dict(
         contract_version=binding.contract_version,
         contract_hash=binding.contract_hash.lower(),
         campaign_id=campaign_id or DEFAULT_CAMPAIGN_ID,
         run_id=run_id or DEFAULT_RUN_ID,
     )
-    if "no approval.json present" in lower:
+    code = getattr(exc, "code", None)
+    if code == REFUSE_CODE_AWAITING_AUTH:
         return activity_awaiting_auth(binding)
-    if "expired" in lower:
+    if code == REFUSE_CODE_EXPIRED:
         return activity_expired(binding.proposal_id, **common)
-    if (
-        msg == PLANTED_OR_EDITED_APPROVAL
-        or msg == APPROVAL_EVENT_MISMATCH
-        or "planted or edited" in lower
-        or "contract hash" in lower
-        or "contract_hash" in lower
-        or "source_hash" in lower
-        or "run identity mismatch" in lower
-    ):
+    if code == REFUSE_CODE_CONFLICTED:
         return activity_conflicted(binding.proposal_id, **common)
-    if "event log chain invalid" in lower:
+    if code == REFUSE_CODE_OUTCOME_UNKNOWN:
         return activity_outcome_unknown(binding.proposal_id, **common)
+    # REFUSE_CODE_FAILED, missing code, or unknown → failed (fail closed).
+    _ = REFUSE_CODE_FAILED
     return activity_failed(binding.proposal_id, **common)
 
 

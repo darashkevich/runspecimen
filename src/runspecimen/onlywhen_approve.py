@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from runspecimen.approve import (
+    APPROVAL_EVENT_MISMATCH,
     CONFIRM_PHRASE,
     PLANTED_OR_EDITED_APPROVAL,
     approval_is_valid,
@@ -306,8 +307,56 @@ if __name__ == "__main__":
 '''
 
 
+# Structured refuse codes for Activity / callers (map on ``.code``, not text).
+REFUSE_CODE_AWAITING_AUTH = "awaiting_auth"
+REFUSE_CODE_EXPIRED = "expired"
+REFUSE_CODE_CONFLICTED = "conflicted"
+REFUSE_CODE_OUTCOME_UNKNOWN = "outcome_unknown"
+REFUSE_CODE_FAILED = "failed"
+
+_REFUSE_CODES = frozenset(
+    {
+        REFUSE_CODE_AWAITING_AUTH,
+        REFUSE_CODE_EXPIRED,
+        REFUSE_CODE_CONFLICTED,
+        REFUSE_CODE_OUTCOME_UNKNOWN,
+        REFUSE_CODE_FAILED,
+    }
+)
+
+# Engine approval_is_valid / chain reasons → refuse codes (exact string match).
+_APPROVAL_REASON_REFUSE_CODES: dict[str, str] = {
+    PLANTED_OR_EDITED_APPROVAL: REFUSE_CODE_CONFLICTED,
+    APPROVAL_EVENT_MISMATCH: REFUSE_CODE_CONFLICTED,
+    "approval contract_hash mismatch (stale or wrong contract)": REFUSE_CODE_CONFLICTED,
+    "approval source_hash mismatch (provenance changed)": REFUSE_CODE_CONFLICTED,
+    "approval run identity mismatch": REFUSE_CODE_CONFLICTED,
+    "approval expired (stale)": REFUSE_CODE_EXPIRED,
+}
+
+
 class OnlyWhenApproveError(RunSpecimenError):
-    """OnlyWhen approve-binding input or gate failed (fail closed)."""
+    """OnlyWhen approve-binding input or gate failed (fail closed).
+
+    ``code`` is a structured refuse token from ``REFUSE_CODE_*`` (or ``None``
+    for legacy/unclassified raises). Activity maps promote-lookup failures on
+    ``code``, never on message substrings.
+    """
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        if code is not None and code not in _REFUSE_CODES:
+            raise ValueError(f"unknown OnlyWhenApproveError code: {code!r}")
+        self.code = code
+
+
+def _refuse(message: str, code: str) -> OnlyWhenApproveError:
+    """Build a coded OnlyWhenApproveError (Activity maps on ``code``)."""
+    return OnlyWhenApproveError(message, code=code)
+
+
+def _refuse_code_for_approval_reason(reason: str) -> str:
+    return _APPROVAL_REASON_REFUSE_CODES.get(reason, REFUSE_CODE_FAILED)
 
 
 @dataclass(frozen=True)
@@ -415,6 +464,11 @@ __all__ = [
     "PROMOTE_LEGACY_EVENT",
     "PROMOTE_RECEIPT_FILENAME",
     "PROMOTE_STARTED_EVENT",
+    "REFUSE_CODE_AWAITING_AUTH",
+    "REFUSE_CODE_CONFLICTED",
+    "REFUSE_CODE_EXPIRED",
+    "REFUSE_CODE_FAILED",
+    "REFUSE_CODE_OUTCOME_UNKNOWN",
     "SCHEMA_KIND_APPROVE_BINDING",
     "SCHEMA_KIND_PROMOTE_RECEIPT",
     "format_tty_approve_command",
@@ -921,8 +975,9 @@ def _verified_event_log(state_dir: Path) -> EventLog:
     if log.path.exists():
         ok, msg = log.verify_chain()
         if not ok:
-            raise OnlyWhenApproveError(
-                f"event log chain invalid before promote: {msg}"
+            raise _refuse(
+                f"event log chain invalid before promote: {msg}",
+                REFUSE_CODE_OUTCOME_UNKNOWN,
             )
     return log
 
@@ -934,11 +989,10 @@ def _find_promote_events_for_auth(
     contract: Contract,
     approval_event_hash: str,
 ) -> tuple[Any | None, Any | None]:
-    """Return (promote_started, promote_completed) for this authorization.
+    """Return modern (promote_started, promote_completed) for this authorization.
 
-    Prefer modern ``promote_started`` / ``promote_completed``. Legacy
-    ``onlywhen_budget_promoted`` requires a full authorization match (never
-    run_id alone) and is never treated as Activity-completed.
+    Legacy ``onlywhen_budget_promoted`` events are ignored for Activity promote
+    lookup; only modern ``promote_started`` / ``promote_completed`` count.
     """
     log = _verified_event_log(state_dir)
     if not log.path.exists():
@@ -947,6 +1001,9 @@ def _find_promote_events_for_auth(
     completed = None
     for rec in log.read_all():
         if not isinstance(rec.body, dict):
+            continue
+        if rec.type == PROMOTE_LEGACY_EVENT:
+            # Ignored for Activity promote lookup (modern events only).
             continue
         if not _promote_body_matches_auth(
             rec.body,
@@ -959,9 +1016,6 @@ def _find_promote_events_for_auth(
             started = rec
         elif rec.type == PROMOTE_COMPLETED_EVENT:
             completed = rec
-        elif rec.type == PROMOTE_LEGACY_EVENT:
-            # Full auth match only; never counts as completed. Prefer modern.
-            continue
     return started, completed
 
 
@@ -975,25 +1029,35 @@ def lookup_promote_events_for_binding(
 
     Does not mutate disk. Requires a still-valid approval (TTL / chain). Used by
     OW-M1-08 Outcome Check wiring to bind verified Activity to the promote
-    events from M1-07.
+    events from M1-07. Raises ``OnlyWhenApproveError`` with a ``REFUSE_CODE_*``
+    on ``.code`` for Activity mapping.
     """
     if not isinstance(binding, BudgetApproveBinding):
-        raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
-    clock = _require_unix_clock(now_unix)
+        raise _refuse(
+            "binding must be a BudgetApproveBinding", REFUSE_CODE_FAILED
+        )
+    try:
+        clock = _require_unix_clock(now_unix)
+    except OnlyWhenApproveError as exc:
+        raise _refuse(str(exc), REFUSE_CODE_FAILED) from exc
     ws = resolve_workspace(workspace)
     contract_path = ws / DEFAULT_CONTRACT_RELPATH
     if not contract_path.is_file():
-        raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
+        raise _refuse(
+            "pinned contract missing; prepare binding first",
+            REFUSE_CODE_FAILED,
+        )
     contract = load_contract(contract_path)
     if contract.contract_hash != binding.contract_hash:
-        raise OnlyWhenApproveError(
-            "contract hash changed since binding; refuse stale promote lookup"
+        raise _refuse(
+            "contract hash changed since binding; refuse stale promote lookup",
+            REFUSE_CODE_CONFLICTED,
         )
     _require_valid_approval(ws, contract, now_unix=clock)
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
     approval_rec = latest_approval_event(state_dir)
     if approval_rec is None:
-        raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+        raise _refuse(PLANTED_OR_EDITED_APPROVAL, REFUSE_CODE_CONFLICTED)
     return _find_promote_events_for_auth(
         state_dir,
         binding=binding,
@@ -1499,17 +1563,30 @@ def _require_valid_approval(
 
     Fail-closed: after TTL expiry a human must re-approve. Planted
     ``approval.json`` without a matching chained event cannot promote.
+    A broken event-log chain is ``outcome_unknown`` (not conflated with planted).
     """
     state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    # Distinguish broken chains from planted approvals before engine helpers
+    # collapse both into PLANTED_OR_EDITED_APPROVAL (latest_approval_event
+    # returns None when verify_chain fails).
+    log = EventLog.for_state_dir(state_dir)
+    if log.path.exists():
+        ok_log, log_msg = log.verify_chain()
+        if not ok_log:
+            raise _refuse(
+                f"event log chain invalid before promote: {log_msg}",
+                REFUSE_CODE_OUTCOME_UNKNOWN,
+            )
     approval = load_approval(state_dir)
     if approval is None:
-        raise OnlyWhenApproveError(
-            "no approval.json present; human must complete TTY APPROVE first"
+        raise _refuse(
+            "no approval.json present; human must complete TTY APPROVE first",
+            REFUSE_CODE_AWAITING_AUTH,
         )
     # Preserve planted-approval sentence when the chain alone is wrong.
     ok_chain, chain_reason = approval_matches_latest_event(approval, state_dir)
     if not ok_chain:
-        raise OnlyWhenApproveError(chain_reason)
+        raise _refuse(chain_reason, _refuse_code_for_approval_reason(chain_reason))
     source_hash, _ = hash_source(
         workspace, list(contract.source.roots), list(contract.source.excludes)
     )
@@ -1521,7 +1598,7 @@ def _require_valid_approval(
         state_dir=state_dir,
     )
     if not ok:
-        raise OnlyWhenApproveError(reason)
+        raise _refuse(reason, _refuse_code_for_approval_reason(reason))
     return approval
 
 

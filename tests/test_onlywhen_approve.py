@@ -988,6 +988,32 @@ class OnlyWhenApproveAuthMatchHardeningTests(_OnlyWhenApproveWorkspace):
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
         _ = (proposal, contract_path)
 
+    def test_recovery_refuses_foreign_before_digest(self) -> None:
+        proposal, binding, contract_path = self._prepare_and_approve()
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        body = self._full_auth_body(binding, contract, str(approval.event_hash))
+        body["before_digest"] = "c" * 64
+        import runspecimen.onlywhen_approve as approve_mod
+        from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            approve_mod._recover_or_refuse_started_promote(
+                self.ws,
+                state_dir,
+                body,
+                binding=binding,
+                byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"before_digest|refuse recovery",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        _ = (proposal, contract_path)
+
     def test_run_repins_executor_identity(self) -> None:
         proposal, binding, contract_path = self._prepare_and_approve()
         evil = dataclasses.replace(binding, executor_identity="evil.executor")

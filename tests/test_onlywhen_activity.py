@@ -33,10 +33,9 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from runspecimen.approve import (  # noqa: E402
-    APPROVAL_EVENT_MISMATCH,
     CONFIRM_PHRASE,
-    PLANTED_OR_EDITED_APPROVAL,
     latest_approval_event,
+    load_approval,
 )
 from runspecimen.certificate import CertificateError  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
@@ -85,7 +84,11 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
-    OnlyWhenApproveError,
+    REFUSE_CODE_AWAITING_AUTH,
+    REFUSE_CODE_CONFLICTED,
+    REFUSE_CODE_EXPIRED,
+    REFUSE_CODE_FAILED,
+    REFUSE_CODE_OUTCOME_UNKNOWN,
     prepare_budget_approve_binding,
     run_budget_patch_after_approval,
 )
@@ -469,7 +472,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
 
 
 class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace):
-    """P1: promote-lookup refusals map to terminal/blocked states, not awaiting_auth."""
+    """Promote-lookup refusals map via REFUSE_CODE_* from real lookup failures."""
 
     def _prepare_binding(self):
         proposal = self._proposal_for_live_budget()
@@ -478,54 +481,132 @@ class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace)
         )
         return proposal, binding
 
-    def _derive_with_lookup_error(self, message: str):
+    def test_missing_approval_maps_to_awaiting_auth(self) -> None:
+        from runspecimen.onlywhen_approve import (
+            OnlyWhenApproveError,
+            lookup_promote_events_for_binding,
+        )
+
         proposal, binding = self._prepare_binding()
-        with patch(
-            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
-            side_effect=OnlyWhenApproveError(message),
-        ):
-            return derive_budget_activity_state(
-                self.ws, binding, proposal, now_unix=NOW_UNIX
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, binding, now_unix=NOW_UNIX
             )
+        self.assertEqual(ctx.exception.code, REFUSE_CODE_AWAITING_AUTH)
+        view = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_AWAITING_AUTH)
 
     def test_planted_approval_maps_to_conflicted(self) -> None:
-        view = self._derive_with_lookup_error(PLANTED_OR_EDITED_APPROVAL)
-        self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
-        self.assertFalse(view.verified)
+        from runspecimen.onlywhen_approve import (
+            OnlyWhenApproveError,
+            lookup_promote_events_for_binding,
+        )
 
-    def test_bad_chain_maps_to_conflicted(self) -> None:
-        view = self._derive_with_lookup_error(APPROVAL_EVENT_MISMATCH)
-        self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
-        self.assertFalse(view.verified)
+        proposal, binding = self._prepare_binding()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        events = state_dir / "events.jsonl"
+        self.assertTrue(events.is_file())
+        events.unlink()
+        self.assertIsNotNone(load_approval(state_dir))
 
-    def test_contract_hash_mismatch_maps_to_conflicted(self) -> None:
-        view = self._derive_with_lookup_error(
-            "contract hash changed since binding; refuse stale promote lookup"
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, binding, now_unix=NOW_UNIX + 5
+            )
+        self.assertEqual(ctx.exception.code, REFUSE_CODE_CONFLICTED)
+        view = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 5
         )
         self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
         self.assertFalse(view.verified)
 
     def test_expired_approval_maps_to_expired(self) -> None:
-        view = self._derive_with_lookup_error("approval expired (stale)")
+        from runspecimen.onlywhen_approve import (
+            OnlyWhenApproveError,
+            lookup_promote_events_for_binding,
+        )
+
+        proposal, binding = self._prepare_binding()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        approval = load_approval(state_dir)
+        self.assertIsNotNone(approval)
+        expires = int(approval["expires_at_unix"])
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, binding, now_unix=expires + 1
+            )
+        self.assertEqual(ctx.exception.code, REFUSE_CODE_EXPIRED)
+        view = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=expires + 1
+        )
         self.assertEqual(view.state, ACTIVITY_STATE_EXPIRED)
         self.assertFalse(view.verified)
 
     def test_event_log_chain_invalid_maps_to_outcome_unknown(self) -> None:
-        view = self._derive_with_lookup_error(
-            "event log chain invalid before promote: broken prev_hash"
+        from runspecimen.onlywhen_approve import (
+            OnlyWhenApproveError,
+            lookup_promote_events_for_binding,
+        )
+
+        proposal, binding = self._prepare_binding()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        log = EventLog.for_state_dir(state_dir)
+        records = log.read_all()
+        self.assertGreaterEqual(len(records), 1)
+        last = records[-1]
+        # Append a well-formed record with a broken prev_hash (fail closed).
+        with log.path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "seq": last.seq + 1,
+                        "prev_hash": "a" * 64,
+                        "event_hash": "b" * 64,
+                        "ts": last.ts,
+                        "type": "tampered",
+                        "body": {},
+                    }
+                )
+                + "\n"
+            )
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, binding, now_unix=NOW_UNIX + 5
+            )
+        self.assertEqual(ctx.exception.code, REFUSE_CODE_OUTCOME_UNKNOWN)
+        view = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 5
         )
         self.assertEqual(view.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
         self.assertTrue(view.needs_reconciliation)
 
-    def test_unsettled_missing_approval_stays_awaiting_auth(self) -> None:
-        view = self._derive_with_lookup_error(
-            "no approval.json present; human must complete TTY APPROVE first"
+    def test_invalid_clock_maps_to_failed(self) -> None:
+        from runspecimen.onlywhen_approve import (
+            OnlyWhenApproveError,
+            lookup_promote_events_for_binding,
         )
-        self.assertEqual(view.state, ACTIVITY_STATE_AWAITING_AUTH)
 
-    def test_other_promote_refusal_maps_to_failed(self) -> None:
-        view = self._derive_with_lookup_error(
-            "promote lookup refused for an unclassified gate failure"
+        proposal, binding = self._prepare_binding()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, binding, now_unix=-1
+            )
+        self.assertEqual(ctx.exception.code, REFUSE_CODE_FAILED)
+        view = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=-1
         )
         self.assertEqual(view.state, ACTIVITY_STATE_FAILED)
         self.assertFalse(view.verified)
