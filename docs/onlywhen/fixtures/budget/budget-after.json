@@ -1,0 +1,13 @@
+{
+  "schema": "onlywhen.budget.fixture.v1",
+  "currency": "EUR",
+  "planned_annual_total_eur": "1205.00",
+  "categories": [
+    {
+      "id": "subscriptions",
+      "label": "Subscriptions",
+      "limit_eur": "40.00"
+    }
+  ],
+  "notes": "Expected state after authorized typed patch. Synthetic only."
+}

@@ -52,3 +52,6 @@ class RejectedRuntimeSymbolTests(unittest.TestCase):
             gate.inspect_slices([], lambda arch: ("", None), lambda arch: ("", None)),
             ["no architecture slice inspected"],
         )
+
+from tests.platform_markers import posix_only_module
+posix_only_module('native symbol gates')

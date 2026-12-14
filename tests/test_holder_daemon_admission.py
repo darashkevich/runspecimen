@@ -97,3 +97,6 @@ class DaemonAdmissionTests(unittest.TestCase):
                         sock.close()
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(errors, [])
+
+from tests.platform_markers import posix_only_module
+posix_only_module('AF_UNIX holder daemon')

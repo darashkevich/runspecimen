@@ -53,3 +53,6 @@ class IOSPrivacyGateTests(unittest.TestCase):
                 declarations.append({'NSPrivacyAccessedAPIType':'NSPrivacyAccessedAPICategory'+category,'NSPrivacyAccessedAPITypeReasons':['BOGUS.1']})
                 (app/'PrivacyInfo.xcprivacy').write_bytes(plistlib.dumps({'NSPrivacyAccessedAPITypes':declarations}))
                 with self.assertRaisesRegex(ValueError,'reason'): self.gate().audit(app,{'Observe':' U '+symbol})
+
+from tests.platform_markers import posix_only_module
+posix_only_module('iOS')

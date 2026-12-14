@@ -18,3 +18,6 @@ class StorePrivacySurfaceTests(unittest.TestCase):
         self.assertIn('candidatePrefix(at: url)', source)
         self.assertIn('.isRegularFileKey', source)
         self.assertIn('O_NONBLOCK', source)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macos store')

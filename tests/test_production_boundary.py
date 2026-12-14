@@ -2874,3 +2874,6 @@ class HumanOperatedNativeAdapterTests(HumanNativeSignerTests):
         with self.assertRaises(HolderRefusal) as dropped:
             client.call({"op": "seal-phone-receipt", "challenge_id": pending["challenge_id"], "signature": "aa"})
         self.assertIn("stale phone receipt", str(dropped.exception))
+
+from tests.platform_markers import posix_only_module
+posix_only_module('holder production boundary')

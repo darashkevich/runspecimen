@@ -22,3 +22,6 @@ class ReleaseSourceDependenciesTests(unittest.TestCase):
                 release.stage_source(destination)
             self.assertTrue((destination/'plugins/runspecimen/dsh/lib/index.js').is_file())
             self.assertFalse((destination/'plugins/runspecimen/dsh/node_modules').exists())
+
+from tests.platform_markers import posix_only_module
+posix_only_module('release packaging')

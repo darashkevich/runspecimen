@@ -67,6 +67,7 @@ class TestPackagingOptionalExtras(unittest.TestCase):
         text = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('ed25519 = ["pynacl>=1.5.0"]', text)
         self.assertIn('signing = ["pynacl>=1.5.0"]', text)
+        self.assertIn('pq = ["dilithium-py>=1.5.0"]', text)
         self.assertIn("dependencies = []", text)
 
     def test_release_check_allows_vetted_optional_requires_dist(self) -> None:
@@ -80,8 +81,10 @@ class TestPackagingOptionalExtras(unittest.TestCase):
             "Version: 0.2.0rc15\n"
             'Requires-Dist: pynacl>=1.5.0; extra == "ed25519"\n'
             'Requires-Dist: pynacl>=1.5.0; extra == "signing"\n'
+            'Requires-Dist: dilithium-py>=1.5.0; extra == "pq"\n'
             "Provides-Extra: ed25519\n"
             "Provides-Extra: signing\n"
+            "Provides-Extra: pq\n"
         )
         release_check.validate_requires_dist_metadata(good)
 
@@ -1150,3 +1153,6 @@ class TestEd25519JournalPathTrust(RunSpecimenTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+from tests.platform_markers import posix_only_module
+posix_only_module('optional; keep on POSIX CI path (keys OK on Windows but suite pulls lifecycle)')

@@ -1,4 +1,4 @@
-"""Cross-process exclusive workspace execution lease via fcntl with PID metadata."""
+"""Cross-process exclusive workspace execution lease via filelock with PID metadata."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Iterator
 
 from runspecimen.atomic import atomic_write_json, read_json_nofollow
 from runspecimen.errors import LeaseError, PathEscapeError
+from runspecimen.filelock import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from runspecimen.paths import (
     LEASE_FILENAME,
     LEASE_META_FILENAME,
@@ -20,11 +21,6 @@ from runspecimen.paths import (
     resolve_workspace,
     workspace_state_root,
 )
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX
-    fcntl = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -53,8 +49,6 @@ class Lease:
     """Exclusive advisory lock held for the lifetime of the open lock file fd."""
 
     def __init__(self, lock_dir: Path, *, holder: str) -> None:
-        if fcntl is None:
-            raise LeaseError("fcntl leases require a POSIX platform")
         self.lock_dir = ensure_dir(lock_dir)
         self.lock_path = self.lock_dir / LEASE_FILENAME
         self.meta_path = self.lock_dir / LEASE_META_FILENAME
@@ -82,11 +76,11 @@ class Lease:
             fd = open_regular_nofollow(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
         except PathEscapeError as exc:
             raise LeaseError(f"refusing to follow a symlink: {self.lock_path}") from exc
-        flags = fcntl.LOCK_EX
+        flags = LOCK_EX
         if not blocking:
-            flags |= fcntl.LOCK_NB
+            flags |= LOCK_NB
         try:
-            fcntl.flock(fd, flags)
+            flock(fd, flags)
         except OSError as exc:
             os.close(fd)
             existing = self.read_meta()
@@ -106,7 +100,7 @@ class Lease:
                 self.meta_path.unlink()
             except FileNotFoundError:
                 pass
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            flock(self._fd, LOCK_UN)
         finally:
             os.close(self._fd)
             self._fd = None
@@ -132,11 +126,11 @@ class Lease:
         except PathEscapeError as exc:
             raise LeaseError(f"refusing to follow a symlink: {self.lock_path}") from exc
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(fd, LOCK_EX | LOCK_NB)
         except OSError:
             return True
         else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            flock(fd, LOCK_UN)
             return False
         finally:
             os.close(fd)

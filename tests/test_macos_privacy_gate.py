@@ -34,3 +34,6 @@ class MacPrivacyGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(ValueError, "missing"):
                 gate.audit(Path(root))
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macOS')
