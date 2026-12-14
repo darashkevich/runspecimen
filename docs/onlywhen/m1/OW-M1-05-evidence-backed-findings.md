@@ -27,18 +27,24 @@ entry. Matching requires equal ``row_id`` (index entry ``raw.row_id`` must
 equal the citation key), quantized amount, currency, merchant, **date**, and
 exact ``source_relpath`` (wrong-file attribution refuses). Citation
 ``row_id`` values on a finding must be **unique** (no double-counting). When
-``addend`` calculation steps are present, their ``row_ids`` must be a **1:1
-multiset match** with evidence citations (each row used at most once as an
-addend), and addend amounts must sum exactly to ``result_amount``. Bare
-``ChargeRow`` index values are refused because they cannot bind source.
-Fabricated row ids or mismatched fields fail closed via
+``addend`` calculation steps are present, **each addend must cite exactly one
+``row_id`` and carry an amount** equal to that citation (and, at bind time, to
+the evidence-index row). The multiset of addend ``row_ids`` must be a **1:1
+match** with evidence citations (each row used at most once), and addend
+amounts must sum exactly to ``result_amount``. Empty ``row_ids`` on an addend
+cannot skip the check. When there are **no** addend steps but a ``sum`` step
+exists, ``result_amount`` must equal the sum of cited evidence amounts (no
+sum-only inflation). Bare ``ChargeRow`` index values are refused because they
+cannot bind source. Fabricated row ids or mismatched fields fail closed via
 ``assert_evidence_bound``. Other calculation ``row_ids`` must still be a
 subset of cited evidence.
 
 Money amounts (finding / citation / calculation) must be **finite**,
-**non-negative**, and **cent-aligned** (no sub-cent inputs).
-``schema_version`` and calculation ``op`` are validated on every construction
-path including ``Finding`` / ``CalculationStep`` ``__post_init__``.
+**non-negative**, **cent-aligned** (no sub-cent inputs), and must not be
+**signed zero** (``Decimal("-0.00")``); accepted zero normalizes to
+``0.00``. ``schema_version`` and calculation ``op`` are validated on every
+construction path including ``Finding`` / ``CalculationStep``
+``__post_init__``.
 
 The handoff November builder validates that every **cited** row is EUR and
 dated in November, and **refuses** when the CSV analysis carries parse

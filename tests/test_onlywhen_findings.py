@@ -1511,6 +1511,198 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             )
         self.assertIn("labels exceeds max", str(ctx.exception).lower())
 
+    def test_p2_empty_addend_row_ids_cannot_inflate_total(self) -> None:
+        """P2-2: two addends with row_ids=() must not yield observed 24."""
+        calc = CalculationTrace(
+            expression="12.00 + 12.00 = 24.00",
+            result_amount=Decimal("24.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="addend",
+                    label="ghost-a",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(),
+                ),
+                CalculationStep(
+                    op="addend",
+                    label="ghost-b",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(),
+                ),
+                CalculationStep(
+                    op="sum",
+                    label="total",
+                    amount=Decimal("24.00"),
+                    currency="EUR",
+                    row_ids=(self.row.row_id,),
+                ),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-empty-addend-ids",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("24.00"),
+                evidence=(self.cite,),
+                calculation=calc,
+                evidence_index=evidence_index_from_charge_rows(
+                    self.charges.rows[:1], source_relpath=self.source
+                ),
+            )
+        self.assertIn("exactly one row_id", str(ctx.exception).lower())
+
+    def test_p2_partial_ghost_addend_row_ids_refused(self) -> None:
+        """P2-2: one real addend + one ghost addend row_ids=() refuses."""
+        calc = CalculationTrace(
+            expression="12.00 + 12.00 = 24.00",
+            result_amount=Decimal("24.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="addend",
+                    label="real",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(self.row.row_id,),
+                ),
+                CalculationStep(
+                    op="addend",
+                    label="ghost",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(),
+                ),
+                CalculationStep(
+                    op="sum",
+                    label="total",
+                    amount=Decimal("24.00"),
+                    currency="EUR",
+                    row_ids=(self.row.row_id,),
+                ),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-ghost-addend",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("24.00"),
+                evidence=(self.cite,),
+                calculation=calc,
+            )
+        self.assertIn("exactly one row_id", str(ctx.exception).lower())
+
+    def test_p3_none_addend_amount_cannot_skip_exact_sum(self) -> None:
+        """P3: None addend amount must not disable the exact-sum check."""
+        row2 = self.charges.rows[1]
+        cite2 = EvidenceCitation(
+            row_id=row2.row_id,
+            amount=row2.amount,
+            currency=row2.currency,
+            merchant_alias=row2.merchant_alias,
+            date=row2.date,
+            source_relpath=self.source,
+        )
+        calc = CalculationTrace(
+            expression="12.00 + 18.00 = 99.00",
+            result_amount=Decimal("99.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="addend",
+                    label="a",
+                    amount=None,
+                    currency="EUR",
+                    row_ids=(self.row.row_id,),
+                ),
+                CalculationStep(
+                    op="addend",
+                    label="b",
+                    amount=Decimal("18.00"),
+                    currency="EUR",
+                    row_ids=(row2.row_id,),
+                ),
+                CalculationStep(
+                    op="sum",
+                    label="t",
+                    amount=Decimal("99.00"),
+                    currency="EUR",
+                    row_ids=(self.row.row_id, row2.row_id),
+                ),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-none-addend-amount",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("99.00"),
+                evidence=(self.cite, cite2),
+                calculation=calc,
+            )
+        self.assertIn("must carry an amount", str(ctx.exception).lower())
+
+    def test_p3_signed_zero_amount_refused(self) -> None:
+        """P3: Decimal('-0.00') must be refused (not treated as unsigned zero)."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("-0.00"),
+                currency="EUR",
+                merchant_alias="A",
+                date="2026-11-01",
+                source_relpath=self.source,
+            )
+        self.assertIn("signed zero", str(ctx.exception).lower())
+
+    def test_p3_sum_only_cannot_inflate_beyond_cited_amounts(self) -> None:
+        """Sum-only path: result 99 with one cited 12 must refuse."""
+        calc = CalculationTrace(
+            expression="99.00 = 99.00",
+            result_amount=Decimal("99.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label="inflated",
+                    amount=Decimal("99.00"),
+                    currency="EUR",
+                    row_ids=(self.row.row_id,),
+                ),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-sum-only-inflate",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("99.00"),
+                evidence=(self.cite,),
+                calculation=calc,
+                evidence_index=evidence_index_from_charge_rows(
+                    self.charges.rows[:1], source_relpath=self.source
+                ),
+            )
+        msg = str(ctx.exception).lower()
+        self.assertIn("result_amount", msg)
+        self.assertIn("cited", msg)
+
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
