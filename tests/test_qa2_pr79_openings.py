@@ -133,8 +133,6 @@ class QA2PR79OpeningsTests(unittest.TestCase):
             workflow,
             r"(?m)^  ios-observe-tests:\n"
             r"(?:    #.*\n)*"
-            r"    if: github\.event_name != 'pull_request' \|\| "
-            r"github\.event\.pull_request\.head\.repo\.full_name != github\.repository\n"
             r"    runs-on: macos-latest\n"
             r"    timeout-minutes: 15\n",
         )
