@@ -33,8 +33,10 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     finding_prose_display_lines,
 )
 from runspecimen.onlywhen_private_answers import (  # noqa: E402
+    CLOUD_ALLOWED_DESTINATION_LABELS,
     CLOUD_ALLOWED_QUERIES,
     CLOUD_PERIOD_LABEL_RE,
+    DEFAULT_CLOUD_DESTINATION_LABEL,
     DEFAULT_KEPT_LOCAL,
     DEFAULT_RECURRING_QUERY,
     DISCLOSABLE_ITEM_FIELDS,
@@ -319,7 +321,108 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
         self.assertNotIn("ZZZ", tb)
         self.assertNotIn("unknown currency", tb.casefold())
         self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
         self.assertIn("value refused", str(ctx.exception))
+
+    def test_refusal_paths_clear_cause_context_and_needles(self) -> None:
+        """P2-1: every wrap-site refusal has empty cause/context and no needle."""
+
+        def _assert_clean(exc: BaseException, *needles: str) -> None:
+            self.assertIsNone(exc.__cause__)
+            self.assertIsNone(exc.__context__)
+            blob = "".join(
+                (
+                    str(exc),
+                    repr(exc),
+                    "".join(traceback.format_exception(exc)),
+                )
+            )
+            for needle in needles:
+                self.assertNotIn(needle, blob)
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_cur:
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("12.00"),
+                currency="ZZZ",
+            )
+        _assert_clean(ctx_cur.exception, "ZZZ", "unknown currency")
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_dec:
+            from runspecimen.onlywhen_private_answers import _require_money_decimal
+
+            _require_money_decimal("not-a-decimal@@", "amount")
+        _assert_clean(ctx_dec.exception, "not-a-decimal@@")
+
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        leak = OnlyWhenFindingError(
+            "merchant Cafe Alba path /tmp/secret.csv refused"
+        )
+        with mock.patch(
+            "runspecimen.onlywhen_private_answers.serialize_finding",
+            side_effect=leak,
+        ):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_att:
+                PrivateAnswerPreview(
+                    schema_version=1,
+                    preview_id="pa-finding-context",
+                    query=DEFAULT_RECURRING_QUERY,
+                    period_label="2026-11",
+                    transmission_state=TRANSMISSION_STATE_PREVIEW,
+                    transmitted=False,
+                    disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                    kept_local=DEFAULT_KEPT_LOCAL,
+                    items=minimize_charge_rows(charges.rows),
+                    model_destination=ModelDestination(
+                        kind="local", label="On this Mac"
+                    ),
+                    finding=finding,
+                )
+        _assert_clean(
+            ctx_att.exception, "Cafe Alba", "/tmp/secret.csv", "merchant Cafe"
+        )
+
+        with mock.patch(
+            "runspecimen.onlywhen_private_answers.serialize_finding",
+            side_effect=leak,
+        ):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_ren:
+                render_finding_for_private_answers(finding)
+        _assert_clean(
+            ctx_ren.exception, "Cafe Alba", "/tmp/secret.csv", "merchant Cafe"
+        )
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_neg:
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("-12.00"),
+                currency="EUR",
+            )
+        _assert_clean(ctx_neg.exception, "-12.00")
+
+    def test_negative_amount_refused_via_findings_money_gate(self) -> None:
+        """P3-1: typed amounts reuse findings non-negative money gate."""
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("-1.00"),
+                currency="EUR",
+            )
+        self.assertIn("value refused", str(ctx.exception))
+        self.assertNotIn("-1.00", str(ctx.exception))
+        raw = _base_preview_dict()
+        raw["items"][0]["amount"] = "-9.00"
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            preview_from_dict(raw)
+        self.assertNotIn("-9.00", str(ctx2.exception))
+        self.assertIsNone(ctx2.exception.__context__)
 
     def test_hardened_scanner_catches_en_dash_soft_hyphen_zwsp(self) -> None:
         en_dash = "4111\u20131111\u20131111\u20131111"
@@ -603,9 +706,10 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         tb = "".join(traceback.format_exception(ctx.exception))
         self.assertNotIn("Cafe Alba", tb)
         self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
         self.assertIn("value refused", str(ctx.exception))
 
-        # Render path also drops __cause__.
+        # Render path also drops __cause__/__context__.
         with mock.patch(
             "runspecimen.onlywhen_private_answers.serialize_finding",
             side_effect=leak,
@@ -615,6 +719,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         tb2 = "".join(traceback.format_exception(ctx2.exception))
         self.assertNotIn("Cafe Alba", tb2)
         self.assertIsNone(ctx2.exception.__cause__)
+        self.assertIsNone(ctx2.exception.__context__)
         self.assertIn("value refused", str(ctx2.exception))
 
 
@@ -745,7 +850,9 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         fullwidth = "\uff12\uff10\uff12\uff16-\uff11\uff11"
         self.assertIsNone(CLOUD_PERIOD_LABEL_RE.fullmatch(fullwidth))
         charges = _november_charges()
-        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        dest = ModelDestination(
+            kind="cloud", label=DEFAULT_CLOUD_DESTINATION_LABEL
+        )
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             build_local_preview(
                 charges,
@@ -756,6 +863,49 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
             )
         self.assertIn("value refused", str(ctx.exception))
         self.assertNotIn(arabic_indic, str(ctx.exception))
+
+    def test_cloud_destination_label_refuses_merchant_and_email(self) -> None:
+        """P2-2: cloud destination.label is allowlisted; merchant/email refuse."""
+        charges = _november_charges()
+        self.assertIn(DEFAULT_CLOUD_DESTINATION_LABEL, CLOUD_ALLOWED_DESTINATION_LABELS)
+        merchant_label = "Cafe Alba alice@example.com"
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-cloud-merchant-label",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=ModelDestination(
+                    kind="cloud", label=merchant_label
+                ),
+            )
+        self.assertNotIn("Cafe Alba", str(ctx.exception))
+        self.assertNotIn("alice@example.com", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__context__)
+
+        # Local destination still accepts free text (account-scanned only).
+        local = build_local_preview(
+            charges,
+            preview_id="pa-local-merchant-label",
+            period_label="2026-11",
+            model_destination=ModelDestination(
+                kind="local", label=merchant_label
+            ),
+        )
+        self.assertEqual(local.model_destination.label, merchant_label)
+
+        # Cloud disclosure refuses the same free-text label.
+        preview = build_november_recurring_preview(charges)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            build_cloud_disclosure(
+                preview,
+                destination=ModelDestination(kind="cloud", label=merchant_label),
+                disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
+            )
+        self.assertNotIn("Cafe Alba", str(ctx2.exception))
+        blob = "".join(traceback.format_exception(ctx2.exception))
+        self.assertNotIn("alice@example.com", blob)
+        self.assertIsNone(ctx2.exception.__context__)
 
     def test_kept_local_must_match_closed_inventory(self) -> None:
         charges = _november_charges()

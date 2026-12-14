@@ -45,6 +45,7 @@ from runspecimen.onlywhen_findings import (
     Finding,
     OnlyWhenFindingError,
     _require_currency_code,
+    _require_money_amount,
     finding_prose_display_lines,
     serialize_finding,
 )
@@ -154,6 +155,14 @@ DEFAULT_NOVEMBER_PERIOD_LABEL = "2026-11"
 CLOUD_ALLOWED_QUERIES = frozenset({DEFAULT_RECURRING_QUERY})
 # ASCII digits only — Unicode / full-width digits must not fullmatch.
 CLOUD_PERIOD_LABEL_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+DEFAULT_CLOUD_DESTINATION_LABEL = "Example Cloud Model"
+# Closed destination labels for cloud intent (no merchant/email free text).
+CLOUD_ALLOWED_DESTINATION_LABELS = frozenset(
+    {
+        DEFAULT_CLOUD_DESTINATION_LABEL,
+        "Provider X",
+    }
+)
 
 _MAX_STRING_CHARS = 16 * 1024
 _MAX_LIST_LEN = 256
@@ -235,8 +244,24 @@ def _decimal_str(value: Decimal) -> str:
     return format(value, "f")
 
 
+def _require_nonneg_money(value: Decimal, label: str = "amount") -> Decimal:
+    """Finite non-negative cent-aligned money via findings gate (sanitized)."""
+    failed = False
+    try:
+        return _require_money_amount(value, label)
+    except OnlyWhenFindingError:
+        # Capture only; raise outside so __context__ cannot carry findings text.
+        failed = True
+    if failed:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must be a finite non-negative money amount; value refused"
+        )
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _quantize_money(value: Decimal) -> Decimal:
-    return value.quantize(Decimal("0.01"))
+    """Quantize; refuse non-finite / negative / sub-cent / signed-zero amounts."""
+    return _require_nonneg_money(value, "amount")
 
 
 def _require_period_kind(obj: Any, label: str = "period_kind") -> str:
@@ -259,24 +284,44 @@ def _require_disclosure_alias(obj: Any, label: str = "disclosure_alias") -> str:
 
 def _require_iso_currency(obj: Any, label: str = "currency") -> str:
     """ISO 4217 via onlywhen_findings' currency validator."""
+    failed = False
     try:
         return _require_currency_code(obj, label)
     except OnlyWhenFindingError:
-        # Never echo the rejected code/text into logs/cards/tracebacks.
-        # ``from None`` drops __cause__ so findings messages (e.g. unknown
-        # code 'ZZZ') cannot leak via traceback.format_exception.
+        # Capture only; raise outside so __context__/__cause__ stay empty and
+        # findings messages (e.g. unknown code 'ZZZ') cannot leak via
+        # traceback.format_exception.
+        failed = True
+    if failed:
         raise OnlyWhenPrivateAnswersError(
             f"{label} must be a known ISO 4217 alphabetic code; value refused"
-        ) from None
+        )
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _require_cloud_destination_label(
+    destination_label: str,
+    *,
+    label: str = "destination.label",
+) -> str:
+    """Cloud destination.label must be an allowlisted closed form."""
+    value = _require_str(destination_label, label)
+    if value not in CLOUD_ALLOWED_DESTINATION_LABELS:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must be an allowlisted cloud destination label; "
+            "value refused"
+        )
+    return value
 
 
 def _require_cloud_safe_envelope_strings(
     query: str,
     period_label: str,
     *,
+    destination_label: str | None = None,
     label: str = "private_answer_preview",
 ) -> None:
-    """Cloud-intent query/period_label must be allowlisted closed forms."""
+    """Cloud-intent query/period_label/destination.label: closed forms only."""
     if query not in CLOUD_ALLOWED_QUERIES:
         raise OnlyWhenPrivateAnswersError(
             f"{label}.query must be an allowlisted cloud query; value refused"
@@ -285,6 +330,10 @@ def _require_cloud_safe_envelope_strings(
         raise OnlyWhenPrivateAnswersError(
             f"{label}.period_label must match YYYY-MM for cloud intent; "
             "value refused"
+        )
+    if destination_label is not None:
+        _require_cloud_destination_label(
+            destination_label, label=f"{label}.destination.label"
         )
 
 
@@ -348,13 +397,18 @@ def _require_money_decimal(obj: Any, label: str = "amount") -> Decimal:
         raise OnlyWhenPrivateAnswersError(
             f"{label} must be a Decimal, int, or decimal string"
         )
+    parse_failed = False
     try:
         value = obj if isinstance(obj, Decimal) else Decimal(str(obj))
-    except (InvalidOperation, ValueError) as exc:
-        raise OnlyWhenPrivateAnswersError(f"{label} is not a decimal") from exc
+    except (InvalidOperation, ValueError):
+        # Capture only; raise outside so Decimal details cannot leak via
+        # __context__ (InvalidOperation messages can include the bad text).
+        parse_failed = True
+    if parse_failed:
+        raise OnlyWhenPrivateAnswersError(f"{label} is not a decimal")
     if not value.is_finite():
         raise OnlyWhenPrivateAnswersError(f"{label} must be finite")
-    quantized = _quantize_money(value)
+    quantized = _require_nonneg_money(value, label)
     # Magnitude rule (not text digit-run): refuse PAN-sized amounts at validate.
     _assert_amount_not_pan_magnitude(quantized, label=label)
     return quantized
@@ -629,9 +683,8 @@ class MinimizedDisclosureItem:
         currency = _require_iso_currency(self.currency, "currency")
         if not isinstance(self.amount, Decimal):
             raise OnlyWhenPrivateAnswersError("amount must be a Decimal")
-        amount = _quantize_money(self.amount)
-        if not amount.is_finite():
-            raise OnlyWhenPrivateAnswersError("amount must be finite")
+        # Findings non-negative / cent / finite gate (sanitized refusal).
+        amount = _require_nonneg_money(self.amount, "amount")
         # Magnitude rule at construction (not only serialize); see
         # amount_looks_like_pan_magnitude.
         _assert_amount_not_pan_magnitude(amount, label="amount")
@@ -722,14 +775,17 @@ class PrivateAnswerPreview:
                     "finding must be a Finding or None"
                 )
             # Re-run findings gates (construction already did; defence in depth).
+            finding_failed = False
             try:
                 serialize_finding(self.finding)
             except OnlyWhenFindingError:
-                # Drop __cause__ so merchant/path text in findings errors
-                # cannot leak via traceback.format_exception.
+                # Capture only; raise outside so merchant/path text in findings
+                # errors cannot leak via __context__ / traceback.format_exception.
+                finding_failed = True
+            if finding_failed:
                 raise OnlyWhenPrivateAnswersError(
                     "attached finding failed findings validation; value refused"
-                ) from None
+                )
             attached_id = self.finding.finding_id
             if (
                 resolved_finding_id is not None
@@ -762,7 +818,10 @@ class PrivateAnswerPreview:
             )
             # T7 residual: cloud-intent envelope strings are closed forms only.
             _require_cloud_safe_envelope_strings(
-                query, period, label="private_answer_preview"
+                query,
+                period,
+                destination_label=self.model_destination.label,
+                label="private_answer_preview",
             )
         # Envelope string fields (T7): scan at construction, not items-only.
         assert_no_account_identifiers(preview_id, label="preview_id")
@@ -845,7 +904,9 @@ class CloudDisclosure:
             raise OnlyWhenPrivateAnswersError(
                 "cloud disclosure destination.kind must be 'cloud'"
             )
-        _require_str(self.destination.label, "destination.label")
+        cloud_label = _require_cloud_destination_label(
+            self.destination.label, label="destination.label"
+        )
         if not isinstance(self.disclosed_fields, tuple) or not self.disclosed_fields:
             raise OnlyWhenPrivateAnswersError(
                 "cloud disclosure requires explicit disclosed_fields"
@@ -859,9 +920,7 @@ class CloudDisclosure:
                 )
         preview_id = _require_str(self.preview_id, "preview_id")
         assert_no_account_identifiers(preview_id, label="preview_id")
-        assert_no_account_identifiers(
-            self.destination.label, label="destination.label"
-        )
+        assert_no_account_identifiers(cloud_label, label="destination.label")
         # Exact allowlist: Finding / merchants / paths are never cloud fields.
         object.__setattr__(self, "preview_id", preview_id)
 
@@ -937,7 +996,7 @@ def assert_cloud_mode_disclosed(
         raise OnlyWhenPrivateAnswersError(
             "unknown model destination kind; value refused"
         )
-    _require_str(destination.label, "destination.label")
+    _require_cloud_destination_label(destination.label, label="destination.label")
     if disclosed_fields is None:
         raise OnlyWhenPrivateAnswersError(
             "cloud mode requires explicit disclosed_fields"
@@ -970,15 +1029,19 @@ def render_finding_for_private_answers(
         raise OnlyWhenPrivateAnswersError(
             "render_finding_for_private_answers requires a Finding"
         )
+    prose_failed = False
+    lines: tuple[tuple[str, str], ...] = ()
     try:
         serialize_finding(finding)
         lines = finding_prose_display_lines(finding)
     except OnlyWhenFindingError:
-        # Drop __cause__ so merchant/path text in findings errors cannot
-        # leak via traceback.format_exception.
+        # Capture only; raise outside so merchant/path text cannot leak via
+        # __context__ / traceback.format_exception.
+        prose_failed = True
+    if prose_failed:
         raise OnlyWhenPrivateAnswersError(
             "finding prose failed OnlyWhen findings validation; value refused"
-        ) from None
+        )
     seen_keys = [key for key, _ in lines]
     allowed = set(FINDING_PROSE_DISPLAY_ORDER)
     if any(key not in allowed for key in seen_keys):
@@ -1073,9 +1136,12 @@ def build_local_preview(
         assert_cloud_mode_disclosed(
             destination=dest, disclosed_fields=disclosed_fields
         )
-        # Refuse free-text query/period_label before they hit the wire.
+        # Refuse free-text query/period_label/destination.label before wire.
         _require_cloud_safe_envelope_strings(
-            query, period_label, label="build_local_preview"
+            query,
+            period_label,
+            destination_label=dest.label,
+            label="build_local_preview",
         )
 
     preview = PrivateAnswerPreview(

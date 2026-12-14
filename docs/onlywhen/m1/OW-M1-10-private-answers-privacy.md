@@ -86,13 +86,17 @@ Money amounts with 8–12 integer digits remain an accepted residual tradeoff
 (legitimate large money; PAN refuse starts at ≥13 integer digits).
 
 **T7 residual (cloud envelope strings):** local-only previews may carry
-free-text `query` / `period_label` subject to the account-id walk above.
-Cloud-intent previews (`model_destination.kind=cloud`) further constrain
-those fields to closed forms — allowlisted query text (default recurring
-question) and `YYYY-MM` period labels — so caller merchant / email / path
-text cannot reach serialized preview JSON on a cloud-bound object. Refusal
-messages for typed fields (alias, period_kind, currency, disclosed /
-kept_local entries, etc.) never interpolate the rejected value.
+free-text `query` / `period_label` / destination labels subject to the
+account-id walk above. Cloud-intent previews
+(`model_destination.kind=cloud`) further constrain those fields to closed
+forms — allowlisted query text (default recurring question), `YYYY-MM`
+period labels (ASCII digits only), and allowlisted
+`model_destination.label` values — so caller merchant / email / path text
+cannot reach serialized preview or cloud-disclosure JSON. Refusal messages
+for typed fields (alias, period_kind, currency, disclosed / kept_local
+entries, etc.) never interpolate the rejected value, and wrapped findings
+errors are raised outside `except` so `__cause__` / `__context__` stay
+empty.
 
 Attached Findings are process-local (wire: `finding_id` only; the id
 round-trips, the Finding body does not) — never cloud disclosure / cloud
@@ -107,11 +111,14 @@ snapshot-style dirfd writes) — never ad-hoc open/write paths.
 `ModelDestination(kind="cloud", label=…)` (kind validated in
 `ModelDestination.__post_init__`; direct construction refuses e.g.
 `webhook`) and a non-empty allowlisted `disclosed_fields` list.
-`destination.label` is account-scanned. A Private Answers preview whose
-`model_destination.kind` is `cloud` must satisfy the same disclosure gate at
-construction (or is refused). The resulting cloud-disclosure object records
-consent metadata and keeps **`transmitted=false`** — OW-M1-10 does not
-implement network send.
+`destination.label` must be an allowlisted closed form (same cloud envelope
+rule as query / period_label; merchant- or email-shaped free text is
+refused), and is still account-scanned in depth. A Private Answers preview
+whose `model_destination.kind` is `cloud` must satisfy the same disclosure
+gate at construction (or is refused). The resulting cloud-disclosure object
+records consent metadata and keeps **`transmitted=false`** — OW-M1-10 does
+not implement network send. Typed disclosure amounts reuse the findings
+non-negative money gate (negative / signed-zero / sub-cent refused).
 
 ## API
 
