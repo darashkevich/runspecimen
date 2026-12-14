@@ -490,13 +490,11 @@ class Finding:
             amount_v = _require_money_amount(self.amount, "amount")
             if amount_v != self.amount:
                 object.__setattr__(self, "amount", amount_v)
-        _assert_finding_arithmetic_invariant(self)
-        _assert_finding_prose_gates(self)
+        _assert_finding_invariants(self)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize; refuse disallowed prose / forbidden claim skeletons."""
-        _assert_unique_citation_row_ids(self.evidence)
-        _assert_finding_prose_gates(self)
+        """Serialize; re-run construction invariants (bypass-resistant)."""
+        _assert_finding_invariants(self)
         payload = _finding_payload_dict(self)
         # Defence in depth: payload-wide skeleton walk + joint concat.
         _assert_payload_skeleton_except_evidence(payload)
@@ -736,7 +734,9 @@ def _assert_finding_arithmetic_invariant(
                 f"{label} must equal the sum of addend amounts "
                 f"(got {_decimal_str(target)} != {_decimal_str(addend_sum)})"
             )
-        for index, step in enumerate(sum_steps):
+        for index, step in enumerate(calculation.steps):
+            if step.op != _CALC_OP_SUM:
+                continue
             if step.amount is not None and step.amount != target:
                 raise OnlyWhenFindingError(
                     f"calculation.steps[{index}] sum amount must equal "
@@ -771,7 +771,9 @@ def _assert_finding_arithmetic_invariant(
             calculation.result_amount, label="calculation.result_amount"
         )
     elif sum_steps:
-        for index, step in enumerate(sum_steps):
+        for index, step in enumerate(calculation.steps):
+            if step.op != _CALC_OP_SUM:
+                continue
             if step.amount is not None and step.amount != cited_sum:
                 raise OnlyWhenFindingError(
                     f"calculation.steps[{index}] sum amount must equal "
@@ -779,6 +781,116 @@ def _assert_finding_arithmetic_invariant(
                     f"(got {_decimal_str(step.amount)} != "
                     f"{_decimal_str(cited_sum)})"
                 )
+
+
+# Money-looking figures in free prose (amount-less observed findings).
+_MONEY_FIGURE_RE = re.compile(
+    r"(?:"
+    r"(?:EUR|USD|GBP|CHF|€)\s*\d+(?:\.\d{2})?"
+    r"|"
+    r"\d+(?:\.\d{2})?\s*(?:EUR|USD|GBP|CHF|€)"
+    r"|"
+    r"(?<![A-Za-z0-9.])\d+\.\d{2}(?![0-9])"
+    r")",
+    re.IGNORECASE,
+)
+_MONEY_NUMBER_RE = re.compile(r"\d+(?:\.\d{2})?")
+
+
+def _money_figures_in_text(text: str) -> list[Decimal]:
+    """Parse money-looking figures from free prose (cent-aligned Decimals)."""
+    if not isinstance(text, str) or not text:
+        return []
+    out: list[Decimal] = []
+    for match in _MONEY_FIGURE_RE.finditer(text):
+        num = _MONEY_NUMBER_RE.search(match.group(0))
+        if num is None:
+            continue
+        try:
+            out.append(_require_money_amount(Decimal(num.group(0)), "prose amount"))
+        except OnlyWhenFindingError:
+            raise OnlyWhenFindingError(
+                f"free prose contains invalid money figure {num.group(0)!r}"
+            ) from None
+    return out
+
+
+def _assert_amountless_observed_prose_money(finding: Finding) -> None:
+    """Amount-less observed findings: prose money figures must match a cite.
+
+    Simple fail-closed gate so title/summary/expression/labels cannot claim
+    ``99.00`` / ``EUR 99`` when ``finding.amount`` is unset. Figures must
+    equal one of the cited evidence amounts.
+    """
+    if finding.amount is not None:
+        return
+    if finding.certainty != CERTAINTY_OBSERVED:
+        return
+    allowed = {cite.amount for cite in finding.evidence}
+    fields: list[tuple[str, str]] = [
+        ("title", finding.title),
+        ("summary", finding.summary),
+        ("calculation.expression", finding.calculation.expression),
+    ]
+    for index, lab in enumerate(finding.labels):
+        fields.append((f"labels[{index}]", lab))
+    for index, step in enumerate(finding.calculation.steps):
+        fields.append((f"calculation.steps[{index}].label", step.label))
+    for label, text in fields:
+        for figure in _money_figures_in_text(text):
+            if figure not in allowed:
+                raise OnlyWhenFindingError(
+                    f"{label} contains money figure {_decimal_str(figure)} "
+                    "that does not match any cited evidence amount"
+                )
+
+
+def _assert_finding_invariants(finding: Finding) -> None:
+    """Construction + serialization invariants (bypass-resistant).
+
+    Re-runs the structural checks from ``Finding.__post_init__`` so
+    ``object.__new__`` / ``setattr`` bypasses cannot serialize an invalid
+    finding. Does not mutate fields.
+    """
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    _require_schema_version(finding.schema_version)
+    if not isinstance(finding.evidence, tuple):
+        raise OnlyWhenFindingError("evidence must be a tuple of citations")
+    if not finding.evidence:
+        raise OnlyWhenFindingError("finding must cite at least one evidence row")
+    if len(finding.evidence) > _MAX_EVIDENCE:
+        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+    _assert_unique_citation_row_ids(finding.evidence)
+    if not isinstance(finding.labels, tuple):
+        raise OnlyWhenFindingError("labels must be a tuple of strings")
+    if len(finding.labels) > _MAX_LABELS:
+        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
+    if not isinstance(finding.calculation, CalculationTrace):
+        raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+    if len(finding.calculation.steps) > _MAX_STEPS:
+        raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+    _require_finding_id(finding.finding_id, "finding_id")
+    kind_v = _require_str(finding.kind, "kind")
+    if kind_v not in KNOWN_FINDING_KINDS:
+        raise OnlyWhenFindingError(
+            f"unknown finding kind {kind_v!r}; known: {sorted(KNOWN_FINDING_KINDS)}"
+        )
+    certainty_v = _require_str(finding.certainty, "certainty")
+    if certainty_v not in KNOWN_CERTAINTIES:
+        raise OnlyWhenFindingError(
+            f"unknown certainty {certainty_v!r}; "
+            f"known: {sorted(KNOWN_CERTAINTIES)}"
+        )
+    _assert_uncertain_kind_certainty_labels(
+        kind=kind_v, certainty=certainty_v, labels=finding.labels
+    )
+    _require_currency_code(finding.currency, "currency")
+    if finding.amount is not None:
+        _require_money_amount(finding.amount, "amount")
+    _assert_finding_arithmetic_invariant(finding)
+    _assert_amountless_observed_prose_money(finding)
+    _assert_finding_prose_gates(finding)
 
 
 def _date_month_number(date: str) -> int | None:
@@ -1206,8 +1318,7 @@ def serialize_finding(finding: Finding) -> dict[str, Any]:
     """Public serializer entry point (same rules as ``Finding.to_dict``)."""
     if not isinstance(finding, Finding):
         raise OnlyWhenFindingError("serialize_finding requires a Finding")
-    # Defense in depth: re-check uniqueness even if construction was bypassed.
-    _assert_unique_citation_row_ids(finding.evidence)
+    # Defense in depth: full invariants even if construction was bypassed.
     return finding.to_dict()
 
 

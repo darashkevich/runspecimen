@@ -46,7 +46,15 @@ deserialize, and again at ``assert_evidence_bound`` using index amounts):
   amount only with **exactly one** citation equal to that amount.
 - **Amount-less findings** (``amount is None``) keep looser semantics but
   still cannot inflate ``result_amount`` / ``sum`` step amounts past the
-  cited sum, and still require currency identity.
+  cited sum, and still require currency identity. For
+  **amount-less ``certainty=observed``** findings, money-looking figures in
+  free prose (title, summary, labels, expression, step labels) such as
+  ``99.00`` or ``EUR 99`` must equal one of the cited evidence amounts
+  (fail closed).
+- **Serialize path:** ``Finding.to_dict`` / ``serialize_finding`` re-run the
+  same construction invariants (including arithmetic), so
+  ``object.__new__`` / ``setattr`` bypasses cannot emit an inconsistent
+  payload.
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via

@@ -1877,7 +1877,131 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 evidence=(self.cite,),
                 calculation=calc,
             )
-        self.assertIn("sum amount", str(ctx.exception).lower())
+        msg = str(ctx.exception).lower()
+        self.assertIn("sum amount", msg)
+        # True index in calculation.steps (addend at [0], sum at [1]).
+        self.assertIn("steps[1]", msg)
+
+    def test_p3_serialize_reruns_arithmetic_invariant(self) -> None:
+        """P3: __new__/setattr bypass cannot serialize amount=99 over EUR 12."""
+        bypassed = object.__new__(Finding)
+        object.__setattr__(bypassed, "schema_version", 1)
+        object.__setattr__(bypassed, "finding_id", "finding-serialize-amt")
+        object.__setattr__(bypassed, "kind", FINDING_KIND_MONTHLY_TOTAL)
+        object.__setattr__(bypassed, "certainty", CERTAINTY_OBSERVED)
+        object.__setattr__(bypassed, "title", "Ok")
+        object.__setattr__(bypassed, "summary", "Observation")
+        object.__setattr__(bypassed, "currency", "EUR")
+        object.__setattr__(bypassed, "amount", Decimal("99.00"))
+        object.__setattr__(bypassed, "evidence", (self.cite,))
+        object.__setattr__(
+            bypassed,
+            "calculation",
+            CalculationTrace(
+                expression="12.00 = 12.00",
+                result_amount=Decimal("12.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label="solo",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=(self.row.row_id,),
+                    ),
+                ),
+            ),
+        )
+        object.__setattr__(bypassed, "labels", ("observation",))
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            serialize_finding(bypassed)
+        self.assertIn("finding.amount", str(ctx.exception).lower())
+
+    def test_p3_amountless_observed_prose_money_must_match_cite(self) -> None:
+        """P3: amount-less observed prose cannot claim EUR 99 / 99.00."""
+        with self.assertRaises(OnlyWhenFindingError) as title_ctx:
+            make_finding(
+                finding_id="finding-amountless-title",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Total EUR 99",
+                summary="Observation",
+                currency="EUR",
+                amount=None,
+                evidence=(self.cite,),
+                calculation=CalculationTrace(
+                    expression="observation note",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label="no total claimed in structured fields",
+                            amount=None,
+                            currency=None,
+                            row_ids=(self.row.row_id,),
+                        ),
+                    ),
+                ),
+                labels=("observation",),
+            )
+        self.assertIn("money figure", str(title_ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
+            make_finding(
+                finding_id="finding-amountless-expr",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=None,
+                evidence=(self.cite,),
+                calculation=CalculationTrace(
+                    expression="99.00 claimed",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label="note",
+                            amount=None,
+                            currency=None,
+                            row_ids=(self.row.row_id,),
+                        ),
+                    ),
+                ),
+                labels=("observation",),
+            )
+        self.assertIn("money figure", str(expr_ctx.exception).lower())
+
+        # Matching the cited amount in prose is allowed.
+        ok = make_finding(
+            finding_id="finding-amountless-ok",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="Cited row EUR 12.00",
+            summary="Observation",
+            currency="EUR",
+            amount=None,
+            evidence=(self.cite,),
+            calculation=CalculationTrace(
+                expression="observation of 12.00",
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label="note",
+                        amount=None,
+                        currency=None,
+                        row_ids=(self.row.row_id,),
+                    ),
+                ),
+            ),
+            labels=("observation",),
+        )
+        self.assertIsNone(ok.amount)
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
