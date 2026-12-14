@@ -32,7 +32,12 @@ from tests.helpers import ROOT, SRC, approve
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from runspecimen.approve import CONFIRM_PHRASE  # noqa: E402
+from runspecimen.approve import (  # noqa: E402
+    APPROVAL_EVENT_MISMATCH,
+    CONFIRM_PHRASE,
+    PLANTED_OR_EDITED_APPROVAL,
+    latest_approval_event,
+)
 from runspecimen.certificate import CertificateError  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
@@ -41,7 +46,6 @@ from runspecimen.coverage_status import (  # noqa: E402
     evaluate_coverage_status,
 )
 from runspecimen.dashboard import make_handler  # noqa: E402
-from runspecimen.approve import latest_approval_event  # noqa: E402
 from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.onlywhen_activity import (  # noqa: E402
@@ -50,8 +54,11 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_STATE_AUTHORIZED,
     ACTIVITY_STATE_AWAITING_AUTH,
     ACTIVITY_STATE_CARD_OPENED,
+    ACTIVITY_STATE_CONFLICTED,
     ACTIVITY_STATE_EXECUTED,
     ACTIVITY_STATE_EXECUTING,
+    ACTIVITY_STATE_EXPIRED,
+    ACTIVITY_STATE_FAILED,
     ACTIVITY_STATE_OUTCOME_UNKNOWN,
     ACTIVITY_STATE_PROPOSED,
     ACTIVITY_STATE_VERIFIED,
@@ -78,6 +85,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
+    OnlyWhenApproveError,
     prepare_budget_approve_binding,
     run_budget_patch_after_approval,
 )
@@ -360,8 +368,6 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
 
     def test_promote_before_issuance_never_seals_verified(self) -> None:
         """P3: promote events before postflight/issuance must not seal verified."""
-        import hashlib
-
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
@@ -386,7 +392,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             "proposal_revision": binding.proposal_revision,
             "contract_hash": binding.contract_hash.lower(),
             "before_digest": binding.live_input_sha256.lower(),
-            "after_digest": hashlib.sha256(after_bytes).hexdigest(),
+            "after_digest": binding.expected_after_sha256.lower(),
         }
         log = EventLog.for_state_dir(state_dir)
         log.append(PROMOTE_STARTED_EVENT, dict(body))
@@ -460,6 +466,69 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertEqual(rec2.to_state, ACTIVITY_STATE_VERIFIED)
         self.assertTrue(rec2.verified)
         self.assertTrue(rec2.to_dict()["marks_activity_verified"])
+
+
+class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace):
+    """P1: promote-lookup refusals map to terminal/blocked states, not awaiting_auth."""
+
+    def _prepare_binding(self):
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        return proposal, binding
+
+    def _derive_with_lookup_error(self, message: str):
+        proposal, binding = self._prepare_binding()
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            side_effect=OnlyWhenApproveError(message),
+        ):
+            return derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX
+            )
+
+    def test_planted_approval_maps_to_conflicted(self) -> None:
+        view = self._derive_with_lookup_error(PLANTED_OR_EDITED_APPROVAL)
+        self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
+        self.assertFalse(view.verified)
+
+    def test_bad_chain_maps_to_conflicted(self) -> None:
+        view = self._derive_with_lookup_error(APPROVAL_EVENT_MISMATCH)
+        self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
+        self.assertFalse(view.verified)
+
+    def test_contract_hash_mismatch_maps_to_conflicted(self) -> None:
+        view = self._derive_with_lookup_error(
+            "contract hash changed since binding; refuse stale promote lookup"
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
+        self.assertFalse(view.verified)
+
+    def test_expired_approval_maps_to_expired(self) -> None:
+        view = self._derive_with_lookup_error("approval expired (stale)")
+        self.assertEqual(view.state, ACTIVITY_STATE_EXPIRED)
+        self.assertFalse(view.verified)
+
+    def test_event_log_chain_invalid_maps_to_outcome_unknown(self) -> None:
+        view = self._derive_with_lookup_error(
+            "event log chain invalid before promote: broken prev_hash"
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(view.needs_reconciliation)
+
+    def test_unsettled_missing_approval_stays_awaiting_auth(self) -> None:
+        view = self._derive_with_lookup_error(
+            "no approval.json present; human must complete TTY APPROVE first"
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_AWAITING_AUTH)
+
+    def test_other_promote_refusal_maps_to_failed(self) -> None:
+        view = self._derive_with_lookup_error(
+            "promote lookup refused for an unclassified gate failure"
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_FAILED)
+        self.assertFalse(view.verified)
 
 
 class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):

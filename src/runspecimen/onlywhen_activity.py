@@ -34,6 +34,10 @@ from runspecimen.contract import load_contract
 from runspecimen.errors import CertificateError, LeaseError, RunSpecimenError
 from runspecimen.events import EventLog
 from runspecimen.lease import hold_workspace_lease
+from runspecimen.approve import (
+    APPROVAL_EVENT_MISMATCH,
+    PLANTED_OR_EDITED_APPROVAL,
+)
 from runspecimen.onlywhen_approve import (
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
@@ -225,8 +229,10 @@ __all__ = [
     "SUPPORTED_ACTIVITY_SCHEMA_VERSIONS",
     "activity_authorized",
     "activity_awaiting_auth",
+    "activity_conflicted",
     "activity_executed",
     "activity_executing",
+    "activity_expired",
     "activity_failed",
     "activity_outcome_unknown",
     "activity_proposed",
@@ -487,6 +493,58 @@ def activity_failed(
     return view
 
 
+def activity_conflicted(
+    proposal_id: str,
+    *,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+    contract_version: int = CURRENT_CONTRACT_VERSION,
+    contract_hash: str | None = None,
+    campaign_id: str | None = None,
+    run_id: str | None = None,
+) -> ActivityView:
+    """Terminal conflict (planted approval, bad chain, or hash mismatch)."""
+    view = _base_view(
+        proposal_id=proposal_id,
+        state=ACTIVITY_STATE_CONFLICTED,
+        card_opened=card_opened,
+        contract_version=contract_version,
+        needs_reconciliation=False,
+        contract_hash=contract_hash,
+        campaign_id=campaign_id,
+        run_id=run_id,
+    )
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
+def activity_expired(
+    proposal_id: str,
+    *,
+    previous: ActivityView | None = None,
+    card_opened: bool = True,
+    contract_version: int = CURRENT_CONTRACT_VERSION,
+    contract_hash: str | None = None,
+    campaign_id: str | None = None,
+    run_id: str | None = None,
+) -> ActivityView:
+    """Terminal expiry (approval / binding / proposal TTL exhausted)."""
+    view = _base_view(
+        proposal_id=proposal_id,
+        state=ACTIVITY_STATE_EXPIRED,
+        card_opened=card_opened,
+        contract_version=contract_version,
+        needs_reconciliation=False,
+        contract_hash=contract_hash,
+        campaign_id=campaign_id,
+        run_id=run_id,
+    )
+    if previous is not None:
+        transition_record(previous, view)
+    return view
+
+
 def activity_outcome_unknown(
     proposal_id: str,
     *,
@@ -511,6 +569,47 @@ def activity_outcome_unknown(
     if previous is not None:
         transition_record(previous, view)
     return view
+
+
+def _activity_from_promote_lookup_error(
+    exc: OnlyWhenApproveError,
+    binding: BudgetApproveBinding,
+    *,
+    campaign_id: str | None = None,
+    run_id: str | None = None,
+) -> ActivityView:
+    """Map promote-lookup refusals onto the Activity state graph.
+
+    ``awaiting_auth`` is reserved for a genuinely unsettled approval (no
+    ``approval.json`` yet). Planted / bad-chain / contract-hash conflicts,
+    expiry, broken event logs, and other refusals map to terminal / blocked
+    states instead of pretending auth is still pending.
+    """
+    msg = str(exc)
+    lower = msg.lower()
+    common = dict(
+        contract_version=binding.contract_version,
+        contract_hash=binding.contract_hash.lower(),
+        campaign_id=campaign_id or DEFAULT_CAMPAIGN_ID,
+        run_id=run_id or DEFAULT_RUN_ID,
+    )
+    if "no approval.json present" in lower:
+        return activity_awaiting_auth(binding)
+    if "expired" in lower:
+        return activity_expired(binding.proposal_id, **common)
+    if (
+        msg == PLANTED_OR_EDITED_APPROVAL
+        or msg == APPROVAL_EVENT_MISMATCH
+        or "planted or edited" in lower
+        or "contract hash" in lower
+        or "contract_hash" in lower
+        or "source_hash" in lower
+        or "run identity mismatch" in lower
+    ):
+        return activity_conflicted(binding.proposal_id, **common)
+    if "event log chain invalid" in lower:
+        return activity_outcome_unknown(binding.proposal_id, **common)
+    return activity_failed(binding.proposal_id, **common)
 
 
 def derive_budget_activity_state(
@@ -546,9 +645,18 @@ def derive_budget_activity_state(
         started, completed = lookup_promote_events_for_binding(
             ws, binding, now_unix=now_unix
         )
-    except OnlyWhenApproveError:
-        # Approval not settled / planted — still awaiting auth.
-        return activity_awaiting_auth(binding)
+    except OnlyWhenApproveError as exc:
+        campaign_id = DEFAULT_CAMPAIGN_ID
+        run_id = DEFAULT_RUN_ID
+        try:
+            loaded = load_contract(contract_path)
+            campaign_id = loaded.campaign_id
+            run_id = loaded.run_id
+        except Exception:  # noqa: BLE001 — identity best-effort for terminal view
+            pass
+        return _activity_from_promote_lookup_error(
+            exc, binding, campaign_id=campaign_id, run_id=run_id
+        )
 
     contract = load_contract(contract_path)
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
