@@ -1,0 +1,15 @@
+{
+  "schema_kind": "onlywhen.authorization_reference",
+  "schema_version": 1,
+  "proposal_id": "prop-budget-subs-limit",
+  "proposal_revision": 1,
+  "contract_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "policy_revision": "onlywhen.policy.pack.v1",
+  "executor_identity": "onlywhen.typed-budget-patch.v1",
+  "resource_ids": [
+    "budget-json"
+  ],
+  "expires_at_unix": 1764886400,
+  "approval_artifact": "approval.json",
+  "contract_version": 1
+}

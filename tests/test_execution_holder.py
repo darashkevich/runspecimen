@@ -2256,3 +2256,6 @@ print(try! key.signature(for: message).rawRepresentation.base64EncodedString())
         with self.assertRaises(HolderRefusal) as ctx:
             holder.enroll("app", _human("enroll", "app"))
         self.assertIn("software test double", str(ctx.exception))
+
+from tests.platform_markers import posix_only_module
+posix_only_module('execution holder / killpg / AF_UNIX')

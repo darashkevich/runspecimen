@@ -133,11 +133,19 @@ class QA2PR79OpeningsTests(unittest.TestCase):
             workflow,
             r"(?m)^  ios-observe-tests:\n"
             r"(?:    #.*\n)*"
-            r"    if: github\.event_name != 'pull_request' \|\| "
-            r"github\.event\.pull_request\.head\.repo\.full_name != github\.repository\n"
             r"    runs-on: macos-latest\n"
             r"    timeout-minutes: 15\n",
         )
+        # Push is main-only, so pull_request is the only PR coverage for this
+        # job. A job-level `if:` (exactly 4 spaces) would skip same-repo PRs
+        # again; step-level `if: always()` (6+ spaces) must stay allowed.
+        job_match = re.search(
+            r"(?ms)^  ios-observe-tests:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(job_match)
+        job_block = "  ios-observe-tests:\n" + job_match.group(1)
+        self.assertNotRegex(job_block, r"(?m)^    if:")
 
     def test_launch_fault_workflow_labels_load_as_smoke(self) -> None:
         workflow = _read(".github/workflows/launch-fault-stress.yml")
@@ -200,3 +208,6 @@ class QA2PR79OpeningsTests(unittest.TestCase):
                 text,
                 f"{path} must not read the shared defaults suite",
             )
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macos / holder')

@@ -1,0 +1,4 @@
+date,merchant_alias,category,amount_eur,currency,note
+2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic
+2026-11-14,Northline Transit,transit,18.00,EUR,synthetic
+2026-11-22,Streamlight Media,subscriptions,9.00,EUR,synthetic

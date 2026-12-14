@@ -283,25 +283,33 @@ def build_unsigned_envelope(statement: InTotoStatement) -> DSSEEnvelope:
 def sign_envelope_hmac(
     envelope: DSSEEnvelope, workspace: Path, key_id: str
 ) -> DSSEEnvelope:
-    """Sign a DSSE envelope with an HMAC key from the workspace."""
+    """Sign a DSSE envelope with an HMAC key from the workspace.
+
+    The DSSE ``sig`` field is standard Base64 (RFC 4648), not hex.
+    """
     from runspecimen.signing import load_signing_key
 
     key = load_signing_key(workspace, key_id)
     pae = envelope.pae()
-    sig = key.sign(pae)
-    return envelope.add_signature(sig, key_id=f"hmac:{key_id}")
+    sig_hex = key.sign(pae)
+    sig_b64 = base64.b64encode(bytes.fromhex(sig_hex)).decode("ascii")
+    return envelope.add_signature(sig_b64, key_id=f"hmac:{key_id}")
 
 
 def sign_envelope_ed25519(
     envelope: DSSEEnvelope, workspace: Path, key_id: str
 ) -> DSSEEnvelope:
-    """Sign a DSSE envelope with an Ed25519 key from the workspace."""
+    """Sign a DSSE envelope with an Ed25519 key from the workspace.
+
+    The DSSE ``sig`` field is standard Base64 (RFC 4648), not hex.
+    """
     from runspecimen.pubkey import load_ed25519_keypair
 
     pair = load_ed25519_keypair(workspace, key_id)
     pae = envelope.pae()
-    sig = pair.sign(pae)
-    return envelope.add_signature(sig, key_id=f"ed25519:{key_id}")
+    sig_hex = pair.sign(pae)
+    sig_b64 = base64.b64encode(bytes.fromhex(sig_hex)).decode("ascii")
+    return envelope.add_signature(sig_b64, key_id=f"ed25519:{key_id}")
 
 
 def request_rfc3161_timestamp(
@@ -597,13 +605,45 @@ def verify_attestation(
 
     signature_verified = False
     signature_key_id = None
+    verification_requested = bool(public_key_path or key_id)
 
-    if envelope.signatures and (public_key_path or key_id):
+    if verification_requested:
+        if not envelope.signatures:
+            return {
+                "ok": False,
+                "envelope_valid": True,
+                "statement_type": INTOTO_STATEMENT_TYPE,
+                "predicate_type": RUNSPECIMEN_PREDICATE_TYPE,
+                "subjects_count": len(subjects),
+                "certificate_id": predicate.get("certificate_id"),
+                "campaign_id": predicate.get("campaign_id"),
+                "run_id": predicate.get("run_id"),
+                "signed": False,
+                "signature_verified": False,
+                "signature_key_id": None,
+                "error": (
+                    "signature verification requested but attestation has no "
+                    "signatures"
+                ),
+                "self_description_notice": _SELF_DESCRIPTION_NOTICE,
+            }
+
         pae = envelope.pae()
+        verify_errors: list[str] = []
 
         for sig_entry in envelope.signatures:
             sig_keyid = sig_entry.get("keyid", "")
             sig_value = sig_entry.get("sig", "")
+            if not isinstance(sig_value, str) or not sig_value:
+                verify_errors.append(f"{sig_keyid or 'sig'}: empty signature")
+                continue
+            try:
+                sig_bytes = base64.b64decode(sig_value, validate=True)
+            except Exception as exc:
+                verify_errors.append(
+                    f"{sig_keyid or 'sig'}: DSSE sig is not standard Base64 ({exc})"
+                )
+                continue
 
             if sig_keyid.startswith("ed25519:") and public_key_path:
                 from runspecimen.pubkey import require_ed25519
@@ -612,26 +652,53 @@ def verify_attestation(
                 try:
                     pub_bytes = Path(public_key_path).read_text().strip()
                     vk = nacl_signing.VerifyKey(bytes.fromhex(pub_bytes))
-                    vk.verify(pae, bytes.fromhex(sig_value))
+                    vk.verify(pae, sig_bytes)
                     signature_verified = True
                     signature_key_id = sig_keyid
                     break
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    verify_errors.append(f"{sig_keyid}: {exc}")
 
             elif sig_keyid.startswith("hmac:") and workspace and key_id:
                 from runspecimen.signing import load_signing_key
 
                 hmac_key_id = sig_keyid[5:]
-                if hmac_key_id == key_id:
-                    try:
-                        key = load_signing_key(workspace, key_id)
-                        if key.verify(pae, sig_value):
-                            signature_verified = True
-                            signature_key_id = sig_keyid
-                            break
-                    except Exception:
-                        pass
+                if hmac_key_id != key_id:
+                    verify_errors.append(
+                        f"{sig_keyid}: key id does not match requested {key_id!r}"
+                    )
+                    continue
+                try:
+                    key = load_signing_key(workspace, key_id)
+                    if key.verify(pae, sig_bytes.hex()):
+                        signature_verified = True
+                        signature_key_id = sig_keyid
+                        break
+                    verify_errors.append(f"{sig_keyid}: HMAC signature mismatch")
+                except Exception as exc:  # noqa: BLE001
+                    verify_errors.append(f"{sig_keyid}: {exc}")
+            else:
+                verify_errors.append(
+                    f"{sig_keyid or 'sig'}: no matching trust input for this signature"
+                )
+
+        if not signature_verified:
+            detail = "; ".join(verify_errors) if verify_errors else "no matching signature"
+            return {
+                "ok": False,
+                "envelope_valid": True,
+                "statement_type": INTOTO_STATEMENT_TYPE,
+                "predicate_type": RUNSPECIMEN_PREDICATE_TYPE,
+                "subjects_count": len(subjects),
+                "certificate_id": predicate.get("certificate_id"),
+                "campaign_id": predicate.get("campaign_id"),
+                "run_id": predicate.get("run_id"),
+                "signed": bool(envelope.signatures),
+                "signature_verified": False,
+                "signature_key_id": None,
+                "error": f"signature verification failed: {detail}",
+                "self_description_notice": _SELF_DESCRIPTION_NOTICE,
+            }
 
     return {
         "ok": True,

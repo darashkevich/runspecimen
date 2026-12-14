@@ -8,7 +8,7 @@ Short operator path for shipping the macOS companion. Detail:
 **Invariants:** no telemetry; Approve never auto-types `APPROVE`; receipts ≠
 digital signatures; payload is **not** OS-sandboxed by the UI sandbox alone.
 
-**Engine:** a future MAS freeze must match `src/runspecimen/__version__` (**`0.2.0rc17`**). Build **9** shipped with engine **`0.2.0rc14`** and is now **Removed from App Store** (EU trader status missing).
+**Engine:** a future MAS freeze must match `src/runspecimen/__version__` (**`0.2.0`**). Build **9** shipped with engine **`0.2.0rc14`** and is now **Removed from App Store** (EU trader status missing).
 
 ## Yahor-only prerequisites
 
@@ -51,7 +51,7 @@ python3 -m pip install --user 'pyinstaller>=6'
 ./Scripts/test_security_boundary.sh
 ./Scripts/build_app.sh --mas
 # Expect:
-build/RunSpecimen.app/Contents/Helpers/runspecimen --version   # → 0.2.0rc17 on a freeze of this branch; Store historical 0.1.4 (9) is published rc14
+build/RunSpecimen.app/Contents/Helpers/runspecimen --version   # → 0.2.0 on a freeze of this branch; Store historical 0.1.4 (9) is published rc14
 test ! -d build/RunSpecimen.app/Contents/Helpers/lib
 /usr/libexec/PlistBuddy -c 'Print :RSDistributionChannel' \
   build/RunSpecimen.app/Contents/Info.plist   # → mas
@@ -119,7 +119,7 @@ release authorization. Neither local export nor upload submits for review.
 ### 4. Current status
 
 ASC: version `historical 0.1.4` / build **9** is **Removed from App Store** (EU trader status missing). Build **14** (historical 0.1.5)
-was uploaded; next candidate is **0.1.6 (16)**; Mac historical 0.1.5 was withdrawn from review by Yahor on 2026-10-18. Submission remains blocked on final QA closure.
+was uploaded; next candidate is **0.2.0 (17)**; Mac historical 0.1.5 was withdrawn from review by Yahor on 2026-10-18. Submission remains blocked on final QA closure.
 
 Optional: `brew install xcodegen` then `./Scripts/generate_xcodeproj.sh` if
 `project.yml` changed (committed `RunSpecimen.xcodeproj` is the default Archive input).
@@ -132,12 +132,14 @@ Only if you also want a direct-download build. Not required for MAS.
 
 ```bash
 ./Scripts/check_signing_identity.sh
-cp Config/signing.env.example Config/signing.env   # fill secrets locally
-./Scripts/build_app.sh --frozen-helper             # or --mas then re-stamp channel
+cp -n Config/signing.env.example Config/signing.env
+set -a && source Config/signing.env && set +a
+./Scripts/build_app.sh --frozen-helper
 ./Scripts/sign_and_notarize.sh all
+./Scripts/make_dmg.sh release
 ```
 
-See NOTARIZATION.md.
+See NOTARIZATION.md (pasteable steps have no `#` comment lines).
 
 ---
 
@@ -148,7 +150,7 @@ See NOTARIZATION.md.
 | Ad-hoc `.app` + Prefer Bundled (`--from-src`) | Works (local/CI) |
 | App icon wired (`AppIcon.icns` / iconset / 1024) | Done |
 | Security boundary docs + tests | Done |
-| `./Scripts/build_app.sh --mas` frozen helper fail-closed | Done; must report **0.2.0rc16** |
+| `./Scripts/build_app.sh --mas` frozen helper fail-closed | Done; must report **`0.2.0`** (tree `__version__`) |
 | PrivacyInfo + MAS entitlements | Done |
 | `RunSpecimen.xcodeproj` + `archive_mas.sh` | Done (Xcode 27; nested helper sandbox+inherit) |
 | Nested helper signing (`sign_nested_helper.sh`) | Done — identity-aware; ad-hoc only when no certs |

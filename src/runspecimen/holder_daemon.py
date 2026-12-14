@@ -33,12 +33,14 @@ from runspecimen.holder_io import (
     write_frame,
 )
 from runspecimen.holder_runtime import RuntimeTrustError, refuse_user_python_injection
+from runspecimen.platform_support import require_posix
 
 BOOTSTRAP_ENV = "RS_HOLDER_BOOTSTRAP_SECRET"
 ACCEPT_TIMEOUT_SEC = 0.2
 
 
 def _ensure_root() -> None:
+    require_posix("holder daemon root check (geteuid)")
     if os.geteuid() != 0:
         raise SystemExit("holder daemon must run as root")
 
@@ -127,6 +129,7 @@ def _prepare_dirs(support: Path) -> tuple[Path, Path, Path]:
 
 
 def serve(support: Path, *, bootstrap_secret: str) -> int:
+    require_posix("AF_UNIX holder daemon")
     _ensure_root()
     try:
         refuse_user_python_injection()
@@ -215,6 +218,7 @@ def assert_support_before_secret(support: Path, env: dict[str, str] | None = Non
 
     from runspecimen.holder_runtime import RuntimeTrustError, refuse_user_python_injection
 
+    require_posix("POSIX permission checks (holder support path)")
     refuse_user_python_injection(env)
     path = Path(support)
     if path.is_symlink():
