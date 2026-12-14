@@ -48,11 +48,16 @@ _MATCHING_CONTRACT_HASH = (
 
 
 def _auth_ok(auth, proposal, *, now_unix: int | None = None) -> bool:
+    # Equality is expired; default to one second before expiry for "still valid".
+    clock = auth.expires_at_unix - 1 if now_unix is None else now_unix
     return authorization_reference_valid(
         auth,
         proposal,
         contract_hash=_MATCHING_CONTRACT_HASH,
-        now_unix=auth.expires_at_unix if now_unix is None else now_unix,
+        now_unix=clock,
+        executor_identity=auth.executor_identity,
+        policy_revision=auth.policy_revision,
+        resource_ids=auth.resource_ids,
     )
 
 
@@ -264,18 +269,31 @@ class ProposalRevisionInvalidatesAuthTests(unittest.TestCase):
             authorization_reference_valid(  # type: ignore[call-arg]
                 auth, proposal, now_unix=auth.expires_at_unix
             )
+        with self.assertRaises(TypeError):
+            authorization_reference_valid(  # type: ignore[call-arg]
+                auth,
+                proposal,
+                contract_hash=_MATCHING_CONTRACT_HASH,
+                now_unix=auth.expires_at_unix - 1,
+            )
 
     def test_contract_hash_mismatch_and_expiry_invalidate(self) -> None:
         proposal = parse_proposal(load_json_object(FIXTURES / "proposal.v1.json"))
         auth = parse_authorization_reference(
             load_json_object(FIXTURES / "authorization-reference.v1.json")
         )
+        pinned = dict(
+            executor_identity=auth.executor_identity,
+            policy_revision=auth.policy_revision,
+            resource_ids=auth.resource_ids,
+        )
         self.assertFalse(
             authorization_reference_valid(
                 auth,
                 proposal,
                 contract_hash="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-                now_unix=auth.expires_at_unix,
+                now_unix=auth.expires_at_unix - 1,
+                **pinned,
             )
         )
         self.assertFalse(
@@ -284,6 +302,17 @@ class ProposalRevisionInvalidatesAuthTests(unittest.TestCase):
                 proposal,
                 contract_hash=_MATCHING_CONTRACT_HASH,
                 now_unix=auth.expires_at_unix + 1,
+                **pinned,
+            )
+        )
+        # Expired at equality.
+        self.assertFalse(
+            authorization_reference_valid(
+                auth,
+                proposal,
+                contract_hash=_MATCHING_CONTRACT_HASH,
+                now_unix=auth.expires_at_unix,
+                **pinned,
             )
         )
         self.assertTrue(
@@ -291,7 +320,42 @@ class ProposalRevisionInvalidatesAuthTests(unittest.TestCase):
                 auth,
                 proposal,
                 contract_hash=_MATCHING_CONTRACT_HASH,
-                now_unix=auth.expires_at_unix,
+                now_unix=auth.expires_at_unix - 1,
+                **pinned,
+            )
+        )
+
+    def test_executor_policy_resource_mismatch_invalidate(self) -> None:
+        proposal = parse_proposal(load_json_object(FIXTURES / "proposal.v1.json"))
+        auth = parse_authorization_reference(
+            load_json_object(FIXTURES / "authorization-reference.v1.json")
+        )
+        base = dict(
+            contract_hash=_MATCHING_CONTRACT_HASH,
+            now_unix=auth.expires_at_unix - 1,
+            executor_identity=auth.executor_identity,
+            policy_revision=auth.policy_revision,
+            resource_ids=auth.resource_ids,
+        )
+        self.assertFalse(
+            authorization_reference_valid(
+                auth,
+                proposal,
+                **{**base, "executor_identity": "evil.executor"},
+            )
+        )
+        self.assertFalse(
+            authorization_reference_valid(
+                auth,
+                proposal,
+                **{**base, "policy_revision": "evil.policy:9"},
+            )
+        )
+        self.assertFalse(
+            authorization_reference_valid(
+                auth,
+                proposal,
+                **{**base, "resource_ids": ("other-resource",)},
             )
         )
 

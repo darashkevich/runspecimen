@@ -24,6 +24,7 @@ Test plan (agents must not type APPROVE)
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import shutil
@@ -48,8 +49,10 @@ from runspecimen.approve import (  # noqa: E402
     CONFIRM_PHRASE,
     PLANTED_OR_EDITED_APPROVAL,
     approve_contract,
+    latest_approval_event,
     load_approval,
 )
+from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
     MODE_PROTECTED,
@@ -59,6 +62,10 @@ from runspecimen.coverage_status import (  # noqa: E402
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import ApprovalError  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
+from runspecimen.onlywhen_activity import (  # noqa: E402
+    ACTIVITY_STATE_EXECUTED,
+    derive_budget_activity_state,
+)
 from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
@@ -70,10 +77,14 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
     OnlyWhenApproveError,
+    PINNED_AUTH_POLICY_REVISION,
+    PINNED_AUTH_RESOURCE_IDS,
     PROMOTE_COMPLETED_EVENT,
+    PROMOTE_LEGACY_EVENT,
     PROMOTE_RECEIPT_FILENAME,
     PROMOTE_STARTED_EVENT,
     format_tty_approve_command,
+    lookup_promote_events_for_binding,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
     run_budget_patch_after_approval,
@@ -174,6 +185,16 @@ class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
         with self.assertRaises(OnlyWhenApproveError) as ctx:
             prepare_budget_approve_binding(
                 self.ws, proposal, now_unix=proposal.expires_at_unix + 1
+            )
+        self.assertIn("expired", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_prepare_refuses_at_expiry_equality(self) -> None:
+        """P2: expired at equality (now_unix == expires_at_unix)."""
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=proposal.expires_at_unix
             )
         self.assertIn("expired", str(ctx.exception).lower())
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
@@ -839,6 +860,167 @@ class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):
         )
         self.assertFalse(status.protected_session_badge)
         self.assertNotEqual(status.mode, MODE_PROTECTED)
+
+
+class OnlyWhenApproveAuthMatchHardeningTests(_OnlyWhenApproveWorkspace):
+    """P1 legacy promote + P2 digest / executor re-pin hardening."""
+
+    def _prepare_and_approve(self):
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        return proposal, binding, contract_path
+
+    def _full_auth_body(self, binding, contract, approval_event_hash: str) -> dict:
+        return {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": approval_event_hash,
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": binding.expected_after_sha256.lower(),
+        }
+
+    def test_legacy_promote_never_counts_as_activity_completed(self) -> None:
+        proposal, binding, contract_path = self._prepare_and_approve()
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        body = self._full_auth_body(binding, contract, str(approval.event_hash))
+        EventLog.for_state_dir(state_dir).append(PROMOTE_LEGACY_EVENT, body)
+
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 5
+        )
+        self.assertIsNone(started)
+        self.assertIsNone(completed)
+
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 5
+        )
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_EXECUTED)
+
+    def test_legacy_run_id_alone_does_not_match(self) -> None:
+        proposal, binding, contract_path = self._prepare_and_approve()
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        # run_id-only legacy body (historical bug path).
+        EventLog.for_state_dir(state_dir).append(
+            PROMOTE_LEGACY_EVENT,
+            {"run_id": contract.run_id},
+        )
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 5
+        )
+        self.assertIsNone(started)
+        self.assertIsNone(completed)
+        _ = proposal
+
+    def test_modern_events_preferred_over_legacy(self) -> None:
+        proposal, binding, contract_path = self._prepare_and_approve()
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        # Append a full-match legacy event after modern promote; lookup must
+        # still return modern started/completed (not legacy-as-completed).
+        body = self._full_auth_body(binding, contract, str(approval.event_hash))
+        EventLog.for_state_dir(state_dir).append(PROMOTE_LEGACY_EVENT, body)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        self.assertEqual(started.type, PROMOTE_STARTED_EVENT)
+        self.assertEqual(completed.type, PROMOTE_COMPLETED_EVENT)
+        self.assertNotEqual(started.type, PROMOTE_LEGACY_EVENT)
+
+    def test_auth_match_requires_before_after_digests(self) -> None:
+        proposal, binding, contract_path = self._prepare_and_approve()
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        body = self._full_auth_body(binding, contract, str(approval.event_hash))
+        body["after_digest"] = "a" * 64
+        EventLog.for_state_dir(state_dir).append(PROMOTE_STARTED_EVENT, body)
+        EventLog.for_state_dir(state_dir).append(PROMOTE_COMPLETED_EVENT, body)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 5
+        )
+        self.assertIsNone(started)
+        self.assertIsNone(completed)
+        _ = proposal
+
+    def test_recovery_refuses_foreign_after_digest(self) -> None:
+        proposal, binding, contract_path = self._prepare_and_approve()
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        body = self._full_auth_body(binding, contract, str(approval.event_hash))
+        body["after_digest"] = "a" * 64
+        import runspecimen.onlywhen_approve as approve_mod
+        from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            approve_mod._recover_or_refuse_started_promote(
+                self.ws,
+                state_dir,
+                body,
+                binding=binding,
+                byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"after_digest|expected after|refuse recovery",
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        _ = (proposal, contract_path)
+
+    def test_run_repins_executor_identity(self) -> None:
+        proposal, binding, contract_path = self._prepare_and_approve()
+        evil = dataclasses.replace(binding, executor_identity="evil.executor")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, evil, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("executor_identity", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        _ = contract_path
+
+    def test_prepare_pins_auth_policy_resources_and_expected_after(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(binding.executor_identity, EXECUTOR_IDENTITY)
+        self.assertEqual(
+            binding.authorization_reference.executor_identity, EXECUTOR_IDENTITY
+        )
+        self.assertEqual(
+            binding.authorization_reference.policy_revision,
+            PINNED_AUTH_POLICY_REVISION,
+        )
+        self.assertEqual(
+            tuple(binding.authorization_reference.resource_ids),
+            PINNED_AUTH_RESOURCE_IDS,
+        )
+        self.assertEqual(len(binding.expected_after_sha256), 64)
+        self.assertNotEqual(
+            binding.expected_after_sha256.lower(),
+            binding.live_input_sha256.lower(),
+        )
 
 
 if __name__ == "__main__":

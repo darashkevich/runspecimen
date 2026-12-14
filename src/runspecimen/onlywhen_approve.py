@@ -75,6 +75,9 @@ from runspecimen.onlywhen_budget import (
     DEFAULT_BUDGET_AFTER_RELPATH,
     DEFAULT_BUDGET_BEFORE_RELPATH,
     APPROVAL_METHOD_LOCAL_TTY,
+    HANDOFF_ANNUAL_EUR_AFTER,
+    HANDOFF_CATEGORY_ID,
+    HANDOFF_LIMIT_EUR_AFTER,
     OnlyWhenBudgetError,
     TypedBudgetPatch,
     apply_typed_budget_patch,
@@ -150,6 +153,8 @@ SCHEMA_KIND_PROMOTE_RECEIPT = "onlywhen.budget_promote_receipt"
 EXECUTOR_IDENTITY = "onlywhen.typed-budget-patch.v1"
 DEFAULT_CAMPAIGN_ID = "onlywhen-budget"
 DEFAULT_RUN_ID = "budget-patch-r1"
+PINNED_AUTH_RESOURCE_IDS: tuple[str, ...] = ("budget-json",)
+PINNED_AUTH_POLICY_REVISION = f"{FIRST_POLICY_PACK_ID}:{FIRST_POLICY_PACK_REVISION}"
 
 # Fixed human-step prose (not agent-authored). Display only — does not settle.
 HUMAN_APPROVE_STEPS: tuple[str, ...] = (
@@ -325,6 +330,7 @@ class BudgetApproveBinding:
     executor_identity: str
     live_budget_relpath: str
     live_input_sha256: str
+    expected_after_sha256: str
     authorization_reference: AuthorizationReference
     contract_version: int
 
@@ -343,6 +349,7 @@ class BudgetApproveBinding:
             "executor_identity": self.executor_identity,
             "live_budget_relpath": self.live_budget_relpath,
             "live_input_sha256": self.live_input_sha256,
+            "expected_after_sha256": self.expected_after_sha256,
             "authorization_reference": self.authorization_reference.to_dict(),
             "contract_version": self.contract_version,
             # Explicit non-claims for UX / threat-model honesty.
@@ -401,8 +408,11 @@ __all__ = [
     "EXECUTOR_IDENTITY",
     "HUMAN_APPROVE_STEPS",
     "OnlyWhenApproveError",
+    "PINNED_AUTH_POLICY_REVISION",
+    "PINNED_AUTH_RESOURCE_IDS",
     "PLANTED_OR_EDITED_APPROVAL",
     "PROMOTE_COMPLETED_EVENT",
+    "PROMOTE_LEGACY_EVENT",
     "PROMOTE_RECEIPT_FILENAME",
     "PROMOTE_STARTED_EVENT",
     "SCHEMA_KIND_APPROVE_BINDING",
@@ -417,6 +427,46 @@ __all__ = [
 
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _expected_applied_bytes_from_live(live_bytes: bytes) -> bytes:
+    """Predict pinned applied output bytes (same mutation as the reviewed executor)."""
+    try:
+        doc = json.loads(live_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OnlyWhenApproveError(
+            f"cannot derive expected after digest from live budget: {exc}"
+        ) from exc
+    if not isinstance(doc, dict):
+        raise OnlyWhenApproveError(
+            "live budget must be a JSON object to derive expected after digest"
+        )
+    categories = doc.get("categories")
+    if not isinstance(categories, list):
+        raise OnlyWhenApproveError(
+            "live budget categories must be a list to derive expected after digest"
+        )
+    updated: list[Any] = []
+    found = False
+    for entry in categories:
+        if not isinstance(entry, dict):
+            raise OnlyWhenApproveError(
+                "live budget category entry must be an object to derive "
+                "expected after digest"
+            )
+        item = dict(entry)
+        if item.get("id") == HANDOFF_CATEGORY_ID:
+            item["limit_eur"] = f"{HANDOFF_LIMIT_EUR_AFTER:.2f}"
+            found = True
+        updated.append(item)
+    if not found:
+        raise OnlyWhenApproveError(
+            f"{HANDOFF_CATEGORY_ID!r} category missing; cannot derive "
+            "expected after digest"
+        )
+    doc["categories"] = updated
+    doc["planned_annual_total_eur"] = f"{HANDOFF_ANNUAL_EUR_AFTER:.2f}"
+    return (json.dumps(doc, indent=2, sort_keys=False) + "\n").encode("utf-8")
 
 
 def _require_unix_clock(value: Any, label: str = "now_unix") -> int:
@@ -850,6 +900,7 @@ def _promote_body_matches_auth(
     contract: Contract,
     approval_event_hash: str,
 ) -> bool:
+    """Full authorization match including before/after digests (fail closed)."""
     return (
         body.get("campaign_id") == contract.campaign_id
         and body.get("run_id") == contract.run_id
@@ -858,6 +909,10 @@ def _promote_body_matches_auth(
         and body.get("proposal_revision") == binding.proposal_revision
         and str(body.get("contract_hash", "")).lower()
         == binding.contract_hash.lower()
+        and str(body.get("before_digest", "")).lower()
+        == binding.live_input_sha256.lower()
+        and str(body.get("after_digest", "")).lower()
+        == binding.expected_after_sha256.lower()
     )
 
 
@@ -879,26 +934,18 @@ def _find_promote_events_for_auth(
     contract: Contract,
     approval_event_hash: str,
 ) -> tuple[Any | None, Any | None]:
-    """Return (promote_started, promote_completed) for this authorization."""
+    """Return (promote_started, promote_completed) for this authorization.
+
+    Prefer modern ``promote_started`` / ``promote_completed``. Legacy
+    ``onlywhen_budget_promoted`` requires a full authorization match (never
+    run_id alone) and is never treated as Activity-completed.
+    """
     log = _verified_event_log(state_dir)
     if not log.path.exists():
         return None, None
     started = None
     completed = None
     for rec in log.read_all():
-        if rec.type == PROMOTE_LEGACY_EVENT:
-            body = rec.body if isinstance(rec.body, dict) else {}
-            if (
-                body.get("run_id") == contract.run_id
-                or _promote_body_matches_auth(
-                    body,
-                    binding=binding,
-                    contract=contract,
-                    approval_event_hash=approval_event_hash,
-                )
-            ):
-                # Legacy single-shot event counts as both started and completed.
-                return rec, rec
         if not isinstance(rec.body, dict):
             continue
         if not _promote_body_matches_auth(
@@ -912,6 +959,9 @@ def _find_promote_events_for_auth(
             started = rec
         elif rec.type == PROMOTE_COMPLETED_EVENT:
             completed = rec
+        elif rec.type == PROMOTE_LEGACY_EVENT:
+            # Full auth match only; never counts as completed. Prefer modern.
+            continue
     return started, completed
 
 
@@ -984,15 +1034,28 @@ def _recover_or_refuse_started_promote(
     state_dir: Path,
     started_body: Mapping[str, Any],
     *,
+    binding: BudgetApproveBinding,
     byte_limit: int,
 ) -> str:
     """Recovery when ``promote_started`` exists without ``promote_completed``.
 
-    If live equals the bound after digest, append ``promote_completed`` only.
-    Otherwise refuse — never re-apply; require a fresh human approval.
+    Requires the started body digests to match this binding's pinned before /
+    expected-after. If live equals the bound after digest, append
+    ``promote_completed`` only. Otherwise refuse — never re-apply; require a
+    fresh human approval.
     """
     after_digest = str(started_body.get("after_digest", "")).lower()
     before_digest = str(started_body.get("before_digest", "")).lower()
+    if before_digest != binding.live_input_sha256.lower():
+        raise OnlyWhenApproveError(
+            "promote_started before_digest does not match binding; "
+            "refuse recovery (fresh human approval required; live unchanged)"
+        )
+    if after_digest != binding.expected_after_sha256.lower():
+        raise OnlyWhenApproveError(
+            "promote_started after_digest does not match binding expected "
+            "after; refuse recovery (fresh human approval required; live unchanged)"
+        )
     live_now = read_workspace_relpath_bytes(
         workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
     )
@@ -1061,6 +1124,7 @@ def _promote_under_lease(
                     workspace,
                     state_dir,
                     body,
+                    binding=binding,
                     byte_limit=byte_limit,
                 )
 
@@ -1131,6 +1195,11 @@ def _promote_under_lease(
                 )
 
             after_digest = _sha256_hex(applied_bytes)
+            if after_digest != binding.expected_after_sha256.lower():
+                raise OnlyWhenApproveError(
+                    "applied digest does not match binding expected_after_sha256; "
+                    "refuse promote (live unchanged)"
+                )
             auth_body = _promote_auth_body(
                 binding=binding,
                 contract=contract,
@@ -1241,7 +1310,7 @@ def prepare_budget_approve_binding(
     else:
         raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
 
-    if clock > parsed.expires_at_unix:
+    if clock >= parsed.expires_at_unix:
         raise OnlyWhenApproveError(
             "proposal expired; refuse approve binding (fresh review required)"
         )
@@ -1378,9 +1447,9 @@ def prepare_budget_approve_binding(
         proposal_id=parsed.proposal_id,
         proposal_revision=parsed.revision,
         contract_hash=contract.contract_hash,
-        policy_revision=f"{FIRST_POLICY_PACK_ID}:{FIRST_POLICY_PACK_REVISION}",
+        policy_revision=PINNED_AUTH_POLICY_REVISION,
         executor_identity=EXECUTOR_IDENTITY,
-        resource_ids=("budget-json",),
+        resource_ids=PINNED_AUTH_RESOURCE_IDS,
         expires_at_unix=parsed.expires_at_unix,
         approval_artifact="approval.json",
         contract_version=CURRENT_CONTRACT_VERSION,
@@ -1390,12 +1459,16 @@ def prepare_budget_approve_binding(
         parsed,
         contract_hash=contract.contract_hash,
         now_unix=clock,
+        executor_identity=EXECUTOR_IDENTITY,
+        policy_revision=PINNED_AUTH_POLICY_REVISION,
+        resource_ids=PINNED_AUTH_RESOURCE_IDS,
     ):
         raise OnlyWhenApproveError(
             "authorization reference failed validity checks at bind time"
         )
 
     command = format_tty_approve_command(workspace=ws)
+    expected_after_digest = _sha256_hex(_expected_applied_bytes_from_live(live_bytes))
 
     return BudgetApproveBinding(
         schema_version=CURRENT_APPROVE_BIND_SCHEMA_VERSION,
@@ -1410,6 +1483,7 @@ def prepare_budget_approve_binding(
         executor_identity=EXECUTOR_IDENTITY,
         live_budget_relpath=DEFAULT_LIVE_BUDGET_RELPATH,
         live_input_sha256=live_digest,
+        expected_after_sha256=expected_after_digest,
         authorization_reference=auth,
         contract_version=CURRENT_CONTRACT_VERSION,
     )
@@ -1483,14 +1557,27 @@ def _authorize_binding_context(
         raise OnlyWhenApproveError(
             "binding proposal_revision mismatch; revision bump requires fresh review"
         )
-    if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
+    if clock >= binding.expires_at_unix or clock >= parsed.expires_at_unix:
         raise OnlyWhenApproveError("proposal/binding expired; refuse execution")
+
+    # Re-pin executor identity to the first-pack constant (fail closed).
+    if binding.executor_identity != EXECUTOR_IDENTITY:
+        raise OnlyWhenApproveError(
+            "binding executor_identity mismatch; refuse execution"
+        )
+    if binding.authorization_reference.executor_identity != EXECUTOR_IDENTITY:
+        raise OnlyWhenApproveError(
+            "authorization reference executor_identity mismatch; refuse execution"
+        )
 
     if not authorization_reference_valid(
         binding.authorization_reference,
         parsed,
         contract_hash=binding.contract_hash,
         now_unix=clock,
+        executor_identity=EXECUTOR_IDENTITY,
+        policy_revision=PINNED_AUTH_POLICY_REVISION,
+        resource_ids=PINNED_AUTH_RESOURCE_IDS,
     ):
         raise OnlyWhenApproveError(
             "authorization reference no longer valid for this proposal/contract"

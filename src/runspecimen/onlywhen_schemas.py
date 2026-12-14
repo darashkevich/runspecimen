@@ -14,8 +14,10 @@ Proposal revision
 -----------------
 Editing a proposal yields a new revision and a fresh idempotency key. Any
 prior ``AuthorizationReference`` bound to an older revision is invalid for
-execution. ``authorization_reference_valid`` requires ``contract_hash`` and
-``now_unix`` (fail closed). An authorization reference is not a
+execution. ``authorization_reference_valid`` requires ``contract_hash``,
+``now_unix``, ``executor_identity``, ``policy_revision``, and
+``resource_ids`` (fail closed). Expired at equality
+(``now_unix >= expires_at_unix``). An authorization reference is not a
 client-supplied ``approved: true`` flag; it binds contract hash, proposal
 revision, policy, executor, resources, and expiry.
 """
@@ -25,7 +27,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.paths import validate_id
@@ -827,24 +829,42 @@ def authorization_reference_valid(
     *,
     contract_hash: str,
     now_unix: int,
+    executor_identity: str,
+    policy_revision: str,
+    resource_ids: Sequence[str],
 ) -> bool:
     """Return whether ``auth`` still authorizes ``proposal``.
 
-    ``contract_hash`` and ``now_unix`` are required (fail closed): callers
-    must not silently skip expiry or contract-hash checks. A proposal
-    revision bump, id mismatch, contract-hash mismatch, or expiry
-    invalidates the reference. Does not inspect or invent an ``approved``
-    flag.
+    ``contract_hash``, ``now_unix``, ``executor_identity``,
+    ``policy_revision``, and ``resource_ids`` are required (fail closed):
+    callers must not silently skip identity / expiry / contract-hash checks.
+    A proposal revision bump, id mismatch, contract-hash mismatch, pinned
+    executor / policy / resource mismatch, or expiry at equality invalidates
+    the reference. Does not inspect or invent an ``approved`` flag.
     """
     expected_hash = _require_sha256_hex(contract_hash, "contract_hash")
     clock = _require_int(now_unix, "now_unix")
+    expected_executor = _require_str(executor_identity, "executor_identity")
+    expected_policy = _require_str(policy_revision, "policy_revision")
+    if not isinstance(resource_ids, (list, tuple)):
+        raise OnlyWhenSchemaError("resource_ids must be a list or tuple")
+    expected_resources = tuple(
+        _require_id(item, f"resource_ids[{i}]")
+        for i, item in enumerate(resource_ids)
+    )
     if auth.proposal_id != proposal.proposal_id:
         return False
     if auth.proposal_revision != proposal.revision:
         return False
     if auth.contract_hash != expected_hash:
         return False
-    if clock > auth.expires_at_unix:
+    if auth.executor_identity != expected_executor:
+        return False
+    if auth.policy_revision != expected_policy:
+        return False
+    if tuple(auth.resource_ids) != expected_resources:
+        return False
+    if clock >= auth.expires_at_unix:
         return False
     return True
 
