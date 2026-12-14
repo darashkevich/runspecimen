@@ -18,8 +18,10 @@ Test plan (agents must not type APPROVE)
 * Promote safety: live edit between approval and promote refused; tampered
   applied refused with live intact; crash after ``promote_started`` before
   rename refused on retry; crash/fsync after rename recovers via
-  ``promote_completed`` only; revert-replay refused; deleted/forged/orphan
-  receipts never authorize; expired approval on resume refused.
+  ``promote_completed`` only; completed+live-after is idempotent; revert-
+  replay refused without claiming live unchanged; receipt write failure is
+  best-effort; deleted/forged/orphan receipts never authorize; expired
+  approval on resume refused.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,6 +51,7 @@ from runspecimen.approve import (  # noqa: E402
     CONFIRM_PHRASE,
     PLANTED_OR_EDITED_APPROVAL,
     approve_contract,
+    latest_approval_event,
     load_approval,
 )
 from runspecimen.coverage_status import (  # noqa: E402
@@ -59,6 +63,7 @@ from runspecimen.coverage_status import (  # noqa: E402
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import ApprovalError  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
+from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
@@ -71,8 +76,10 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     HUMAN_APPROVE_STEPS,
     OnlyWhenApproveError,
     PROMOTE_COMPLETED_EVENT,
+    PROMOTE_LEGACY_EVENT,
     PROMOTE_RECEIPT_FILENAME,
     PROMOTE_STARTED_EVENT,
+    _find_promote_events_for_auth,
     format_tty_approve_command,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
@@ -157,7 +164,12 @@ class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
         self.assertIn("runspecimen approve", expected)
         self.assertIn("--workspace", expected)
         self.assertIn("--contract", expected)
-        self.assertIn(CONFIRM_PHRASE, " ".join(HUMAN_APPROVE_STEPS))
+        steps = " ".join(HUMAN_APPROVE_STEPS)
+        self.assertIn(CONFIRM_PHRASE, steps)
+        steps_l = steps.lower()
+        self.assertIn("postflight", steps_l)
+        self.assertIn("budget.json", steps_l)
+        self.assertIn("promote", steps_l)
         self.assertTrue(binding.to_dict()["agents_must_not_type_approve"])
         self.assertFalse(binding.to_dict()["settles_approval"])
         self.assertFalse(binding.to_dict()["marks_activity_verified"])
@@ -550,16 +562,19 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
         events2 = (state_dir / "events.jsonl").read_text(encoding="utf-8")
         self.assertIn(PROMOTE_COMPLETED_EVENT, events2)
 
-        # Revert then promote must still refuse.
+        # Revert then promote must still refuse (accurate diverge message).
         self.live_path.write_bytes(self.live_bytes)
         with self.assertRaises(OnlyWhenApproveError) as ctx:
             promote_authorized_budget_patch(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 30
             )
+        msg = str(ctx.exception).lower()
         self.assertRegex(
-            str(ctx.exception).lower(),
+            msg,
             r"already completed|refuse replay",
         )
+        self.assertIn("does not match recorded after-state", msg)
+        self.assertNotIn("live unchanged", msg)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_parent_fsync_raise_after_rename_recovers_like_crash(self) -> None:
@@ -611,7 +626,9 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             )
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
-    def test_double_promote_refused(self) -> None:
+    def test_completed_promote_resume_idempotent_when_live_matches_after(
+        self,
+    ) -> None:
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
@@ -623,14 +640,11 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
         )
         self.assertTrue(result.promoted)
         after_bytes = self.live_path.read_bytes()
-        with self.assertRaises(OnlyWhenApproveError) as ctx:
-            promote_authorized_budget_patch(
-                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
-            )
-        self.assertRegex(
-            str(ctx.exception).lower(),
-            r"already completed|double promote|refuse replay",
+        # Resume with live already at after-state is an idempotent success.
+        again = promote_authorized_budget_patch(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
         )
+        self.assertTrue(again.promoted)
         self.assertEqual(self.live_path.read_bytes(), after_bytes)
 
     def test_crash_between_run_and_promote_can_resume(self) -> None:
@@ -684,11 +698,48 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             promote_authorized_budget_patch(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
+        msg = str(ctx.exception).lower()
         self.assertRegex(
-            str(ctx.exception).lower(),
+            msg,
             r"already completed|refuse replay",
         )
+        self.assertIn("does not match recorded after-state", msg)
+        self.assertNotIn("live unchanged", msg)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_receipt_write_failure_after_completed_still_succeeds(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        import runspecimen.onlywhen_approve as mod
+
+        with patch.object(
+            mod,
+            "_write_derived_promote_receipt",
+            side_effect=OSError("injected receipt write failure"),
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self.assertTrue(result.promoted)
+        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
+        after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
+        self.assertTrue(budget_documents_financially_equal(live, after))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        events = (state_dir / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn(PROMOTE_COMPLETED_EVENT, events)
+        self.assertFalse((state_dir / PROMOTE_RECEIPT_FILENAME).is_file())
+        self.assertTrue(
+            any(
+                issubclass(w.category, RuntimeWarning)
+                and "receipt" in str(w.message).lower()
+                for w in caught
+            )
+        )
 
     def test_deleted_or_forged_receipt_has_no_effect(self) -> None:
         proposal = self._proposal_for_live_budget()
@@ -712,10 +763,12 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             promote_authorized_budget_patch(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
+        msg = str(ctx.exception).lower()
         self.assertRegex(
-            str(ctx.exception).lower(),
+            msg,
             r"already completed|refuse replay",
         )
+        self.assertNotIn("live unchanged", msg)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
         # Forged receipt cannot clear the event-log block.
@@ -735,10 +788,12 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             promote_authorized_budget_patch(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 30
             )
+        msg2 = str(ctx2.exception).lower()
         self.assertRegex(
-            str(ctx2.exception).lower(),
+            msg2,
             r"already completed|refuse replay",
         )
+        self.assertNotIn("live unchanged", msg2)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_orphan_receipt_ignored_and_revert_still_refused(self) -> None:
@@ -771,11 +826,72 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
             promote_authorized_budget_patch(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
+        msg = str(ctx.exception).lower()
         self.assertRegex(
-            str(ctx.exception).lower(),
+            msg,
             r"already completed|refuse replay",
         )
+        self.assertNotIn("live unchanged", msg)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+
+class OnlyWhenApproveLegacyPromoteMatchTests(_OnlyWhenApproveWorkspace):
+    def test_legacy_promote_with_identity_fields_must_bind(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        approval_rec = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval_rec)
+        contract = load_contract(contract_path)
+        # Wrong identity + matching run_id must not count as this authorization.
+        EventLog.for_state_dir(state_dir).append(
+            PROMOTE_LEGACY_EVENT,
+            {
+                "run_id": DEFAULT_RUN_ID,
+                "campaign_id": DEFAULT_CAMPAIGN_ID,
+                "approval_event_hash": "0" * 64,
+                "proposal_id": "wrong-proposal",
+                "proposal_revision": binding.proposal_revision,
+                "contract_hash": binding.contract_hash,
+            },
+        )
+        started, completed = _find_promote_events_for_auth(
+            state_dir,
+            binding=binding,
+            contract=contract,
+            approval_event_hash=str(approval_rec.event_hash),
+        )
+        self.assertIsNone(started)
+        self.assertIsNone(completed)
+
+    def test_legacy_promote_run_id_only_still_matches(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        approval_rec = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval_rec)
+        contract = load_contract(contract_path)
+        EventLog.for_state_dir(state_dir).append(
+            PROMOTE_LEGACY_EVENT,
+            {"run_id": DEFAULT_RUN_ID},
+        )
+        started, completed = _find_promote_events_for_auth(
+            state_dir,
+            binding=binding,
+            contract=contract,
+            approval_event_hash=str(approval_rec.event_hash),
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        self.assertIs(started, completed)
 
 
 class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):

@@ -7,8 +7,8 @@ State machine UI model:
 plus terminal failures (failed / outcome_unknown / rejected / expired /
 revoked / conflicted). Authorize, execute, and verify stay distinct.
 Green ``verified`` appears **only** after a live engine ``verify_run_receipt``
-bound to the authorized run and the M1-07 ``promote_started`` /
-``promote_completed`` chained events (engine exact trailing-promote rule),
+with ``require_trailing_promote=True`` (exact bound trailing
+``promote_started`` then ``promote_completed`` after ``certificate_issued``),
 plus an immediate pre-mint dirfd live re-check.
 
 Public ``OutcomeCheckSuccess`` minting without a live verify is closed
@@ -635,7 +635,7 @@ def _recheck_live_after_under_lease(
             raw_after = completed_body.get("after_digest", "")
             after_digest = str(raw_after or "").strip().lower()
             if not after_digest:
-                return False, "promote after_digest missing or empty"
+                return False, "promote after_digest missing or empty; refuse Outcome Check"
             if live_digest != after_digest:
                 return False, "live digest does not match promote after_digest"
             try:
@@ -732,10 +732,13 @@ def verify_and_seal_budget_activity(
     1. Valid authorization binding + non-expired chained approval
     2. Chained ``promote_started`` **and** ``promote_completed`` for this auth
     3. Live budget financially equals the expected after fixture
-    4. Engine ``verify_run_receipt`` (bound promote trail + live provenance)
-    5. Bound promote pair is exactly the engine trailing trail after
-       ``certificate_issued`` (non-empty; refuse pre-issuance promote)
-    6. Immediate pre-mint dirfd re-check of live vs after (TOCTOU close)
+    4. Engine ``verify_run_receipt`` with ``require_trailing_promote=True``
+       (exact bound trailing promote after ``certificate_issued``; promote
+       events anywhere else refuse) plus live provenance
+    5. Bound promote pair from lookup matches that engine trailing trail
+       (refuse when lookup events are not the trailing pair)
+    6. Immediate pre-mint dirfd re-check of live vs after (TOCTOU close;
+       missing/empty ``after_digest`` fails closed)
 
     On verify failure after a completed promote, or when looked-up promote
     events are not the trailing trail, returns ``executed`` with
@@ -826,6 +829,7 @@ def verify_and_seal_budget_activity(
             run_id=contract.run_id,
             contract=contract,
             require_live_provenance=True,
+            require_trailing_promote=True,
         )
     except CertificateError:
         return activity_executed(

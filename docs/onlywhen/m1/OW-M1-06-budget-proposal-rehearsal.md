@@ -90,8 +90,12 @@ stored or accepted as raw split fields (`proposal_card_from_dict` refuses
 `state=card_opened`, `verified=False`, and refuses expired cards
 (`expires_at_unix <= now_unix`). Green verified requires a **live** Outcome
 Check seal from OW-M1-08 `verify_and_seal_budget_activity` (public
-`OutcomeCheckSuccess` mint is closed). Direct `ActivityView` /
-`dataclasses.replace` cannot forge verified. Threat-model **T10**.
+`OutcomeCheckSuccess` mint is closed). The live token and verified seal are
+registered in a per-process closure (importing former marker names is not
+enough to forge). Direct `ActivityView` / `dataclasses.replace` cannot forge
+verified. Money fields (limits / totals) refuse non-finite and negative
+`Decimal` values at parse, dataclass `__post_init__`, and
+`apply_typed_budget_patch`. Threat-model **T10**.
 
 ## Rehearsal pin / write surface
 

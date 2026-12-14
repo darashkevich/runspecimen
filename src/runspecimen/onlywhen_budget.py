@@ -26,7 +26,7 @@ import stat
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from runspecimen.atomic import atomic_write_json
 from runspecimen.errors import PathEscapeError, RunSpecimenError
@@ -187,47 +187,130 @@ _PATCH_FIELDS = frozenset(
     }
 )
 
-# Module-private markers for Outcome Check → verified Activity sealing (T10).
-# Live verify (OW-M1-08) is the only mint path; bare construction is refused.
-_OUTCOME_SEAL_MARKER = object()
-_LIVE_OUTCOME_MARKER = object()
+def _install_outcome_check_auth() -> tuple[
+    Callable[[], object],
+    Callable[[object], bool],
+    Callable[["OutcomeCheckSuccess"], object],
+    Callable[..., bool],
+]:
+    """Mint/verify live Outcome Check tokens and verified-Activity seals (T10).
 
+    Auth metadata lives in per-process closure registries keyed by token/seal
+    identity. There are **no** importable shared markers: importing former
+    names (``_OUTCOME_SEAL_MARKER``, ``_LIVE_OUTCOME_MARKER``, a seal
+    dataclass) cannot forge a live ``OutcomeCheckSuccess`` or a sealed
+    ``ActivityView``. Same-process residual: a caller that can inspect this
+    function's ``__closure__`` cells (or otherwise mutate process memory)
+    can still plant a registry entry — accepted residual.
+    """
+    import weakref
 
-@dataclass(frozen=True)
-class _OutcomeCheckSeal:
-    """Sealed Outcome Check token. Minted only by ``_seal_outcome_check_success``."""
-
-    _marker: object
-    proposal_id: str
-    verify_receipt_sha256: str
-    contract_version: int
-    promote_completed_event_hash: str
-    contract_hash: str
-    campaign_id: str
-    run_id: str
-
-
-def _seal_outcome_check_success(result: OutcomeCheckSuccess) -> _OutcomeCheckSeal:
-    """Mint a verified-Activity seal from a live-minted Outcome Check success."""
-    if not isinstance(result, OutcomeCheckSuccess):
-        raise OnlyWhenBudgetError(
-            "outcome seal requires an OutcomeCheckSuccess result object"
-        )
-    if result._live_marker is not _LIVE_OUTCOME_MARKER:
-        raise OnlyWhenBudgetError(
-            "outcome seal requires a live Outcome Check mint "
-            "(verify_and_seal_budget_activity); bare OutcomeCheckSuccess refused"
-        )
-    return _OutcomeCheckSeal(
-        _marker=_OUTCOME_SEAL_MARKER,
-        proposal_id=result.proposal_id,
-        verify_receipt_sha256=result.verify_receipt_sha256,
-        contract_version=result.contract_version,
-        promote_completed_event_hash=result.promote_completed_event_hash,
-        contract_hash=result.contract_hash,
-        campaign_id=result.campaign_id,
-        run_id=result.run_id,
+    # Live-mint tokens for OutcomeCheckSuccess (OW-M1-08 gate).
+    live_tokens: weakref.WeakKeyDictionary[object, bool] = (
+        weakref.WeakKeyDictionary()
     )
+    # Seal meta: proposal_id, verify_receipt_sha256, contract_version,
+    # promote_completed_event_hash, contract_hash, campaign_id, run_id, live.
+    SealMeta = tuple[str, str, int, str, str, str, str, bool]
+    seal_registry: weakref.WeakKeyDictionary[object, SealMeta] = (
+        weakref.WeakKeyDictionary()
+    )
+
+    class _LiveOutcomeToken:
+        __slots__ = ("__weakref__",)
+
+    class _OutcomeCheckSeal:
+        __slots__ = ("__weakref__",)
+
+    def mint_live_token() -> object:
+        token = _LiveOutcomeToken()
+        live_tokens[token] = True
+        return token
+
+    def live_token_valid(token: object) -> bool:
+        if token is None or not isinstance(token, _LiveOutcomeToken):
+            return False
+        try:
+            return live_tokens.get(token) is True
+        except TypeError:
+            return False
+
+    def mint_seal(result: OutcomeCheckSuccess) -> object:
+        if not isinstance(result, OutcomeCheckSuccess):
+            raise OnlyWhenBudgetError(
+                "outcome seal requires an OutcomeCheckSuccess result object"
+            )
+        if not live_token_valid(getattr(result, "_live_token", None)):
+            raise OnlyWhenBudgetError(
+                "outcome seal requires a live Outcome Check mint "
+                "(verify_and_seal_budget_activity); bare OutcomeCheckSuccess "
+                "refused"
+            )
+        seal = _OutcomeCheckSeal()
+        seal_registry[seal] = (
+            result.proposal_id,
+            result.verify_receipt_sha256,
+            result.contract_version,
+            result.promote_completed_event_hash,
+            result.contract_hash,
+            result.campaign_id,
+            result.run_id,
+            True,  # live mint (rehearsal never seals verified)
+        )
+        return seal
+
+    def seal_matches(
+        seal: object,
+        *,
+        proposal_id: str,
+        contract_version: int,
+        verify_receipt_sha256: str | None,
+        promote_completed_event_hash: str | None,
+        contract_hash: str | None,
+        campaign_id: str | None,
+        run_id: str | None,
+        require_live: bool = True,
+    ) -> bool:
+        if seal is None or not isinstance(seal, _OutcomeCheckSeal):
+            return False
+        try:
+            meta = seal_registry.get(seal)
+        except TypeError:
+            # Non-weakrefable impostors fail closed.
+            return False
+        if meta is None:
+            return False
+        (
+            sealed_proposal_id,
+            sealed_digest,
+            sealed_contract_version,
+            sealed_promote,
+            sealed_contract_hash,
+            sealed_campaign_id,
+            sealed_run_id,
+            sealed_live,
+        ) = meta
+        if require_live and not sealed_live:
+            return False
+        return (
+            sealed_proposal_id == proposal_id
+            and sealed_contract_version == contract_version
+            and sealed_digest == verify_receipt_sha256
+            and sealed_promote == promote_completed_event_hash
+            and sealed_contract_hash == contract_hash
+            and sealed_campaign_id == campaign_id
+            and sealed_run_id == run_id
+        )
+
+    return mint_live_token, live_token_valid, mint_seal, seal_matches
+
+
+(
+    _mint_live_outcome_token,
+    _live_outcome_token_valid,
+    _seal_outcome_check_success,
+    _outcome_seal_matches,
+) = _install_outcome_check_auth()
 
 
 __all__ = [
@@ -300,11 +383,21 @@ class OnlyWhenBudgetError(RunSpecimenError):
 
 @dataclass(frozen=True)
 class BudgetCategory:
-    """One budget category row (id + label + limit)."""
+    """One budget category row (id + label + limit).
+
+    ``limit_eur`` is a limit (not a delta): must be finite and >= 0.
+    """
 
     category_id: str
     label: str
     limit_eur: Decimal
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "limit_eur",
+            _require_limit_or_total_money(self.limit_eur, "limit_eur"),
+        )
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -316,13 +409,33 @@ class BudgetCategory:
 
 @dataclass(frozen=True)
 class BudgetDocument:
-    """Synthetic budget planning file (fixture schema v1)."""
+    """Synthetic budget planning file (fixture schema v1).
+
+    ``planned_annual_total_eur`` is a total (not a delta): must be finite
+    and >= 0. Category limits are validated by ``BudgetCategory``.
+    """
 
     schema: str
     currency: str
     planned_annual_total_eur: Decimal
     categories: tuple[BudgetCategory, ...]
     notes: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur, "planned_annual_total_eur"
+            ),
+        )
+        if not isinstance(self.categories, tuple):
+            raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
+        for index, cat in enumerate(self.categories):
+            if not isinstance(cat, BudgetCategory):
+                raise OnlyWhenBudgetError(
+                    f"categories[{index}] must be a BudgetCategory"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -342,7 +455,13 @@ class BudgetDocument:
 
 @dataclass(frozen=True)
 class TypedBudgetPatch:
-    """Exact typed patch for subscriptions limit + planned annual total."""
+    """Exact typed patch for subscriptions limit + planned annual total.
+
+    All money fields are absolute limit / total amounts (not deltas): each
+    must be finite and >= 0. There is no signed-delta money field in the
+    first pack; if a future field is a genuine delta, document
+    ``allow_negative`` at that entry point only.
+    """
 
     schema_version: int
     category_id: str
@@ -352,6 +471,34 @@ class TypedBudgetPatch:
     planned_annual_total_eur_before: Decimal
     planned_annual_total_eur_after: Decimal
     contract_version: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "limit_eur_before",
+            _require_limit_or_total_money(self.limit_eur_before, "limit_eur_before"),
+        )
+        object.__setattr__(
+            self,
+            "limit_eur_after",
+            _require_limit_or_total_money(self.limit_eur_after, "limit_eur_after"),
+        )
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur_before",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur_before,
+                "planned_annual_total_eur_before",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur_after",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur_after,
+                "planned_annual_total_eur_after",
+            ),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -587,11 +734,11 @@ class ActivityView:
     """Activity surface: authorize / execute / verify (and terminal failures).
 
     ``state=verified`` / ``verified=True`` is sealed: construction and
-    ``dataclasses.replace`` require a module-private ``_OutcomeCheckSeal``
-    minted only from a **live** Outcome Check
-    (``onlywhen_activity.verify_and_seal_budget_activity``). Opening a card,
-    preparing a binding, or inventing an ``OutcomeCheckSuccess`` digest cannot
-    forge verified (threat-model T10).
+    ``dataclasses.replace`` require a seal minted only from a **live** Outcome
+    Check (``onlywhen_activity.verify_and_seal_budget_activity``) via a
+    per-process closure registry. Importing module-private names is not
+    enough to forge; inventing an ``OutcomeCheckSuccess`` digest cannot
+    either (threat-model T10).
     """
 
     schema_version: int
@@ -606,9 +753,7 @@ class ActivityView:
     run_id: str | None = None
     verify_receipt_sha256: str | None = None
     promote_completed_event_hash: str | None = None
-    _outcome_seal: _OutcomeCheckSeal | None = field(
-        default=None, repr=False, compare=False
-    )
+    _outcome_seal: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
@@ -673,16 +818,16 @@ class ActivityView:
 
         seal = self._outcome_seal
         if state == ACTIVITY_STATE_VERIFIED:
-            if (
-                not isinstance(seal, _OutcomeCheckSeal)
-                or seal._marker is not _OUTCOME_SEAL_MARKER
-                or seal.proposal_id != proposal_id
-                or seal.contract_version != contract_version
-                or seal.verify_receipt_sha256 != verify_receipt
-                or seal.promote_completed_event_hash != promote_hash
-                or seal.contract_hash != contract_hash
-                or seal.campaign_id != campaign_id
-                or seal.run_id != run_id
+            if not _outcome_seal_matches(
+                seal,
+                proposal_id=proposal_id,
+                contract_version=contract_version,
+                verify_receipt_sha256=verify_receipt,
+                promote_completed_event_hash=promote_hash,
+                contract_hash=contract_hash,
+                campaign_id=campaign_id,
+                run_id=run_id,
+                require_live=True,
             ):
                 raise OnlyWhenBudgetError(
                     "verified Activity requires a sealed live Outcome Check "
@@ -784,10 +929,11 @@ def activity_view_from_dict(raw: Mapping[str, Any]) -> ActivityView:
 class OutcomeCheckSuccess:
     """Live Outcome Check success (cannot forge with a bare digest or bool).
 
-    Construction requires the module-private live marker minted only by
-    ``_mint_live_outcome_check_success`` after engine ``verify`` bound to
-    ``promote_started`` / ``promote_completed``. Public callers cannot mint
-    verified Activity by inventing a digest (OW-M1-08 / T10).
+    Construction requires a live token minted only by
+    ``_mint_live_outcome_check_success`` (closure registry) after engine
+    ``verify`` bound to ``promote_started`` / ``promote_completed``. Public
+    callers cannot mint verified Activity by inventing a digest or importing
+    former marker names (OW-M1-08 / T10).
     """
 
     proposal_id: str
@@ -797,10 +943,10 @@ class OutcomeCheckSuccess:
     campaign_id: str
     run_id: str
     contract_version: int = CURRENT_CONTRACT_VERSION
-    _live_marker: object = field(default=None, repr=False, compare=False)
+    _live_token: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self._live_marker is not _LIVE_OUTCOME_MARKER:
+        if not _live_outcome_token_valid(self._live_token):
             raise OnlyWhenBudgetError(
                 "OutcomeCheckSuccess can only be minted by a live Outcome "
                 "Check (verify_and_seal_budget_activity); bare construction "
@@ -935,32 +1081,72 @@ def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> No
 
 
 def _decimal_str(value: Decimal) -> str:
-    quantized = _quantize_money(value)
+    quantized = _require_limit_or_total_money(value, "money")
     return f"{quantized:.2f}"
 
 
+def _assert_finite_money(value: Decimal, label: str) -> Decimal:
+    """Refuse every non-finite Decimal (NaN, sNaN, ±Infinity). Fail closed."""
+    if not isinstance(value, Decimal):
+        raise OnlyWhenBudgetError(f"{label} must be a Decimal money value")
+    # is_finite() is False for NaN / sNaN / ±Infinity; check before quantize
+    # because Decimal('NaN').quantize(...) quietly returns NaN.
+    if not value.is_finite():
+        raise OnlyWhenBudgetError(
+            f"{label} must be a finite money amount (non-finite refused)"
+        )
+    return value
+
+
 def _quantize_money(value: Decimal) -> Decimal:
+    _assert_finite_money(value, "money")
     try:
-        return value.quantize(Decimal("0.01"))
+        quantized = value.quantize(Decimal("0.01"))
     except (InvalidOperation, AttributeError) as exc:
         raise OnlyWhenBudgetError(f"invalid money value: {value!r}") from exc
+    # Defense in depth: quantize must not reintroduce non-finites.
+    return _assert_finite_money(quantized, "money")
 
 
-def _require_money(obj: Any, label: str) -> Decimal:
+def _require_limit_or_total_money(obj: Any, label: str) -> Decimal:
+    """Validate a limit or total money amount: finite Decimal, quantized, >= 0.
+
+    First-pack money fields are limits / totals, never signed deltas. Negatives
+    are refused here. If a future field is a genuine delta, add a dedicated
+    helper that documents ``allow_negative`` rather than widening this gate.
+    """
+    return _require_money(obj, label, allow_negative=False)
+
+
+def _require_money(
+    obj: Any, label: str, *, allow_negative: bool = False
+) -> Decimal:
+    """Parse/normalize money; refuse non-finite Decimals fail-closed.
+
+    ``allow_negative`` defaults False (limits / totals). Pass True only for a
+    field that genuinely represents a signed delta, and document that field.
+    """
     if isinstance(obj, bool):
         raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
-    if isinstance(obj, Decimal):
-        return _quantize_money(obj)
-    if isinstance(obj, int):
-        # Accept int majors (e.g. 35) but refuse bool (handled above).
-        return _quantize_money(Decimal(obj))
-    if isinstance(obj, str):
-        text = _require_str(obj, label)
-        try:
-            return _quantize_money(Decimal(text))
-        except (InvalidOperation, OnlyWhenBudgetError) as exc:
-            raise OnlyWhenBudgetError(f"invalid {label}: {text!r}") from exc
-    raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
+    try:
+        if isinstance(obj, Decimal):
+            quantized = _quantize_money(obj)
+        elif isinstance(obj, int):
+            # Accept int majors (e.g. 35) but refuse bool (handled above).
+            quantized = _quantize_money(Decimal(obj))
+        elif isinstance(obj, str):
+            text = _require_str(obj, label)
+            try:
+                quantized = _quantize_money(Decimal(text))
+            except (InvalidOperation, OnlyWhenBudgetError) as exc:
+                raise OnlyWhenBudgetError(f"invalid {label}: {text!r}") from exc
+        else:
+            raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
+    except OnlyWhenBudgetError:
+        raise
+    if not allow_negative and quantized < 0:
+        raise OnlyWhenBudgetError(f"{label} must be >= 0 (limit/total)")
+    return quantized
 
 
 def _require_relpath(path_str: Any, label: str) -> str:
@@ -1150,6 +1336,19 @@ def apply_typed_budget_patch(
         raise OnlyWhenBudgetError("document must be a BudgetDocument")
     if not isinstance(patch, TypedBudgetPatch):
         raise OnlyWhenBudgetError("patch must be a TypedBudgetPatch")
+    # Re-validate money at apply: limits/totals must stay finite and >= 0
+    # even if a TypedBudgetPatch was built via object.__new__ bypass.
+    _require_limit_or_total_money(patch.limit_eur_before, "limit_eur_before")
+    _require_limit_or_total_money(patch.limit_eur_after, "limit_eur_after")
+    _require_limit_or_total_money(
+        patch.planned_annual_total_eur_before, "planned_annual_total_eur_before"
+    )
+    _require_limit_or_total_money(
+        patch.planned_annual_total_eur_after, "planned_annual_total_eur_after"
+    )
+    _require_limit_or_total_money(
+        document.planned_annual_total_eur, "planned_annual_total_eur"
+    )
     if document.currency != patch.currency:
         raise OnlyWhenBudgetError(
             f"currency mismatch: document {document.currency!r} vs "
@@ -1162,6 +1361,7 @@ def apply_typed_budget_patch(
             f"patch={_decimal_str(patch.planned_annual_total_eur_before)})"
         )
     cat = document.category(patch.category_id)
+    _require_limit_or_total_money(cat.limit_eur, "limit_eur")
     if cat.limit_eur != patch.limit_eur_before:
         raise OnlyWhenBudgetError(
             "limit_eur_before does not match document category "
@@ -1466,19 +1666,17 @@ def activity_state_is_verified(view: ActivityView) -> bool:
     if view.verified is not True or view.needs_reconciliation is not False:
         return False
     seal = getattr(view, "_outcome_seal", None)
-    if (
-        not isinstance(seal, _OutcomeCheckSeal)
-        or seal._marker is not _OUTCOME_SEAL_MARKER
-        or seal.proposal_id != view.proposal_id
-        or seal.contract_version != view.contract_version
-        or seal.verify_receipt_sha256 != view.verify_receipt_sha256
-        or seal.promote_completed_event_hash != view.promote_completed_event_hash
-        or seal.contract_hash != view.contract_hash
-        or seal.campaign_id != view.campaign_id
-        or seal.run_id != view.run_id
-    ):
-        return False
-    return True
+    return _outcome_seal_matches(
+        seal,
+        proposal_id=view.proposal_id,
+        contract_version=view.contract_version,
+        verify_receipt_sha256=view.verify_receipt_sha256,
+        promote_completed_event_hash=view.promote_completed_event_hash,
+        contract_hash=view.contract_hash,
+        campaign_id=view.campaign_id,
+        run_id=view.run_id,
+        require_live=True,
+    )
 
 
 def _mint_live_outcome_check_success(
@@ -1500,7 +1698,7 @@ def _mint_live_outcome_check_success(
         campaign_id=campaign_id,
         run_id=run_id,
         contract_version=contract_version,
-        _live_marker=_LIVE_OUTCOME_MARKER,
+        _live_token=_mint_live_outcome_token(),
     )
 
 
