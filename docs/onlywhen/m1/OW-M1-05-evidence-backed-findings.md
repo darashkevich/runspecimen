@@ -23,13 +23,76 @@ calls. No network. No source mutation.
 ## Evidence binding
 
 Every citation must resolve to a real ``EvidenceCitation`` evidence-index
-entry. Matching requires equal ``row_id``, quantized amount, currency,
-merchant, **date**, and exact ``source_relpath`` (wrong-file attribution
-refuses). Citation ``row_id`` values on a finding must be **unique** (no
-double-counting). Bare ``ChargeRow`` index values are refused because they
-cannot bind source. Fabricated row ids or mismatched fields fail closed via
-``assert_evidence_bound``. Calculation ``row_ids`` must be a subset of cited
-evidence.
+entry. Matching requires equal ``row_id`` (index entry ``raw.row_id`` must
+equal the citation key), quantized amount, currency, merchant, **date**, and
+exact ``source_relpath`` (wrong-file attribution refuses). Citation
+``row_id`` values on a finding must be **unique** (no double-counting).
+
+**Structural arithmetic / currency invariant** (enforced in
+``Finding.__post_init__``, so also on ``dataclasses.replace`` /
+deserialize, and again at ``assert_evidence_bound`` using index amounts):
+
+- **Currencies:** ``Finding.currency``, ``calculation.result_currency``,
+  every step ``currency`` when set, and every citation currency must be
+  identical.
+- **Addends:** each ``addend`` cites **exactly one** ``row_id``, carries a
+  non-``None`` amount equal to that citation (and the bound index row), and
+  the addend ``row_id`` multiset matches evidence **1:1**.
+- **When ``finding.amount`` is set:** require non-``None``
+  ``result_amount``, and
+  ``amount == result_amount ==`` (sum of addends, if any) ``==`` (each
+  ``sum`` step amount when set) ``==`` sum of cited evidence amounts.
+  Note-only / empty traces (no ``addend`` or ``sum`` steps) may carry an
+  amount only with **exactly one** citation equal to that amount.
+- **Amount-less findings** (``amount is None``) keep looser semantics but
+  still cannot inflate ``result_amount`` / ``sum`` step amounts past the
+  cited sum, and still require currency identity.
+- **Prose money figures** (title, summary, labels, expression, step labels)
+  for ``certainty=observed`` and ``certainty=estimate`` (with or without a
+  structured ``amount``): every money-looking figure must equal
+  ``finding.amount`` (when set) or a cited evidence amount (fail closed).
+  ``uncertain_merchant_match`` is excluded — structured calculation already
+  binds amounts, and free-prose hedging is expected without claiming a
+  verified total.
+- **Serialize path:** ``Finding.to_dict`` / ``serialize_finding`` re-run the
+  same construction invariants (including arithmetic), so
+  ``object.__new__`` / ``setattr`` bypasses cannot emit an inconsistent
+  payload.
+
+### Prose money-figure parser
+
+Whole-token parse (not suffix / substring grabs):
+
+- **Currency-adjacent** forms (``EUR`` / ``USD`` / ``GBP`` / ``CHF`` / ``€``
+  before or after) always count, including integer amounts (``EUR 99`` →
+  ``99.00``).
+- **Bare two-decimal** forms (``.`` or ``,``) count when they are not part
+  of a date, version context, or identifier token.
+- **Grouping** (space, NBSP, thin/narrow space, apostrophe, ``.`` / ``,``
+  thousands) is consumed as one number (``1 234.00``, ``1.234,56``,
+  ``1,234.56``). Ambiguous forms such as ``EUR 1,234`` (thousands vs
+  decimals unclear) **refuse** rather than matching a suffix.
+- **Non-money exclusions:** dotted / slashed / ISO dates
+  (``12.11.2024``, ``12/11/2024``, ``2024-11-12``); version-like figures
+  after ``schema`` / ``version`` / ``ver`` / ``v``; identifier-glued
+  tokens such as ``charge-99.00``.
+
+Bare ``ChargeRow`` index values are refused because they cannot bind
+source. Fabricated row ids or mismatched fields fail closed via
+``assert_evidence_bound``. Other calculation ``row_ids`` must still be a
+subset of cited evidence.
+
+Money amounts (finding / citation / calculation) must be **finite**,
+**non-negative**, **cent-aligned** (no sub-cent inputs), and must not be
+**signed zero** (``Decimal("-0.00")``); accepted zero normalizes to
+``0.00``. ``schema_version`` and calculation ``op`` are validated on every
+construction path including ``Finding`` / ``CalculationStep``
+``__post_init__``.
+
+The handoff November builder validates that every **cited** row is EUR and
+dated in November, and **refuses** when the CSV analysis carries parse
+warnings or dropped rows (fail closed — no confident ``observed`` total from
+partial parses).
 
 Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 ``onlywhen_snapshots.read_workspace_relpath_bytes`` (held dir fds,
@@ -61,7 +124,9 @@ race):
       `finding_id`, `title`, `summary`, `labels` (in order),
       `calculation.expression`, step labels (in order) — plus every
       contiguous sliding window of that prose list;
-   4. every ordered pair of payload-walk strings.
+   4. every ordered pair of payload-walk strings **in both concat
+      directions** (so payload-walk order cannot hide `verified`+`savings`
+      across labels vs step labels).
    Renderers / dashboards **must** display prose fields in that canonical
    order. Splits such as `title='verifi'` + `summary='ed'` +
    `expression='savings = 12.00'`, `title`/`summary`/`labels`, and
@@ -70,6 +135,13 @@ race):
    out-of-render-order** fields is not required to refuse.
 5. **Payload walk:** serialize/deserialize share the same joint surface as
    construction (defence in depth).
+6. **Bounds first:** label / evidence / step / `row_ids` counts and all
+   string lengths are enforced **before** joint or skeleton scans on
+   deserialize (and on direct construction before prose gates).
+7. **Uncertain consistency:** `kind` / `certainty` /
+   `uncertain_merchant_match` label agreement is enforced in
+   `Finding.__post_init__` (including `dataclasses.replace`). Auto-labeling
+   cannot push labels past the 32-label cap.
 
 Every currency field (`Finding.currency`, `CalculationTrace.result_currency`,
 `CalculationStep.currency` when set, `EvidenceCitation.currency`) must be an

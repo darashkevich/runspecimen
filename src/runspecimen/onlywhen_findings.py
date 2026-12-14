@@ -24,14 +24,15 @@ split across fields. Joint checks (construct / serialize / deserialize):
 prose-only concat in **canonical render order**
 (``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
 step labels) plus every contiguous sliding window of that list;
-(4) ordered pairs over the payload-walk strings. Renderers must display
-prose in that canonical order via ``finding_prose_display_lines`` /
-``FINDING_PROSE_DISPLAY_ORDER``. Reassembly across 3+ non-adjacent,
-out-of-render-order fields is an accepted residual. Mentions such as
-\"Not verified savings\" are intentionally refused. Digits-for-letters
-obfuscation is a documented non-goal. Evidence-derived citation strings
-(merchant names, dates, row ids) are exempt from the allowlist because they
-are bound to source rows and are not free prose.
+(4) ordered pairs over the payload-walk strings **in both concat
+directions**. Renderers must display prose in that canonical order via
+``finding_prose_display_lines`` / ``FINDING_PROSE_DISPLAY_ORDER``.
+Reassembly across 3+ non-adjacent, out-of-render-order fields is an
+accepted residual. Mentions such as \"Not verified savings\" are
+intentionally refused. Digits-for-letters obfuscation is a documented
+non-goal. Evidence-derived citation strings (merchant names, dates, row
+ids) are exempt from the allowlist because they are bound to source rows
+and are not free prose.
 """
 
 from __future__ import annotations
@@ -212,7 +213,11 @@ _MAX_STRING_CHARS = 16 * 1024
 _MAX_EVIDENCE = 256
 _MAX_STEPS = 256
 _MAX_LABELS = 32
+_MAX_ROW_IDS_PER_STEP = 256
+_MAX_GENERIC_LIST = 256
 _CURRENCY_MINOR_QUANTUM = Decimal("0.01")
+_HANDOFF_NOVEMBER_MONTH = 11
+_HANDOFF_NOVEMBER_CURRENCY = "EUR"
 
 # ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
 _ISO4217_CODE_RE = re.compile(r"^[A-Z]{3}$")
@@ -313,9 +318,16 @@ class EvidenceCitation:
                 raise OnlyWhenFindingError(f"{label} must be a non-empty string")
             if "\x00" in value:
                 raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
+            if len(value) > _MAX_STRING_CHARS:
+                raise OnlyWhenFindingError(
+                    f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
+                )
         currency_v = _require_currency_code(self.currency, "evidence.currency")
         if currency_v != self.currency:
             object.__setattr__(self, "currency", currency_v)
+        amount_v = _require_money_amount(self.amount, "evidence.amount")
+        if amount_v != self.amount:
+            object.__setattr__(self, "amount", amount_v)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -339,6 +351,29 @@ class CalculationStep:
     row_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        op_v = _require_str(self.op, "calculation.step.op")
+        if op_v not in _KNOWN_CALC_OPS:
+            raise OnlyWhenFindingError(f"unknown calculation op {op_v!r}")
+        if not isinstance(self.row_ids, tuple):
+            raise OnlyWhenFindingError("calculation.step.row_ids must be a tuple")
+        if len(self.row_ids) > _MAX_ROW_IDS_PER_STEP:
+            raise OnlyWhenFindingError(
+                f"calculation.step.row_ids exceeds max {_MAX_ROW_IDS_PER_STEP}"
+            )
+        for rid in self.row_ids:
+            if not isinstance(rid, str) or not rid:
+                raise OnlyWhenFindingError(
+                    "calculation.step.row_id must be a non-empty string"
+                )
+            if len(rid) > _MAX_STRING_CHARS:
+                raise OnlyWhenFindingError(
+                    "calculation.step.row_id exceeds max length "
+                    f"{_MAX_STRING_CHARS} characters"
+                )
+        if self.amount is not None:
+            amount_v = _require_money_amount(self.amount, "calculation.step.amount")
+            if amount_v != self.amount:
+                object.__setattr__(self, "amount", amount_v)
         _assert_prose_text(self.label, "calculation.step.label")
         if self.currency is not None:
             currency_v = _require_currency_code(
@@ -367,6 +402,16 @@ class CalculationTrace:
     steps: tuple[CalculationStep, ...]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.steps, tuple):
+            raise OnlyWhenFindingError("calculation.steps must be a tuple")
+        if len(self.steps) > _MAX_STEPS:
+            raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+        if self.result_amount is not None:
+            result_v = _require_money_amount(
+                self.result_amount, "calculation.result_amount"
+            )
+            if result_v != self.result_amount:
+                object.__setattr__(self, "result_amount", result_v)
         _assert_prose_text(self.expression, "calculation.expression")
         currency_v = _require_currency_code(
             self.result_currency, "calculation.result_currency"
@@ -405,12 +450,23 @@ class Finding:
 
     def __post_init__(self) -> None:
         # Enforce on direct construction and dataclasses.replace(), not only
-        # make_finding / assert_evidence_bound.
+        # make_finding / assert_evidence_bound. Bounds before prose/joint scans.
+        _require_schema_version(self.schema_version)
         if not isinstance(self.evidence, tuple):
             raise OnlyWhenFindingError("evidence must be a tuple of citations")
         if not self.evidence:
             raise OnlyWhenFindingError("finding must cite at least one evidence row")
+        if len(self.evidence) > _MAX_EVIDENCE:
+            raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
         _assert_unique_citation_row_ids(self.evidence)
+        if not isinstance(self.labels, tuple):
+            raise OnlyWhenFindingError("labels must be a tuple of strings")
+        if len(self.labels) > _MAX_LABELS:
+            raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
+        if not isinstance(self.calculation, CalculationTrace):
+            raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+        if len(self.calculation.steps) > _MAX_STEPS:
+            raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
         finding_id_v = _require_finding_id(self.finding_id, "finding_id")
         if finding_id_v != self.finding_id:
             object.__setattr__(self, "finding_id", finding_id_v)
@@ -425,19 +481,21 @@ class Finding:
                 f"unknown certainty {certainty_v!r}; "
                 f"known: {sorted(KNOWN_CERTAINTIES)}"
             )
+        _assert_uncertain_kind_certainty_labels(
+            kind=kind_v, certainty=certainty_v, labels=self.labels
+        )
         currency_v = _require_currency_code(self.currency, "currency")
         if currency_v != self.currency:
             object.__setattr__(self, "currency", currency_v)
-        if not isinstance(self.labels, tuple):
-            raise OnlyWhenFindingError("labels must be a tuple of strings")
-        if not isinstance(self.calculation, CalculationTrace):
-            raise OnlyWhenFindingError("calculation must be a CalculationTrace")
-        _assert_finding_prose_gates(self)
+        if self.amount is not None:
+            amount_v = _require_money_amount(self.amount, "amount")
+            if amount_v != self.amount:
+                object.__setattr__(self, "amount", amount_v)
+        _assert_finding_invariants(self)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize; refuse disallowed prose / forbidden claim skeletons."""
-        _assert_unique_citation_row_ids(self.evidence)
-        _assert_finding_prose_gates(self)
+        """Serialize; re-run construction invariants (bypass-resistant)."""
+        _assert_finding_invariants(self)
         payload = _finding_payload_dict(self)
         # Defence in depth: payload-wide skeleton walk + joint concat.
         _assert_payload_skeleton_except_evidence(payload)
@@ -448,13 +506,34 @@ def _decimal_str(value: Decimal) -> str:
     return format(value, "f")
 
 
-def _quantize_money(value: Decimal) -> Decimal:
+def _require_money_amount(value: Decimal, label: str) -> Decimal:
+    """Require a finite, non-negative, cent-aligned Decimal money amount."""
+    if not isinstance(value, Decimal):
+        raise OnlyWhenFindingError(f"{label} must be a Decimal")
+    if not value.is_finite():
+        raise OnlyWhenFindingError(f"{label} must be a finite decimal")
     try:
-        return value.quantize(_CURRENCY_MINOR_QUANTUM)
+        quantized = value.quantize(_CURRENCY_MINOR_QUANTUM)
     except InvalidOperation as exc:
+        raise OnlyWhenFindingError(f"amount cannot be quantized: {value!r}") from exc
+    # Refuse sub-cent inputs so displayed addends cannot disagree with results.
+    if quantized != value:
         raise OnlyWhenFindingError(
-            f"amount cannot be quantized: {value!r}"
-        ) from exc
+            f"{label} must be a multiple of {_CURRENCY_MINOR_QUANTUM} (no sub-cent)"
+        )
+    if quantized < 0:
+        raise OnlyWhenFindingError(f"{label} must not be negative")
+    # Decimal("-0.00") compares equal to 0 but is signed; refuse and normalize.
+    if quantized == 0 and quantized.is_signed():
+        raise OnlyWhenFindingError(f"{label} must not be signed zero")
+    if quantized == 0:
+        return Decimal("0.00")
+    return quantized
+
+
+def _quantize_money(value: Decimal) -> Decimal:
+    """Quantize a money amount; refuse non-finite / negative / sub-cent values."""
+    return _require_money_amount(value, "amount")
 
 
 def _require_schema_version(schema_version: int) -> int:
@@ -489,19 +568,553 @@ def _require_id(obj: Any, label: str) -> str:
 
 def _require_decimal(obj: Any, label: str) -> Decimal:
     if isinstance(obj, Decimal):
-        return _quantize_money(obj)
+        return _require_money_amount(obj, label)
     if isinstance(obj, bool) or not isinstance(obj, (str, int)):
         raise OnlyWhenFindingError(f"{label} must be a decimal string or int")
     try:
-        return _quantize_money(Decimal(str(obj)))
+        parsed = Decimal(str(obj))
     except (InvalidOperation, ValueError) as exc:
         raise OnlyWhenFindingError(f"invalid {label}: {obj!r}") from exc
+    return _require_money_amount(parsed, label)
 
 
 def _require_optional_decimal(obj: Any, label: str) -> Decimal | None:
     if obj is None:
         return None
     return _require_decimal(obj, label)
+
+
+def _assert_uncertain_kind_certainty_labels(
+    *,
+    kind: str,
+    certainty: str,
+    labels: Sequence[str],
+) -> None:
+    """Factory consistency: uncertain kind/certainty/label must agree."""
+    uncertain = (
+        kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH
+        or certainty == CERTAINTY_UNCERTAIN_MERCHANT_MATCH
+    )
+    if not uncertain:
+        return
+    if kind != FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+        raise OnlyWhenFindingError(
+            "uncertain_merchant_match certainty requires matching kind"
+        )
+    if certainty != CERTAINTY_UNCERTAIN_MERCHANT_MATCH:
+        raise OnlyWhenFindingError(
+            "uncertain_merchant_match findings require matching certainty"
+        )
+    if LABEL_UNCERTAIN_MERCHANT_MATCH not in labels:
+        raise OnlyWhenFindingError(
+            "uncertain_merchant_match findings require "
+            f"{LABEL_UNCERTAIN_MERCHANT_MATCH!r} in labels"
+        )
+
+
+def _assert_finding_arithmetic_invariant(
+    finding: Finding,
+    *,
+    cited_amounts: Sequence[Decimal] | None = None,
+    cited_currencies: Sequence[str] | None = None,
+) -> None:
+    """Structural amount/currency invariant (construct / replace / bind).
+
+    Currencies: ``Finding.currency``, ``result_currency``, every step
+    currency (when set), and every citation currency must be identical.
+
+    Addends: each ``addend`` cites exactly one ``row_id``, carries an
+    amount equal to that citation, and the addend ``row_id`` multiset
+    matches evidence 1:1.
+
+    When ``finding.amount`` is set (observed / totaled findings):
+      ``amount == result_amount == sum(addends)`` (if any) ``==`` each
+      ``sum`` step amount (when set) ``==`` sum of cited amounts.
+      ``result_amount`` is required. Note-only traces (no addend/sum)
+      may carry an amount only with **exactly one** citation equal to
+      that amount.
+
+    Amount-less findings (``amount is None``) keep looser semantics but
+    still refuse inflated ``result_amount`` / ``sum`` step amounts that
+    disagree with the cited sum, and still require currency identity.
+    """
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    evidence = finding.evidence
+    calculation = finding.calculation
+    if cited_amounts is None:
+        amounts = tuple(cite.amount for cite in evidence)
+    else:
+        if len(cited_amounts) != len(evidence):
+            raise OnlyWhenFindingError(
+                "cited_amounts length must match evidence citations"
+            )
+        amounts = tuple(_require_money_amount(a, "cited_amount") for a in cited_amounts)
+    if cited_currencies is None:
+        currencies = tuple(cite.currency.upper() for cite in evidence)
+    else:
+        if len(cited_currencies) != len(evidence):
+            raise OnlyWhenFindingError(
+                "cited_currencies length must match evidence citations"
+            )
+        currencies = tuple(c.upper() for c in cited_currencies)
+
+    expected_ccy = finding.currency.upper()
+    if calculation.result_currency.upper() != expected_ccy:
+        raise OnlyWhenFindingError(
+            "calculation.result_currency must match finding.currency "
+            f"({calculation.result_currency!r} != {expected_ccy!r})"
+        )
+    for index, ccy in enumerate(currencies):
+        if ccy != expected_ccy:
+            raise OnlyWhenFindingError(
+                f"evidence[{index}] currency must match finding.currency "
+                f"({ccy!r} != {expected_ccy!r})"
+            )
+    for index, step in enumerate(calculation.steps):
+        if step.currency is not None and step.currency.upper() != expected_ccy:
+            raise OnlyWhenFindingError(
+                f"calculation.steps[{index}].currency must match "
+                f"finding.currency ({step.currency!r} != {expected_ccy!r})"
+            )
+
+    addend_steps = [s for s in calculation.steps if s.op == _CALC_OP_ADDEND]
+    sum_steps = [s for s in calculation.steps if s.op == _CALC_OP_SUM]
+    evidence_by_id = {
+        cite.row_id: (cite, amounts[i]) for i, cite in enumerate(evidence)
+    }
+    cited_sum = sum(amounts, Decimal("0.00"))
+
+    addend_sum = Decimal("0.00")
+    if addend_steps:
+        addend_ids: list[str] = []
+        for step in addend_steps:
+            if len(step.row_ids) != 1:
+                raise OnlyWhenFindingError(
+                    "each calculation addend step must cite exactly one row_id"
+                )
+            rid = step.row_ids[0]
+            addend_ids.append(rid)
+            if step.amount is None:
+                raise OnlyWhenFindingError(
+                    "each calculation addend step must carry an amount"
+                )
+            bound = evidence_by_id.get(rid)
+            if bound is None:
+                raise OnlyWhenFindingError(
+                    f"calculation addend cites row_id {rid!r} not present "
+                    "in evidence"
+                )
+            _cite, expected_amount = bound
+            if step.amount != expected_amount:
+                raise OnlyWhenFindingError(
+                    f"calculation addend amount for {rid!r} must equal cited "
+                    f"evidence amount (got {_decimal_str(step.amount)} != "
+                    f"{_decimal_str(expected_amount)})"
+                )
+            addend_sum += step.amount
+        if len(addend_ids) != len(set(addend_ids)):
+            raise OnlyWhenFindingError(
+                "calculation addends reuse a row_id more than once"
+            )
+        evidence_ids = [cite.row_id for cite in evidence]
+        if sorted(addend_ids) != sorted(evidence_ids):
+            raise OnlyWhenFindingError(
+                "calculation addend row_ids must be a 1:1 multiset match "
+                "with evidence citations"
+            )
+
+    def _assert_target(target: Decimal, *, label: str) -> None:
+        if target != cited_sum:
+            raise OnlyWhenFindingError(
+                f"{label} must equal the sum of cited evidence amounts "
+                f"(got {_decimal_str(target)} != {_decimal_str(cited_sum)})"
+            )
+        if addend_steps and target != addend_sum:
+            raise OnlyWhenFindingError(
+                f"{label} must equal the sum of addend amounts "
+                f"(got {_decimal_str(target)} != {_decimal_str(addend_sum)})"
+            )
+        for index, step in enumerate(calculation.steps):
+            if step.op != _CALC_OP_SUM:
+                continue
+            if step.amount is not None and step.amount != target:
+                raise OnlyWhenFindingError(
+                    f"calculation.steps[{index}] sum amount must equal "
+                    f"{label} (got {_decimal_str(step.amount)} != "
+                    f"{_decimal_str(target)})"
+                )
+
+    if finding.amount is not None:
+        if calculation.result_amount is None:
+            raise OnlyWhenFindingError(
+                "finding.amount requires calculation.result_amount"
+            )
+        if finding.amount != calculation.result_amount:
+            raise OnlyWhenFindingError(
+                "finding.amount must equal calculation.result_amount "
+                f"(got {_decimal_str(finding.amount)} != "
+                f"{_decimal_str(calculation.result_amount)})"
+            )
+        _assert_target(finding.amount, label="finding.amount")
+        if not addend_steps and not sum_steps:
+            # Note-only / empty-trace with an amount: single citation only.
+            if len(evidence) != 1:
+                raise OnlyWhenFindingError(
+                    "note-only findings with an amount must cite exactly "
+                    "one evidence row"
+                )
+        return
+
+    # Amount-less: still refuse inflated result / sum steps vs cited sum.
+    if calculation.result_amount is not None:
+        _assert_target(
+            calculation.result_amount, label="calculation.result_amount"
+        )
+    elif sum_steps:
+        for index, step in enumerate(calculation.steps):
+            if step.op != _CALC_OP_SUM:
+                continue
+            if step.amount is not None and step.amount != cited_sum:
+                raise OnlyWhenFindingError(
+                    f"calculation.steps[{index}] sum amount must equal "
+                    "the sum of cited evidence amounts "
+                    f"(got {_decimal_str(step.amount)} != "
+                    f"{_decimal_str(cited_sum)})"
+                )
+
+
+# --- Prose money-figure parser (whole-token; fail closed on ambiguity) -----
+#
+# A span counts as money when:
+#   * it is adjacent to a currency marker (EUR/USD/GBP/CHF/€), or
+#   * it has exactly two decimal digits (`.` or `,`) and is not part of a
+#     date, version context, or identifier token.
+# Grouped thousands (space / nbsp / thin / narrow-nbsp / apostrophe / `.` /
+# `,`) are parsed as one number. Ambiguous forms refuse rather than matching
+# a suffix.
+_PROSE_GROUP_CHARS = "\u00a0\u2009\u202f'\u2019\u2018"
+_PROSE_NUM_BODY_RE = re.compile(
+    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+(?:[.,]\d{2})?"
+    r"|"
+    r"\d+[.,]\d{2}"
+    r"|"
+    r"\d+"
+)
+_PROSE_CURRENCY_AMOUNT_RE = re.compile(
+    r"(?i)"
+    r"(?:(?P<cpre>EUR|USD|GBP|CHF|€)\s*(?P<npre>"
+    + _PROSE_NUM_BODY_RE.pattern
+    + r"))"
+    r"|"
+    r"(?:(?P<npost>"
+    + _PROSE_NUM_BODY_RE.pattern
+    + r")\s*(?P<cpost>EUR|USD|GBP|CHF|€))"
+)
+_PROSE_BARE_2DEC_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:"
+    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+[.,]\d{2}"
+    r"|"
+    r"\d+[.,]\d{2}"
+    r")"
+    r"(?![A-Za-z0-9_.-])"
+)
+_PROSE_DATE_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"
+    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+)
+_PROSE_VERSION_PREFIX_RE = re.compile(
+    r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*$"
+)
+
+
+def _parse_prose_money_number_body(body: str) -> Decimal:
+    """Parse one whole money-number token; refuse ambiguous forms."""
+    original = body
+    normalized = body.strip()
+    for ch in _PROSE_GROUP_CHARS:
+        normalized = normalized.replace(ch, " ")
+    normalized = re.sub(r" +", " ", normalized)
+    if not normalized:
+        raise OnlyWhenFindingError(
+            f"free prose contains invalid money figure {original!r}"
+        )
+
+    last_dot = normalized.rfind(".")
+    last_comma = normalized.rfind(",")
+    int_part: str
+    frac_part: str
+
+    if last_dot >= 0 and last_comma >= 0:
+        if last_dot > last_comma:
+            # US-style 1,234.56
+            frac = normalized[last_dot + 1 :]
+            left = normalized[:last_dot]
+            if not (frac.isdigit() and len(frac) == 2):
+                raise OnlyWhenFindingError(
+                    f"ambiguous money figure {original!r}"
+                )
+            int_part = left.replace(",", "").replace(" ", "")
+            frac_part = frac
+        else:
+            # EU-style 1.234,56
+            frac = normalized[last_comma + 1 :]
+            left = normalized[:last_comma]
+            if not (frac.isdigit() and len(frac) == 2):
+                raise OnlyWhenFindingError(
+                    f"ambiguous money figure {original!r}"
+                )
+            int_part = left.replace(".", "").replace(" ", "")
+            frac_part = frac
+    elif last_comma >= 0:
+        frac = normalized[last_comma + 1 :]
+        left = normalized[:last_comma]
+        if frac.isdigit() and len(frac) == 2:
+            int_part = left.replace(".", "").replace(" ", "")
+            frac_part = frac
+        else:
+            # e.g. 1,234 with no clear decimal → refuse (do not take suffix)
+            raise OnlyWhenFindingError(
+                f"ambiguous money figure {original!r}"
+            )
+    elif last_dot >= 0:
+        frac = normalized[last_dot + 1 :]
+        left = normalized[:last_dot]
+        if frac.isdigit() and len(frac) == 2:
+            int_part = left.replace(",", "").replace(" ", "")
+            frac_part = frac
+        else:
+            # e.g. 1.234 (thousands vs decimals) → refuse
+            raise OnlyWhenFindingError(
+                f"ambiguous money figure {original!r}"
+            )
+    else:
+        int_part = normalized.replace(" ", "")
+        frac_part = "00"
+
+    if not int_part.isdigit():
+        raise OnlyWhenFindingError(
+            f"ambiguous money figure {original!r}"
+        )
+    try:
+        return _require_money_amount(
+            Decimal(f"{int_part}.{frac_part}"), "prose amount"
+        )
+    except OnlyWhenFindingError as exc:
+        raise OnlyWhenFindingError(
+            f"free prose contains invalid money figure {original!r}"
+        ) from exc
+
+
+def _prose_range_excluded(
+    start: int, end: int, excluded: Sequence[tuple[int, int]]
+) -> bool:
+    for ex_start, ex_end in excluded:
+        if start < ex_end and end > ex_start:
+            return True
+    return False
+
+
+def _prose_identifier_boundary(text: str, start: int, end: int) -> bool:
+    """True when the span is glued to an identifier-like character."""
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_-"):
+        return True
+    if end < len(text) and (text[end].isalnum() or text[end] in "_-"):
+        return True
+    return False
+
+
+def _prose_version_context(text: str, start: int) -> bool:
+    return _PROSE_VERSION_PREFIX_RE.search(text[:start]) is not None
+
+
+def _money_figures_in_text(text: str) -> list[Decimal]:
+    """Extract money figures from free prose (whole tokens; fail closed)."""
+    if not isinstance(text, str) or not text:
+        return []
+
+    excluded = [(m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)]
+    covered: list[tuple[int, int]] = []
+    out: list[Decimal] = []
+
+    def _cover(start: int, end: int) -> bool:
+        for c_start, c_end in covered:
+            if start < c_end and end > c_start:
+                return True
+        covered.append((start, end))
+        return False
+
+    for match in _PROSE_CURRENCY_AMOUNT_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if _prose_range_excluded(start, end, excluded):
+            continue
+        if _prose_identifier_boundary(text, start, end):
+            continue
+        if _prose_version_context(text, start):
+            continue
+        body = match.group("npre") or match.group("npost")
+        if body is None:
+            continue
+        if _cover(start, end):
+            continue
+        out.append(_parse_prose_money_number_body(body))
+
+    for match in _PROSE_BARE_2DEC_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if _prose_range_excluded(start, end, excluded):
+            continue
+        if _prose_identifier_boundary(text, start, end):
+            continue
+        if _prose_version_context(text, start):
+            continue
+        if _cover(start, end):
+            continue
+        out.append(_parse_prose_money_number_body(match.group(0)))
+
+    return out
+
+
+def _assert_prose_money_figures(finding: Finding) -> None:
+    """Prose money figures must equal ``finding.amount`` or a cited amount.
+
+    Applies to ``observed`` and ``estimate`` findings (with or without a
+    structured ``amount``). ``uncertain_merchant_match`` is excluded: its
+    structured calculation already binds amounts, and free-prose hedging is
+    expected without claiming a verified total.
+    """
+    if finding.certainty not in {CERTAINTY_OBSERVED, CERTAINTY_ESTIMATE}:
+        return
+    allowed = {cite.amount for cite in finding.evidence}
+    if finding.amount is not None:
+        allowed.add(finding.amount)
+    fields: list[tuple[str, str]] = [
+        ("title", finding.title),
+        ("summary", finding.summary),
+        ("calculation.expression", finding.calculation.expression),
+    ]
+    for index, lab in enumerate(finding.labels):
+        fields.append((f"labels[{index}]", lab))
+    for index, step in enumerate(finding.calculation.steps):
+        fields.append((f"calculation.steps[{index}].label", step.label))
+    for label, text in fields:
+        for figure in _money_figures_in_text(text):
+            if figure not in allowed:
+                raise OnlyWhenFindingError(
+                    f"{label} contains money figure {_decimal_str(figure)} "
+                    "that does not match finding.amount or any cited "
+                    "evidence amount"
+                )
+
+
+def _assert_finding_invariants(finding: Finding) -> None:
+    """Construction + serialization invariants (bypass-resistant).
+
+    Re-runs the structural checks from ``Finding.__post_init__`` so
+    ``object.__new__`` / ``setattr`` bypasses cannot serialize an invalid
+    finding. Does not mutate fields.
+    """
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    _require_schema_version(finding.schema_version)
+    if not isinstance(finding.evidence, tuple):
+        raise OnlyWhenFindingError("evidence must be a tuple of citations")
+    if not finding.evidence:
+        raise OnlyWhenFindingError("finding must cite at least one evidence row")
+    if len(finding.evidence) > _MAX_EVIDENCE:
+        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+    _assert_unique_citation_row_ids(finding.evidence)
+    if not isinstance(finding.labels, tuple):
+        raise OnlyWhenFindingError("labels must be a tuple of strings")
+    if len(finding.labels) > _MAX_LABELS:
+        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
+    if not isinstance(finding.calculation, CalculationTrace):
+        raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+    if len(finding.calculation.steps) > _MAX_STEPS:
+        raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+    _require_finding_id(finding.finding_id, "finding_id")
+    kind_v = _require_str(finding.kind, "kind")
+    if kind_v not in KNOWN_FINDING_KINDS:
+        raise OnlyWhenFindingError(
+            f"unknown finding kind {kind_v!r}; known: {sorted(KNOWN_FINDING_KINDS)}"
+        )
+    certainty_v = _require_str(finding.certainty, "certainty")
+    if certainty_v not in KNOWN_CERTAINTIES:
+        raise OnlyWhenFindingError(
+            f"unknown certainty {certainty_v!r}; "
+            f"known: {sorted(KNOWN_CERTAINTIES)}"
+        )
+    _assert_uncertain_kind_certainty_labels(
+        kind=kind_v, certainty=certainty_v, labels=finding.labels
+    )
+    _require_currency_code(finding.currency, "currency")
+    if finding.amount is not None:
+        _require_money_amount(finding.amount, "amount")
+    _assert_finding_arithmetic_invariant(finding)
+    _assert_prose_money_figures(finding)
+    _assert_finding_prose_gates(finding)
+
+
+def _date_month_number(date: str) -> int | None:
+    """Parse YYYY-MM-DD (or YYYY-MM-…) month; None if not parseable."""
+    if not isinstance(date, str):
+        return None
+    parts = date.split("-")
+    if len(parts) < 2 or not parts[1].isdigit():
+        return None
+    month = int(parts[1])
+    if month < 1 or month > 12:
+        return None
+    return month
+
+
+def _assert_string_length(value: Any, label: str) -> None:
+    if isinstance(value, str) and len(value) > _MAX_STRING_CHARS:
+        raise OnlyWhenFindingError(
+            f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
+        )
+
+
+def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
+    """Enforce list/string bounds before joint or skeleton scans."""
+    if not isinstance(obj, Mapping):
+        raise OnlyWhenFindingError("finding must be an object")
+
+    def _walk(node: Any, *, label: str, list_limit: int) -> None:
+        if isinstance(node, str):
+            _assert_string_length(node, label)
+            return
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                key_label = f"{label}.{key}" if isinstance(key, str) else label
+                if isinstance(key, str):
+                    _assert_string_length(key, f"{label}.key")
+                child_limit = list_limit
+                if key == "labels":
+                    child_limit = _MAX_LABELS
+                elif key == "evidence":
+                    child_limit = _MAX_EVIDENCE
+                elif key == "steps":
+                    child_limit = _MAX_STEPS
+                elif key == "row_ids":
+                    child_limit = _MAX_ROW_IDS_PER_STEP
+                _walk(value, label=key_label, list_limit=child_limit)
+            return
+        if isinstance(node, list):
+            if len(node) > list_limit:
+                raise OnlyWhenFindingError(
+                    f"{label} exceeds max {list_limit}"
+                )
+            for index, item in enumerate(node):
+                _walk(
+                    item,
+                    label=f"{label}[{index}]",
+                    list_limit=_MAX_GENERIC_LIST,
+                )
+            return
+
+    _walk(obj, label="finding", list_limit=_MAX_GENERIC_LIST)
 
 
 def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> None:
@@ -668,12 +1281,22 @@ def _contiguous_window_forbidden_hit(strings: list[str]) -> str | None:
 
 
 def _ordered_pairs_forbidden_hit(strings: list[str]) -> str | None:
-    """Refuse if any ordered pair concat forms a banned claim skeleton."""
-    for i in range(len(strings)):
+    """Refuse if any ordered pair concat forms a banned claim skeleton.
+
+    Checks **both** concat directions across all prose/payload strings so a
+    later field + earlier field (e.g. step label ``savings`` then labels
+    ``verified`` in payload-walk order) cannot bypass the gate. The accepted
+    residual remains reassembly across 3+ non-adjacent, out-of-render-order
+    fields.
+    """
+    n = len(strings)
+    for i in range(n):
         left = strings[i]
         if not left:
             continue
-        for j in range(i + 1, len(strings)):
+        for j in range(n):
+            if i == j:
+                continue
             right = strings[j]
             if not right:
                 continue
@@ -695,7 +1318,7 @@ def _joint_forbidden_phrase_hit(
     2. Full no-separator concat of every non-evidence payload-walk string.
     3. Prose-only concat in canonical render order, plus every contiguous
        sliding window of that prose list.
-    4. Ordered pairs over the payload-walk strings.
+    4. Ordered pairs over the payload-walk strings in both concat directions.
 
     Residual (accepted): reassembly across 3+ fields that are non-adjacent
     **and** out of canonical render order.
@@ -858,8 +1481,7 @@ def serialize_finding(finding: Finding) -> dict[str, Any]:
     """Public serializer entry point (same rules as ``Finding.to_dict``)."""
     if not isinstance(finding, Finding):
         raise OnlyWhenFindingError("serialize_finding requires a Finding")
-    # Defense in depth: re-check uniqueness even if construction was bypassed.
-    _assert_unique_citation_row_ids(finding.evidence)
+    # Defense in depth: full invariants even if construction was bypassed.
     return finding.to_dict()
 
 
@@ -970,12 +1592,20 @@ def assert_evidence_bound(
     * Citation ``row_id`` values on the finding must be unique (no
       double-counting the same row).
     * Each citation must resolve in ``evidence_index`` by ``row_id``.
+    * Index entry ``raw.row_id`` must equal the citation ``row_id`` (no
+      aliasing a different real row under a fabricated key).
     * Matching requires equal quantized amount, currency, merchant alias,
       **and date**.
     * Index values must be ``EvidenceCitation`` entries so each citation
       binds to its exact ``source_relpath`` (wrong-file attribution refuses).
       Bare ``ChargeRow`` index values are refused because they cannot bind
       source.
+    * Structural arithmetic/currency invariant (see
+      ``_assert_finding_arithmetic_invariant``): when ``finding.amount`` is
+      set, ``amount == result_amount ==`` addend sum (if any) ``==`` each
+      sum-step amount (when set) ``==`` sum of bound index amounts; all
+      currencies identical. Addend steps require exactly one ``row_id`` and
+      an amount matching the bound index row.
     * Fabricated evidence (missing ids or mismatched fields) raises
       ``OnlyWhenFindingError``.
     """
@@ -985,6 +1615,7 @@ def assert_evidence_bound(
         raise OnlyWhenFindingError("finding must cite at least one evidence row")
     _assert_unique_citation_row_ids(finding.evidence)
 
+    bound: dict[str, EvidenceCitation] = {}
     for cite in finding.evidence:
         raw = evidence_index.get(cite.row_id)
         if raw is None:
@@ -999,6 +1630,11 @@ def assert_evidence_bound(
         if not isinstance(raw, EvidenceCitation):
             raise OnlyWhenFindingError(
                 f"evidence index entry for {cite.row_id!r} has unsupported type"
+            )
+        if raw.row_id != cite.row_id:
+            raise OnlyWhenFindingError(
+                f"evidence index row_id mismatch for key {cite.row_id!r}: "
+                f"index entry row_id is {raw.row_id!r}"
             )
 
         expected_amount = _quantize_money(raw.amount)
@@ -1030,6 +1666,7 @@ def assert_evidence_bound(
             raise OnlyWhenFindingError(
                 f"evidence date mismatch for {cite.row_id}"
             )
+        bound[cite.row_id] = raw
 
     # Calculation row_ids must also be a subset of cited evidence.
     cited = {e.row_id for e in finding.evidence}
@@ -1039,6 +1676,19 @@ def assert_evidence_bound(
                 raise OnlyWhenFindingError(
                     f"calculation cites row_id {rid!r} not present in evidence"
                 )
+
+    # Bind-time structural invariant using evidence-index amounts/currencies.
+    index_amounts = tuple(
+        _quantize_money(bound[cite.row_id].amount) for cite in finding.evidence
+    )
+    index_currencies = tuple(
+        bound[cite.row_id].currency.upper() for cite in finding.evidence
+    )
+    _assert_finding_arithmetic_invariant(
+        finding,
+        cited_amounts=index_amounts,
+        cited_currencies=index_currencies,
+    )
 
 
 def make_finding(
@@ -1072,7 +1722,7 @@ def make_finding(
     title_v = _assert_clean_user_text(title, "title")
     summary_v = _assert_clean_user_text(summary, "summary")
     currency_v = _require_currency_code(currency, "currency")
-    amount_v = None if amount is None else _quantize_money(amount)
+    amount_v = None if amount is None else _require_money_amount(amount, "amount")
 
     if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
         raise OnlyWhenFindingError("evidence must be a sequence of citations")
@@ -1088,13 +1738,15 @@ def make_finding(
 
     if not isinstance(calculation, CalculationTrace):
         raise OnlyWhenFindingError("calculation must be a CalculationTrace")
-    _assert_clean_user_text(calculation.expression, "calculation.expression")
     if len(calculation.steps) > _MAX_STEPS:
         raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
     for step in calculation.steps:
         if step.op not in _KNOWN_CALC_OPS:
             raise OnlyWhenFindingError(f"unknown calculation op {step.op!r}")
-        _assert_clean_user_text(step.label, "calculation.step.label")
+        if len(step.row_ids) > _MAX_ROW_IDS_PER_STEP:
+            raise OnlyWhenFindingError(
+                f"calculation.step.row_ids exceeds max {_MAX_ROW_IDS_PER_STEP}"
+            )
 
     if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes)):
         raise OnlyWhenFindingError("labels must be a sequence of strings")
@@ -1102,7 +1754,8 @@ def make_finding(
         raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
     label_vals = tuple(_assert_clean_user_text(str(x), "label") for x in labels)
 
-    # Uncertain merchant matches must be visibly labeled.
+    # Uncertain merchant matches must be visibly labeled (auto-label, then
+    # re-check the 32-label cap so auto-label cannot push 32 → 33).
     if (
         kind_v == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH
         or certainty_v == CERTAINTY_UNCERTAIN_MERCHANT_MATCH
@@ -1113,6 +1766,12 @@ def make_finding(
             raise OnlyWhenFindingError(
                 "uncertain_merchant_match findings require matching certainty"
             )
+        if kind_v != FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+            raise OnlyWhenFindingError(
+                "uncertain_merchant_match certainty requires matching kind"
+            )
+    if len(label_vals) > _MAX_LABELS:
+        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
 
     finding = Finding(
         schema_version=schema_version,
@@ -1156,17 +1815,40 @@ def build_november_total_finding(
     """Build the handoff November €39 finding citing three rows (€12, €18, €9)."""
     if not isinstance(charges, ChargesAnalysis):
         raise OnlyWhenFindingError("charges must be a ChargesAnalysis")
+    # Fail closed on parse warnings / dropped rows (no confident observed total).
+    if charges.warnings or charges.total.warnings:
+        raise OnlyWhenFindingError(
+            "cannot build observed november total finding when CSV parse "
+            "warnings or dropped rows are present"
+        )
     if not charges.total.confident or charges.total.amount is None:
         raise OnlyWhenFindingError(
             "cannot build november total finding without a confident total"
+        )
+    if charges.total.currency.upper() != _HANDOFF_NOVEMBER_CURRENCY:
+        raise OnlyWhenFindingError(
+            "november total currency must be "
+            f"{_HANDOFF_NOVEMBER_CURRENCY}, got {charges.total.currency!r}"
         )
     if len(charges.rows) < 3:
         raise OnlyWhenFindingError(
             "november total finding requires at least three charge rows"
         )
 
-    # Cite the first three EUR rows in order (fixture pack: 12, 18, 9).
+    # Cite the first three EUR November rows in order (fixture pack: 12, 18, 9).
     rows = tuple(charges.rows[:3])
+    for row in rows:
+        if row.currency.upper() != _HANDOFF_NOVEMBER_CURRENCY:
+            raise OnlyWhenFindingError(
+                f"november finding cited row {row.row_id!r} currency must be "
+                f"{_HANDOFF_NOVEMBER_CURRENCY}, got {row.currency!r}"
+            )
+        month = _date_month_number(row.date)
+        if month != _HANDOFF_NOVEMBER_MONTH:
+            raise OnlyWhenFindingError(
+                f"november finding cited row {row.row_id!r} date must be in "
+                f"month {_HANDOFF_NOVEMBER_MONTH:02d}, got {row.date!r}"
+            )
     amounts = tuple(_quantize_money(r.amount) for r in rows)
     if amounts != HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR:
         raise OnlyWhenFindingError(
@@ -1383,6 +2065,8 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     """Validate a finding mapping (unknown fields fail closed)."""
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
+    # Bounds BEFORE joint/skeleton scans (labels/steps/row_ids/strings).
+    _assert_finding_mapping_bounds(obj)
     _reject_unknown(obj, _FINDING_ALLOWED_KEYS, "finding")
     # Defence in depth on deserialize (evidence citation strings exempt).
     _assert_payload_skeleton_except_evidence(obj)
@@ -1435,6 +2119,10 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
         raw_ids = step.get("row_ids", [])
         if not isinstance(raw_ids, list):
             raise OnlyWhenFindingError("calculation.step.row_ids must be an array")
+        if len(raw_ids) > _MAX_ROW_IDS_PER_STEP:
+            raise OnlyWhenFindingError(
+                f"calculation.step.row_ids exceeds max {_MAX_ROW_IDS_PER_STEP}"
+            )
         row_ids = tuple(_require_str(x, "calculation.step.row_id") for x in raw_ids)
         currency_raw = step.get("currency")
         currency = (
@@ -1469,6 +2157,8 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     raw_labels = obj.get("labels", [])
     if not isinstance(raw_labels, list):
         raise OnlyWhenFindingError("labels must be an array")
+    if len(raw_labels) > _MAX_LABELS:
+        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
 
     return make_finding(
         schema_version=schema_version,
