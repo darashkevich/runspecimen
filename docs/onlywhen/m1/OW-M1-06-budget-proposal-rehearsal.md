@@ -44,7 +44,9 @@ protected-mode coverage refusals. Agents never type `APPROVE` or pass
 `apply_typed_budget_patch` is pure and fail-closed when the document’s
 before-values do not match the patch. Unknown JSON fields refuse.
 `Proposal.canonical_arguments` must equal the typed patch payload —
+including **`currency`** (first pack: `EUR` only; no silent FX) —
 agent prose cannot replace before/after (`assert_proposal_matches_patch`).
+Money amounts must be **exact cents** (sub-cent values refuse).
 
 Fixture `notes` are commentary and may differ across before / after /
 rehearsal copies. Acceptance equality for the typed patch is the **money
@@ -59,14 +61,22 @@ of notes.
    `budget_rehearsal_copy` resource — must be `allow`.
 2. Path-safety via `assert_proposal_target_path_safe` (dirfd / `O_NOFOLLOW`).
 3. Reads rehearsal + before via `read_workspace_relpath_bytes`.
-4. Applies the typed patch; refuses if result does not financially match
+4. Refuses when the rehearsal copy is **financially divergent** from the
+   before-file (stale/divergent copy) before applying the patch.
+5. Applies the typed patch; refuses if result does not financially match
    `budget-after.json`.
-5. Atomically writes **only** the rehearsal path.
-6. Re-reads the real before-file and fails closed if bytes changed.
-7. Labels the result `non_authoritative_rehearsal` (`authoritative=False`).
+6. Pre-computes pretty-printed output bytes and refuses when over
+   `byte_limit` **before** mutating.
+7. Atomically writes **only** the rehearsal path relative to a held,
+   `O_NOFOLLOW`-verified parent directory fd (`openat` / exclusive temp /
+   `os.replace` with dir fds / directory fsync) so a parent-component
+   symlink swap after the safe reads cannot redirect the write.
+8. Re-reads the real before-file and fails closed if bytes changed.
+9. Labels the result `non_authoritative_rehearsal` (`authoritative=False`).
 
 Symlink rehearsal targets, path escape, and writing the before-path as the
-rehearsal destination refuse.
+rehearsal destination refuse. The private `_seed_rehearsal_copy_from_before`
+helper uses the same dirfd write path.
 
 ## Proposal card
 
@@ -82,7 +92,13 @@ Attached findings are **carried as `Finding` objects** (rebuilt via
 `finding_from_dict` in `ProposalCard.__post_init__`). Display prose is
 **always derived** with `finding_prose_display_lines` (T13 order) — never
 stored or accepted as raw split fields (`proposal_card_from_dict` refuses
-`finding_prose` input). Policy `budget_limit_patch` remains `propose_only`.
+`finding_prose` input). Card construction also runs the joint claim-skeleton
+check over the **full rendered line sequence across findings** (T13
+cross-finding: contiguous windows **and** ordered pairs, same helper as
+OW-M1-05). Reconstruction requires card `evidence` digests to match
+attached findings and `assert_evidence_bound` via `evidence_index` or
+`workspace` CSV loads. When both `patch` and `before_after` are present they
+must agree. Policy `budget_limit_patch` remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 
