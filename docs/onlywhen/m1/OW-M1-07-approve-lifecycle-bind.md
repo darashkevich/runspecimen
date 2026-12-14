@@ -34,14 +34,19 @@ protected-mode coverage refusals or the read-only dashboard.
 
 ## Human step (display only — does not settle)
 
-1. Open a real Terminal or PTY on this Mac (not a pipe, script, or agent).
-2. Run the exact command from `BudgetApproveBinding.tty_approve_command`.
-3. Type `APPROVE` exactly when prompted. Agents must never type or pipe it.
-4. After approval settles, OnlyWhen may automate `preflight` → `run` →
-   `postflight`, then promote validated applied bytes onto the live target
-   under lease.
+Matches `HUMAN_APPROVE_STEPS` in `onlywhen_approve.py` (fixed product prose,
+not agent text):
 
-`HUMAN_APPROVE_STEPS` in the module is fixed product prose, not agent text.
+1. Open a real Terminal or PTY on this Mac (not a pipe, script, or agent).
+2. Run the exact command shown on the proposal / binding card.
+3. When prompted, type `APPROVE` exactly. Agents must never type or pipe
+   `APPROVE` and must never pass `--human-invoked`.
+4. After approval settles, OnlyWhen may automate preflight then run for this
+   contract. The dashboard stays read-only and cannot approve through the app.
+
+Post-approval `postflight` and leased promote are separate harness steps
+(`run_budget_patch_after_approval` / `promote_authorized_budget_patch`); they
+are not part of `HUMAN_APPROVE_STEPS`.
 
 ## Non-destructive prepare
 

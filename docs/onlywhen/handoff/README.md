@@ -6,8 +6,10 @@ RunSpecimen stays the engine; its CLI, package, trust and receipt identifiers st
 These files are **planning and design context only**. They authorize no code changes, approvals, merges,
 releases, deployments, purchases or outreach. All figures and processing states in them are fictional/synthetic.
 
-**Current discovery / design pass** (architecture map, invariants, threat model, ADRs, fixtures, M0/M1
-tickets), grounded in engine **0.2.0** final: see the parent [`docs/onlywhen/README.md`](../README.md).
+**Current entry point** (architecture, ADRs, fixtures, M0/M1 tickets, and the implemented M1 library
+quickstart), grounded in engine **0.2.0**: see the parent [`docs/onlywhen/README.md`](../README.md).
+OW-M1-01 … OW-M1-08 are Implemented in `src/runspecimen/onlywhen_*.py`; this handoff folder remains
+design/UX context, not the library API surface.
 
 ## Precedence and staleness
 
@@ -16,8 +18,9 @@ tickets), grounded in engine **0.2.0** final: see the parent [`docs/onlywhen/REA
   **Those version notes are stale: the engine is 0.2.0** (released, tag `v0.2.0`) and the
   Mac app candidate is **0.2.0 (17)** (PR #122). Recheck the current repository before
   relying on any earlier version notes or estimates.
-- Use the spelling **OnlyWhen** throughout, even where the older creative brief or the early brand board writes
-  "Onlywhen".
+- Use the spelling **OnlyWhen** throughout. Older drafts that wrote “Onlywhen” are superseded.
+- Product tagline remains **AI proposes. You decide.** (from `OnlyWhen-Handoff.md`). Do not
+  revive alternate creative-route headlines as current product copy.
 
 ## Files
 
@@ -27,7 +30,7 @@ tickets), grounded in engine **0.2.0** final: see the parent [`docs/onlywhen/REA
 | [`OnlyWhen.html`](OnlyWhen.html) | Self-contained clickable Mac interface prototype with synthetic data. Design reference only; open in a desktop browser. |
 | [`RunSpecimen-Public-Agent-Research-and-Build-Plan.md`](RunSpecimen-Public-Agent-Research-and-Build-Plan.md) | 11 comparable tools, features F01–F15, scope, threat model, acceptance tests and build sequence. Pre-release-as-current version notes inside are stale (engine is 0.2.0; Mac app 0.2.0 (17)). |
 | [`agent-permissions-brief.md`](agent-permissions-brief.md) | DevBot's copy of the "RunSpecimen: personal agent permissions and approval" brief. Kept in sync with `RunSpecimen-Public-Agent-Research-and-Build-Plan.md`. |
-| [`RunSpecimen-Rebrand-Creative-Brief.md`](RunSpecimen-Rebrand-Creative-Brief.md) | Original creative routes, launch copy, visual asset inventory and marketing plan. Use route A with the updated spelling **OnlyWhen**. |
+| [`RunSpecimen-Rebrand-Creative-Brief.md`](RunSpecimen-Rebrand-Creative-Brief.md) | Original creative routes, launch copy, visual asset inventory and marketing plan. Historical; use route A with spelling **OnlyWhen**. |
 | [`brand-board-early.png`](brand-board-early.png) | Early brand exploration board (originally `generated_images/exec-8154cc4b-….png`). **Only the left column (OnlyWhen) is relevant.** |
 
 ## Confirmed direction (summary; see the handoff for detail)

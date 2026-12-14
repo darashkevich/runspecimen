@@ -7,9 +7,17 @@
 
 ## Purpose
 
-Map `operation + resource → decision` with **no model calls**. LLM or agent
-suggestions never grant or escalate authority. Unknown operations deny.
-Payment, shell, and unrestricted-network operations deny in the first pack.
+Map an operation (with a parsed resource identity) to allow / propose_only /
+deny with **no model calls**. LLM or agent suggestions never grant or escalate
+authority. Unknown operations deny. Payment, shell, and unrestricted-network
+operations deny in the first pack.
+
+**Current behaviour:** `evaluate_operation` decisions are keyed by **operation
+name only**. `resource` is required, parsed, and recorded on
+`PolicyDecisionResult` for audits, but `resource.kind` does **not** change the
+decision (e.g. `budget_limit_patch` stays `propose_only` whether `kind` is
+`budget_file` or `snapshot`). Unknown `resource.kind` values still fail closed
+at parse time. Binding decisions to `resource.kind` is a known follow-up.
 
 This ticket does **not** wire approve, dashboard, or protected-mode coverage.
 Live Docker proofs remain outstanding; callers must keep
@@ -45,6 +53,8 @@ stays read-only.
 
 - `evaluate_operation(operation, resource, *, model_suggestion=None) → PolicyDecisionResult`
 - `resource` may be a `PolicyResource`, `{resource_id, kind}` mapping, or id string
+  (parsed into `PolicyResource`; kind validated against `KNOWN_RESOURCE_KINDS`,
+  then ignored for the pack decision table)
 - `model_suggestion`, when provided, is recorded as ignored and **cannot**
   upgrade `deny` → `propose_only` / `allow`, or `propose_only` → `allow`
 

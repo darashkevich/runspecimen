@@ -1,32 +1,145 @@
-# OnlyWhen — discovery / design pass
+# OnlyWhen
 
-**OnlyWhen** (capital O and W) is the planned consumer product built on the
-**RunSpecimen** engine (`0.2.0`, released 2026-12-07). This folder holds the
-discovery / design pass plus M0 progress notes. Architecture and ADRs are
-**Accepted by Yahor 2026-12-09** (live Docker proofs outstanding; protected
-mode refuses until they pass). Scoped product code for tickets such as
-OW-M0-04 lives in the engine (`src/runspecimen/coverage_status.py`). M1
-schema validators (OW-M1-01) live in `src/runspecimen/onlywhen_schemas.py`;
-the deterministic policy engine (OW-M1-02) lives in
-`src/runspecimen/onlywhen_policy.py`; immutable snapshot ingestion (OW-M1-03)
-lives in `src/runspecimen/onlywhen_snapshots.py`; financial CSV fixture pack
-automation (OW-M1-04) lives in `src/runspecimen/onlywhen_csv.py`;
-evidence-backed findings (OW-M1-05) live in
-`src/runspecimen/onlywhen_findings.py`; budget proposal + rehearsal (OW-M1-06)
-live in `src/runspecimen/onlywhen_budget.py`; approve-lifecycle dry integration
-(OW-M1-07) lives in `src/runspecimen/onlywhen_approve.py`; Outcome Check /
-Activity wiring (OW-M1-08) lives in `src/runspecimen/onlywhen_activity.py`.
-This pass still authorizes **no** approvals, merges, releases, deployments,
-signing, provisioning, purchases, or outreach.
+**OnlyWhen** (capital O and W) is a consumer product direction on top of the
+**RunSpecimen** engine: agents may analyze selected immutable copies and form
+typed proposals; only a human in a real Terminal authorizes a concrete run with
+`APPROVE`; execution and Outcome Check stay separate. Tagline: **AI proposes.
+You decide.**
 
-Tagline: **AI proposes. You decide.**
+This folder is the entry point for that work. Engine identity here is
+**0.2.0**. OnlyWhen M1 library modules live under `src/runspecimen/onlywhen_*.py`
+in this tree (not a separate package or CLI). Architecture and ADRs are
+**Accepted by Yahor 2026-12-09** (live Docker proofs outstanding; protected mode
+refuses until they pass). This documentation authorizes **no** approvals,
+merges, releases, deployments, signing, provisioning, purchases, or outreach.
+
+## M1 status
+
+| Ticket | Status | Module |
+|---|---|---|
+| [OW-M1-01](m1/OW-M1-01-session-grant-proposal-schemas.md) | Implemented | `onlywhen_schemas.py` |
+| [OW-M1-02](m1/OW-M1-02-deterministic-policy-engine.md) | Implemented | `onlywhen_policy.py` |
+| [OW-M1-03](m1/OW-M1-03-immutable-snapshot-ingestion.md) | Implemented | `onlywhen_snapshots.py` |
+| [OW-M1-04](m1/OW-M1-04-financial-csv-fixture-pack.md) | Implemented | `onlywhen_csv.py` |
+| [OW-M1-05](m1/OW-M1-05-evidence-backed-findings.md) | Implemented | `onlywhen_findings.py` |
+| [OW-M1-06](m1/OW-M1-06-budget-proposal-rehearsal.md) | Implemented | `onlywhen_budget.py` |
+| [OW-M1-07](m1/OW-M1-07-approve-lifecycle-bind.md) | Implemented | `onlywhen_approve.py` |
+| [OW-M1-08](m1/OW-M1-08-outcome-check-activity.md) | Implemented | `onlywhen_activity.py` |
+
+M0 notes and ADRs remain under [`m0/`](m0/) and [`adrs/`](adrs/). Ordered
+ticket list: [`tickets-m0-m1.md`](tickets-m0-m1.md).
+
+## Quickstart (library against repo fixtures)
+
+There is **no** `onlywhen` CLI. Use the Python library from a checkout of this
+tree (`PYTHONPATH=src`). The published PyPI `runspecimen==0.2.0` wheel does not
+include these modules.
+
+From the repository root:
+
+```bash
+PYTHONPATH=src python3 <<'PY'
+from pathlib import Path
+from decimal import Decimal
+import json
+
+from runspecimen.onlywhen_csv import (
+    analyze_fixture_pack,
+    handoff_history_matches,
+    handoff_november_sum_matches,
+)
+from runspecimen.onlywhen_findings import november_finding_from_workspace
+from runspecimen.onlywhen_schemas import (
+    authorization_reference_valid,
+    load_json_object,
+    parse_authorization_reference,
+    parse_data_grant,
+    parse_proposal,
+    parse_session,
+)
+from runspecimen.onlywhen_policy import evaluate_operation
+from runspecimen.onlywhen_budget import (
+    apply_typed_budget_patch,
+    budget_documents_financially_equal,
+    build_proposal_card,
+    handoff_subscriptions_limit_patch,
+    open_proposal_card,
+    parse_budget_document,
+)
+from runspecimen.onlywhen_activity import activity_proposed
+
+ROOT = Path(".").resolve()
+FX = ROOT / "docs" / "onlywhen" / "fixtures"
+# proposal.v1.json expires_at_unix is fixed; pass a clock before that expiry
+NOW = 1_764_886_399
+
+pack = analyze_fixture_pack(ROOT)
+assert handoff_november_sum_matches(pack) and handoff_history_matches(pack)
+
+finding = november_finding_from_workspace(ROOT)
+assert finding.amount == Decimal("39.00")
+
+session = parse_session(load_json_object(FX / "schemas" / "session.v1.json"))
+grant = parse_data_grant(load_json_object(FX / "schemas" / "data-grant.v1.json"))
+proposal = parse_proposal(load_json_object(FX / "schemas" / "proposal.v1.json"))
+auth = parse_authorization_reference(
+    load_json_object(FX / "schemas" / "authorization-reference.v1.json")
+)
+assert authorization_reference_valid(
+    auth, proposal, now_unix=NOW, contract_hash=auth.contract_hash
+)
+
+assert (
+    evaluate_operation(
+        "read_snapshot", {"resource_id": "stmt-1", "kind": "snapshot"}
+    ).decision
+    == "allow"
+)
+assert (
+    evaluate_operation(
+        "budget_limit_patch", {"resource_id": "budget-1", "kind": "budget_file"}
+    ).decision
+    == "propose_only"
+)
+
+before = parse_budget_document(
+    json.loads((FX / "budget" / "budget-before.json").read_text(encoding="utf-8"))
+)
+after = parse_budget_document(
+    json.loads((FX / "budget" / "budget-after.json").read_text(encoding="utf-8"))
+)
+patched = apply_typed_budget_patch(before, handoff_subscriptions_limit_patch())
+assert budget_documents_financially_equal(patched, after)
+
+card = build_proposal_card(proposal)
+opened = open_proposal_card(card, now_unix=NOW)
+assert opened.state == "card_opened" and opened.verified is False
+assert activity_proposed(proposal).state == "proposed"
+
+print(session.session_id, grant.grant_id, finding.finding_id)
+PY
+```
+
+That path is read-only against the fixtures (in-memory budget patch; no live
+`budget.json` promote). TTY `approve` → `preflight` → `run` → `postflight` →
+promote → Outcome Check is covered by
+`tests/test_onlywhen_approve.py` and `tests/test_onlywhen_activity.py` (tests
+use `tests.helpers.approve`; agents must never type `APPROVE`).
+
+### Tests
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_onlywhen_*.py' -v
+```
+
+Or the full suite: `python3 -m unittest discover -s tests -v`.
 
 ## Precedence
 
 1. [`handoff/OnlyWhen-Handoff.md`](handoff/OnlyWhen-Handoff.md) — current product
    decisions and UX. **Takes precedence** over older briefs in `handoff/`.
-2. This discovery pass — current-repo architecture, ADRs, threat model, fixtures,
-   and M0/M1 tickets grounded in the **0.2.0 final** tree.
+2. This folder — architecture, ADRs, threat model, fixtures, and M0/M1 tickets
+   grounded in the **0.2.0** tree and the implemented M1 library modules.
 3. Older planning notes inside `handoff/RunSpecimen-Public-Agent-Research-and-Build-Plan.md`
    and `handoff/agent-permissions-brief.md` that treated a pre-release cut as
    current are **stale** for version identity. Treat engine identity as **0.2.0**
@@ -73,3 +186,4 @@ Tagline: **AI proposes. You decide.**
 - No live banking, payments, trades, or real subscription cancellations in the first flow.
 - Agents never type `APPROVE` and never pass `--human-invoked`.
 - RunSpecimen remains an orchestration / evidence layer, not an OS sandbox.
+- OnlyWhen M1 is library code in this tree; it is not a separate release or CLI.

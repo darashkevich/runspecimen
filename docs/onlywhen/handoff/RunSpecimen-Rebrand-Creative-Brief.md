@@ -4,7 +4,7 @@ Prepared for Yahor Darashkevich • 7 December 2026
 
 ## Recommendation
 
-Explore **Onlywhen** as the lead consumer brand, **ByYourSay** as the expressive alternative, and a refined **RunSpecimen** as the continuity option. Keep the existing RunSpecimen engine and developer identifiers stable while the consumer brand is tested.
+Explore **OnlyWhen** as the lead consumer brand, **ByYourSay** as the expressive alternative, and a refined **RunSpecimen** as the continuity option. Keep the existing RunSpecimen engine and developer identifiers stable while the consumer brand is tested.
 
 Lead line: **AI proposes. You decide.**
 
@@ -22,18 +22,18 @@ Criteria: understandable without developer vocabulary; room to expand beyond fin
 
 | Candidate | Why it works | Main tradeoff | Recommendation |
 |---|---|---|---|
-| **Onlywhen** | A natural expression of conditional authority: a change happens only when its conditions are satisfied. Strong copy potential | Can sound like scheduling without the descriptor; the term already appears in music and software-package contexts | Lead creative candidate, subject to name screening |
+| **OnlyWhen** | A natural expression of conditional authority: a change happens only when its conditions are satisfied. Strong copy potential | Can sound like scheduling without the descriptor; the term already appears in music and software-package contexts | Lead creative candidate, subject to name screening |
 | **ByYourSay** | Explicitly places the person in charge; no technical explanation required | Longer; a slightly unusual phrase, so spoken recall needs testing | Strong alternative for a more personal brand |
 | **Nodline** | Short, friendly and suggests a boundary crossed with a human nod | “Nod” is already used by an adjacent personal AI agent; a nod can also suggest casual approval | Reserve; deprioritize because of category proximity |
 | **RunSpecimen** | Preserves project recognition, package names, receipts and developer continuity | Longer and more technical; consumer explanation remains necessary | Keep as the engine name; fallback public brand |
 
-Use **Onlywhen**, rather than ONLYWHEN or OnlyWhen, in prose. Lowercase `onlywhen` is an optional wordmark treatment. Do not append “AI” to the core name; explain the category in the descriptor.
+Use **OnlyWhen** (capital O and W) in prose; this supersedes the earlier “Onlywhen” draft spelling. Lowercase `onlywhen` remains an optional wordmark / module-prefix treatment. Do not append “AI” to the core name; explain the category in the descriptor.
 
 ### Preliminary collision checks
 
 Live web discovery surfaced existing AI/software uses for **Ownsay**, **SayWhen**, **Holdpoint**, **WillMark**, **Ownstep** and **Yesbound**. These are useful examples of why a good-sounding name should not immediately become the brand. **Nod**, from n8n Labs, is particularly relevant to a possible Nodline name.
 
-For **Onlywhen**, discovery surfaced an existing scoped software package, `@hiisi/onlywhen`, and a music artist. For **ByYourSay**, this limited search did not surface a clear matching software product. Neither result establishes availability. No registrar, social-handle or official trademark-register clearance was completed. A third-party trademark listing also appeared for ONLYWHEN; it is not treated here as authoritative clearance or a legal conclusion.
+For **OnlyWhen**, discovery surfaced an existing scoped software package, `@hiisi/onlywhen`, and a music artist. For **ByYourSay**, this limited search did not surface a clear matching software product. Neither result establishes availability. No registrar, social-handle or official trademark-register clearance was completed. A third-party trademark listing also appeared for ONLYWHEN; it is not treated here as authoritative clearance or a legal conclusion.
 
 Before committing: check live domain registration and acquisition costs; exact and confusingly similar names in the relevant official registers, starting with EUIPO and the US if those are target markets; app stores; GitHub/package registries; and social handles. Do not select a name because a single `.ai` result appears unused. If the primary name cannot be used cleanly, return to naming rather than buying an awkward spelling.
 
@@ -41,7 +41,7 @@ Domain patterns to investigate, with availability unverified: `onlywhen.app`, `g
 
 ## 2. Three complete creative routes
 
-### Route A: Onlywhen — deliberate, warm, confident
+### Route A: OnlyWhen — deliberate, warm, confident
 
 **Positioning:** Let AI do the analysis. Keep the decision.
 
@@ -94,7 +94,7 @@ Domain patterns to investigate, with availability unverified: `onlywhen.app`, `g
 
 **Supporting lines:** “Give it a question. Keep the final say.” / “See the proposal before the change.”
 
-**Tradeoff:** warmer and more personal than Onlywhen, but less compact and potentially harder to repeat from memory. Test whether people hear and type it correctly.
+**Tradeoff:** warmer and more personal than OnlyWhen, but less compact and potentially harder to repeat from memory. Test whether people hear and type it correctly.
 
 ### Route C: RunSpecimen — precision with a human face
 
@@ -118,7 +118,7 @@ Domain patterns to investigate, with availability unverified: `onlywhen.app`, `g
 
 Recommended structure:
 
-- **Onlywhen** — public-facing app and website, if selected and cleared.
+- **OnlyWhen** — public-facing app and website, if selected and cleared.
 - **RunSpecimen** — existing engine, CLI, contract and receipt terminology in developer documentation.
 - Temporary About-page endorsement: “Built on RunSpecimen.” Use only after integration is actually implemented; avoid suggesting a separate company or certification.
 
@@ -177,7 +177,7 @@ Voice: clear and assured. Use “your files,” “this change,” “review,”
 
 Avoid claims such as “controls every AI on your Mac,” “100% safe,” “nothing ever leaves your device,” “works with all agents,” “bank-grade,” or “guaranteed savings.” “Local-first” needs an explicit account of cloud model traffic. A verified run is not a certification of the whole device.
 
-### Landing page draft: Onlywhen preview
+### Landing page draft: OnlyWhen preview
 
 **Eyebrow:** A preview for personal AI agents
 
@@ -215,7 +215,7 @@ Do not invent testimonials, user counts, partner logos, certifications or compat
 
 **Short launch post:**
 
-“I’m building Onlywhen: a way to let a supported AI agent analyze selected files, show its evidence and propose a change for human review. The first workflow is deliberately small: financial CSVs and one local budget-file update. AI proposes. You decide. Preview details: [canonical URL].”
+“I’m building OnlyWhen: a way to let a supported AI agent analyze selected files, show its evidence and propose a change for human review. The first workflow is deliberately small: financial CSVs and one local budget-file update. AI proposes. You decide. Preview details: [canonical URL].”
 
 Replace the working name after selection. Replace the URL placeholder only after a real destination exists. Do not post this automatically.
 
@@ -233,7 +233,7 @@ Keep the supported-workflow descriptor nearby; campaign shorthand must not becom
 
 “Hi [first name],
 
-I’m developing Onlywhen, a consumer interface for the permission and approval work behind RunSpecimen.
+I’m developing OnlyWhen, a consumer interface for the permission and approval work behind RunSpecimen.
 
 The first workflow lets a supported agent analyze selected financial CSVs, explain its findings and propose a specific local budget-file change. You review the proposal and use the existing human approval flow before that change runs.
 
@@ -291,7 +291,7 @@ Finish production marks as vectors after choosing a route. AI-generated boards a
 
 ### Handoff for Grok Bot
 
-Own positioning, the naming shortlist, collision-screen evidence, user-test script, copy and the asset inventory. Treat Onlywhen as a working creative preference, not an approved rename. Keep claims aligned with actual supported scope. Produce a one-page final brief after the user's direction and name screening; do not initiate domain purchases or external outreach from this brainstorm.
+Own positioning, the naming shortlist, collision-screen evidence, user-test script, copy and the asset inventory. Treat OnlyWhen as the chosen consumer spelling (capital O and W); domain/trademark clearance remains open. Keep claims aligned with actual supported scope. Produce a one-page final brief after the user's direction and name screening; do not initiate domain purchases or external outreach from this brainstorm.
 
 ### Handoff for Grok Build
 
@@ -308,7 +308,7 @@ Primary product/package pages used for the preliminary name collision filter:
 - Nod: https://nod.n8n.io/ and https://blog.n8n.io/meet-nod/
 - Ownstep: https://ownstep.com.au/
 - Yesbound: https://www.yesbound.com/
-- Existing scoped Onlywhen package: https://jsr.io/@hiisi/onlywhen/doc
+- Existing scoped OnlyWhen package: https://jsr.io/@hiisi/onlywhen/doc
 - Existing music-name use: https://www.last.fm/music/ONLYWHEN
 
 These are limited live discovery results as of 7 December 2026. Names, domains, trademarks and handles remain unapproved and unreserved. No independent visual audit of the current RunSpecimen app/logo was completed; the creative routes are new explorations based on the product/build brief from this conversation.

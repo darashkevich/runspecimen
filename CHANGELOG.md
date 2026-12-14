@@ -4,6 +4,13 @@
 
 - Post-publish: Homebrew formula (in-tree and tap) pins the published `0.2.0`
   sdist; release identity docs record the `0.2.0` checksums.
+- OnlyWhen M1 library modules in-tree (`src/runspecimen/onlywhen_*.py`):
+  session/grant/proposal schemas (OW-M1-01), deterministic policy pack
+  (OW-M1-02), immutable snapshot ingestion (OW-M1-03), financial CSV fixture
+  pack (OW-M1-04), evidence-backed findings (OW-M1-05), budget proposal +
+  rehearsal (OW-M1-06), approve-lifecycle dry integration (OW-M1-07), and
+  Activity / live Outcome Check wiring (OW-M1-08). Docs entry point:
+  `docs/onlywhen/README.md`. Not a separate package, CLI, or published release.
 
 ## 0.2.0 - 2026-12-07
 

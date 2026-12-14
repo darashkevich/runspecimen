@@ -3,6 +3,11 @@
 
 Mac product design handoff · 7 December 2026 · For Grok Bot and Grok Build
 
+Library / ticket status for agents: OW-M1-01 … OW-M1-08 are Implemented under
+`src/runspecimen/onlywhen_*.py`. Start from [`docs/onlywhen/README.md`](../README.md).
+This handoff remains the Mac UX and product-decision brief; it is not the
+library API guide. Spelling is **OnlyWhen** (not “Onlywhen”).
+
 ## Decisions and open questions
 
 Use **OnlyWhen** with a capital O and W for the consumer app. Use the warm ivory, ink and vermilion direction from the original concept. The **7-day free trial** is decided. The original document’s spelling and alternative brand routes are superseded. Keep RunSpecimen as the engine and preserve existing CLI, package, identifiers, signatures, state paths, receipts and developer links during this design phase.

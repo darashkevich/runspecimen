@@ -64,6 +64,14 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 - [macOS companion helper](apps/macos-companion/README.md) — `com.darashkevich.runspecimen.companion` (not MAS packaging / PR #6)
 - [macOS app](apps/macos/README.md) — native SwiftUI companion (sandbox-first; see `APP_STORE.md`)
 
+## OnlyWhen
+
+OnlyWhen is the consumer product direction on this engine: typed proposals from
+selected immutable copies, human Terminal `APPROVE`, separate execution and
+Outcome Check. M1 library modules (`src/runspecimen/onlywhen_*.py`) and
+synthetic fixtures live in-tree; there is no separate OnlyWhen CLI or release.
+Entry point: [docs/onlywhen/README.md](docs/onlywhen/README.md).
+
 ## Install
 
 ### From PyPI

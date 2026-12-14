@@ -8,16 +8,30 @@
 
 ## Purpose
 
-Wire the Activity UI model so authorize, execute, and verify stay **distinct**:
+Wire the Activity UI model so authorize, execute, and verify stay **distinct**.
+Legal forward transitions match `_ALLOWED_TRANSITIONS` in
+`onlywhen_activity.py` (illegal jumps refuse):
 
-```text
-proposed → awaiting_auth → authorized → executing → executed → verified
-```
+| From | Allowed next states |
+|---|---|
+| `proposed` | `card_opened`, `rehearsed`, `awaiting_auth`, `expired`, `rejected` |
+| `card_opened` | `rehearsed`, `awaiting_auth`, `expired`, `rejected` |
+| `rehearsed` | `awaiting_auth`, `expired`, `rejected` |
+| `awaiting_auth` | `authorized`, `expired`, `rejected`, `revoked` |
+| `authorized` | `executing`, `failed`, `revoked`, `expired`, `conflicted` |
+| `executing` | `executed`, `failed`, `outcome_unknown`, `conflicted` |
+| `executed` | `verified`, `outcome_unknown`, `failed`, `conflicted` |
+| `verified`, `failed`, `outcome_unknown`, `rejected`, `expired`, `revoked`, `conflicted` | _(none — terminal)_ |
 
-Terminal failures: `failed`, `outcome_unknown`, `rejected`, `expired`,
-`revoked`, `conflicted`. Green **verified** appears only after a **live**
-Outcome Check bound to the authorized run and the M1-07 chained
-`promote_started` / `promote_completed` events.
+Primary happy path: `proposed` → `card_opened` → `rehearsed` →
+`awaiting_auth` → `authorized` → `executing` → `executed` → `verified`
+(early states may skip ahead to `awaiting_auth` when the transition is
+allowed).
+
+Green **verified** appears only after a **live** Outcome Check
+(`verify_and_seal_budget_activity`) bound to the authorized run and the M1-07
+chained `promote_started` / `promote_completed` events that form the engine
+trailing promote trail after `certificate_issued`.
 
 Closes the public `OutcomeCheckSuccess` mint from OW-M1-06: inventing a
 digest can no longer seal verified Activity (threat-model **T10**).
@@ -30,9 +44,9 @@ protected-mode / Docker-proof refusals.
 
 | Check | Expected |
 |---|---|
-| Distinct states | Authorize (`awaiting_auth` / `authorized`) ≠ execute (`executing` / `executed`) ≠ verify (`verified`) |
-| Green verified | Only after live Outcome Check success fixture |
-| Unknown outcome | `outcome_unknown` requires `needs_reconciliation=True` |
+| Distinct states | Authorize (`awaiting_auth` / `authorized`) ≠ execute (`executing` / `executed`) ≠ verify (`verified`); early UI states `proposed` / `card_opened` / `rehearsed` are separate and never verified |
+| Green verified | Only via `verify_and_seal_budget_activity` after live `verify_run_receipt` + trailing promote pair + pre-mint live re-check (not a synthetic success fixture) |
+| Unknown outcome | `activity_outcome_unknown` / `outcome_unknown` always sets `needs_reconciliation=True` |
 
 ## Live Outcome Check
 
@@ -85,15 +99,20 @@ type. OnlyWhen does **not** fork this checker — it calls the engine.
 
 ## State helpers
 
+Public constructors in `onlywhen_activity.py`:
+
 - `activity_proposed` / `activity_awaiting_auth` / `activity_authorized`
 - `activity_executing` / `activity_executed`
 - `activity_failed` / `activity_outcome_unknown`
-- `derive_budget_activity_state` — honest view from binding + events (never
-  mints verified)
+- `derive_budget_activity_state` — honest view from binding + events + phase
+  (never mints verified; `promote_started` without `promote_completed` →
+  `outcome_unknown`)
 - `assert_activity_transition_allowed` / `transition_record`
+- `verify_and_seal_budget_activity` — sole public path to `state=verified`
 
-`open_proposal_card` (OW-M1-06) still returns `card_opened` with
-`verified=False`.
+There is no `activity_card_opened` / `activity_rehearsed` helper in this
+module: `open_proposal_card` (OW-M1-06) returns `card_opened` with
+`verified=False`. `activity_state_is_verified` re-validates a sealed view.
 
 ## Tests
 
