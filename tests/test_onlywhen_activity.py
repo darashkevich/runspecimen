@@ -275,8 +275,61 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         )
         self.assertEqual(derived.state, ACTIVITY_STATE_EXECUTED)
         self.assertFalse(derived.verified)
+        self.assertFalse(derived.needs_reconciliation)
         self.assertFalse(activity_state_is_verified(derived))
         self.assertIsNotNone(derived.promote_completed_event_hash)
+
+    def test_derive_after_live_rollback_is_not_clean_executed(self) -> None:
+        # P2 regression (a): promote then restore before-bytes → not clean executed.
+        proposal, binding = self._prepare_approve_and_promote()
+        self.live_path.write_bytes(self.live_bytes)
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTED, False),
+        )
+        self.assertTrue(
+            derived.state == ACTIVITY_STATE_OUTCOME_UNKNOWN
+            or (
+                derived.state == ACTIVITY_STATE_EXECUTED
+                and derived.needs_reconciliation is True
+            ),
+            msg=f"expected reconciling derive after rollback, got {derived}",
+        )
+
+    def test_derive_orphan_promote_completed_is_not_clean_executed(self) -> None:
+        # P2 regression (b): promote_completed without promote_started → not clean.
+        proposal, binding = self._prepare_approve_and_promote()
+
+        class _FakeRec:
+            def __init__(self, event_hash: str, body: dict) -> None:
+                self.event_hash = event_hash
+                self.body = body
+
+        completed = _FakeRec(
+            "c" * 64,
+            {
+                "after_digest": _sha256_file(self.live_path),
+                "before_digest": "b" * 64,
+            },
+        )
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            return_value=(None, completed),
+        ):
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTED, False),
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(derived.needs_reconciliation)
 
     def test_verify_before_promote_refuses(self) -> None:
         proposal = self._proposal_for_live_budget()

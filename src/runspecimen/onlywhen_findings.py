@@ -15,16 +15,16 @@ CSV loads reuse ``onlywhen_snapshots.read_workspace_relpath_bytes`` via
 Prose / serializer gate
 -----------------------
 Free-text prose (title, summary, labels, calculation expression / step
-labels) is **allowlisted** after NFKC to ASCII printable, the euro sign, and
-Latin-1 Supplement / Latin Extended-A **letters**. Disallowed scripts and
-symbol sets fail closed. An alphanumeric **skeleton** check (kept on top)
-refuses banned claim phrases such as \"verified savings\", including when
-split across fields. Joint checks (construct / serialize / deserialize):
-(1) each non-evidence string alone; (2) full payload-walk concat; (3)
-prose-only concat in **canonical render order**
-(``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
-step labels) plus every contiguous sliding window of that list;
-(4) ordered pairs over that same canonical prose list (not dict key
+labels) is **allowlisted** after NFKC to ASCII printable, the euro and
+pound signs, and Latin-1 Supplement / Latin Extended-A **letters**.
+Disallowed scripts and symbol sets fail closed. An alphanumeric
+**skeleton** check (kept on top) refuses banned claim phrases such as
+\"verified savings\", including when split across fields. Joint checks
+(construct / serialize / deserialize): (1) each non-evidence string alone;
+(2) full payload-walk concat; (3) prose-only concat in **canonical render
+order** (``finding_id``, ``title``, ``summary``, ``labels``,
+``expression``, step labels) plus every contiguous sliding window of that
+list; (4) ordered pairs over that same canonical prose list (not dict key
 order) **and** ordered pairs over the payload-walk strings, each in
 **both concat directions**. Renderers must display prose in that
 canonical order via ``finding_prose_display_lines`` /
@@ -788,48 +788,101 @@ def _assert_finding_arithmetic_invariant(
 
 # --- Prose money-figure parser (whole-token; fail closed on ambiguity) -----
 #
-# A span counts as money when:
-#   * it is adjacent to a currency marker (EUR/USD/GBP/CHF/€), or
-#   * it has exactly two decimal digits (`.` or `,`) and is not part of a
-#     date, version context, or identifier token.
-# Grouped thousands (space / nbsp / thin / narrow-nbsp / apostrophe / `.` /
-# `,`) are parsed as one number. Ambiguous forms refuse rather than matching
-# a suffix.
+# Structural money token (not form-by-form patches):
+#   [sign?] [currency?] [sign?] NUMBER [sign?] [currency?] [sign?]
+# with parentheses as wrapping signs. Any sign anywhere in the expanded
+# token refuses (domain is non-negative). Currency markers include known
+# ISO 4217 letter codes, unknown uppercase 3-letter tokens (refuse),
+# ``€`` / ``$`` / ``£`` / ``¥`` / ``₹`` / ``₩``, and letter-glued dollars
+# (``US$``, ``CA$``, ``A$``, ``HK$``, ``NZ$``). When a marker is present it
+# must match ``finding.currency`` (unknown markers refuse).
+#
+# Money scanning runs on the **same NFKC-normalized text** the prose
+# allowlist checks, so fullwidth / compatibility hyphens cannot bypass
+# sign detection. Sign characters are derived from Unicode (all ``Pd``
+# dashes, ``U+2212``, and any code point whose NFKC form is ``-`` or
+# ``+``) — not a hand-maintained shortlist.
+#
+# A span counts as money when the expanded token has a currency marker, or
+# the number is two-decimal / grouped. Patterns use ASCII digits ``[0-9]``
+# only. Identifier-glued hyphens (``charge-99.00``), dates, and version
+# contexts are excluded.
 _PROSE_GROUP_CHARS = "\u00a0\u2009\u202f'\u2019\u2018"
-_PROSE_NUM_BODY_RE = re.compile(
-    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+(?:[.,]\d{2})?"
-    r"|"
-    r"\d+[.,]\d{2}"
-    r"|"
-    r"\d+"
+_PROSE_GROUP_CLASS = r"\s\u00a0\u2009\u202f'\u2019\u2018.,"
+
+
+def _derive_prose_sign_chars() -> frozenset[str]:
+    """All dash/plus-like signs: Unicode ``Pd``, ``U+2212``, NFKC→``-``/``+``."""
+    signs: set[str] = {"\u2212"}
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        ch = chr(cp)
+        if unicodedata.category(ch) == "Pd":
+            signs.add(ch)
+        nfkc = unicodedata.normalize("NFKC", ch)
+        if nfkc in {"-", "+"}:
+            signs.add(ch)
+    return frozenset(signs)
+
+
+_PROSE_SIGN_CHARS: frozenset[str] = _derive_prose_sign_chars()
+_PROSE_CURRENCY_SYMBOL_TO_CODE: dict[str, str] = {
+    "€": "EUR",
+    "$": "USD",
+    "£": "GBP",
+    "¥": "JPY",
+    "₹": "INR",
+    "₩": "KRW",
+    "US$": "USD",
+    "CA$": "CAD",
+    "A$": "AUD",
+    "HK$": "HKD",
+    "NZ$": "NZD",
+}
+_PROSE_CURRENCY_SYMBOLS: frozenset[str] = frozenset(
+    {"€", "$", "£", "¥", "₹", "₩"}
 )
-_PROSE_CURRENCY_AMOUNT_RE = re.compile(
-    r"(?i)"
-    r"(?:(?P<cpre>EUR|USD|GBP|CHF|€)\s*(?P<npre>"
-    + _PROSE_NUM_BODY_RE.pattern
-    + r"))"
+# Longest-first letter-glued dollar prefixes (ASCII letters + ``$``).
+_PROSE_PREFIXED_DOLLARS: tuple[str, ...] = ("US$", "CA$", "HK$", "NZ$", "A$", "$")
+# ASCII digits only — do not use ``\d`` (would match Arabic-Indic etc.).
+_PROSE_NUM_CANDIDATE_RE = re.compile(
+    r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+(?:[.,][0-9]{2})?"
     r"|"
-    r"(?:(?P<npost>"
-    + _PROSE_NUM_BODY_RE.pattern
-    + r")\s*(?P<cpost>EUR|USD|GBP|CHF|€))"
-)
-_PROSE_BARE_2DEC_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])"
-    r"(?:"
-    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+[.,]\d{2}"
+    r"[0-9]+[.,][0-9]{2}"
     r"|"
-    r"\d+[.,]\d{2}"
-    r")"
-    r"(?![A-Za-z0-9_.-])"
+    r"[0-9]+"
 )
 _PROSE_DATE_RE = re.compile(
-    r"\b\d{4}-\d{2}-\d{2}\b"
-    r"|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"
-    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b"
+    r"|\b[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4}\b"
+    r"|\b[0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4}\b"
 )
 _PROSE_VERSION_PREFIX_RE = re.compile(
     r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*$"
 )
+_PROSE_ISO_CODE_RE = re.compile(r"[A-Za-z]{3}")
+
+
+def _ascii_digit_str(value: str) -> bool:
+    """True when ``value`` is non-empty and contains only ASCII digits."""
+    return bool(value) and all("0" <= ch <= "9" for ch in value)
+
+
+def _map_prose_currency_marker(marker: str) -> str:
+    """Map a prose currency marker to an ISO code; unknown markers refuse."""
+    key = marker.strip()
+    mapped = _PROSE_CURRENCY_SYMBOL_TO_CODE.get(key)
+    if mapped is None:
+        mapped = _PROSE_CURRENCY_SYMBOL_TO_CODE.get(key.upper())
+    if mapped is None:
+        upper = key.upper()
+        if upper in KNOWN_ISO4217_CODES:
+            return upper
+        raise OnlyWhenFindingError(
+            f"unrecognized prose currency marker {marker!r}"
+        )
+    return mapped
 
 
 def _parse_prose_money_number_body(body: str) -> Decimal:
@@ -854,7 +907,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             # US-style 1,234.56
             frac = normalized[last_dot + 1 :]
             left = normalized[:last_dot]
-            if not (frac.isdigit() and len(frac) == 2):
+            if not (_ascii_digit_str(frac) and len(frac) == 2):
                 raise OnlyWhenFindingError(
                     f"ambiguous money figure {original!r}"
                 )
@@ -864,7 +917,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             # EU-style 1.234,56
             frac = normalized[last_comma + 1 :]
             left = normalized[:last_comma]
-            if not (frac.isdigit() and len(frac) == 2):
+            if not (_ascii_digit_str(frac) and len(frac) == 2):
                 raise OnlyWhenFindingError(
                     f"ambiguous money figure {original!r}"
                 )
@@ -873,7 +926,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
     elif last_comma >= 0:
         frac = normalized[last_comma + 1 :]
         left = normalized[:last_comma]
-        if frac.isdigit() and len(frac) == 2:
+        if _ascii_digit_str(frac) and len(frac) == 2:
             int_part = left.replace(".", "").replace(" ", "")
             frac_part = frac
         else:
@@ -884,7 +937,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
     elif last_dot >= 0:
         frac = normalized[last_dot + 1 :]
         left = normalized[:last_dot]
-        if frac.isdigit() and len(frac) == 2:
+        if _ascii_digit_str(frac) and len(frac) == 2:
             int_part = left.replace(",", "").replace(" ", "")
             frac_part = frac
         else:
@@ -896,7 +949,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
         int_part = normalized.replace(" ", "")
         frac_part = "00"
 
-    if not int_part.isdigit():
+    if not _ascii_digit_str(int_part):
         raise OnlyWhenFindingError(
             f"ambiguous money figure {original!r}"
         )
@@ -919,61 +972,488 @@ def _prose_range_excluded(
     return False
 
 
-def _prose_identifier_boundary(text: str, start: int, end: int) -> bool:
-    """True when the span is glued to an identifier-like character."""
-    if start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_-"):
-        return True
-    if end < len(text) and (text[end].isalnum() or text[end] in "_-"):
-        return True
-    return False
-
-
 def _prose_version_context(text: str, start: int) -> bool:
     return _PROSE_VERSION_PREFIX_RE.search(text[:start]) is not None
 
 
-def _money_figures_in_text(text: str) -> list[Decimal]:
-    """Extract money figures from free prose (whole tokens; fail closed)."""
+def _prose_number_is_money_shaped(body: str) -> bool:
+    """True when ``body`` is two-decimal or grouped (bare money forms)."""
+    if re.fullmatch(
+        r"[0-9]+[.,][0-9]{2}"
+        r"|[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+(?:[.,][0-9]{2})?",
+        body,
+    ):
+        return True
+    if re.fullmatch(
+        r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+",
+        body,
+    ):
+        return True
+    return False
+
+
+def _prose_letter_code_is_marker(code: str) -> bool:
+    """True when a 3-letter token is a currency marker (known or unknown UPPER)."""
+    if code.upper() in KNOWN_ISO4217_CODES:
+        return True
+    # Unknown uppercase ISO-looking tokens must not degrade to bare money.
+    return len(code) == 3 and code.isalpha() and code.isupper()
+
+
+def _prose_currency_at(text: str, index: int, *, facing: str) -> tuple[str, int, int] | None:
+    """Match a currency marker touching ``index``.
+
+    ``facing='left'``: marker ends at ``index`` (exclusive end).
+    ``facing='right'``: marker starts at ``index``.
+    Returns ``(raw_marker, start, end)`` or ``None``.
+    """
+    if facing == "right":
+        rest = text[index:]
+        upper = rest.upper()
+        for prefix in _PROSE_PREFIXED_DOLLARS:
+            if upper.startswith(prefix.upper() if prefix != "$" else "$"):
+                # Preserve exact slice length (``$`` / ``A$`` / ``US$``).
+                raw = rest[: len(prefix)]
+                # Letter-glued dollars may sit after letters (``US$``).
+                return raw, index, index + len(prefix)
+        if rest[:1] in _PROSE_CURRENCY_SYMBOLS:
+            return rest[0], index, index + 1
+        match = _PROSE_ISO_CODE_RE.match(rest)
+        if match and _prose_letter_code_is_marker(match.group(0)):
+            # Letter codes need a left boundary (not mid-word).
+            if index > 0 and text[index - 1].isalpha():
+                return None
+            end = index + match.end()
+            if end < len(text) and text[end].isalpha():
+                return None
+            return match.group(0), index, end
+        return None
+
+    # facing == "left": scan backwards from index
+    # Prefixed dollars / symbols ending at index.
+    for prefix in _PROSE_PREFIXED_DOLLARS:
+        start = index - len(prefix)
+        if start < 0:
+            continue
+        chunk = text[start:index]
+        if chunk.upper() == prefix.upper() or (
+            prefix == "$" and chunk == "$"
+        ):
+            # ``US$`` may be preceded by non-letters; letter codes for ISO
+            # are handled below. Prefixed dollars intentionally allow a
+            # letter run that is part of the marker itself only.
+            return chunk, start, index
+    if index >= 1 and text[index - 1] in _PROSE_CURRENCY_SYMBOLS:
+        return text[index - 1], index - 1, index
+    if index >= 3:
+        chunk = text[index - 3 : index]
+        if _PROSE_ISO_CODE_RE.fullmatch(chunk) and _prose_letter_code_is_marker(
+            chunk
+        ):
+            start = index - 3
+            if start > 0 and text[start - 1].isalpha():
+                return None
+            return chunk, start, index
+    return None
+
+
+def _prose_is_letter_or_number(ch: str) -> bool:
+    """True for Unicode letter (``L*``) or number (``N*``) characters."""
+    if not ch:
+        return False
+    cat = unicodedata.category(ch)
+    return cat.startswith("L") or cat.startswith("N")
+
+
+def _prose_skip_space_left(text: str, idx: int) -> int:
+    probe = idx
+    while probe > 0 and (
+        text[probe - 1] == " "
+        or ord(text[probe - 1]) in {0x00A0, 0x2009, 0x202F}
+    ):
+        probe -= 1
+    return probe
+
+
+def _prose_skip_space_right(text: str, idx: int) -> int:
+    probe = idx
+    while probe < len(text) and (
+        text[probe] == " "
+        or ord(text[probe]) in {0x00A0, 0x2009, 0x202F}
+    ):
+        probe += 1
+    return probe
+
+
+def _prose_infix_plus_right(text: str, plus_idx: int) -> bool:
+    """True when ``+`` at ``plus_idx`` introduces another amount (arithmetic)."""
+    if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
+        return False
+    after = _prose_skip_space_right(text, plus_idx + 1)
+    if after < len(text) and text[after].isdigit():
+        return True
+    nxt = _prose_currency_at(text, after, facing="right")
+    if nxt is None:
+        return False
+    _raw, _cs, ce = nxt
+    probe_num = _prose_skip_space_right(text, ce)
+    return probe_num < len(text) and text[probe_num].isdigit()
+
+
+def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
+    """True when ``+`` at ``plus_idx`` follows a prior amount (arithmetic)."""
+    if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
+        return False
+    prev = plus_idx - 1
+    while prev >= 0 and (
+        text[prev] == " " or ord(text[prev]) in {0x00A0, 0x2009, 0x202F}
+    ):
+        prev -= 1
+    return prev >= 0 and text[prev].isdigit()
+
+
+def _prose_paren_encloses_only_token(
+    text: str, open_idx: int, token_start: int, token_end: int
+) -> bool:
+    """True when ``(`` at ``open_idx`` wraps only this money token (no other N/L)."""
+    depth = 0
+    for k in range(open_idx, len(text)):
+        ch = text[k]
+        if ch == "(":
+            depth += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth != 0:
+                continue
+            for p in range(open_idx + 1, k):
+                if token_start <= p < token_end:
+                    continue
+                if _prose_is_letter_or_number(text[p]):
+                    return False
+            return True
+        if depth == 1 and _prose_is_letter_or_number(ch):
+            if not (token_start <= k < token_end):
+                return False
+    return False
+
+
+def _prose_is_arrow_dash(text: str, idx: int, *, facing: str) -> bool:
+    """True when a dash at ``idx`` is a textual arrow, not a money sign.
+
+    ``facing='left'``: recognize ``->`` toward the token (with whitespace
+    after ``>``, as in ``match -> 12.00``) and ``<-`` further outward.
+    ``facing='right'``: recognize only ``->`` with whitespace after ``>``.
+    Trailing ``€12.00<-`` keeps the dash as a money sign (``<`` is a
+    separator).
+    """
+    if idx < 0 or idx >= len(text):
+        return False
+    if unicodedata.normalize("NFKC", text[idx]) != "-":
+        return False
+    if idx + 1 < len(text) and text[idx + 1] == ">":
+        after = idx + 2
+        if after >= len(text):
+            return True
+        return text[after] == " " or ord(text[after]) in {
+            0x00A0,
+            0x2009,
+            0x202F,
+        }
+    if facing == "left" and idx > 0 and text[idx - 1] == "<":
+        return True
+    return False
+
+
+def _prose_neighborhood_is_signed(
+    text: str, token_start: int, token_end: int
+) -> bool:
+    """Fail-closed signed check: walk out across non-letter/non-number chars.
+
+    After a money token is identified, walk left and right through every
+    character that is not Unicode ``L*`` / ``N*``. If a ``_PROSE_SIGN_CHARS``
+    code point is reached before a letter/number, the token is signed.
+    Parentheses that wrap only this token also count as signed. Infix
+    ``+`` between amounts is arithmetic (not a money sign). Textual arrows
+    ``->`` / ``<-`` are not money signs. Formula prose
+    ``(€12.00 + €18.00 + €9.00)`` is not treated as signing each addend.
+    """
+    # Walk left across punctuation / symbols / spaces / signs.
+    i = token_start - 1
+    while i >= 0:
+        ch = text[i]
+        if _prose_is_letter_or_number(ch):
+            break
+        if ch in _PROSE_SIGN_CHARS:
+            if _prose_is_arrow_dash(text, i, facing="left"):
+                i -= 1
+                continue
+            if _prose_infix_plus_left(text, i):
+                break
+            return True
+        if ch == "(":
+            if _prose_paren_encloses_only_token(
+                text, i, token_start, token_end
+            ):
+                return True
+            # Non-enclosing ``(`` (formula / noise): keep walking for signs.
+            i -= 1
+            continue
+        i -= 1
+
+    # Walk right.
+    j = token_end
+    while j < len(text):
+        ch = text[j]
+        if _prose_is_letter_or_number(ch):
+            break
+        if ch in _PROSE_SIGN_CHARS:
+            if _prose_is_arrow_dash(text, j, facing="right"):
+                j += 1
+                continue
+            if _prose_infix_plus_right(text, j):
+                break
+            return True
+        if ch == ")":
+            # Enclosing ``)``: find matching ``(`` to the left of the token.
+            k = token_start - 1
+            enclosed = False
+            while k >= 0 and not _prose_is_letter_or_number(text[k]):
+                if text[k] == "(":
+                    if _prose_paren_encloses_only_token(
+                        text, k, token_start, token_end
+                    ):
+                        return True
+                    enclosed = True
+                    break
+                k -= 1
+            # Non-enclosing ``)``: keep walking for trailing signs
+            # (``€12.00)-``).
+            if not enclosed:
+                j += 1
+                continue
+            break
+        j += 1
+
+    return False
+
+
+def _expand_prose_money_token(
+    text: str, num_start: int, num_end: int
+) -> tuple[int, int, bool, list[str]]:
+    """Expand a number span into a money token.
+
+    Returns ``(token_start, token_end, signed, currency_markers)``.
+    Identifier-glued hyphens (``charge-99.00``) are not treated as signs and
+    are not consumed; callers should skip those numbers as non-money.
+
+    Immediate adjacent signs set ``signed``; separator-tolerant signed
+    detection is applied afterward via ``_prose_neighborhood_is_signed``.
+    """
+    start = num_start
+    end = num_end
+    signed = False
+    markers: list[str] = []
+
+    def _is_id_glued_hyphen(pos: int) -> bool:
+        """True when ``text[pos]`` is a dash-like sign glued to an identifier."""
+        if pos < 0 or pos >= len(text):
+            return False
+        ch = text[pos]
+        # Only hyphen-like signs participate in identifier glue; ``+`` does not.
+        if ch not in _PROSE_SIGN_CHARS:
+            return False
+        if unicodedata.normalize("NFKC", ch) != "-":
+            return False
+        return pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_")
+
+    # Grow left: spaces, then minus-type sign or currency (not bare '(' yet).
+    growing = True
+    while growing:
+        growing = False
+        probe = _prose_skip_space_left(text, start)
+        if probe <= 0:
+            break
+        cursor = probe - 1
+        if text[cursor] in _PROSE_SIGN_CHARS:
+            if _prose_infix_plus_left(text, cursor):
+                break
+            if _is_id_glued_hyphen(cursor):
+                # ``EUR-12.00``: hyphen after a currency marker is a sign,
+                # not identifier glue (unlike ``charge-99.00``).
+                cur_hit = _prose_currency_at(text, cursor, facing="left")
+                if cur_hit is None:
+                    break
+                raw, m_start, m_end = cur_hit
+                if m_end != cursor:
+                    break
+                markers.append(raw)
+                signed = True
+                start = m_start
+                growing = True
+                continue
+            signed = True
+            start = cursor
+            growing = True
+            continue
+        hit = _prose_currency_at(text, probe, facing="left")
+        if hit is not None:
+            raw, m_start, m_end = hit
+            if m_end != probe:
+                break
+            markers.append(raw)
+            start = m_start
+            growing = True
+            continue
+        break
+
+    # Grow right: spaces, then minus-type sign or currency (not bare ')' yet).
+    growing = True
+    while growing:
+        growing = False
+        cursor = _prose_skip_space_right(text, end)
+        if cursor >= len(text):
+            break
+        if text[cursor] in _PROSE_SIGN_CHARS:
+            if _prose_infix_plus_right(text, cursor):
+                break
+            signed = True
+            end = cursor + 1
+            growing = True
+            continue
+        hit = _prose_currency_at(text, cursor, facing="right")
+        if hit is not None:
+            raw, _m_start, m_end = hit
+            markers.append(raw)
+            end = m_end
+            growing = True
+            continue
+        break
+
+    # Matched parentheses tightly wrapping the expanded token → signed.
+    left = _prose_skip_space_left(text, start)
+    right = _prose_skip_space_right(text, end)
+    if (
+        left > 0
+        and text[left - 1] == "("
+        and right < len(text)
+        and text[right] == ")"
+        and _prose_paren_encloses_only_token(
+            text, left - 1, start, end
+        )
+    ):
+        signed = True
+        start = left - 1
+        end = right + 1
+
+    return start, end, signed, markers
+
+
+def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
+    """Extract ``(amount, currency_or_None)`` from free prose (fail closed).
+
+    Builds structural money tokens around ASCII number candidates: optional
+    signs and currency markers on either side (any order). Any sign refuses.
+
+    Scans the **NFKC-normalized** form of ``text`` (same surface as the prose
+    allowlist) so compatibility hyphens cannot bypass sign detection.
+    """
     if not isinstance(text, str) or not text:
         return []
 
+    text = unicodedata.normalize("NFKC", text)
+
     excluded = [(m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)]
     covered: list[tuple[int, int]] = []
-    out: list[Decimal] = []
+    out: list[tuple[Decimal, str | None]] = []
 
-    def _cover(start: int, end: int) -> bool:
+    def _already_covered(start: int, end: int) -> bool:
         for c_start, c_end in covered:
             if start < c_end and end > c_start:
                 return True
-        covered.append((start, end))
         return False
 
-    for match in _PROSE_CURRENCY_AMOUNT_RE.finditer(text):
-        start, end = match.start(), match.end()
-        if _prose_range_excluded(start, end, excluded):
+    for match in _PROSE_NUM_CANDIDATE_RE.finditer(text):
+        num_start, num_end = match.start(), match.end()
+        body = match.group(0)
+        if _prose_range_excluded(num_start, num_end, excluded):
             continue
-        if _prose_identifier_boundary(text, start, end):
+        if _prose_version_context(text, num_start):
             continue
-        if _prose_version_context(text, start):
-            continue
-        body = match.group("npre") or match.group("npost")
-        if body is None:
-            continue
-        if _cover(start, end):
-            continue
-        out.append(_parse_prose_money_number_body(body))
 
-    for match in _PROSE_BARE_2DEC_RE.finditer(text):
-        start, end = match.start(), match.end()
-        if _prose_range_excluded(start, end, excluded):
+        # Identifier-glued hyphen before the number (charge-99.00): not money.
+        # Exception: hyphen after a currency marker (EUR-12.00) is a sign —
+        # leave that to token expansion.
+        if num_start > 0 and text[num_start - 1] in _PROSE_SIGN_CHARS:
+            hy = num_start - 1
+            if unicodedata.normalize("NFKC", text[hy]) == "-" and hy > 0 and (
+                text[hy - 1].isalnum() or text[hy - 1] == "_"
+            ):
+                cur_hit = _prose_currency_at(text, hy, facing="left")
+                if cur_hit is None or cur_hit[2] != hy:
+                    continue
+
+        token_start, token_end, signed, markers = _expand_prose_money_token(
+            text, num_start, num_end
+        )
+
+        money_shaped = _prose_number_is_money_shaped(body)
+        if not markers and not money_shaped:
+            # Plain integers count only when currency-adjacent.
             continue
-        if _prose_identifier_boundary(text, start, end):
+
+        # Fail-closed neighborhood walk (signs across any non-L*/N* separators).
+        if markers or money_shaped:
+            if _prose_neighborhood_is_signed(text, token_start, token_end):
+                signed = True
+
+        # Signed money-shaped / currency-adjacent tokens refuse before glue
+        # skips (``-12.00`` is signed money, not an identifier).
+        if signed and (markers or money_shaped):
+            if _already_covered(token_start, token_end):
+                continue
+            covered.append((token_start, token_end))
+            # Prefer a span that includes the nearby sign when walking finds it.
+            refuse_start, refuse_end = token_start, token_end
+            raise OnlyWhenFindingError(
+                "free prose contains signed money figure "
+                f"{text[refuse_start:refuse_end]!r}; amounts must be non-negative"
+            )
+
+        # If expansion found no currency and the number is glued to letters
+        # on the left (other than via a currency marker), skip — e.g. ``v1.00``
+        # already handled by version context; ``id99.00`` style.
+        if not markers:
+            if num_start > 0 and (
+                text[num_start - 1].isalnum() or text[num_start - 1] == "_"
+            ):
+                continue
+            if num_end < len(text) and (
+                text[num_end].isalnum() or text[num_end] == "_"
+            ):
+                continue
+            # Bare lookbehind for ``.`` id tails (``file.99.00``); trailing
+            # ``-`` is a sign handled above.
+            if num_start > 0 and text[num_start - 1] == ".":
+                continue
+            if num_end < len(text) and text[num_end] == ".":
+                continue
+
+        if _already_covered(token_start, token_end):
             continue
-        if _prose_version_context(text, start):
-            continue
-        if _cover(start, end):
-            continue
-        out.append(_parse_prose_money_number_body(match.group(0)))
+        covered.append((token_start, token_end))
+
+        currency: str | None = None
+        if markers:
+            codes = {_map_prose_currency_marker(m) for m in markers}
+            if len(codes) != 1:
+                raise OnlyWhenFindingError(
+                    "free prose money figure mixes currency markers "
+                    f"in {text[token_start:token_end]!r}"
+                )
+            currency = next(iter(codes))
+
+        out.append((_parse_prose_money_number_body(body), currency))
 
     return out
 
@@ -981,12 +1461,16 @@ def _money_figures_in_text(text: str) -> list[Decimal]:
 def _assert_prose_money_figures(finding: Finding) -> None:
     """Prose money figures must equal ``finding.amount`` or a cited amount.
 
-    Applies to ``observed`` and ``estimate`` findings (with or without a
-    structured ``amount``). ``uncertain_merchant_match`` is excluded: its
-    structured calculation already binds amounts, and free-prose hedging is
-    expected without claiming a verified total.
+    Applies to ``observed``, ``estimate``, and ``uncertain_merchant_match``
+    findings (with or without a structured ``amount``). Hedging words are
+    allowed; mismatched money figures refuse. When a currency marker is
+    present in prose it must match ``finding.currency``.
     """
-    if finding.certainty not in {CERTAINTY_OBSERVED, CERTAINTY_ESTIMATE}:
+    if finding.certainty not in {
+        CERTAINTY_OBSERVED,
+        CERTAINTY_ESTIMATE,
+        CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+    }:
         return
     allowed = {cite.amount for cite in finding.evidence}
     if finding.amount is not None:
@@ -1001,7 +1485,15 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     for index, step in enumerate(finding.calculation.steps):
         fields.append((f"calculation.steps[{index}].label", step.label))
     for label, text in fields:
-        for figure in _money_figures_in_text(text):
+        for figure, prose_currency in _money_figures_in_text(text):
+            if (
+                prose_currency is not None
+                and prose_currency != finding.currency
+            ):
+                raise OnlyWhenFindingError(
+                    f"{label} contains currency {prose_currency} that does "
+                    f"not match finding.currency {finding.currency}"
+                )
             if figure not in allowed:
                 raise OnlyWhenFindingError(
                     f"{label} contains money figure {_decimal_str(figure)} "
@@ -1135,8 +1627,10 @@ def _is_allowed_prose_char(ch: str) -> bool:
     # ASCII printable (space through ~), including digits and punctuation.
     if 0x20 <= code <= 0x7E:
         return True
-    # Euro sign (explicitly allowed for money copy).
+    # Euro / pound signs (explicitly allowed for money copy).
     if ch == "€" or code == 0x20AC:
+        return True
+    if ch == "£" or code == 0x00A3:
         return True
     # Latin-1 Supplement letters only (U+00C0..U+00FF letter code points).
     if 0x00C0 <= code <= 0x00FF and ch.isalpha():
@@ -1156,8 +1650,8 @@ def _assert_prose_allowlist_only(text: Any, label: str) -> str:
             raise OnlyWhenFindingError(
                 f"{label} contains disallowed character {ch!r} "
                 f"(U+{ord(ch):04X}) after NFKC; free-text prose allows only "
-                "ASCII printable, the euro sign, and Latin-1 Supplement / "
-                "Latin Extended-A letters"
+                "ASCII printable, the euro/pound signs, and Latin-1 "
+                "Supplement / Latin Extended-A letters"
             )
     return value
 

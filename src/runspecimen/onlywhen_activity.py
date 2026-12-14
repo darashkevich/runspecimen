@@ -23,16 +23,22 @@ run state dir; this module does not mutate the live budget.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
 import hashlib
 import json
 
 from runspecimen.certificate import load_certificate, verify_run_receipt
-from runspecimen.contract import load_contract
-from runspecimen.errors import CertificateError, LeaseError, RunSpecimenError
+from runspecimen.contract import MAX_CONTRACT_BYTES, Contract, parse_contract
+from runspecimen.errors import (
+    CertificateError,
+    ContractError,
+    LeaseError,
+    RunSpecimenError,
+)
 from runspecimen.events import EventLog
+from runspecimen.hashutil import sha256_bytes
 from runspecimen.lease import hold_workspace_lease
 from runspecimen.onlywhen_approve import (
     DEFAULT_CAMPAIGN_ID,
@@ -513,6 +519,94 @@ def activity_outcome_unknown(
     return view
 
 
+def _load_pinned_contract_nofollow(
+    workspace: Path,
+    *,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> Contract:
+    """Load the pinned OnlyWhen contract via dirfd ``O_NOFOLLOW`` + fstat.
+
+    Outcome Check / derive must not follow a parent or leaf symlink to an
+    attacker-controlled contract path (threat-model T4).
+    """
+    parts = PurePosixPath(DEFAULT_CONTRACT_RELPATH).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise OnlyWhenActivityError(
+            f"invalid pinned contract relpath: {DEFAULT_CONTRACT_RELPATH!r}"
+        )
+    dir_parts = parts[:-1]
+    leaf = parts[-1]
+    limit = min(byte_limit, MAX_CONTRACT_BYTES)
+    try:
+        payload = _approve._read_leaf_bytes_dirfd(
+            workspace,
+            dir_parts,
+            leaf,
+            byte_limit=limit,
+            label="outcome-check-contract",
+        )
+    except OnlyWhenApproveError as exc:
+        raise OnlyWhenActivityError(f"pinned contract unreadable: {exc}") from exc
+    if len(payload) > MAX_CONTRACT_BYTES:
+        raise OnlyWhenActivityError(
+            f"pinned contract exceeds max size {MAX_CONTRACT_BYTES} bytes"
+        )
+    try:
+        text = payload.decode("utf-8")
+        data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OnlyWhenActivityError(f"pinned contract JSON invalid: {exc}") from exc
+    if not isinstance(data, dict):
+        raise OnlyWhenActivityError("pinned contract must be a JSON object")
+    contract_path = workspace.joinpath(*parts)
+    try:
+        return parse_contract(
+            data, path=contract_path, contract_hash=sha256_bytes(payload)
+        )
+    except ContractError as exc:
+        raise OnlyWhenActivityError(f"pinned contract refused: {exc}") from exc
+
+
+def _live_matches_promote_after(
+    workspace: Path,
+    *,
+    completed_body: Mapping[str, Any],
+    byte_limit: int,
+) -> bool:
+    """True when live budget matches promote after_digest and after fixture.
+
+    Prefers the promote event's ``after_digest`` via dirfd nofollow read of
+    live ``budget.json``, then financial equality vs the after fixture.
+    """
+    after_digest = str(completed_body.get("after_digest", "")).lower()
+    if not after_digest or len(after_digest) != 64:
+        return False
+    try:
+        live_bytes = _approve._read_leaf_bytes_dirfd(
+            workspace,
+            (),
+            DEFAULT_LIVE_BUDGET_RELPATH,
+            byte_limit=byte_limit,
+            label="derive-live",
+        )
+    except OnlyWhenApproveError:
+        return False
+    if hashlib.sha256(live_bytes).hexdigest() != after_digest:
+        return False
+    try:
+        live_doc = parse_budget_document(json.loads(live_bytes.decode("utf-8")))
+        after_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except (
+        OnlyWhenBudgetError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ):
+        return False
+    return budget_documents_financially_equal(live_doc, after_doc)
+
+
 def derive_budget_activity_state(
     workspace: Path | str,
     binding: BudgetApproveBinding,
@@ -525,7 +619,10 @@ def derive_budget_activity_state(
 
     Does not call approve. Does not mint verified (that requires
     ``verify_and_seal_budget_activity``). Unknown promote paths set
-    ``needs_reconciliation``.
+    ``needs_reconciliation``. Clean ``executed`` requires both
+    ``promote_started`` and ``promote_completed`` plus live matching the
+    promote after-state (digest + financial); otherwise
+    ``outcome_unknown`` or ``executed`` with reconciliation.
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
@@ -538,8 +635,9 @@ def derive_budget_activity_state(
         )
 
     ws = resolve_workspace(workspace)
-    contract_path = ws / DEFAULT_CONTRACT_RELPATH
-    if not contract_path.is_file():
+    try:
+        contract = _load_pinned_contract_nofollow(ws, byte_limit=byte_limit)
+    except OnlyWhenActivityError:
         return activity_awaiting_auth(binding)
 
     try:
@@ -550,9 +648,9 @@ def derive_budget_activity_state(
         # Approval not settled / planted — still awaiting auth.
         return activity_awaiting_auth(binding)
 
-    contract = load_contract(contract_path)
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
     try:
+        # load_state already uses read_json_nofollow + control-plane symlink refuse.
         phase = load_state(state_dir).get("phase")
     except Exception:  # noqa: BLE001 — fail closed to unknown when unreadable
         return activity_outcome_unknown(
@@ -563,35 +661,38 @@ def derive_budget_activity_state(
             run_id=contract.run_id,
         )
 
-    if completed is not None:
+    if started is not None and completed is not None:
+        completed_body = completed.body if isinstance(completed.body, dict) else {}
+        if _live_matches_promote_after(
+            ws, completed_body=completed_body, byte_limit=byte_limit
+        ):
+            return activity_executed(
+                binding,
+                promote_completed_event_hash=str(completed.event_hash),
+                card_opened=True,
+                needs_reconciliation=False,
+            )
+        # Both promote events exist but live no longer matches after — same
+        # honesty as verify_and_seal_budget_activity on live mismatch.
         return activity_executed(
             binding,
             promote_completed_event_hash=str(completed.event_hash),
             card_opened=True,
-            needs_reconciliation=False,
+            needs_reconciliation=True,
         )
 
     if started is not None and completed is None:
-        # promote_started without completed — reconcile unless live already
-        # matches after (recovery path may still be pending).
-        try:
-            live_doc = load_budget_document_nofollow(
-                ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
-            )
-            after_doc = load_budget_document_nofollow(
-                ws, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
-            )
-            if budget_documents_financially_equal(live_doc, after_doc):
-                # Live matches after but completed event missing → unknown.
-                return activity_outcome_unknown(
-                    binding.proposal_id,
-                    contract_version=binding.contract_version,
-                    contract_hash=binding.contract_hash.lower(),
-                    campaign_id=contract.campaign_id,
-                    run_id=contract.run_id,
-                )
-        except OnlyWhenBudgetError:
-            pass
+        # Incomplete promote trail — always reconcile (never clean executed).
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
+
+    if completed is not None and started is None:
+        # Orphan promote_completed without promote_started — not clean executed.
         return activity_outcome_unknown(
             binding.proposal_id,
             contract_version=binding.contract_version,
@@ -757,10 +858,12 @@ def verify_and_seal_budget_activity(
         )
 
     ws = resolve_workspace(workspace)
-    contract_path = ws / DEFAULT_CONTRACT_RELPATH
-    if not contract_path.is_file():
-        raise OnlyWhenActivityError("pinned contract missing; prepare binding first")
-    contract = load_contract(contract_path)
+    try:
+        contract = _load_pinned_contract_nofollow(ws, byte_limit=byte_limit)
+    except OnlyWhenActivityError as exc:
+        raise OnlyWhenActivityError(
+            "pinned contract missing or unreadable; prepare binding first"
+        ) from exc
     if contract.contract_hash != binding.contract_hash:
         raise OnlyWhenActivityError(
             "contract hash changed since binding; refuse Outcome Check"
@@ -814,6 +917,8 @@ def verify_and_seal_budget_activity(
         )
 
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    # Certificate presence uses engine load_certificate (path API) — accepted
+    # T4 residual; authority remains event log + verify_run_receipt below.
     cert = load_certificate(state_dir)
     if cert is None:
         return activity_executed(
