@@ -64,6 +64,9 @@ protection and does not create a protected boundary.
 - Proof that a scientific or engineering claim is true
 - Equating HMAC shared-secret authentication with digital signatures or absolute
   non-repudiation
+- Proof that a model did not cheat inside an unconfined eval run. Eval Integrity
+  Mode (`docs/EVAL_INTEGRITY.md`) binds approval, digests, and stability into a
+  sidecar attestation; pair with container/microVM isolation for stronger bounds.
 
 ## Isolation (opt-in)
 
@@ -76,11 +79,36 @@ Opt-in backends, only when the contract names them and the tool is on `PATH`:
 | --- | --- | --- |
 | `sandbox-exec` | Seatbelt profile: deny by default, allow the process to run and read the host, allow writes only under the workspace, deny network unless `isolation.network` is true | A complete OS sandbox. Mach lookup and host reads stay allowed so the approved program can start. Profile escape and a hostile approved payload remain. |
 | `bwrap` | Read-only host root, read-write bind of the workspace, network unshared unless `isolation.network` is true | A complete OS sandbox. The approved program keeps the authority of that mount. |
+| `docker` / `podman` | Local OCI image inspect (no pull), digest recorded in `isolation_image` event/approval, `run` with workspace bind-mount, network `none` unless allowed | Perfect isolation, supply-chain provenance, or a verified sandbox. Runtime compromise and container escape remain. |
+| `microvm` | Local image-file sha256, digest recorded in `isolation_image`, invoke operator launcher (`runspecimen-microvm` / `RS_MICROVM_LAUNCHER`) | A hypervisor product or TEE. RunSpecimen does not configure Firecracker itself. |
 
-A declared backend that is not installed fails closed before launch. Validate, approve, and preflight identify that tool by hashing the file. They do not execute it. If the file path or bytes change after approval, launch is refused and no receipt can say the backend was enforced. Resource
+A declared backend that is not installed fails closed before launch. Validate, approve, and preflight identify that tool by hashing the file. For `sandbox-exec` / `bwrap` they do not execute it. Image backends additionally inspect or hash the local image to record a digest (they never pull). If the tool path or bytes, or the image digest, change after approval, launch is refused and no receipt can say the backend was enforced. Resource
 limits (wall clock, capture bytes) are not an isolation backend. The macOS app
 sandbox on the GUI process does not confine a CLI the user runs in Terminal,
-and it does not replace the contract backend.
+and it does not replace the contract backend. See [ISOLATION_IMAGE.md](ISOLATION_IMAGE.md).
+
+### Exfiltration tripwire (opt-in)
+
+Optional `tripwire` plants unique fake credentials and may ledger outbound hosts
+through a local proxy when `isolation.network` is true. It fails closed without
+`sandbox-exec`/`bwrap`. A clean attestation means bait was not observed on
+watched channels (and contacted hosts stayed within `allowed_hosts` when a
+ledger was kept). It does **not** prove absence of all exfiltration. Covert
+channels, secrets outside planted bait, and non-proxied traffic are out of
+scope. The proxy does not decrypt HTTPS. On macOS, tools that ignore proxy
+settings are blocked rather than logged. `sandbox-exec` is deprecated by Apple.
+See [TRIPWIRE.md](TRIPWIRE.md).
+
+## MCP tool-definition pinning (opt-in)
+
+When `mcp_tool_pinning` is enabled (or pins are captured via `mcp-pin capture`),
+RunSpecimen hashes in-scope MCP tool definitions and server identity under the
+workspace lease, re-checks at preflight/run and on adapter `tools/call`, and
+refuses on drift. A `mcp_tool_pin_receipt` sidecar records pins and call
+outcomes. This detects rug-pull style definition changes under approved,
+bounded conditions. It does **not** prove the MCP server is trustworthy, that a
+pinned-but-malicious tool is safe, or that out-of-scope tools were not used
+elsewhere. See `docs/MCP_PINNING.md`.
 
 ## Receipt authentication vs signatures
 
@@ -98,6 +126,11 @@ and it does not replace the contract backend.
 - **Ed25519** (optional extra, shipped) — offline public-key verification without
   sharing the private key; still depends on key custody and does not prove
   scientific truth. See `docs/ED25519_RECEIPTS.md`.
+- **PQ-agile hybrid receipts** (optional sidecar) — classical plus optional
+  ML-DSA-65 under a named suite; provides crypto-agility under approved,
+  bounded conditions. Does not prove the chosen PQ algorithm is unbreakable;
+  security depends on key management and the algorithms selected. Missing PQ
+  backends fail closed. See `docs/PQ_HYBRID_RECEIPTS.md`.
 
 ## Installed-wheel check
 

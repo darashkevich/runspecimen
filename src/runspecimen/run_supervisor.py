@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from runspecimen import errors
+from runspecimen.platform_support import require_posix
 
 
 def guarded_run(
@@ -55,6 +56,7 @@ def guarded_run(
 
     The CLI receives results via IPC pipe, not stdout.
     """
+    require_posix("detached supervisor (fork/setsid)")
     from runspecimen import run as execution
 
     # Create communication channels

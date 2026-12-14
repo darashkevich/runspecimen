@@ -18,3 +18,6 @@ class StoreExportDefaultsTests(unittest.TestCase):
                 text=(ROOT/name).read_text()
                 self.assertIn('./Scripts/export_mas.sh',text)
                 self.assertNotIn('xcodebuild -exportArchive',text)
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macos store')

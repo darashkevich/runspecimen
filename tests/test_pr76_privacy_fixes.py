@@ -79,3 +79,6 @@ class PR76PrivacyFixTests(unittest.TestCase):
         self.assertEqual(re.findall(r'timeout:\s*(\d+)', source), ['15', '15', '15'])
         self.assertNotRegex(source, r'copy\.waitForExistence|sleep\(|Task\.sleep|Thread\.sleep')
         self.assertLess(source.index('waitForExistence(timeout: 15)'), source.index('copy.tap()'))
+
+from tests.platform_markers import posix_only_module
+posix_only_module('macos privacy')

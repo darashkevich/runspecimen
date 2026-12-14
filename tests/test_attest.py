@@ -379,14 +379,17 @@ class TestSignEnvelope(unittest.TestCase):
             save_signing_key(workspace, key)
 
             from runspecimen.attest import sign_envelope_hmac
+            import base64
 
             signed = sign_envelope_hmac(envelope, workspace, "test-key")
 
             self.assertEqual(len(signed.signatures), 1)
             self.assertEqual(signed.signatures[0]["keyid"], "hmac:test-key")
-
+            # DSSE sig must be standard Base64, not hex.
+            sig_b64 = signed.signatures[0]["sig"]
+            sig_bytes = base64.b64decode(sig_b64, validate=True)
             pae = signed.pae()
-            self.assertTrue(key.verify(pae, signed.signatures[0]["sig"]))
+            self.assertTrue(key.verify(pae, sig_bytes.hex()))
 
 
 class TestCLIAttestCommand(unittest.TestCase):
@@ -419,3 +422,6 @@ class TestCLIAttestCommand(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+from tests.platform_markers import posix_only_module
+posix_only_module('process supervision / lifecycle')

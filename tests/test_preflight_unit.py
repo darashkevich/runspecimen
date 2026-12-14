@@ -62,6 +62,7 @@ def _make_contract(
         ),
         runtime=None,
         isolation=IsolationSpec(backend="none", network=False),
+        tripwire=None,
         policy=None,
         task_manifest=None,
         path=Path("/tmp/test.json"),
@@ -274,3 +275,6 @@ class TestPredecessorEdgeCases(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+from tests.platform_markers import posix_only_module
+posix_only_module('preflight + lease lifecycle')

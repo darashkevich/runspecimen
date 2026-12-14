@@ -176,3 +176,6 @@ class StartupFixtureContainmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Qafix32LayoutTests()._plant_startup(lib, root / "marker")
             self.assertEqual(original.read_text(), "original")
+
+from tests.platform_markers import posix_only_module
+posix_only_module('process supervision')

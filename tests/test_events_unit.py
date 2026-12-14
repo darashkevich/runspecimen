@@ -367,9 +367,8 @@ class TestEventLogForStateDir(unittest.TestCase):
 class TestEventLogConcurrency(unittest.TestCase):
     """Tests for concurrent access to EventLog."""
 
-    @unittest.skipIf(sys.platform == "win32", "fcntl not available on Windows")
     def test_concurrent_appends_serialize_correctly(self):
-        """Concurrent appends must serialize under fcntl lock."""
+        """Concurrent appends must serialize under the cross-platform file lock."""
         with tempfile.TemporaryDirectory() as td:
             log_path = Path(td) / "events.jsonl"
             results = []

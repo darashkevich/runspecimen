@@ -2,27 +2,28 @@
 
 RunSpecimen is a local safety and evidence layer for AI-driven research and engineering commands.
 
-**Current package version (this branch):** `0.2.0rc17`  
-**Previous release:** [v0.2.0-rc.16](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.16) / PyPI `runspecimen==0.2.0rc16` (identical bytes; checksum-only, not SLSA-attested).  
-Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `v0.2.0-rc.12` through `v0.2.0-rc.16`. See [docs/RELEASE_IDENTITY.md](docs/RELEASE_IDENTITY.md).
+**Current package version (this branch):** `0.2.0`  
+**Latest release:** [v0.2.0](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0) / PyPI `runspecimen==0.2.0` (published 2026-12-07; identical bytes; checksum-only, not SLSA-attested).  
+**Previous release:** [v0.2.0-rc.17](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.17) / PyPI `runspecimen==0.2.0rc17` (identical bytes; checksum-only, not SLSA-attested).  
+Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `v0.2.0-rc.12` through `v0.2.0-rc.17`. See [docs/RELEASE_IDENTITY.md](docs/RELEASE_IDENTITY.md).
 
-**Current version:** `0.2.0rc17`  
-**GitHub release:** tag `v0.2.0-rc.17` has not been pushed (release candidate preparation)  
-**PyPI:** not published (release candidate preparation)  
-**Homebrew:** `brew install darashkevich/runspecimen/runspecimen` (tap still served `0.2.0rc15` on 2026-11-01)
+**Current version:** `0.2.0`  
+**GitHub release:** [v0.2.0](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0) (published 2026-12-07)  
+**PyPI:** [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/)  
+**Homebrew:** `brew install darashkevich/runspecimen/runspecimen` (tap and in-tree formula pin the published PyPI `0.2.0` sdist)
 
 <details>
 <summary>Release identity details</summary>
 
 - **Previous release:** [v0.2.0-rc.15](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0-rc.15) / PyPI `runspecimen==0.2.0rc15` (identical bytes; checksum-only, not SLSA-attested).
-- **Mac App Store:** version **historical 0.1.4 (9)** with engine `0.2.0rc14` was removed from App Store (EU trader status missing in App Store Connect). The local label on this branch is **0.1.6 (16)** and is not an upload.
+- **Mac App Store:** version **historical 0.1.4 (9)** with engine `0.2.0rc14` was removed from App Store (EU trader status missing in App Store Connect). The local label on this branch is **0.2.0 (17)** and is not an upload.
 - Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `v0.2.0-rc.12` through `v0.2.0-rc.15`. See [docs/RELEASE_IDENTITY.md](docs/RELEASE_IDENTITY.md).
 - Signal-cleanup advisory: [GHSA-8357-m9wf-gjh9](https://github.com/darashkevich/runspecimen/security/advisories/GHSA-8357-m9wf-gjh9).
 </details>
 
 ## What it does
 
-`0.2.0rc17` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, and process-group cleanup on SIGTERM/SIGHUP. See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec` and `bwrap` are not an OS sandbox. Published `0.2.0rc12` rejects `isolation` and `policy`.
+`0.2.0` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, process-group cleanup on SIGTERM/SIGHUP, and the #114 evidence surfaces (container isolation, Eval Integrity, reproduction receipts, tripwire, human presence, MCP pinning, PQ hybrid, attest/audit-pack). See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec`, `bwrap`, `docker`, `podman`, and `microvm` are not an OS sandbox; image backends record a local digest in the event log ([docs/ISOLATION_IMAGE.md](docs/ISOLATION_IMAGE.md)). Published `0.2.0rc12` rejects `isolation` and `policy`.
 
 ## Requirements
 
@@ -43,7 +44,15 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 - [Submission](docs/SUBMISSION.md) — marketplace submission checklist (Cursor/Codex/Claude/Grok)
 - [Release identity](docs/RELEASE_IDENTITY.md) — live vs draft vs next tag; checksum-only vs attested
 - [Threat model](docs/THREAT_MODEL.md) — trusted boundary and residual risks
+- [Isolation image digests](docs/ISOLATION_IMAGE.md) — container/microVM adapters and event-log attestation
+- [Exfiltration tripwire](docs/TRIPWIRE.md) — canary bait + outbound host ledger (opt-in; honest limits)
 - [Schema compatibility](docs/SCHEMA_COMPATIBILITY.md) — contract/receipt versions
+- [Reproduction receipts](docs/REPRODUCTION_RECEIPTS.md) — PoC run evidence for AI-found vulns (wraps existing certificate; not proof the vuln is real)
+- [Human-presence receipts](docs/HUMAN_PRESENCE.md) — opt-in presence attestation at approval (not identity / not an OS sandbox)
+- [MCP tool pinning](docs/MCP_PINNING.md) — opt-in tool-definition pins + call receipts (not proof the MCP server is trustworthy)
+- [Eval Integrity Mode](docs/EVAL_INTEGRITY.md) — runner≠grader benchmark attestation (honest bounds)
+- [PQ-agile hybrid receipts (optional)](docs/PQ_HYBRID_RECEIPTS.md) — classical + optional PQ signatures (crypto-agility; classical verify of hybrid refused; not unbreakable PQ; not an OS sandbox)
+- [Open attestation / Audit Pack](docs/ATTEST.md) — in-toto/DSSE export (`runspecimen attest`) and Audit Pack companion; self-description when the agent can reach the key
 - [Ed25519 receipts (optional)](docs/ED25519_RECEIPTS.md) — offline public-key verify
 - [Phased roadmap](docs/ROADMAP_PHASED.md) — feature and UX pipeline
 - [ADR-003 iOS companion observation](docs/ADR-003-ios-companion-observation.md) — remote observe / attention (Accepted defaults: loopback HTTP OK; LAN TLS + Tailscale preferred)
@@ -60,23 +69,23 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 ### From PyPI
 
 ```bash
-python3 -m pip install --pre runspecimen==0.2.0rc17
+python3 -m pip install runspecimen==0.2.0
 runspecimen --version
 ```
 
-Pin the version. pip will not select an RC without `--pre` or `==0.2.0rc17`. The rc11 draft tag must stay unpublished.
+Pin the version. `0.2.0` is the current stable release, so pip needs no `--pre`.
 
-PyPI project: [runspecimen 0.2.0rc17](https://pypi.org/project/runspecimen/0.2.0rc17/) (not published until rc17 is released)
+PyPI project: [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/)
 
 ### From Homebrew
 
 ```bash
 brew tap darashkevich/runspecimen
 brew install runspecimen
-runspecimen --version   # tap still showed 0.2.0rc15 on 2026-11-01
+runspecimen --version   # 0.2.0
 ```
 
-Or as a one-liner: `brew install darashkevich/runspecimen/runspecimen`. The tap is a separate repo and still lagged rc16 on 2026-11-01.
+Or as a one-liner: `brew install darashkevich/runspecimen/runspecimen`. The tap is a separate repo; it pins the published `0.2.0` sdist.
 
 Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen).
 
@@ -94,35 +103,37 @@ runspecimen --version
 Details in [docs/FAQ.md](docs/FAQ.md#why-does-runspecimen---version-show-an-older-build-than-homebrew).
 </details>
 
-Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen). On 2026-11-01 it still pinned the `v0.2.0-rc.15` sdist (not `main`, not rc16).
+Tap: [darashkevich/homebrew-runspecimen](https://github.com/darashkevich/homebrew-runspecimen). It pins the published `0.2.0` sdist from PyPI (not `main`).
 
 ```bash
-pip install --pre runspecimen==0.2.0rc17
+pip install runspecimen==0.2.0
 # or with pipx for isolated installs:
-pipx install --pip-args=--pre 'runspecimen==0.2.0rc17'
+pipx install 'runspecimen==0.2.0'
 
-runspecimen --version   # should show 0.2.0rc17
+runspecimen --version   # should show 0.2.0
 ```
 
-Pin the version explicitly. pip will not select an RC without `--pre` or `==0.2.0rc17`.
+Pin the version explicitly.
 
-PyPI project: [runspecimen 0.2.0rc17](https://pypi.org/project/runspecimen/0.2.0rc17/) (not published until rc17 is released)
+PyPI project: [runspecimen 0.2.0](https://pypi.org/project/runspecimen/0.2.0/)
 
 ### From GitHub release
 
-After rc17 is published:
+From the `v0.2.0` GitHub Release assets:
 
 ```bash
-python3 -m pip install --pre https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/runspecimen-0.2.0rc17-py3-none-any.whl
+python3 -m pip install https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0-py3-none-any.whl
 ```
 
 Or from source tarball:
 
 ```bash
-python3 -m pip install --pre https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/runspecimen-0.2.0rc17.tar.gz
+python3 -m pip install https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/runspecimen-0.2.0.tar.gz
 ```
 
-After publication, verify checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0-rc.17/SHA256SUMS)
+Verify checksums: [SHA256SUMS](https://github.com/darashkevich/runspecimen/releases/download/v0.2.0/SHA256SUMS) (wheel `d4a14e0e6e79430929818a02d6b0bcedb55a49318ddc24934f4fe1c10a7bb353`, sdist `5d43b550a94cccb4b6d27e8551ceaad3adccf0a592c2f7ac34eeae9b30fafa15`).
+
+Earlier pre-releases remain listed under [GitHub Releases](https://github.com/darashkevich/runspecimen/releases).
 
 ### From local clone
 
@@ -353,14 +364,17 @@ RunSpecimen stops agents from approving through the app. However:
   `docs/ED25519_RECEIPTS.md`). Trusted Ed25519 verify requires an external
   public-key trust anchor; a key embedded only in the receipt is never enough
   for `ok: true`. Soft keys on disk are not absolute non-repudiation.
-- Default `isolation.backend` is `none`: the workload is not confined. Published
-  `0.2.0rc17` accepts opt-in `sandbox-exec` and `bwrap` when the contract names
-  them and the tool is installed; a missing tool fails closed. Those backends
-  can confine writes to the workspace and deny network. They are not an OS
-  sandbox. Linux CI installs bubblewrap and runs a real `bwrap` spawn
+- Default `isolation.backend` is `none`: the workload is not confined. The
+  prepared `0.2.0` candidate accepts opt-in `sandbox-exec` and `bwrap` when the
+  contract names them and the tool is installed; a missing tool fails closed.
+  Those backends
+  can confine writes to the workspace and deny network. Additive
+  `docker` / `podman` / `microvm` backends record a local image digest in the
+  event log (no registry pull); see `docs/ISOLATION_IMAGE.md`. They are not an
+  OS sandbox. Linux CI installs bubblewrap and runs a real `bwrap` spawn
   regression when the tool is present; macOS does not execute `bwrap`.
   CPU, memory, and
-  child-process limits are not part of either backend. Published `0.2.0rc12`
+  child-process limits are not part of these backends. Published `0.2.0rc12`
   rejects the `isolation` field. Optional Ed25519 is not an OS sandbox. A
   companion app’s UI sandbox (if any) does not imply payload confinement.
 

@@ -118,7 +118,14 @@ def _certificate_id_material(cert: dict) -> dict:
     }
     if "schema_version" in cert:
         material["schema_version"] = cert["schema_version"]
-    for key in ("approver", "isolation", "policy", "evidence_attestation", "confirm_channel"):
+    for key in (
+        "approver",
+        "isolation",
+        "policy",
+        "evidence_attestation",
+        "confirm_channel",
+        "tripwire",
+    ):
         if key in cert:
             material[key] = cert[key]
     return material

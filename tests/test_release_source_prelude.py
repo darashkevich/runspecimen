@@ -291,3 +291,6 @@ class ReleaseSourcePreludeTests(unittest.TestCase):
         completed = self._run(gate=False, expected=None, freeze='touch "$RS_MARKER"')
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertTrue(self.freeze_marker.exists())
+
+from tests.platform_markers import posix_only_module
+posix_only_module('release packaging')

@@ -70,13 +70,13 @@ def parse(text: str):
         return (maj, minor, patch, 0, int(m.group(4)))
     return (maj, minor, patch, 1, 0)
 
-minimum = (0, 2, 0, 0, 9)
-assert parse("runspecimen 0.2.0rc9") == minimum
-assert parse("0.2.0-rc.9") == minimum
-assert parse("0.2.0") == (0, 2, 0, 1, 0)
-assert parse("0.2.0rc9") >= minimum
-assert parse("0.2.0rc8") < minimum
-assert parse("0.2.0") > minimum
+minimum = (0, 2, 0, 1, 0)  # final 0.2.0 floor (matches CLIVersionGate.swift)
+assert parse("runspecimen 0.2.0") == minimum
+assert parse("0.2.0") == minimum
+assert parse("0.2.0rc17") == (0, 2, 0, 0, 17)
+assert parse("0.2.0rc17") < minimum
+assert parse("0.2.0-rc.17") < minimum
+assert parse("0.2.1") > minimum
 assert parse("not-a-version") is None
 print("CLIVersionGate Python parity OK")
 PY
@@ -87,6 +87,9 @@ echo "==> App icon assets"
 
 echo "==> security boundary + PTY never-auto-APPROVE"
 ./Scripts/test_security_boundary.sh
+
+echo "==> make_dmg argument / mode guards"
+./Scripts/test_make_dmg.sh
 
 echo "==> stage_helper (docs / layout)"
 ./Scripts/stage_helper.sh >"$EVIDENCE/stage-helper.out"
@@ -146,7 +149,7 @@ pre = m.group(4)
 pre_kind = 0 if pre is not None else 1
 pre_num = int(pre) if pre is not None else 0
 found = (maj, minor, patch, pre_kind, pre_num)
-minimum = (0, 2, 0, 0, 9)
+minimum = (0, 2, 0, 1, 0)  # final 0.2.0
 assert found >= minimum, f"helper CLI too old: {found} < {minimum}"
 print("Bundled helper version gate OK")
 PY
@@ -240,7 +243,7 @@ pre = m.group(4)
 pre_kind = 0 if pre is not None else 1
 pre_num = int(pre) if pre is not None else 0
 found = (maj, minor, patch, pre_kind, pre_num)
-minimum = (0, 2, 0, 0, 9)
+minimum = (0, 2, 0, 1, 0)  # final 0.2.0
 assert found >= minimum, f"CLI too old: {found} < {minimum}"
 print("CLI version gate OK")
 PY
@@ -355,8 +358,30 @@ if "${RS_FREEZE_PYTHON:-python3}" -c 'import PyInstaller' 2>/dev/null || command
   if [[ "${RS_SKIP_UNSIGNED_ARCHIVE:-}" != "1" ]]; then
     echo "==> unsigned Release archive (ad-hoc CODE_SIGN_IDENTITY=-; no provisioning updates)"
     ./Scripts/archive_unsigned_release.sh
+
+    echo "==> smoke DMG from unsigned archive (ad-hoc; no notarization)"
+    UNSIGNED_ARCHIVE="${RS_UNSIGNED_ARCHIVE_PATH:-/tmp/runspecimen-unsigned/RunSpecimen.xcarchive}"
+    UNSIGNED_APP="$UNSIGNED_ARCHIVE/Products/Applications/RunSpecimen.app"
+    test -d "$UNSIGNED_APP" || {
+      echo "ERROR: unsigned archive app missing for smoke DMG: $UNSIGNED_APP" >&2
+      exit 1
+    }
+    mkdir -p "$ROOT/build"
+    RS_APP_PATH="$UNSIGNED_APP" \
+      RS_DMG_PATH="$ROOT/build/RunSpecimen-smoke.dmg" \
+      RS_DMG_VOLUME_NAME=RunSpecimen \
+      ./Scripts/make_dmg.sh smoke
+    test -f "$ROOT/build/RunSpecimen-smoke.dmg"
+    test -f "$ROOT/build/SHA256SUMS"
+    grep -E '^[0-9a-f]{64}  RunSpecimen-smoke\.dmg$' "$ROOT/build/SHA256SUMS" >/dev/null \
+      || {
+        echo "ERROR: SHA256SUMS missing RunSpecimen-smoke.dmg line" >&2
+        cat "$ROOT/build/SHA256SUMS" >&2
+        exit 1
+      }
+    echo "OK: smoke DMG + SHA256SUMS"
   else
-    echo "RS_SKIP_UNSIGNED_ARCHIVE=1 — skipping unsigned Release archive"
+    echo "RS_SKIP_UNSIGNED_ARCHIVE=1 — skipping unsigned Release archive and smoke DMG"
   fi
 
   echo "==> Store export gate unit fixtures (fail-closed profile parse)"

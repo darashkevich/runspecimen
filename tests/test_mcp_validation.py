@@ -83,3 +83,6 @@ class TestMCPValidation(unittest.TestCase):
             self.assertEqual(len(responses), len(requests))
             self.assertTrue(all(r['error']['code'] == -32602 for r in responses[:-1]))
             self.assertEqual(responses[-1], {'jsonrpc': '2.0', 'id': 99, 'result': {}})
+
+from tests.platform_markers import posix_only_module
+posix_only_module('process supervision / MCP')

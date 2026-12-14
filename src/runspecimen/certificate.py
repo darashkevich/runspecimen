@@ -84,6 +84,15 @@ def build_certificate(
     confirm_channel = (approval or {}).get("confirm_channel")
     if confirm_channel is not None:
         body["confirm_channel"] = confirm_channel
+    tripwire = state.get("tripwire")
+    if tripwire is None and approval is not None:
+        tripwire = approval.get("tripwire")
+    if tripwire is not None:
+        from runspecimen.tripwire import tripwire_receipt_fields
+
+        receipt_tripwire = tripwire_receipt_fields(tripwire)
+        if receipt_tripwire is not None:
+            body["tripwire"] = receipt_tripwire
     certificate_id = sha256_bytes(canonical_json_bytes(certificate_id_material(body)))
     return {"certificate_id": certificate_id, **body}
 

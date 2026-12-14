@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -14,6 +13,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from runspecimen.filelock import LOCK_EX, LOCK_NB, LOCK_UN, flock  # noqa: E402
+
 VERIFY_INSTALLED = ROOT / "scripts" / "verify_installed_wheel.py"
 HUMAN_ACCEPTANCE = ROOT / "docs" / "HUMAN-ACCEPTANCE.md"
 PRESENT_PY = ROOT / "src" / "runspecimen" / "present.py"
@@ -180,8 +185,8 @@ class Qa2204LockLeakTests(unittest.TestCase):
             if lock_path.exists():
                 fd = os.open(str(lock_path), os.O_RDWR)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    flock(fd, LOCK_EX | LOCK_NB)
+                    flock(fd, LOCK_UN)
                 except BlockingIOError:
                     self.fail("Lock is still held after refusal - fd leak detected")
                 finally:
@@ -244,3 +249,6 @@ class Qa2205HintWordingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+from tests.platform_markers import posix_only_module
+posix_only_module('mixed QA; lock probe OK but suite has POSIX paths')

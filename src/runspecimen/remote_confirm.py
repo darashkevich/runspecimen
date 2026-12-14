@@ -213,6 +213,11 @@ def _arm_under_lease(
         workspace, list(contract.source.roots), list(contract.source.excludes)
     )
     runtime = runtime_provenance(contract, workspace)
+    from runspecimen.policy import execution_constraints_with_image
+
+    isolation, policy, isolation_image = execution_constraints_with_image(
+        contract, workspace
+    )
     ts = time.time() if now is None else now
     challenge = generate_challenge()
     challenge_id = secrets.token_urlsafe(12)
@@ -230,6 +235,9 @@ def _arm_under_lease(
         "contract_hash": contract.contract_hash,
         "source_hash": source_hash,
         "runtime": runtime,
+        "isolation": isolation,
+        "isolation_image": isolation_image,
+        "policy": policy,
         "failed_attempts": 0,
         "max_attempts": MAX_FAILED_ATTEMPTS,
         "consumed": False,
@@ -506,6 +514,35 @@ def _settle_under_lease(
         _record_failure(state_dir, pending)
         raise ApprovalError("remote-confirm aborted (challenge mismatch)")
 
+    # Recheck isolation/image against the armed snapshot BEFORE consuming the
+    # challenge, so a digest mismatch cannot strand a spent challenge.
+    expected_isolation = pending.get("isolation")
+    expected_isolation_image = pending.get("isolation_image")
+    expected_policy = pending.get("policy")
+    from runspecimen.isolation import plans_match
+    from runspecimen.isolation_image import image_records_match
+    from runspecimen.policy import execution_constraints_with_image
+
+    live_isolation, live_policy, live_image = execution_constraints_with_image(
+        contract, workspace
+    )
+    if expected_isolation is not None and not plans_match(expected_isolation, live_isolation):
+        _record_failure(state_dir, pending)
+        raise ApprovalError(
+            "remote-confirm aborted (isolation backend changed since the challenge was armed)"
+        )
+    if expected_isolation_image is not None or live_image is not None:
+        if not image_records_match(expected_isolation_image, live_image):
+            _record_failure(state_dir, pending)
+            raise ApprovalError(
+                "remote-confirm aborted (isolation image digest changed since the challenge was armed)"
+            )
+    if expected_policy is not None and expected_policy != live_policy:
+        _record_failure(state_dir, pending)
+        raise ApprovalError(
+            "remote-confirm aborted (policy binding changed since the challenge was armed)"
+        )
+
     pending = dict(pending)
     pending["consumed"] = True
     atomic_write_json(pending_path(state_dir), pending)
@@ -518,13 +555,25 @@ def _settle_under_lease(
         "claim": CLAIM_TEXT,
         "adr": "docs/ADR-004-remote-human-confirm.md",
     }
-    doc = complete_approval_document(
-        contract=contract,
-        workspace=workspace,
-        now=now,
-        confirm_channel=CONFIRM_CHANNEL,
-        confirm_evidence=evidence,
-        expected_source_hash=str(pending.get("source_hash") or ""),
-    )
+    try:
+        doc = complete_approval_document(
+            contract=contract,
+            workspace=workspace,
+            now=now,
+            confirm_channel=CONFIRM_CHANNEL,
+            confirm_evidence=evidence,
+            expected_source_hash=str(pending.get("source_hash") or ""),
+            expected_runtime=pending.get("runtime") if isinstance(pending.get("runtime"), dict) else None,
+            expected_isolation=expected_isolation if isinstance(expected_isolation, dict) else None,
+            expected_isolation_image=(
+                expected_isolation_image if isinstance(expected_isolation_image, dict) else None
+            ),
+            expected_policy=expected_policy if isinstance(expected_policy, dict) else None,
+        )
+    except Exception:
+        # Settlement failed after consume — leave pending marked consumed so the
+        # challenge cannot be replayed; clear_pending still runs on success only
+        # for a clean state, but do not resurrect a spent challenge.
+        raise
     clear_pending(state_dir)
     return doc

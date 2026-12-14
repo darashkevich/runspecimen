@@ -116,11 +116,12 @@ optional dep over handwritten crypto). Hardware-backed keys remain later.
 
 In `0.2.0rc13`. Published `0.2.0rc12` rejects the field.
 
-- Optional contract `isolation.backend`: `none` (default), `sandbox-exec` (when the binary is on PATH), `bwrap` (when the binary is on PATH).
+- Optional contract `isolation.backend`: `none` (default), `sandbox-exec` (when the binary is on PATH), `bwrap` (when the binary is on PATH), plus additive `docker` / `podman` / `microvm` (require `isolation.image`; local digest only, no pull).
 - A declared backend that is missing fails closed at approve, preflight, and run.
 - `none` does not wrap argv. The receipt says the workload is not confined.
 - `sandbox-exec` is seatbelt write confinement to the workspace, with network denied unless `isolation.network` is true. It is not an OS sandbox.
 - `bwrap` bind-mounts the workspace read-write over a read-only host root, and unshares the network unless `isolation.network` is true. Linux CI runs a real `bwrap` spawn regression when bubblewrap is installed; macOS does not execute `bwrap`.
+- Image backends record a scoped `isolation_image` approval/event object (digest + runtime identity) without redesigning the receipt schema. See `docs/ISOLATION_IMAGE.md`.
 - `runspecimen isolation` and `doctor` report which backends exist. They do not claim one is in effect.
 - Receipt field `isolation` (backend, enforced, network, tool, claim, residual) is bound into `certificate_id` when present. Historical receipts that omit it still verify.
 

@@ -405,3 +405,6 @@ class RuntimeIdentityCLITests(unittest.TestCase):
             hashlib.sha256((self.root / "payload.bin").read_bytes()).hexdigest(),
             post["files"]["payload.bin"],
         )
+
+from tests.platform_markers import posix_only_module
+posix_only_module('CLI lifecycle')
