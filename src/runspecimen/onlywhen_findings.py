@@ -490,7 +490,7 @@ class Finding:
             amount_v = _require_money_amount(self.amount, "amount")
             if amount_v != self.amount:
                 object.__setattr__(self, "amount", amount_v)
-        _assert_addend_citation_multiset(self.evidence, self.calculation)
+        _assert_finding_arithmetic_invariant(self)
         _assert_finding_prose_gates(self)
 
     def to_dict(self) -> dict[str, Any]:
@@ -613,28 +613,82 @@ def _assert_uncertain_kind_certainty_labels(
         )
 
 
-def _assert_addend_citation_multiset(
-    evidence: Sequence[EvidenceCitation],
-    calculation: CalculationTrace,
+def _assert_finding_arithmetic_invariant(
+    finding: Finding,
+    *,
+    cited_amounts: Sequence[Decimal] | None = None,
+    cited_currencies: Sequence[str] | None = None,
 ) -> None:
-    """Require tight addend/sum arithmetic against cited evidence.
+    """Structural amount/currency invariant (construct / replace / bind).
 
-    * Every ``addend`` step must carry **exactly one** ``row_id`` and a
-      non-``None`` amount equal to that citation's amount.
-    * The multiset of addend ``row_ids`` must equal the citation ``row_id``
-      multiset (each row used at most once).
-    * Addend amounts must sum exactly to ``result_amount`` when set.
-    * When there are **no** addend steps but at least one ``sum`` step,
-      ``result_amount`` must equal the sum of cited evidence amounts
-      (closes sum-only inflation).
+    Currencies: ``Finding.currency``, ``result_currency``, every step
+    currency (when set), and every citation currency must be identical.
+
+    Addends: each ``addend`` cites exactly one ``row_id``, carries an
+    amount equal to that citation, and the addend ``row_id`` multiset
+    matches evidence 1:1.
+
+    When ``finding.amount`` is set (observed / totaled findings):
+      ``amount == result_amount == sum(addends)`` (if any) ``==`` each
+      ``sum`` step amount (when set) ``==`` sum of cited amounts.
+      ``result_amount`` is required. Note-only traces (no addend/sum)
+      may carry an amount only with **exactly one** citation equal to
+      that amount.
+
+    Amount-less findings (``amount is None``) keep looser semantics but
+    still refuse inflated ``result_amount`` / ``sum`` step amounts that
+    disagree with the cited sum, and still require currency identity.
     """
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    evidence = finding.evidence
+    calculation = finding.calculation
+    if cited_amounts is None:
+        amounts = tuple(cite.amount for cite in evidence)
+    else:
+        if len(cited_amounts) != len(evidence):
+            raise OnlyWhenFindingError(
+                "cited_amounts length must match evidence citations"
+            )
+        amounts = tuple(_require_money_amount(a, "cited_amount") for a in cited_amounts)
+    if cited_currencies is None:
+        currencies = tuple(cite.currency.upper() for cite in evidence)
+    else:
+        if len(cited_currencies) != len(evidence):
+            raise OnlyWhenFindingError(
+                "cited_currencies length must match evidence citations"
+            )
+        currencies = tuple(c.upper() for c in cited_currencies)
+
+    expected_ccy = finding.currency.upper()
+    if calculation.result_currency.upper() != expected_ccy:
+        raise OnlyWhenFindingError(
+            "calculation.result_currency must match finding.currency "
+            f"({calculation.result_currency!r} != {expected_ccy!r})"
+        )
+    for index, ccy in enumerate(currencies):
+        if ccy != expected_ccy:
+            raise OnlyWhenFindingError(
+                f"evidence[{index}] currency must match finding.currency "
+                f"({ccy!r} != {expected_ccy!r})"
+            )
+    for index, step in enumerate(calculation.steps):
+        if step.currency is not None and step.currency.upper() != expected_ccy:
+            raise OnlyWhenFindingError(
+                f"calculation.steps[{index}].currency must match "
+                f"finding.currency ({step.currency!r} != {expected_ccy!r})"
+            )
+
     addend_steps = [s for s in calculation.steps if s.op == _CALC_OP_ADDEND]
     sum_steps = [s for s in calculation.steps if s.op == _CALC_OP_SUM]
-    evidence_by_id = {cite.row_id: cite for cite in evidence}
+    evidence_by_id = {
+        cite.row_id: (cite, amounts[i]) for i, cite in enumerate(evidence)
+    }
+    cited_sum = sum(amounts, Decimal("0.00"))
 
+    addend_sum = Decimal("0.00")
     if addend_steps:
         addend_ids: list[str] = []
-        addend_sum = Decimal("0.00")
         for step in addend_steps:
             if len(step.row_ids) != 1:
                 raise OnlyWhenFindingError(
@@ -646,17 +700,18 @@ def _assert_addend_citation_multiset(
                 raise OnlyWhenFindingError(
                     "each calculation addend step must carry an amount"
                 )
-            cite = evidence_by_id.get(rid)
-            if cite is None:
+            bound = evidence_by_id.get(rid)
+            if bound is None:
                 raise OnlyWhenFindingError(
                     f"calculation addend cites row_id {rid!r} not present "
                     "in evidence"
                 )
-            if step.amount != cite.amount:
+            _cite, expected_amount = bound
+            if step.amount != expected_amount:
                 raise OnlyWhenFindingError(
                     f"calculation addend amount for {rid!r} must equal cited "
                     f"evidence amount (got {_decimal_str(step.amount)} != "
-                    f"{_decimal_str(cite.amount)})"
+                    f"{_decimal_str(expected_amount)})"
                 )
             addend_sum += step.amount
         if len(addend_ids) != len(set(addend_ids)):
@@ -669,27 +724,61 @@ def _assert_addend_citation_multiset(
                 "calculation addend row_ids must be a 1:1 multiset match "
                 "with evidence citations"
             )
-        if (
-            calculation.result_amount is not None
-            and addend_sum != calculation.result_amount
-        ):
+
+    def _assert_target(target: Decimal, *, label: str) -> None:
+        if target != cited_sum:
             raise OnlyWhenFindingError(
-                "calculation addend amounts must sum exactly to result_amount "
-                f"(got {_decimal_str(addend_sum)} != "
+                f"{label} must equal the sum of cited evidence amounts "
+                f"(got {_decimal_str(target)} != {_decimal_str(cited_sum)})"
+            )
+        if addend_steps and target != addend_sum:
+            raise OnlyWhenFindingError(
+                f"{label} must equal the sum of addend amounts "
+                f"(got {_decimal_str(target)} != {_decimal_str(addend_sum)})"
+            )
+        for index, step in enumerate(sum_steps):
+            if step.amount is not None and step.amount != target:
+                raise OnlyWhenFindingError(
+                    f"calculation.steps[{index}] sum amount must equal "
+                    f"{label} (got {_decimal_str(step.amount)} != "
+                    f"{_decimal_str(target)})"
+                )
+
+    if finding.amount is not None:
+        if calculation.result_amount is None:
+            raise OnlyWhenFindingError(
+                "finding.amount requires calculation.result_amount"
+            )
+        if finding.amount != calculation.result_amount:
+            raise OnlyWhenFindingError(
+                "finding.amount must equal calculation.result_amount "
+                f"(got {_decimal_str(finding.amount)} != "
                 f"{_decimal_str(calculation.result_amount)})"
             )
+        _assert_target(finding.amount, label="finding.amount")
+        if not addend_steps and not sum_steps:
+            # Note-only / empty-trace with an amount: single citation only.
+            if len(evidence) != 1:
+                raise OnlyWhenFindingError(
+                    "note-only findings with an amount must cite exactly "
+                    "one evidence row"
+                )
         return
 
-    # No addends: a bare sum step cannot inflate beyond cited amounts.
-    if sum_steps and calculation.result_amount is not None:
-        cited_sum = sum((cite.amount for cite in evidence), Decimal("0.00"))
-        if calculation.result_amount != cited_sum:
-            raise OnlyWhenFindingError(
-                "calculation result_amount must equal the sum of cited "
-                "evidence amounts when no addend steps are present "
-                f"(got {_decimal_str(calculation.result_amount)} != "
-                f"{_decimal_str(cited_sum)})"
-            )
+    # Amount-less: still refuse inflated result / sum steps vs cited sum.
+    if calculation.result_amount is not None:
+        _assert_target(
+            calculation.result_amount, label="calculation.result_amount"
+        )
+    elif sum_steps:
+        for index, step in enumerate(sum_steps):
+            if step.amount is not None and step.amount != cited_sum:
+                raise OnlyWhenFindingError(
+                    f"calculation.steps[{index}] sum amount must equal "
+                    "the sum of cited evidence amounts "
+                    f"(got {_decimal_str(step.amount)} != "
+                    f"{_decimal_str(cited_sum)})"
+                )
 
 
 def _date_month_number(date: str) -> int | None:
@@ -1179,12 +1268,12 @@ def assert_evidence_bound(
       binds to its exact ``source_relpath`` (wrong-file attribution refuses).
       Bare ``ChargeRow`` index values are refused because they cannot bind
       source.
-    * When ``addend`` steps are present, each must cite exactly one
-      ``row_id``, carry an amount, and form a 1:1 multiset match with
-      evidence citations (each row used at most once). Each addend amount
-      must equal the bound index row amount.
-    * When there are no addend steps but a ``sum`` step exists,
-      ``result_amount`` must equal the sum of cited amounts.
+    * Structural arithmetic/currency invariant (see
+      ``_assert_finding_arithmetic_invariant``): when ``finding.amount`` is
+      set, ``amount == result_amount ==`` addend sum (if any) ``==`` each
+      sum-step amount (when set) ``==`` sum of bound index amounts; all
+      currencies identical. Addend steps require exactly one ``row_id`` and
+      an amount matching the bound index row.
     * Fabricated evidence (missing ids or mismatched fields) raises
       ``OnlyWhenFindingError``.
     """
@@ -1193,7 +1282,6 @@ def assert_evidence_bound(
     if not finding.evidence:
         raise OnlyWhenFindingError("finding must cite at least one evidence row")
     _assert_unique_citation_row_ids(finding.evidence)
-    _assert_addend_citation_multiset(finding.evidence, finding.calculation)
 
     bound: dict[str, EvidenceCitation] = {}
     for cite in finding.evidence:
@@ -1257,26 +1345,18 @@ def assert_evidence_bound(
                     f"calculation cites row_id {rid!r} not present in evidence"
                 )
 
-    # Bind-time: each addend amount must equal the index row amount.
-    for step in finding.calculation.steps:
-        if step.op != _CALC_OP_ADDEND:
-            continue
-        if len(step.row_ids) != 1:
-            raise OnlyWhenFindingError(
-                "each calculation addend step must cite exactly one row_id"
-            )
-        if step.amount is None:
-            raise OnlyWhenFindingError(
-                "each calculation addend step must carry an amount"
-            )
-        rid = step.row_ids[0]
-        raw = bound[rid]
-        if _quantize_money(step.amount) != _quantize_money(raw.amount):
-            raise OnlyWhenFindingError(
-                f"calculation addend amount mismatch for {rid}: "
-                f"step {_decimal_str(step.amount)} != "
-                f"index {_decimal_str(raw.amount)}"
-            )
+    # Bind-time structural invariant using evidence-index amounts/currencies.
+    index_amounts = tuple(
+        _quantize_money(bound[cite.row_id].amount) for cite in finding.evidence
+    )
+    index_currencies = tuple(
+        bound[cite.row_id].currency.upper() for cite in finding.evidence
+    )
+    _assert_finding_arithmetic_invariant(
+        finding,
+        cited_amounts=index_amounts,
+        cited_currencies=index_currencies,
+    )
 
 
 def make_finding(

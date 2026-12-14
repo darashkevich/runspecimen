@@ -26,16 +26,30 @@ Every citation must resolve to a real ``EvidenceCitation`` evidence-index
 entry. Matching requires equal ``row_id`` (index entry ``raw.row_id`` must
 equal the citation key), quantized amount, currency, merchant, **date**, and
 exact ``source_relpath`` (wrong-file attribution refuses). Citation
-``row_id`` values on a finding must be **unique** (no double-counting). When
-``addend`` calculation steps are present, **each addend must cite exactly one
-``row_id`` and carry an amount** equal to that citation (and, at bind time, to
-the evidence-index row). The multiset of addend ``row_ids`` must be a **1:1
-match** with evidence citations (each row used at most once), and addend
-amounts must sum exactly to ``result_amount``. Empty ``row_ids`` on an addend
-cannot skip the check. When there are **no** addend steps but a ``sum`` step
-exists, ``result_amount`` must equal the sum of cited evidence amounts (no
-sum-only inflation). Bare ``ChargeRow`` index values are refused because they
-cannot bind source. Fabricated row ids or mismatched fields fail closed via
+``row_id`` values on a finding must be **unique** (no double-counting).
+
+**Structural arithmetic / currency invariant** (enforced in
+``Finding.__post_init__``, so also on ``dataclasses.replace`` /
+deserialize, and again at ``assert_evidence_bound`` using index amounts):
+
+- **Currencies:** ``Finding.currency``, ``calculation.result_currency``,
+  every step ``currency`` when set, and every citation currency must be
+  identical.
+- **Addends:** each ``addend`` cites **exactly one** ``row_id``, carries a
+  non-``None`` amount equal to that citation (and the bound index row), and
+  the addend ``row_id`` multiset matches evidence **1:1**.
+- **When ``finding.amount`` is set:** require non-``None``
+  ``result_amount``, and
+  ``amount == result_amount ==`` (sum of addends, if any) ``==`` (each
+  ``sum`` step amount when set) ``==`` sum of cited evidence amounts.
+  Note-only / empty traces (no ``addend`` or ``sum`` steps) may carry an
+  amount only with **exactly one** citation equal to that amount.
+- **Amount-less findings** (``amount is None``) keep looser semantics but
+  still cannot inflate ``result_amount`` / ``sum`` step amounts past the
+  cited sum, and still require currency identity.
+
+Bare ``ChargeRow`` index values are refused because they cannot bind
+source. Fabricated row ids or mismatched fields fail closed via
 ``assert_evidence_bound``. Other calculation ``row_ids`` must still be a
 subset of cited evidence.
 
