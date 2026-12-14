@@ -31,6 +31,7 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     WARNING_LOCALE_AMOUNT,
     WARNING_MIXED_CURRENCY_NO_FX,
     WARNING_REFUND,
+    WARNING_UNSUPPORTED_AMOUNT,
     ChargeRow,
     OnlyWhenCsvError,
     analyze_charges_csv_text,
@@ -56,6 +57,7 @@ from runspecimen.onlywhen_snapshots import (  # noqa: E402
 FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
 NOVEMBER = FIXTURES / "statements" / "november-charges.csv"
 MONTHLY = FIXTURES / "statements" / "monthly-totals.csv"
+UNSUPPORTED_AMOUNT = FIXTURES / "statements" / "unsupported-amount-omit.csv"
 
 
 class OnlyWhenCsvFixtureArithmeticTests(unittest.TestCase):
@@ -318,6 +320,26 @@ class OnlyWhenCsvAdversarialTests(unittest.TestCase):
         self.assertIn(WARNING_FORMULA_CELL, codes)
         self.assertEqual(len(analysis.rows), 1)
         self.assertEqual(analysis.rows[0].amount, Decimal("12.00"))
+
+    def test_unsupported_amount_form_omits_row_from_total(self) -> None:
+        """P2: unsupported_amount_form warning + row omitted from confident total."""
+        text = UNSUPPORTED_AMOUNT.read_text(encoding="utf-8")
+        analysis = analyze_charges_csv_text(text)
+        codes = {w.code for w in analysis.warnings}
+        self.assertIn(WARNING_UNSUPPORTED_AMOUNT, codes)
+        unsupported = [
+            w for w in analysis.warnings if w.code == WARNING_UNSUPPORTED_AMOUNT
+        ]
+        self.assertEqual(len(unsupported), 1)
+        self.assertIn("charge-2", unsupported[0].row_ids)
+        # Two parseable rows remain; the unsupported middle row is omitted.
+        self.assertEqual(len(analysis.rows), 2)
+        self.assertEqual(
+            tuple(r.amount for r in analysis.rows),
+            (Decimal("12.00"), Decimal("18.00")),
+        )
+        self.assertTrue(analysis.total.confident)
+        self.assertEqual(analysis.total.amount, Decimal("30.00"))
 
     def test_symlink_source_read_refused(self) -> None:
         real = self.ws / "fixtures" / "statements" / "real.csv"
