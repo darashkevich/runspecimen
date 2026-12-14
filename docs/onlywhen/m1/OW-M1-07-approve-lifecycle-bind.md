@@ -9,10 +9,12 @@ OW-M1-03 path safety / dirfd patterns, OW-M1-05 findings validators via proposal
 ## Purpose
 
 Generate a pinned RunSpecimen **contract** for the handoff typed budget patch,
-surface the exact `runspecimen approve --workspace … --contract …` command,
-document the **human** Terminal step, and automate **only** `preflight` →
-`run` → `postflight` (then a leased dirfd promote of validated applied bytes)
-after a human-created approval. Promote-only resume is
+surface the exact `runspecimen approve --workspace … --contract …` command, and
+document the **human** Terminal step. `HUMAN_APPROVE_STEPS` is display-only
+prose: after TTY `APPROVE` settles it names automating **preflight → run** (and
+that the dashboard cannot approve). Separately, the post-approval harness
+`run_budget_patch_after_approval` runs `preflight` → `run` → `postflight`, then
+a leased dirfd promote of validated applied bytes. Promote-only resume is
 `promote_authorized_budget_patch` (no new approval; idempotent).
 
 Production approve still requires an interactive TTY and the exact phrase

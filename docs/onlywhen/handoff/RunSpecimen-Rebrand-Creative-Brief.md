@@ -4,7 +4,11 @@ Prepared for Yahor Darashkevich • 7 December 2026
 
 ## Recommendation
 
-Explore **OnlyWhen** as the lead consumer brand, **ByYourSay** as the expressive alternative, and a refined **RunSpecimen** as the continuity option. Keep the existing RunSpecimen engine and developer identifiers stable while the consumer brand is tested.
+**OnlyWhen** is the chosen consumer spelling (capital O and W); domain / trademark
+name clearance is still open. This brief also records **ByYourSay** as an
+expressive alternative and a refined **RunSpecimen** as the continuity option.
+Keep the existing RunSpecimen engine and developer identifiers stable while the
+consumer brand is tested.
 
 Lead line: **AI proposes. You decide.**
 
@@ -22,7 +26,7 @@ Criteria: understandable without developer vocabulary; room to expand beyond fin
 
 | Candidate | Why it works | Main tradeoff | Recommendation |
 |---|---|---|---|
-| **OnlyWhen** | A natural expression of conditional authority: a change happens only when its conditions are satisfied. Strong copy potential | Can sound like scheduling without the descriptor; the term already appears in music and software-package contexts | Lead creative candidate, subject to name screening |
+| **OnlyWhen** | A natural expression of conditional authority: a change happens only when its conditions are satisfied. Strong copy potential | Can sound like scheduling without the descriptor; the term already appears in music and software-package contexts | Chosen spelling; name clearance still open |
 | **ByYourSay** | Explicitly places the person in charge; no technical explanation required | Longer; a slightly unusual phrase, so spoken recall needs testing | Strong alternative for a more personal brand |
 | **Nodline** | Short, friendly and suggests a boundary crossed with a human nod | “Nod” is already used by an adjacent personal AI agent; a nod can also suggest casual approval | Reserve; deprioritize because of category proximity |
 | **RunSpecimen** | Preserves project recognition, package names, receipts and developer continuity | Longer and more technical; consumer explanation remains necessary | Keep as the engine name; fallback public brand |

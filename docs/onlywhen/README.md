@@ -70,8 +70,6 @@ from runspecimen.onlywhen_activity import activity_proposed
 
 ROOT = Path(".").resolve()
 FX = ROOT / "docs" / "onlywhen" / "fixtures"
-# proposal.v1.json expires_at_unix is fixed; pass a clock before that expiry
-NOW = 1_764_886_399
 
 pack = analyze_fixture_pack(ROOT)
 assert handoff_november_sum_matches(pack) and handoff_history_matches(pack)
@@ -82,6 +80,8 @@ assert finding.amount == Decimal("39.00")
 session = parse_session(load_json_object(FX / "schemas" / "session.v1.json"))
 grant = parse_data_grant(load_json_object(FX / "schemas" / "data-grant.v1.json"))
 proposal = parse_proposal(load_json_object(FX / "schemas" / "proposal.v1.json"))
+# Clock before proposal.v1.json expires_at_unix (refuse if expired)
+NOW = proposal.expires_at_unix - 1
 auth = parse_authorization_reference(
     load_json_object(FX / "schemas" / "authorization-reference.v1.json")
 )
