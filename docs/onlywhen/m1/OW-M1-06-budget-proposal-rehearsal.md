@@ -90,9 +90,12 @@ stored or accepted as raw split fields (`proposal_card_from_dict` refuses
 `state=card_opened`, `verified=False`, and refuses expired cards
 (`expires_at_unix <= now_unix`). Green verified requires a typed
 `OutcomeCheckSuccess` via `activity_view_from_outcome_check_success`, which
-mints a module-private `_OutcomeCheckSeal`. Direct `ActivityView` /
-`dataclasses.replace` cannot forge verified. Outcome Check wiring is
-OW-M1-08 (Outcome Check wiring). Threat-model **T10**.
+mints a seal registered in a per-process closure (importing private names
+is not enough to forge). Direct `ActivityView` / `dataclasses.replace`
+cannot forge verified. Money fields (limits / totals) refuse non-finite
+and negative `Decimal` values at parse, dataclass `__post_init__`, and
+`apply_typed_budget_patch`. Outcome Check wiring is OW-M1-07 / OW-M1-08.
+Threat-model **T10**.
 
 ## Rehearsal pin / write surface
 

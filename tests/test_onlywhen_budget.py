@@ -74,6 +74,17 @@ REHEARSAL = BUDGET_DIR / "budget-rehearsal-copy.json"
 PROPOSAL_FIXTURE = FIXTURES / "schemas" / "proposal.v1.json"
 
 
+_NON_FINITE_MONEY_STRINGS = (
+    "NaN",
+    "+NaN",
+    "-NaN",
+    "sNaN",
+    "Infinity",
+    "-Infinity",
+    "+Infinity",
+)
+
+
 class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
     def test_handoff_patch_amounts(self) -> None:
         patch = handoff_subscriptions_limit_patch()
@@ -106,6 +117,149 @@ class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
         payload["extra"] = "nope"
         with self.assertRaises(OnlyWhenBudgetError):
             parse_typed_budget_patch(payload)
+
+    def test_parser_refuses_non_finite_money_strings(self) -> None:
+        # P2: NaN / sNaN / ±Infinity must not flow into TypedBudgetPatch /
+        # proposal-card before_after.
+        base = handoff_subscriptions_limit_patch().to_dict()
+        money_fields = (
+            "limit_eur_before",
+            "limit_eur_after",
+            "planned_annual_total_eur_before",
+            "planned_annual_total_eur_after",
+        )
+        for field in money_fields:
+            for raw in _NON_FINITE_MONEY_STRINGS:
+                payload = dict(base)
+                payload[field] = raw
+                with self.assertRaises(OnlyWhenBudgetError, msg=f"{field}={raw!r}"):
+                    parse_typed_budget_patch(payload)
+
+    def test_require_money_refuses_non_finite_at_entry(self) -> None:
+        for raw in _NON_FINITE_MONEY_STRINGS:
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod._require_money(raw, "limit_eur")
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod._require_money(Decimal(raw), "limit_eur")
+
+    def test_dataclass_post_init_refuses_non_finite_and_negative(self) -> None:
+        # TypedBudgetPatch / BudgetCategory / BudgetDocument __post_init__.
+        for raw in _NON_FINITE_MONEY_STRINGS:
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                TypedBudgetPatch(
+                    schema_version=1,
+                    category_id="subscriptions",
+                    currency="EUR",
+                    limit_eur_before=Decimal(raw),
+                    limit_eur_after=Decimal("40.00"),
+                    planned_annual_total_eur_before=Decimal("1200.00"),
+                    planned_annual_total_eur_after=Decimal("1205.00"),
+                    contract_version=CURRENT_CONTRACT_VERSION,
+                )
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod.BudgetCategory(
+                    category_id="subscriptions",
+                    label="Subscriptions",
+                    limit_eur=Decimal(raw),
+                )
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            TypedBudgetPatch(
+                schema_version=1,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=Decimal("-1.00"),
+                limit_eur_after=Decimal("40.00"),
+                planned_annual_total_eur_before=Decimal("1200.00"),
+                planned_annual_total_eur_after=Decimal("1205.00"),
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        with self.assertRaises(OnlyWhenBudgetError):
+            TypedBudgetPatch(
+                schema_version=1,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=Decimal("35.00"),
+                limit_eur_after=Decimal("40.00"),
+                planned_annual_total_eur_before=Decimal("-1200.00"),
+                planned_annual_total_eur_after=Decimal("1205.00"),
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.BudgetCategory(
+                category_id="subscriptions",
+                label="Subscriptions",
+                limit_eur=Decimal("-5.00"),
+            )
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("-1.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="n",
+            )
+
+    def test_parser_and_document_refuse_negative_limits_and_totals(self) -> None:
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["limit_eur_after"] = "-40.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_typed_budget_patch(payload)
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["planned_annual_total_eur_after"] = "-1205.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_typed_budget_patch(payload)
+
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["planned_annual_total_eur"] = "-1200.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_budget_document(doc)
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["categories"][0]["limit_eur"] = "-35.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_budget_document(doc)
+
+    def test_apply_refuses_non_finite_and_negative_via_new_bypass(self) -> None:
+        # apply re-validates even if TypedBudgetPatch.__post_init__ is bypassed.
+        before = parse_budget_document(json.loads(BEFORE.read_text(encoding="utf-8")))
+        for raw in ("NaN", "+NaN", "sNaN", "Infinity", "-Infinity"):
+            forged = object.__new__(TypedBudgetPatch)
+            object.__setattr__(forged, "schema_version", 1)
+            object.__setattr__(forged, "category_id", "subscriptions")
+            object.__setattr__(forged, "currency", "EUR")
+            object.__setattr__(forged, "limit_eur_before", Decimal("35.00"))
+            object.__setattr__(forged, "limit_eur_after", Decimal(raw))
+            object.__setattr__(
+                forged, "planned_annual_total_eur_before", Decimal("1200.00")
+            )
+            object.__setattr__(
+                forged, "planned_annual_total_eur_after", Decimal("1205.00")
+            )
+            object.__setattr__(forged, "contract_version", CURRENT_CONTRACT_VERSION)
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                apply_typed_budget_patch(before, forged)
+
+        negative = object.__new__(TypedBudgetPatch)
+        object.__setattr__(negative, "schema_version", 1)
+        object.__setattr__(negative, "category_id", "subscriptions")
+        object.__setattr__(negative, "currency", "EUR")
+        object.__setattr__(negative, "limit_eur_before", Decimal("35.00"))
+        object.__setattr__(negative, "limit_eur_after", Decimal("-40.00"))
+        object.__setattr__(
+            negative, "planned_annual_total_eur_before", Decimal("1200.00")
+        )
+        object.__setattr__(
+            negative, "planned_annual_total_eur_after", Decimal("1205.00")
+        )
+        object.__setattr__(negative, "contract_version", CURRENT_CONTRACT_VERSION)
+        with self.assertRaises(OnlyWhenBudgetError):
+            apply_typed_budget_patch(before, negative)
 
 
 class OnlyWhenRehearsalTests(unittest.TestCase):
@@ -438,6 +592,43 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         # Mismatched seal/proposal via replace still refuses.
         with self.assertRaises(OnlyWhenBudgetError):
             dataclasses.replace(sealed, proposal_id="forged-other-id")
+
+    def test_importing_seal_names_cannot_forge_verified(self) -> None:
+        # P3: former marker/dataclass forge path must not work via imports.
+        self.assertFalse(hasattr(budget_mod, "_OUTCOME_SEAL_MARKER"))
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        sealed = activity_view_from_outcome_check_success(
+            OutcomeCheckSuccess(
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="c" * 64,
+            )
+        )
+        real_seal = sealed._outcome_seal
+        # Empty instance of the seal type is not registry-backed.
+        forged_empty = type(real_seal)()
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            ActivityView(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=card.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=CURRENT_CONTRACT_VERSION,
+                _outcome_seal=forged_empty,
+            )
+        self.assertIn("sealed", str(ctx.exception).lower())
+        # Arbitrary object pretending to be a seal also refuses.
+        with self.assertRaises(OnlyWhenBudgetError):
+            ActivityView(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=card.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=CURRENT_CONTRACT_VERSION,
+                _outcome_seal=object(),
+            )
 
 
 class OnlyWhenBudgetFixturePackTests(unittest.TestCase):
