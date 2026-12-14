@@ -2162,6 +2162,204 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         )
         self.assertEqual(ok_est.certainty, CERTAINTY_ESTIMATE)
 
+    def _uncertain_amount_finding(
+        self,
+        *,
+        finding_id: str,
+        title: str = "Possible match (uncertain)",
+        summary: str = "Merchant match is uncertain; confirm before acting.",
+        expression: str | None = None,
+        labels: tuple[str, ...] | None = None,
+        step_label: str = "candidate row note",
+    ) -> Finding:
+        expr = (
+            expression
+            if expression is not None
+            else "uncertain match -> 12.00 EUR"
+        )
+        labs = labels if labels is not None else (
+            LABEL_UNCERTAIN_MERCHANT_MATCH,
+            "estimate",
+            "observation",
+        )
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+            certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+            title=title,
+            summary=summary,
+            currency="EUR",
+            amount=Decimal("12.00"),
+            evidence=(self.cite,),
+            calculation=CalculationTrace(
+                expression=expr,
+                result_amount=Decimal("12.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label=step_label,
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=(self.cite.row_id,),
+                    ),
+                ),
+            ),
+            labels=labs,
+        )
+
+    def test_p2_1_uncertain_merchant_match_prose_money_must_match(self) -> None:
+        """P2-1: uncertain_merchant_match cannot smuggle mismatched prose money."""
+        with self.assertRaises(OnlyWhenFindingError) as title_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-title-smuggle",
+                title="Likely total EUR 999.00",
+            )
+        self.assertIn("999.00", str(title_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-summary-smuggle",
+                summary="Likely about 999.00 in total; match uncertain.",
+            )
+        self.assertIn("999.00", str(summary_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-expr-smuggle",
+                expression="uncertain match claims 999.00 EUR",
+            )
+        self.assertIn("999.00", str(expr_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as label_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-label-smuggle",
+                labels=(
+                    LABEL_UNCERTAIN_MERCHANT_MATCH,
+                    "estimate",
+                    "observation",
+                    "likely EUR 999.00",
+                ),
+            )
+        self.assertIn("999.00", str(label_ctx.exception))
+
+        # Hedging without mismatched figures is allowed.
+        ok = self._uncertain_amount_finding(
+            finding_id="finding-umm-hedge-ok",
+            title="Likely match for Streamlight (uncertain)",
+            summary="Possibly the same merchant; confirm before acting.",
+            expression="uncertain match -> 12.00 EUR",
+        )
+        self.assertEqual(ok.certainty, CERTAINTY_UNCERTAIN_MERCHANT_MATCH)
+        serialize_finding(ok)
+
+    def test_p2_2_signed_prose_money_figures_refused(self) -> None:
+        """P2-2: leading -, trailing -, and (...) signed prose money refuse."""
+        with self.assertRaises(OnlyWhenFindingError) as lead_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-lead",
+                title="Total EUR -999.00",
+            )
+        self.assertIn("signed", str(lead_ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as mid_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-credit",
+                title="Credit -12.00 EUR",
+            )
+        self.assertIn("signed", str(mid_ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as trail_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-trail",
+                title="Total 99.00-",
+            )
+        self.assertIn("signed", str(trail_ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as paren_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-paren",
+                title="Total (999.00) EUR",
+            )
+        self.assertIn("signed", str(paren_ctx.exception).lower())
+
+        # P3-C identifier glue still excluded (not treated as signed money).
+        ok = self._amountless_note(
+            finding_id="finding-signed-id-ok",
+            title="charge-99.00",
+            summary="Observation",
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p3_1_prose_currency_must_match_finding_currency(self) -> None:
+        """P3-1: prose currency marker must match finding.currency."""
+        with self.assertRaises(OnlyWhenFindingError) as usd_ctx:
+            self._amountless_note(
+                finding_id="finding-prose-usd-on-eur",
+                title="Paid USD 12.00",
+            )
+        self.assertIn("currency", str(usd_ctx.exception).lower())
+        self.assertIn("USD", str(usd_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as dollar_ctx:
+            self._amountless_note(
+                finding_id="finding-prose-dollar-on-eur",
+                title="Paid $12.00",
+            )
+        self.assertIn("currency", str(dollar_ctx.exception).lower())
+
+        ok = self._amountless_note(
+            finding_id="finding-prose-eur-ok",
+            title="Paid EUR 12.00",
+            expression="observation of €12.00",
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p3_2_bare_grouped_integers_are_money(self) -> None:
+        """P3-2: bare grouped integers extract as money (match or refuse)."""
+        with self.assertRaises(OnlyWhenFindingError) as space_ctx:
+            self._amountless_note(
+                finding_id="finding-bare-grouped-space",
+                title="Total 1 234",
+            )
+        self.assertIn("1234.00", str(space_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as comma_ctx:
+            self._amountless_note(
+                finding_id="finding-bare-grouped-comma",
+                title="Total 1,234",
+            )
+        # Ambiguous thousands-vs-decimals → refuse (fail closed).
+        self.assertIn("ambiguous", str(comma_ctx.exception).lower())
+
+        big = EvidenceCitation(
+            row_id="charge-big-int",
+            amount=Decimal("1234.00"),
+            currency="EUR",
+            merchant_alias="BigCo",
+            date="2026-11-01",
+            source_relpath=self.source,
+        )
+        ok = self._amountless_note(
+            finding_id="finding-bare-grouped-ok",
+            title="Total 1 234",
+            evidence=(big,),
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p3_3_unicode_digits_do_not_parse_as_money(self) -> None:
+        """P3-3: Arabic-Indic digits refuse; ASCII [0-9] only in money patterns."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._amountless_note(
+                finding_id="finding-arabic-indic",
+                title="Total EUR \u0661\u0662.\u0660\u0660",
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "disallowed" in msg or "signed" in msg or "money" in msg,
+            msg=str(ctx.exception),
+        )
+
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
