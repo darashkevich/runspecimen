@@ -37,17 +37,18 @@ One workspace, one exclusive lease, one approved run at a time.
 
 | Step | Enforcement |
 | --- | --- |
-| **Approve** | Human TTY only — agents cannot approve through the app |
+| **Approve** | Human confirmation on a local TTY or the supported remote human-confirm channel — agents cannot approve through the app |
 | **Preflight** | Rechecks approval, provenance, predecessor, outputs, lease |
 | **Run** | Bounded execution with wall-clock timeout and process-group cleanup |
 | **Postflight** | Assert outcomes and issue a tamper-evident certificate |
 | **Verify** | Independently recalculate hashes and compare to the receipt |
 
 The receipt binds this workspace's contract, source hashes, resolved interpreter,
-and declared outputs. A second run cannot start until the first is complete.
-A successor run requires a valid predecessor certificate. Agents see the
-read-only dashboard and status — they cannot approve, settle, or refuse
-through the app.
+and declared outputs. Lifecycle commands take an exclusive workspace lease while
+they run; after postflight or a TTY abandon the lease is released, but a started
+run ID cannot be reused. A successor run requires a valid predecessor
+certificate. Agents see the read-only dashboard and status — they cannot
+approve, settle, or refuse through the app.
 
 <details>
 <summary>0.2.0 feature summary</summary>
