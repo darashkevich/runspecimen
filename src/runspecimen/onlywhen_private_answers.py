@@ -13,10 +13,12 @@ sources. Does not weaken TTY ``APPROVE``, the read-only dashboard, or
 protected-mode coverage refusals. Agents never type ``APPROVE`` or pass
 ``--human-invoked``.
 
-Attached findings are carried as a serialized Finding payload and rebuilt
-via ``onlywhen_findings.finding_from_dict`` (full prose / joint gates).
-Display lines are always derived with ``finding_prose_display_lines`` in
-T13 order — never deserialized from the preview document.
+Attached findings stay process-local: the preview JSON carries only a
+local ``finding_id`` reference (never evidence / merchants / dates). The
+in-memory ``Finding`` is validated via ``serialize_finding`` (full prose /
+joint gates). Display lines are always derived with
+``finding_prose_display_lines`` in T13 order — never deserialized from the
+preview document. Finding × cloud stays refused.
 """
 
 from __future__ import annotations
@@ -41,7 +43,6 @@ from runspecimen.onlywhen_findings import (
     Finding,
     OnlyWhenFindingError,
     _require_currency_code,
-    finding_from_dict,
     finding_prose_display_lines,
     serialize_finding,
 )
@@ -85,6 +86,11 @@ DEFAULT_KEPT_LOCAL = (
     "raw_rows",
     "unrelated_purchases",
 )
+# Closed inventory: kept_local must declare exactly this set (no under-claim).
+KEPT_LOCAL_INVENTORY = frozenset(DEFAULT_KEPT_LOCAL)
+
+# Preview wire form for an attached Finding: local reference only.
+_FINDING_LOCAL_REF_ALLOWED_KEYS = frozenset({"finding_id"})
 
 _PREVIEW_ALLOWED_KEYS = frozenset(
     {
@@ -388,6 +394,127 @@ def _assert_finding_not_cloud_bound(
         )
 
 
+def _emitted_item_field_set(
+    items: Sequence[MinimizedDisclosureItem],
+) -> frozenset[str]:
+    """Fields actually emitted by minimized items (typed shape keys)."""
+    emitted: set[str] = set()
+    for item in items:
+        if not isinstance(item, MinimizedDisclosureItem):
+            raise OnlyWhenPrivateAnswersError(
+                "items must be MinimizedDisclosureItem values"
+            )
+        emitted |= set(item.to_dict())
+    # Typed item shape always emits the full allowlist; empty items still
+    # declare that surface so disclosed_fields cannot under-claim.
+    return frozenset(emitted) if emitted else frozenset(DISCLOSABLE_ITEM_FIELDS)
+
+
+def _require_disclosed_fields_match_emitted(
+    disclosed_fields: Any,
+    *,
+    items: Sequence[MinimizedDisclosureItem],
+    label: str,
+) -> tuple[str, ...]:
+    """Require disclosed_fields exactly equal the fields items emit."""
+    if not isinstance(disclosed_fields, tuple) or not disclosed_fields:
+        raise OnlyWhenPrivateAnswersError(f"{label} must be a non-empty tuple")
+    if len(disclosed_fields) > _MAX_LIST_LEN:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} exceeds max length {_MAX_LIST_LEN}"
+        )
+    names: list[str] = []
+    for i, field in enumerate(disclosed_fields):
+        name = _require_str(field, f"{label}[{i}]")
+        if name not in DISCLOSABLE_ITEM_FIELDS:
+            raise OnlyWhenPrivateAnswersError(
+                f"disclosed field {name!r} is outside the Private Answers "
+                f"allowlist {sorted(DISCLOSABLE_ITEM_FIELDS)}"
+            )
+        names.append(name)
+    declared = frozenset(names)
+    if len(declared) != len(names):
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must not contain duplicates; got {list(names)}"
+        )
+    emitted = _emitted_item_field_set(items)
+    if declared != emitted:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must exactly equal the fields emitted by items "
+            f"{sorted(emitted)}; got {sorted(declared)}"
+        )
+    return tuple(names)
+
+
+def _require_kept_local_inventory(
+    kept_local: Any, *, label: str
+) -> tuple[str, ...]:
+    """Require kept_local to declare exactly the closed local inventory."""
+    if not isinstance(kept_local, tuple) or not kept_local:
+        raise OnlyWhenPrivateAnswersError(f"{label} must be a non-empty tuple")
+    if len(kept_local) > _MAX_LIST_LEN:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} exceeds max length {_MAX_LIST_LEN}"
+        )
+    names: list[str] = []
+    for i, raw in enumerate(kept_local):
+        name = _require_str(raw, f"{label}[{i}]")
+        if name not in KEPT_LOCAL_INVENTORY:
+            raise OnlyWhenPrivateAnswersError(
+                f"{label} entry {name!r} is outside the closed inventory "
+                f"{sorted(KEPT_LOCAL_INVENTORY)}"
+            )
+        names.append(name)
+    declared = frozenset(names)
+    if len(declared) != len(names):
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must not contain duplicates; got {list(names)}"
+        )
+    if declared != KEPT_LOCAL_INVENTORY:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must exactly equal the closed inventory "
+            f"{sorted(KEPT_LOCAL_INVENTORY)}; got {sorted(declared)}"
+        )
+    return tuple(names)
+
+
+def _finding_local_ref_payload(finding: Finding | None) -> dict[str, str] | None:
+    """Wire form for an attached Finding: local finding_id reference only."""
+    if finding is None:
+        return None
+    if not isinstance(finding, Finding):
+        raise OnlyWhenPrivateAnswersError("finding must be a Finding or None")
+    payload = {"finding_id": finding.finding_id}
+    _reject_unknown(payload, set(_FINDING_LOCAL_REF_ALLOWED_KEYS), "finding")
+    assert_no_account_identifiers(payload, label="finding")
+    return payload
+
+
+def _parse_finding_local_ref(raw: Any) -> None:
+    """Accept null or a local finding_id ref; refuse full Finding payloads.
+
+    Preview documents never embed evidence / merchants / dates. The in-memory
+    Finding is attached only in-process; display is derived locally from that
+    object. A wire reference alone does not restore Finding for display.
+    """
+    if raw is None:
+        return
+    if not isinstance(raw, Mapping):
+        raise OnlyWhenPrivateAnswersError("finding must be an object or null")
+    # Full Finding payloads (evidence, calculation, merchants, dates, …) are
+    # refused so preview JSON cannot contradict aliases/amounts-only T7.
+    if "evidence" in raw or "schema_kind" in raw or "calculation" in raw:
+        raise OnlyWhenPrivateAnswersError(
+            "finding on a Private Answers preview must be a local finding_id "
+            "reference only (not a serialized Finding with evidence); attach "
+            "the Finding in-process and derive display locally"
+        )
+    _reject_unknown(raw, set(_FINDING_LOCAL_REF_ALLOWED_KEYS), "finding")
+    finding_id = _require_str(raw.get("finding_id"), "finding.finding_id")
+    assert_no_account_identifiers(finding_id, label="finding.finding_id")
+    # Reference acknowledged; Finding body stays process-local (not restored).
+
+
 def assert_no_account_identifiers(
     payload: Mapping[str, Any] | Sequence[Any] | str,
     *,
@@ -525,21 +652,6 @@ class PrivateAnswerPreview:
                 "preview transmission_state must not set transmitted=true "
                 "(preview ≠ transmitted)"
             )
-        if not isinstance(self.disclosed_fields, tuple) or not self.disclosed_fields:
-            raise OnlyWhenPrivateAnswersError(
-                "disclosed_fields must be a non-empty tuple"
-            )
-        for i, field in enumerate(self.disclosed_fields):
-            name = _require_str(field, f"disclosed_fields[{i}]")
-            if name not in DISCLOSABLE_ITEM_FIELDS:
-                raise OnlyWhenPrivateAnswersError(
-                    f"disclosed field {name!r} is outside the Private Answers "
-                    f"allowlist {sorted(DISCLOSABLE_ITEM_FIELDS)}"
-                )
-        if not isinstance(self.kept_local, tuple) or not self.kept_local:
-            raise OnlyWhenPrivateAnswersError("kept_local must be a non-empty tuple")
-        for i, name in enumerate(self.kept_local):
-            _require_str(name, f"kept_local[{i}]")
         if not isinstance(self.items, tuple):
             raise OnlyWhenPrivateAnswersError("items must be a tuple")
         if len(self.items) > _MAX_ITEMS:
@@ -551,6 +663,10 @@ class PrivateAnswerPreview:
                 raise OnlyWhenPrivateAnswersError(
                     "items must be MinimizedDisclosureItem values"
                 )
+        disclosed = _require_disclosed_fields_match_emitted(
+            self.disclosed_fields, items=self.items, label="disclosed_fields"
+        )
+        kept = _require_kept_local_inventory(self.kept_local, label="kept_local")
         if self.model_destination is not None and not isinstance(
             self.model_destination, ModelDestination
         ):
@@ -574,11 +690,21 @@ class PrivateAnswerPreview:
             destination=self.model_destination,
             label="private_answer_preview",
         )
+        # Cloud destination on a preview requires the same disclosure gate as
+        # cloud mode (fail closed without destination + field disclosure).
+        if (
+            self.model_destination is not None
+            and self.model_destination.kind == "cloud"
+        ):
+            assert_cloud_mode_disclosed(
+                destination=self.model_destination,
+                disclosed_fields=disclosed,
+            )
         # Envelope string fields (T7): scan at construction, not items-only.
         assert_no_account_identifiers(preview_id, label="preview_id")
         assert_no_account_identifiers(query, label="query")
         assert_no_account_identifiers(period, label="period_label")
-        for i, name in enumerate(self.kept_local):
+        for i, name in enumerate(kept):
             assert_no_account_identifiers(name, label=f"kept_local[{i}]")
         if self.model_destination is not None:
             assert_no_account_identifiers(
@@ -589,6 +715,8 @@ class PrivateAnswerPreview:
         object.__setattr__(self, "period_label", period)
         object.__setattr__(self, "transmission_state", state)
         object.__setattr__(self, "transmitted", transmitted)
+        object.__setattr__(self, "disclosed_fields", disclosed)
+        object.__setattr__(self, "kept_local", kept)
 
     def finding_prose_display_lines(self) -> tuple[tuple[str, str], ...]:
         """T13 display lines derived from the attached Finding (never stored)."""
@@ -613,9 +741,7 @@ class PrivateAnswerPreview:
                 if self.model_destination is None
                 else self.model_destination.to_dict()
             ),
-            "finding": (
-                None if self.finding is None else serialize_finding(self.finding)
-            ),
+            "finding": _finding_local_ref_payload(self.finding),
         }
         _reject_unknown(payload, set(_PREVIEW_ALLOWED_KEYS), "private_answer_preview")
         assert_preview_not_transmitted(self)
@@ -624,10 +750,9 @@ class PrivateAnswerPreview:
             destination=self.model_destination,
             label="private_answer_preview",
         )
-        # Full envelope walk (T7): every string except Finding. Finding may
-        # cite ISO dates / merchants and is barred from cloud destinations.
-        envelope = {k: v for k, v in payload.items() if k != "finding"}
-        assert_no_account_identifiers(envelope, label="private_answer_preview")
+        # Full envelope walk (T7): finding is a local finding_id ref only —
+        # never evidence / merchants / dates — so it is included in the walk.
+        assert_no_account_identifiers(payload, label="private_answer_preview")
         return payload
 
 
@@ -854,16 +979,16 @@ def build_local_preview(
         charge_rows = rows
     items = minimize_charge_rows(charge_rows, period_kind=period_kind)
     disclosed_fields = tuple(sorted(DISCLOSABLE_ITEM_FIELDS))
-    kept = tuple(_require_str(x, f"kept_local[{i}]") for i, x in enumerate(kept_local))
-    if not kept:
-        raise OnlyWhenPrivateAnswersError("kept_local must be non-empty")
+    if isinstance(kept_local, tuple):
+        kept_seq: tuple[str, ...] = kept_local
+    else:
+        kept_seq = tuple(kept_local)
+    kept = _require_kept_local_inventory(kept_seq, label="kept_local")
 
     dest = model_destination
     if dest is None:
         dest = ModelDestination(kind="local", label="On this Mac")
-    if dest.kind == "cloud":
-        pass
-    elif dest.kind not in MODEL_DESTINATION_KINDS:
+    if dest.kind not in MODEL_DESTINATION_KINDS:
         raise OnlyWhenPrivateAnswersError(
             f"unknown model destination kind {dest.kind!r}"
         )
@@ -875,6 +1000,11 @@ def build_local_preview(
         destination=dest,
         label="build_local_preview",
     )
+    # Preview with cloud destination must satisfy the cloud disclosure gate.
+    if dest.kind == "cloud":
+        assert_cloud_mode_disclosed(
+            destination=dest, disclosed_fields=disclosed_fields
+        )
 
     preview = PrivateAnswerPreview(
         schema_version=CURRENT_PRIVATE_ANSWER_SCHEMA_VERSION,
@@ -890,9 +1020,8 @@ def build_local_preview(
         finding=finding,
     )
     assert_preview_not_transmitted(preview)
-    # Envelope + items (Finding excluded; dates in evidence trip digit runs).
-    envelope = {k: v for k, v in preview.to_dict().items() if k != "finding"}
-    assert_no_account_identifiers(envelope, label="private_answer_preview")
+    # Full envelope including local finding_id ref (no evidence on the wire).
+    assert_no_account_identifiers(preview.to_dict(), label="private_answer_preview")
     return preview
 
 
@@ -976,17 +1105,18 @@ def preview_to_json(preview: PrivateAnswerPreview, *, indent: int | None = 2) ->
 def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
     """Parse a preview document; unknown fields fail closed.
 
-    Rendered ``finding_prose_lines`` are **never** accepted. Attach a
-    serialized Finding under ``finding``; display lines are derived only via
-    ``finding_prose_display_lines`` after ``finding_from_dict``.
+    Rendered ``finding_prose_lines`` are **never** accepted. ``finding`` on
+    the wire is a local ``finding_id`` reference only (never a serialized
+    Finding with evidence). Attach the Finding in-process; display lines are
+    derived only via ``finding_prose_display_lines`` (T13 order).
     """
     if not isinstance(obj, Mapping):
         raise OnlyWhenPrivateAnswersError("preview payload must be an object")
     if "finding_prose_lines" in obj:
         raise OnlyWhenPrivateAnswersError(
-            "finding_prose_lines is not accepted on input; carry a serialized "
-            "Finding under 'finding' and derive display via "
-            "finding_prose_display_lines (T13 order)"
+            "finding_prose_lines is not accepted on input; attach a Finding "
+            "in-process and derive display via finding_prose_display_lines "
+            "(T13 order); preview JSON may carry only a local finding_id ref"
         )
     _reject_unknown(obj, set(_PREVIEW_ALLOWED_KEYS), "private_answer_preview")
     kind = _require_str(obj.get("schema_kind"), "schema_kind")
@@ -1040,17 +1170,8 @@ def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
         _require_str(x, f"kept_local[{i}]") for i, x in enumerate(kept_raw)
     )
 
-    finding_obj: Finding | None = None
-    finding_raw = obj.get("finding")
-    if finding_raw is not None:
-        if not isinstance(finding_raw, Mapping):
-            raise OnlyWhenPrivateAnswersError("finding must be an object or null")
-        try:
-            finding_obj = finding_from_dict(finding_raw)
-        except OnlyWhenFindingError as exc:
-            raise OnlyWhenPrivateAnswersError(
-                f"finding payload failed findings validation: {exc}"
-            ) from exc
+    # Local finding_id ref only — never restore a full Finding from preview JSON.
+    _parse_finding_local_ref(obj.get("finding"))
 
     dest = _parse_optional_model_destination(obj.get("model_destination"))
 
@@ -1067,7 +1188,7 @@ def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
         kept_local=kept,
         items=tuple(items),
         model_destination=dest,
-        finding=finding_obj,
+        finding=None,
     )
     assert_preview_not_transmitted(preview)
     for i, item in enumerate(preview.items):

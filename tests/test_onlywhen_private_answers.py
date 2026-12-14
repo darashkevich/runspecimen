@@ -27,13 +27,12 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
 from runspecimen.onlywhen_findings import (  # noqa: E402
     FINDING_PROSE_DISPLAY_ORDER,
     build_november_total_finding,
-    finding_from_dict,
     finding_prose_display_lines,
-    serialize_finding,
 )
 from runspecimen.onlywhen_private_answers import (  # noqa: E402
     DEFAULT_KEPT_LOCAL,
     DISCLOSABLE_ITEM_FIELDS,
+    KEPT_LOCAL_INVENTORY,
     SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW,
     TRANSMISSION_STATE_PREVIEW,
     MinimizedDisclosureItem,
@@ -54,7 +53,11 @@ from runspecimen.onlywhen_private_answers import (  # noqa: E402
     render_finding_for_private_answers,
     text_looks_like_account_identifier,
 )
-from runspecimen.onlywhen_schemas import ModelDestination  # noqa: E402
+from runspecimen.onlywhen_schemas import (  # noqa: E402
+    MODEL_DESTINATION_KINDS,
+    ModelDestination,
+    OnlyWhenSchemaError,
+)
 
 FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
 NOVEMBER = FIXTURES / "statements" / "november-charges.csv"
@@ -350,6 +353,7 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
                 charges,
                 preview_id="pa-ok",
                 period_label="2026-11",
+                # Unknown inventory entry (closed kept_local) fails before scan.
                 kept_local=("source_files", pan),
             )
         with self.assertRaises(OnlyWhenPrivateAnswersError):
@@ -362,7 +366,7 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
 
 
 class PrivateAnswersFindingGateTests(unittest.TestCase):
-    """P1: never accept rendered prose; rebuild Finding via findings gates."""
+    """P1/P2: never accept rendered prose; Finding is local ref on the wire."""
 
     def test_finding_prose_lines_key_refused_on_input(self) -> None:
         raw = _base_preview_dict()
@@ -373,29 +377,24 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             preview_from_dict(raw)
         self.assertIn("finding_prose_lines", str(ctx.exception))
 
-    def test_raw_prose_bypass_repros_refused_via_finding_payload(self) -> None:
+    def test_full_finding_payload_refused_on_preview_wire(self) -> None:
+        """P2: serialized Finding (merchants/dates) cannot ride preview JSON."""
         finding = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
-        # Banned claim in title.
-        bad_title = dict(finding)
-        bad_title["title"] = "verified savings tip"
         raw = _base_preview_dict()
-        raw["finding"] = bad_title
+        raw["finding"] = finding
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             preview_from_dict(raw)
-        self.assertIn("verified saving", str(ctx.exception).casefold())
-
-        # Cross-field split: title + summary.
-        bad_split = dict(finding)
-        bad_split["title"] = "verified"
-        bad_split["summary"] = " savings observed"
-        raw["finding"] = bad_split
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
-            preview_from_dict(raw)
-        msg = str(ctx2.exception).casefold()
+        msg = str(ctx.exception).casefold()
         self.assertTrue(
-            "verified saving" in msg or "jointly" in msg,
+            "local" in msg and "finding_id" in msg,
             msg=msg,
         )
+        # Banned-claim variants are also refused as full Finding payloads.
+        bad_title = dict(finding)
+        bad_title["title"] = "verified savings tip"
+        raw["finding"] = bad_title
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
 
     def test_out_of_order_prose_input_cannot_affect_output(self) -> None:
         """P2/P4: prose-lines key refused; display always T13 from Finding."""
@@ -412,15 +411,14 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         ranks = [FINDING_PROSE_DISPLAY_ORDER.index(k) for k in keys]
         self.assertEqual(ranks, sorted(ranks))
 
-        # Round-trip via serialized finding — not via prose lines.
+        # Wire form is a local finding_id ref — not a serialized Finding.
         payload = preview.to_dict()
         self.assertNotIn("finding_prose_lines", payload)
-        self.assertIsInstance(payload["finding"], dict)
+        self.assertEqual(payload["finding"], {"finding_id": finding.finding_id})
         restored = preview_from_dict(payload)
-        self.assertEqual(
-            restored.finding_prose_display_lines(),
-            expected,
-        )
+        # Ref alone does not restore Finding; display stays empty until attach.
+        self.assertIsNone(restored.finding)
+        self.assertEqual(restored.finding_prose_display_lines(), ())
         # Injecting out-of-order prose lines is rejected and cannot change output.
         tampered = dict(payload)
         tampered["finding_prose_lines"] = [
@@ -430,13 +428,14 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         ]
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             preview_from_dict(tampered)
-        # Re-derive still matches findings order after a clean round-trip.
+        # In-process Finding still yields T13 display (local derivation).
         self.assertEqual(
-            [k for k, _ in restored.finding_prose_display_lines()],
-            [k for k, _ in finding_prose_display_lines(finding_from_dict(payload["finding"]))],
+            [k for k, _ in preview.finding_prose_display_lines()],
+            [k for k, _ in finding_prose_display_lines(finding)],
         )
 
-    def test_attached_finding_round_trip_uses_serialize(self) -> None:
+    def test_attached_finding_wire_is_local_ref_only(self) -> None:
+        """P2: preview JSON must not embed raw merchants/dates from Finding."""
         charges = _november_charges()
         finding = build_november_total_finding(
             charges,
@@ -444,11 +443,121 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         )
         preview = build_november_recurring_preview(charges, finding=finding)
         payload = preview.to_dict()
-        self.assertEqual(payload["finding"], serialize_finding(finding))
+        self.assertEqual(payload["finding"], {"finding_id": finding.finding_id})
+        blob = json.dumps(payload)
+        for needle in (
+            "Cafe Alba",
+            "Northline Transit",
+            "Streamlight Media",
+            "2026-11-03",
+            "2026-11-14",
+            "2026-11-22",
+            "Cafe Alba (2026-11-03)",
+        ):
+            self.assertNotIn(needle, blob)
+        # Display still derived locally from the in-memory Finding.
+        self.assertEqual(
+            preview.finding_prose_display_lines(),
+            finding_prose_display_lines(finding),
+        )
+        step_labels = [
+            text
+            for key, text in preview.finding_prose_display_lines()
+            if key == "step_labels"
+        ]
+        self.assertIn("Cafe Alba (2026-11-03)", step_labels)
         restored = preview_from_dict(payload)
-        self.assertIsNotNone(restored.finding)
-        assert restored.finding is not None
-        self.assertEqual(serialize_finding(restored.finding), serialize_finding(finding))
+        self.assertIsNone(restored.finding)
+
+
+class PrivateAnswersDisclosedFieldsTests(unittest.TestCase):
+    """P2: disclosed_fields must exactly equal fields items emit."""
+
+    def test_underdeclared_disclosed_fields_refused_at_construction(self) -> None:
+        charges = _november_charges()
+        preview = build_november_recurring_preview(charges)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            PrivateAnswerPreview(
+                schema_version=preview.schema_version,
+                preview_id="pa-underdeclare",
+                query=preview.query,
+                period_label=preview.period_label,
+                transmission_state=TRANSMISSION_STATE_PREVIEW,
+                transmitted=False,
+                disclosed_fields=("amount",),
+                kept_local=preview.kept_local,
+                items=preview.items,
+                model_destination=preview.model_destination,
+            )
+        self.assertIn("exactly equal", str(ctx.exception))
+
+    def test_underdeclared_disclosed_fields_refused_on_parse(self) -> None:
+        raw = _base_preview_dict()
+        raw["disclosed_fields"] = ["amount"]
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            preview_from_dict(raw)
+        self.assertIn("exactly equal", str(ctx.exception))
+        # Happy path still declares the full emitted set.
+        ok = preview_from_dict(_base_preview_dict())
+        self.assertEqual(set(ok.disclosed_fields), set(DISCLOSABLE_ITEM_FIELDS))
+
+
+class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
+    """P3: ModelDestination kind, cloud preview gate, kept_local inventory."""
+
+    def test_model_destination_rejects_webhook_kind_at_construction(self) -> None:
+        with self.assertRaises(OnlyWhenSchemaError) as ctx:
+            ModelDestination(kind="webhook", label="hook.example")
+        self.assertIn("webhook", str(ctx.exception))
+        for kind in sorted(MODEL_DESTINATION_KINDS):
+            dest = ModelDestination(kind=kind, label="ok")
+            self.assertEqual(dest.kind, kind)
+
+    def test_cloud_destination_preview_requires_disclosure_gate(self) -> None:
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        # Construction with full disclosed_fields satisfies the gate.
+        preview = build_local_preview(
+            charges,
+            preview_id="pa-cloud-ok",
+            period_label="2026-11",
+            model_destination=dest,
+        )
+        self.assertEqual(preview.model_destination.kind, "cloud")
+        # destination.label remains account-scanned (#137 coverage + cloud path).
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id="pa-cloud-pan-label",
+                period_label="2026-11",
+                model_destination=ModelDestination(
+                    kind="cloud",
+                    label="4111\u22121111\u22121111\u22121111",
+                ),
+            )
+
+    def test_kept_local_must_match_closed_inventory(self) -> None:
+        charges = _november_charges()
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-kept",
+                period_label="2026-11",
+                kept_local=("source_files", "merchant_names"),
+            )
+        self.assertIn("closed inventory", str(ctx.exception))
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_local_preview(
+                charges,
+                preview_id="pa-kept-extra",
+                period_label="2026-11",
+                kept_local=DEFAULT_KEPT_LOCAL + ("custom_bucket",),
+            )
+        raw = _base_preview_dict()
+        raw["kept_local"] = ["source_files"]
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+        self.assertEqual(KEPT_LOCAL_INVENTORY, frozenset(DEFAULT_KEPT_LOCAL))
 
 
 class PrivateAnswersExactKeyTests(unittest.TestCase):

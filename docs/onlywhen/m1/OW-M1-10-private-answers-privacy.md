@@ -29,27 +29,39 @@ property 6).
 
 ## Minimization surface
 
-| Disclosable (allowlist) | Kept local (default inventory) |
+| Disclosable (allowlist) | Kept local (closed inventory) |
 |---|---|
 | `disclosure_alias`, `period_kind`, `amount`, `currency` | `source_files`, `account_identifiers`, `merchant_names`, `exact_dates`, `raw_rows`, `unrelated_purchases` |
 
+`disclosed_fields` must **exactly equal** the set of fields items emit (the
+four allowlisted keys) at construction and on parse — under-declaring
+(e.g. `["amount"]` while items emit all four) fails closed. `kept_local`
+must declare **exactly** the closed inventory above (no custom entries, no
+under-claim).
+
 November recurring preview maps the three handoff charge rows to
 **Merchant A / B / C** with amounts €12 / €18 / €9. Raw merchant names and
-exact dates never appear in the minimized JSON.
+exact dates never appear in the minimized item JSON or in the preview's
+Finding wire reference.
 
 ## Finding prose / T13 renderer
 
 Previews **never** accept rendered `finding_prose_lines` on input (fail
-closed if that key is present). An optional attached finding is carried as a
-serialized Finding payload under `finding` and rebuilt only via
-`onlywhen_findings.finding_from_dict` (allowlist, skeleton, joint / T13
-windows — the full findings gate surface). Display lines are always derived
-afterward with `finding_prose_display_lines` in canonical order:
+closed if that key is present). An optional attached Finding stays
+**process-local**: preview JSON under `finding` carries only a local
+`{"finding_id": …}` reference — never evidence, merchants, dates, or
+calculation step labels such as `Cafe Alba (2026-11-03)`. Full Finding
+payloads on the preview wire are refused. The in-memory Finding is validated
+via `serialize_finding` (allowlist, skeleton, joint / T13 windows). Display
+lines are always derived afterward with `finding_prose_display_lines` in
+canonical order:
 
 `finding_id` → `title` → `summary` → `labels` → `expression` → step labels
 
 (`FINDING_PROSE_DISPLAY_ORDER` in `onlywhen_findings.py`). Private Answers
-does not invent a parallel prose gate and does not deserialize display order.
+does not invent a parallel prose gate and does not deserialize display order
+from the preview document. Finding × cloud destination / cloud disclosure
+stays refused.
 
 ## Typed minimization (structural)
 
@@ -68,17 +80,24 @@ Account-id scanning remains defence in depth: NFKC, then treat **every
 non-alphanumeric** character as a digit-group separator (Unicode P*/S*/Z*/Cf
 and NFKC products such as `.` from U+2024 / U+FF0E), then refuse 8+ digit
 runs. The full preview envelope (query, period_label, preview_id, kept_local,
-model_destination.label, items) is walked; `amount` uses the magnitude rule
-above at construction and on payload walk. Attached Findings are local-only —
-never cloud disclosure / cloud destination (evidence carries raw merchants and
-paths).
+model_destination.label, items, and the local finding_id ref) is walked;
+`amount` uses the magnitude rule above at construction and on payload walk.
+Money amounts with 8–12 integer digits remain an accepted residual tradeoff
+(legitimate large money; PAN refuse starts at ≥13 integer digits). Attached
+Findings are process-local (wire: finding_id only) — never cloud disclosure /
+cloud destination (evidence carries raw merchants and paths).
 
 ## Cloud disclosure (no send path)
 
 `build_cloud_disclosure` / `assert_cloud_mode_disclosed` require
-`ModelDestination(kind="cloud", label=…)` and a non-empty allowlisted
-`disclosed_fields` list. The resulting object records consent metadata and
-keeps **`transmitted=false`** — OW-M1-10 does not implement network send.
+`ModelDestination(kind="cloud", label=…)` (kind validated in
+`ModelDestination.__post_init__`; direct construction refuses e.g.
+`webhook`) and a non-empty allowlisted `disclosed_fields` list.
+`destination.label` is account-scanned. A Private Answers preview whose
+`model_destination.kind` is `cloud` must satisfy the same disclosure gate at
+construction (or is refused). The resulting cloud-disclosure object records
+consent metadata and keeps **`transmitted=false`** — OW-M1-10 does not
+implement network send.
 
 ## API
 
@@ -89,7 +108,7 @@ keeps **`transmitted=false`** — OW-M1-10 does not implement network send.
 - `assert_preview_not_transmitted` / `assert_no_account_identifiers`
 - `assert_cloud_mode_disclosed` / `build_cloud_disclosure`
 - `render_finding_for_private_answers` / `PrivateAnswerPreview.finding_prose_display_lines`
-- `preview_to_json` / `preview_from_dict` (exact allowlist keys; `finding_prose_lines` refused)
+- `preview_to_json` / `preview_from_dict` (exact allowlist keys; `finding_prose_lines` refused; `finding` is local `finding_id` ref only)
 
 ## Tests
 
