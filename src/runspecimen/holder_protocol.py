@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
+from runspecimen.platform_support import require_posix
+
 
 class ProtocolError(Exception):
     """The request cannot be bound or advanced."""
@@ -397,6 +399,7 @@ def bind_execution(request: LaunchRequest, snapshot_root: Path) -> BoundExecutio
     ``snapshot`` fails closed. A final stat of the original path is not the
     binding.
     """
+    require_posix("holder bind_execution (O_NOFOLLOW snapshot binding)")
 
     if request.cwd_mode != "snapshot":
         raise ProtocolError("a bound run does not use the live workspace as its cwd")

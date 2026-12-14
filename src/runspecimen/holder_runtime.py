@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
+from runspecimen.platform_support import require_posix
+
 # Modules that must be present and trusted before the daemon serves.
 _REQUIRED_RELATIVE = (
     "runspecimen/__init__.py",
@@ -57,6 +59,7 @@ def assert_path_chain(
     allow_world_write: bool = False,
 ) -> Path:
     """Refuse symlinks and writable ownership along path and parents."""
+    require_posix("POSIX permission checks (uid/mode path chain)")
     current = Path(path)
     if not current.is_absolute():
         raise RuntimeTrustError(f"runtime path must be absolute: {path}")

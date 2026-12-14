@@ -3,20 +3,58 @@
 
 Exposes only the same narrow lifecycle surface as ``runspecimen_adapter.py``.
 Requires ``runspecimen`` on PATH. Local-only; no network phone-home.
+
+When MCP tool-definition pinning is active for a campaign/run (pins captured
+under the workspace lease, or ``RUNSPECIMEN_MCP_PINNING=1`` with campaign/run
+env), each ``tools/call`` re-hashes the live tool definition via
+``runspecimen mcp-pin check-call`` and refuses on mismatch.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "runspecimen"
-SERVER_VERSION = "0.2.0-rc.16"
+
+
+def _server_version_from_plugin_manifest() -> str:
+    """Read the plugin spelling shipped inside the plugin tree / ZIP.
+
+    ``release_check.build_plugin`` zips only ``plugins/runspecimen`` (+ LICENSE),
+    so this must not reach outside the plugin root for ``src/runspecimen``.
+    Manifest ``version`` fields are kept equal to
+    ``plugin_version_for_python(__version__)`` by ``release_check.check_versions``.
+    """
+    plugin_root = Path(__file__).resolve().parents[1]
+    for relative in (
+        ".cursor-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        "gemini-extension.json",
+    ):
+        path = plugin_root / relative
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        version = data.get("version")
+        if isinstance(version, str) and version.strip():
+            return version.split("+", 1)[0]
+    raise RuntimeError(
+        f"missing plugin manifest version under {plugin_root} "
+        "(expected .cursor-plugin/plugin.json or sibling)"
+    )
+
+
+SERVER_VERSION = _server_version_from_plugin_manifest()
 
 ALLOWED = frozenset({
     "about",
@@ -227,6 +265,110 @@ def _validate_arguments(action: str, arguments: Any) -> str | None:
     return None
 
 
+def _tool_definition(name: str) -> dict[str, Any] | None:
+    for tool in TOOLS:
+        if tool.get("name") == name:
+            return {
+                "name": tool.get("name"),
+                "description": tool.get("description", ""),
+                "inputSchema": tool.get("inputSchema") or {},
+            }
+    return None
+
+
+def _pinning_identity(arguments: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    workspace = arguments.get("workspace") or os.environ.get("RUNSPECIMEN_MCP_WORKSPACE")
+    if isinstance(workspace, str):
+        workspace = workspace.strip() or None
+    else:
+        workspace = None
+    campaign = arguments.get("campaign_id") or os.environ.get("RUNSPECIMEN_MCP_CAMPAIGN_ID")
+    run_id = arguments.get("run_id") or os.environ.get("RUNSPECIMEN_MCP_RUN_ID")
+    if isinstance(campaign, str):
+        campaign = campaign.strip() or None
+    else:
+        campaign = None
+    if isinstance(run_id, str):
+        run_id = run_id.strip() or None
+    else:
+        run_id = None
+    return workspace, campaign, run_id
+
+
+def _pins_present(workspace: str, campaign_id: str, run_id: str) -> bool:
+    root = Path(workspace) / ".runspecimen" / "runs" / campaign_id / run_id / "mcp_tool_pins.json"
+    return root.is_file()
+
+
+def _enforce_tool_pin(name: str, arguments: dict[str, Any], executable: str) -> str | None:
+    """Return an error message when a pinned tool definition drifted; else None."""
+    workspace, campaign_id, run_id = _pinning_identity(arguments)
+    pinning_flag = os.environ.get("RUNSPECIMEN_MCP_PINNING", "").strip() in {"1", "true", "yes"}
+    if workspace and campaign_id and run_id and _pins_present(workspace, campaign_id, run_id):
+        active = True
+    elif pinning_flag:
+        active = True
+    else:
+        return None
+    if not workspace or not campaign_id or not run_id:
+        return (
+            "MCP tool pinning is active but workspace/campaign_id/run_id are "
+            "missing (fail closed). Pass them on the tool call or set "
+            "RUNSPECIMEN_MCP_CAMPAIGN_ID / RUNSPECIMEN_MCP_RUN_ID."
+        )
+    if not _pins_present(workspace, campaign_id, run_id):
+        return (
+            "MCP tool pinning is enabled but mcp_tool_pins.json is missing "
+            f"for {campaign_id}/{run_id} (fail closed). Capture pins first."
+        )
+    definition = _tool_definition(name)
+    if definition is None:
+        return f"No live tool definition registered for {name!r} (fail closed)"
+    with tempfile.TemporaryDirectory(prefix="rs-mcp-pin-") as td:
+        def_path = Path(td) / "definition.json"
+        server_path = Path(td) / "server.json"
+        def_path.write_text(json.dumps(definition) + "\n", encoding="utf-8")
+        server_path.write_text(
+            json.dumps(
+                {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION,
+                    "protocol_version": PROTOCOL_VERSION,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        completed = subprocess.run(
+            [
+                executable,
+                "mcp-pin",
+                "check-call",
+                "--workspace",
+                str(workspace),
+                "--campaign-id",
+                str(campaign_id),
+                "--run-id",
+                str(run_id),
+                "--tool",
+                name,
+                "--definition-json",
+                str(def_path),
+                "--server-json",
+                str(server_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    if completed.returncode != 0:
+        text = ((completed.stdout or "") + (completed.stderr or "")).strip()
+        return text or (
+            f"MCP tool definition pin check failed for {name!r}; call refused"
+        )
+    return None
+
+
 def _run_cli(action: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if action not in ALLOWED:
         return {
@@ -245,6 +387,9 @@ def _run_cli(action: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 "text": "runspecimen is not installed on PATH. Install the CLI first.",
             }],
         }
+    pin_problem = _enforce_tool_pin(action, arguments, executable)
+    if pin_problem is not None:
+        return {"isError": True, "content": [{"type": "text", "text": pin_problem}]}
     if action == "about":
         completed = subprocess.run(
             [executable, "about"],

@@ -67,6 +67,11 @@ All new artifacts share:
 | `coordination_plan` | Multi-repo readiness | Per-workspace approval preserved |
 | `eval_suite` / `eval_result` | Workflow regression | Fixture/config version binding |
 | `fastpath_config` | Opt-in exact-match skip of eval providers | Suite embed or sidecar; never an approval |
+| `reproduction_receipt` | PoC run claim wrapping a verified certificate | Sidecar only; does not alter certificate schema (see `docs/REPRODUCTION_RECEIPTS.md`) |
+| `human_presence_receipt` | Opt-in human-presence attestation at approval | Sidecar only; does not alter certificate schema (see `docs/HUMAN_PRESENCE.md`) |
+| `mcp_tool_pin_receipt` | Pinned MCP tool-definition hashes + call match/mismatch | Sidecar only; not certificate.json; see `docs/MCP_PINNING.md` |
+| `eval_integrity_contract` / `eval_run_result` / `stability_report` / `benchmark_attestation` | Eval Integrity Mode (runner≠grader, N-repeat, signed attestation) | Sidecar only; see `docs/EVAL_INTEGRITY.md`. Does not alter receipt schema. |
+| `hybrid_signature_receipt` | Opt-in classical + optional PQ hybrid signatures | Sidecar only; named algorithm suites; does not alter certificate schema (see `docs/PQ_HYBRID_RECEIPTS.md`) |
 
 ### Compatibility
 

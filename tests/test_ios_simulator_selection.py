@@ -152,3 +152,6 @@ class SimulatorSelectionTests(unittest.TestCase):
         self.assertFalse(any("list devices" in line for line in joined))
         self.assertTrue(any(f"create {module.CREATED_NAME}" in line for line in joined))
         self.assertTrue(any(f"delete {module.CREATED_NAME}" in line for line in joined))
+
+from tests.platform_markers import posix_only_module
+posix_only_module('iOS')

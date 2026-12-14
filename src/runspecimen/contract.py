@@ -161,6 +161,16 @@ class IsolationSpec:
 
     backend: str
     network: bool = False
+    image: str | None = None
+
+
+@dataclass(frozen=True)
+class TripwireSpec:
+    """Opt-in exfiltration tripwire (canary bait + optional outbound ledger)."""
+
+    enabled: bool
+    allowed_hosts: tuple[str, ...]
+    bait: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -182,6 +192,15 @@ class TaskManifestRef:
 
 
 @dataclass(frozen=True)
+class McpToolPinningSpec:
+    """Opt-in MCP tool-definition pinning (sidecar receipt; not certificate)."""
+
+    enabled: bool
+    adapter: str | None = None
+    tools_json: str | None = None
+
+
+@dataclass(frozen=True)
 class Contract:
     version: int
     campaign_id: str
@@ -196,12 +215,14 @@ class Contract:
     postflight: PostflightSpec
     runtime: RuntimeSpec | None
     isolation: IsolationSpec
+    tripwire: TripwireSpec | None
     policy: PolicyRef | None
     task_manifest: TaskManifestRef | None
     path: Path
     contract_hash: str
     raw: dict[str, Any] = field(repr=False)
     execution_approval: str | None = None
+    mcp_tool_pinning: McpToolPinningSpec | None = None
 
 
     @property
@@ -213,18 +234,24 @@ class Contract:
         return tuple(sorted(paths))
 
 
-_ISOLATION_BACKENDS = frozenset({"none", "sandbox-exec", "bwrap"})
+_ISOLATION_BACKENDS = frozenset(
+    {"none", "sandbox-exec", "bwrap", "docker", "podman", "microvm"}
+)
+_IMAGE_BACKENDS = frozenset({"docker", "podman", "microvm"})
+_TRIPWIRE_BAIT_KINDS = frozenset({"env", "aws_profile", "ssh_key"})
+_MAX_ALLOWED_HOSTS = 64
 
 
 def _parse_isolation(raw: Any) -> IsolationSpec:
     if raw is None:
-        return IsolationSpec(backend="none", network=False)
+        return IsolationSpec(backend="none", network=False, image=None)
     obj = _require_dict(raw, "isolation")
-    _reject_unknown(obj, {"backend", "network"}, "isolation")
+    _reject_unknown(obj, {"backend", "network", "image"}, "isolation")
     backend = obj.get("backend", "none")
     if not isinstance(backend, str) or backend not in _ISOLATION_BACKENDS:
         raise ContractError(
-            "isolation.backend must be one of: none, sandbox-exec, bwrap"
+            "isolation.backend must be one of: none, sandbox-exec, bwrap, "
+            "docker, podman, microvm"
         )
     if "network" in obj:
         network = _require_bool(obj.get("network"), "isolation.network")
@@ -235,7 +262,101 @@ def _parse_isolation(raw: Any) -> IsolationSpec:
             "isolation.network cannot be enabled when backend is none; "
             "none does not confine the network"
         )
-    return IsolationSpec(backend=backend, network=network)
+    image: str | None = None
+    if "image" in obj:
+        image = _require_str(obj.get("image"), "isolation.image")
+        if not image.strip():
+            raise ContractError("isolation.image must be a non-empty string")
+        image = image.strip()
+    if backend in _IMAGE_BACKENDS and image is None:
+        raise ContractError(
+            f"isolation.image is required when backend is {backend!r}"
+        )
+    if backend not in _IMAGE_BACKENDS and image is not None:
+        raise ContractError(
+            "isolation.image is only valid with backend docker, podman, or microvm"
+        )
+    return IsolationSpec(backend=backend, network=network, image=image)
+
+
+def _parse_host_token(value: str, label: str) -> str:
+    host = _require_str(value, label).lower()
+    if any(ch.isspace() for ch in host):
+        raise ContractError(f"{label} must not contain whitespace")
+    if "/" in host or "\\" in host:
+        raise ContractError(f"{label} must be a hostname, not a URL path")
+    if host.startswith(".") or host.endswith("."):
+        raise ContractError(f"{label} must not start or end with '.'")
+    if ":" in host:
+        raise ContractError(f"{label} must not include a port (host only)")
+    return host
+
+
+def _parse_tripwire(raw: Any, *, isolation: IsolationSpec) -> TripwireSpec | None:
+    if raw is None:
+        return None
+    obj = _require_dict(raw, "tripwire")
+    _reject_unknown(obj, {"enabled", "allowed_hosts", "bait"}, "tripwire")
+    if "enabled" in obj:
+        enabled = _require_bool(obj.get("enabled"), "tripwire.enabled")
+    else:
+        enabled = True
+    if not enabled:
+        # Explicitly disabled object still fails closed on unknown shape above.
+        return TripwireSpec(enabled=False, allowed_hosts=(), bait=())
+
+    hosts_raw = obj.get("allowed_hosts", [])
+    hosts_list = _require_list(hosts_raw, "tripwire.allowed_hosts")
+    if len(hosts_list) > _MAX_ALLOWED_HOSTS:
+        raise ContractError(
+            f"tripwire.allowed_hosts exceeds max length {_MAX_ALLOWED_HOSTS}"
+        )
+    allowed_hosts = tuple(
+        _parse_host_token(h, f"tripwire.allowed_hosts[{i}]")
+        for i, h in enumerate(hosts_list)
+    )
+    # Deduplicate while preserving order.
+    seen_hosts: set[str] = set()
+    dedup_hosts: list[str] = []
+    for host in allowed_hosts:
+        if host not in seen_hosts:
+            seen_hosts.add(host)
+            dedup_hosts.append(host)
+    allowed_hosts = tuple(dedup_hosts)
+
+    bait_raw = obj.get("bait", list(_TRIPWIRE_BAIT_KINDS))
+    bait_list = _require_list(bait_raw, "tripwire.bait")
+    if not bait_list:
+        raise ContractError("tripwire.bait must be a non-empty array when tripwire is enabled")
+    bait: list[str] = []
+    seen_bait: set[str] = set()
+    for i, item in enumerate(bait_list):
+        kind = _require_str(item, f"tripwire.bait[{i}]")
+        if kind not in _TRIPWIRE_BAIT_KINDS:
+            raise ContractError(
+                "tripwire.bait entries must be one of: env, aws_profile, ssh_key"
+            )
+        if kind not in seen_bait:
+            seen_bait.add(kind)
+            bait.append(kind)
+
+    if isolation.backend not in {"sandbox-exec", "bwrap"}:
+        raise ContractError(
+            "tripwire requires isolation.backend of sandbox-exec or bwrap "
+            f"(got {isolation.backend!r}; docker/podman/microvm do not inject "
+            "the tripwire proxy into the container/VM network namespace, so the "
+            "ledger would be empty)"
+        )
+    if not isolation.network and allowed_hosts:
+        raise ContractError(
+            "tripwire.allowed_hosts must be empty when isolation.network is false"
+        )
+
+    return TripwireSpec(
+        enabled=True,
+        allowed_hosts=allowed_hosts,
+        bait=tuple(bait),
+    )
 
 
 _EXECUTION_APPROVALS = frozenset({"local", "companion", "dual"})
@@ -251,6 +372,32 @@ def _parse_execution_approval(raw: Any) -> str | None:
             "execution_approval must be local, companion, or dual"
         )
     return value
+
+
+def _parse_mcp_tool_pinning(raw: Any) -> McpToolPinningSpec | None:
+    """Opt-in MCP tool-definition pinning. Absent means disabled."""
+    if raw is None:
+        return None
+    obj = _require_dict(raw, "mcp_tool_pinning")
+    _reject_unknown(obj, {"enabled", "adapter", "tools_json"}, "mcp_tool_pinning")
+    if "enabled" in obj:
+        enabled = _require_bool(obj.get("enabled"), "mcp_tool_pinning.enabled")
+    else:
+        # Object present defaults to enabled (tripwire house style).
+        enabled = True
+    if not enabled:
+        return McpToolPinningSpec(enabled=False)
+    adapter = obj.get("adapter")
+    if adapter is not None:
+        adapter = _require_str(adapter, "mcp_tool_pinning.adapter")
+    tools_json = obj.get("tools_json")
+    if tools_json is not None:
+        tools_json = _require_str(tools_json, "mcp_tool_pinning.tools_json")
+    if adapter is not None and tools_json is not None:
+        raise ContractError(
+            "mcp_tool_pinning.adapter and mcp_tool_pinning.tools_json are mutually exclusive"
+        )
+    return McpToolPinningSpec(enabled=True, adapter=adapter, tools_json=tools_json)
 
 
 def _parse_policy(raw: Any) -> PolicyRef | None:
@@ -325,9 +472,11 @@ def parse_contract(
             "postflight",
             "runtime",
             "isolation",
+            "tripwire",
             "policy",
             "task_manifest",
             "execution_approval",
+            "mcp_tool_pinning",
         },
         "contract",
     )
@@ -510,9 +659,11 @@ def parse_contract(
         )
 
     isolation = _parse_isolation(data.get("isolation"))
+    tripwire = _parse_tripwire(data.get("tripwire"), isolation=isolation)
     policy = _parse_policy(data.get("policy"))
     task_manifest = _parse_task_manifest_ref(data.get("task_manifest"))
     execution_approval = _parse_execution_approval(data.get("execution_approval"))
+    mcp_tool_pinning = _parse_mcp_tool_pinning(data.get("mcp_tool_pinning"))
 
     if contract_hash is None:
         contract_hash = hash_contract_file(path)
@@ -530,12 +681,14 @@ def parse_contract(
         postflight=postflight,
         runtime=runtime_spec,
         isolation=isolation,
+        tripwire=tripwire,
         policy=policy,
         task_manifest=task_manifest,
         path=path.resolve(),
         contract_hash=contract_hash,
         raw=data,
         execution_approval=execution_approval,
+        mcp_tool_pinning=mcp_tool_pinning,
     )
 
 

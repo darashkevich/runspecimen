@@ -64,6 +64,12 @@ def validate_before_import(module_root: Path) -> None:
     Store app is a different bundle and is not this runtime. This check does
     not claim a reproduced exploit against the live holder.
     """
+    # Stdlib-only gate: this file must not import runspecimen before path checks.
+    if sys.platform == "win32":
+        raise SystemExit(
+            "POSIX permission checks (holder entry path validation) is "
+            "not yet supported on Windows"
+        )
 
     root = Path(module_root)
     _walk_existing(root)

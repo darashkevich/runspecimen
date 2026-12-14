@@ -21,7 +21,7 @@ from runspecimen.contract import (
 )
 from runspecimen.errors import ContractError, PreflightError
 from runspecimen.hashutil import sha256_file
-from runspecimen.isolation import assert_tool_outside_workspace, effective_plan
+from runspecimen.isolation import assert_tool_outside_workspace
 from runspecimen.paths import ensure_within, resolve_workspace
 
 _POLICY_FIELDS = {
@@ -42,7 +42,9 @@ _POLICY_FIELDS = {
     "template_version",
     "nl_constraint_notes",
 }
-_BACKENDS = frozenset({"none", "sandbox-exec", "bwrap"})
+_BACKENDS = frozenset(
+    {"none", "sandbox-exec", "bwrap", "docker", "podman", "microvm"}
+)
 _SUPPORTED_VERIFICATION = frozenset({"requirements_check", "freshness_applicable"})
 
 
@@ -132,7 +134,8 @@ def _backend_requirement(contract: Contract, obj: dict[str, Any]) -> None:
     backend = _require_str(obj.get("require_isolation_backend"), "policy.require_isolation_backend")
     if backend not in _BACKENDS:
         raise ContractError(
-            "policy.require_isolation_backend must be one of: none, sandbox-exec, bwrap"
+            "policy.require_isolation_backend must be one of: none, sandbox-exec, "
+            "bwrap, docker, podman, microvm"
         )
     if contract.isolation.backend != backend:
         raise PreflightError(
@@ -390,7 +393,25 @@ def execution_constraints(
     contract: Contract, workspace: Path
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Resolve isolation and policy. Raises PreflightError when either cannot be enforced."""
-    plan = effective_plan(contract.isolation)
+    from runspecimen.isolation import resolve_isolation
+
+    plan, _image = resolve_isolation(contract.isolation)
     assert_tool_outside_workspace(plan, workspace)
     policy = enforce_policy(contract, workspace)
     return plan, policy
+
+
+def execution_constraints_with_image(
+    contract: Contract, workspace: Path
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Like ``execution_constraints``, also returning the scoped image record."""
+    from runspecimen.isolation import resolve_isolation
+
+    plan, image = resolve_isolation(contract.isolation)
+    assert_tool_outside_workspace(plan, workspace)
+    if isinstance(image, dict):
+        runtime_path = image.get("runtime_path")
+        if isinstance(runtime_path, str) and runtime_path:
+            assert_tool_outside_workspace({"tool": runtime_path}, workspace)
+    policy = enforce_policy(contract, workspace)
+    return plan, policy, image

@@ -294,3 +294,6 @@ class Qafix31Stages(unittest.TestCase):
         self.assertIn("follow", str(caught.exception).lower())
         files = [path for path in outside.rglob("*") if path.is_file()]
         self.assertEqual(files, [])
+
+from tests.platform_markers import posix_only_module
+posix_only_module('process supervision / QA')
