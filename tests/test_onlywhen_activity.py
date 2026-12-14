@@ -19,6 +19,7 @@ Test plan (agents must not type APPROVE)
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import sys
@@ -33,10 +34,13 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from runspecimen.approve import (  # noqa: E402
+    APPROVAL_EVENT_MISMATCH,
     CONFIRM_PHRASE,
+    approval_path,
     latest_approval_event,
     load_approval,
 )
+from runspecimen.atomic import atomic_write_json  # noqa: E402
 from runspecimen.certificate import CertificateError  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
@@ -63,6 +67,7 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_STATE_VERIFIED,
     ACTIVITY_VERIFY_STATES,
     OnlyWhenActivityError,
+    _activity_from_promote_lookup_error,
     _recheck_live_after_under_lease,
     activity_authorized,
     activity_awaiting_auth,
@@ -82,6 +87,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_RUN_ID,
+    OnlyWhenApproveError,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
     REFUSE_CODE_AWAITING_AUTH,
@@ -89,6 +95,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     REFUSE_CODE_EXPIRED,
     REFUSE_CODE_FAILED,
     REFUSE_CODE_OUTCOME_UNKNOWN,
+    lookup_promote_events_for_binding,
     prepare_budget_approve_binding,
     run_budget_patch_after_approval,
 )
@@ -482,11 +489,6 @@ class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace)
         return proposal, binding
 
     def test_missing_approval_maps_to_awaiting_auth(self) -> None:
-        from runspecimen.onlywhen_approve import (
-            OnlyWhenApproveError,
-            lookup_promote_events_for_binding,
-        )
-
         proposal, binding = self._prepare_binding()
         with self.assertRaises(OnlyWhenApproveError) as ctx:
             lookup_promote_events_for_binding(
@@ -499,11 +501,6 @@ class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace)
         self.assertEqual(view.state, ACTIVITY_STATE_AWAITING_AUTH)
 
     def test_planted_approval_maps_to_conflicted(self) -> None:
-        from runspecimen.onlywhen_approve import (
-            OnlyWhenApproveError,
-            lookup_promote_events_for_binding,
-        )
-
         proposal, binding = self._prepare_binding()
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         approve(self.ws, contract_path, now=float(NOW_UNIX))
@@ -525,11 +522,6 @@ class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace)
         self.assertFalse(view.verified)
 
     def test_expired_approval_maps_to_expired(self) -> None:
-        from runspecimen.onlywhen_approve import (
-            OnlyWhenApproveError,
-            lookup_promote_events_for_binding,
-        )
-
         proposal, binding = self._prepare_binding()
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         approve(self.ws, contract_path, now=float(NOW_UNIX))
@@ -550,11 +542,6 @@ class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace)
         self.assertFalse(view.verified)
 
     def test_event_log_chain_invalid_maps_to_outcome_unknown(self) -> None:
-        from runspecimen.onlywhen_approve import (
-            OnlyWhenApproveError,
-            lookup_promote_events_for_binding,
-        )
-
         proposal, binding = self._prepare_binding()
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         approve(self.ws, contract_path, now=float(NOW_UNIX))
@@ -591,11 +578,6 @@ class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace)
         self.assertTrue(view.needs_reconciliation)
 
     def test_invalid_clock_maps_to_failed(self) -> None:
-        from runspecimen.onlywhen_approve import (
-            OnlyWhenApproveError,
-            lookup_promote_events_for_binding,
-        )
-
         proposal, binding = self._prepare_binding()
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         approve(self.ws, contract_path, now=float(NOW_UNIX))
@@ -610,6 +592,71 @@ class OnlyWhenActivityPromoteLookupErrorMappingTests(_OnlyWhenActivityWorkspace)
         )
         self.assertEqual(view.state, ACTIVITY_STATE_FAILED)
         self.assertFalse(view.verified)
+
+    def test_approval_event_mismatch_maps_to_conflicted(self) -> None:
+        """Real lookup: mutate approval.json digest → APPROVAL_EVENT_MISMATCH."""
+        proposal, binding = self._prepare_binding()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        path = approval_path(state_dir)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["ttl_sec"] = int(doc["ttl_sec"]) + 1
+        atomic_write_json(path, doc)
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, binding, now_unix=NOW_UNIX + 5
+            )
+        self.assertEqual(ctx.exception.code, REFUSE_CODE_CONFLICTED)
+        self.assertEqual(str(ctx.exception), APPROVAL_EVENT_MISMATCH)
+        view = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 5
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
+        self.assertFalse(view.verified)
+
+    def test_contract_hash_changed_maps_to_conflicted(self) -> None:
+        """Real lookup: binding.contract_hash diverges from pinned contract."""
+        proposal, binding = self._prepare_binding()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        stale = dataclasses.replace(binding, contract_hash="f" * 64)
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, stale, now_unix=NOW_UNIX + 5
+            )
+        self.assertEqual(ctx.exception.code, REFUSE_CODE_CONFLICTED)
+        self.assertIn("contract hash", str(ctx.exception).lower())
+        view = derive_budget_activity_state(
+            self.ws, stale, proposal, now_unix=NOW_UNIX + 5
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_CONFLICTED)
+        self.assertFalse(view.verified)
+
+    def test_uncoded_or_unknown_refuse_maps_to_failed(self) -> None:
+        """P3: code=None / unknown code → ACTIVITY_STATE_FAILED."""
+        proposal, binding = self._prepare_binding()
+        uncoded = OnlyWhenApproveError("legacy uncoded refuse")
+        self.assertIsNone(uncoded.code)
+        view_none = _activity_from_promote_lookup_error(uncoded, binding)
+        self.assertEqual(view_none.state, ACTIVITY_STATE_FAILED)
+
+        unknown = OnlyWhenApproveError("unknown coded refuse")
+        unknown.code = "not-a-refuse-code"
+        view_unknown = _activity_from_promote_lookup_error(unknown, binding)
+        self.assertEqual(view_unknown.state, ACTIVITY_STATE_FAILED)
+
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            side_effect=OnlyWhenApproveError("derive path uncoded"),
+        ):
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX
+            )
+        self.assertEqual(derived.state, ACTIVITY_STATE_FAILED)
+        self.assertFalse(derived.verified)
 
 
 class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):

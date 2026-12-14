@@ -43,6 +43,14 @@ APPROVAL_EVENT_MISMATCH = (
     "approval.json does not match the latest chained approval event. "
     "Planted or edited approval files cannot launch."
 )
+APPROVAL_CONTRACT_HASH_MISMATCH = (
+    "approval contract_hash mismatch (stale or wrong contract)"
+)
+APPROVAL_SOURCE_HASH_MISMATCH = (
+    "approval source_hash mismatch (provenance changed)"
+)
+APPROVAL_RUN_IDENTITY_MISMATCH = "approval run identity mismatch"
+APPROVAL_EXPIRED = "approval expired (stale)"
 UNKNOWN_CONFIRM_CHANNEL = (
     "approval confirm_channel is not a value this program writes"
 )
@@ -516,11 +524,11 @@ def approval_is_valid(
 ) -> tuple[bool, str]:
     ts = time.time() if now is None else now
     if approval.get("contract_hash") != contract.contract_hash:
-        return False, "approval contract_hash mismatch (stale or wrong contract)"
+        return False, APPROVAL_CONTRACT_HASH_MISMATCH
     if approval.get("source_hash") != source_hash:
-        return False, "approval source_hash mismatch (provenance changed)"
+        return False, APPROVAL_SOURCE_HASH_MISMATCH
     if approval.get("campaign_id") != contract.campaign_id or approval.get("run_id") != contract.run_id:
-        return False, "approval run identity mismatch"
+        return False, APPROVAL_RUN_IDENTITY_MISMATCH
     file_expires = approval.get("expires_at_unix")
     ok, reason = _expires_at_unix_is_valid(file_expires)
     if not ok:
@@ -539,5 +547,5 @@ def approval_is_valid(
     else:
         expires = file_expires
     if ts >= expires:
-        return False, "approval expired (stale)"
+        return False, APPROVAL_EXPIRED
     return True, "ok"

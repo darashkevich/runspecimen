@@ -51,7 +51,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from runspecimen.approve import (
+    APPROVAL_CONTRACT_HASH_MISMATCH,
     APPROVAL_EVENT_MISMATCH,
+    APPROVAL_EXPIRED,
+    APPROVAL_RUN_IDENTITY_MISMATCH,
+    APPROVAL_SOURCE_HASH_MISMATCH,
     CONFIRM_PHRASE,
     PLANTED_OR_EDITED_APPROVAL,
     approval_is_valid,
@@ -324,15 +328,22 @@ _REFUSE_CODES = frozenset(
     }
 )
 
-# Engine approval_is_valid / chain reasons → refuse codes (exact string match).
+# Engine approval_is_valid / chain reasons → refuse codes.
+# Keys are the shared constants from ``runspecimen.approve`` (same objects
+# returned at the raise / return sites — wording drift fails at import/test).
 _APPROVAL_REASON_REFUSE_CODES: dict[str, str] = {
     PLANTED_OR_EDITED_APPROVAL: REFUSE_CODE_CONFLICTED,
     APPROVAL_EVENT_MISMATCH: REFUSE_CODE_CONFLICTED,
-    "approval contract_hash mismatch (stale or wrong contract)": REFUSE_CODE_CONFLICTED,
-    "approval source_hash mismatch (provenance changed)": REFUSE_CODE_CONFLICTED,
-    "approval run identity mismatch": REFUSE_CODE_CONFLICTED,
-    "approval expired (stale)": REFUSE_CODE_EXPIRED,
+    APPROVAL_CONTRACT_HASH_MISMATCH: REFUSE_CODE_CONFLICTED,
+    APPROVAL_SOURCE_HASH_MISMATCH: REFUSE_CODE_CONFLICTED,
+    APPROVAL_RUN_IDENTITY_MISMATCH: REFUSE_CODE_CONFLICTED,
+    APPROVAL_EXPIRED: REFUSE_CODE_EXPIRED,
 }
+
+# Public set of engine reason strings the refuse table keys on (tests pin this).
+ENGINE_APPROVAL_REFUSE_REASONS: frozenset[str] = frozenset(
+    _APPROVAL_REASON_REFUSE_CODES
+)
 
 
 class OnlyWhenApproveError(RunSpecimenError):
@@ -454,6 +465,7 @@ __all__ = [
     "DEFAULT_LIVE_INPUT_RELPATH",
     "DEFAULT_PATCH_RELPATH",
     "DEFAULT_RUN_ID",
+    "ENGINE_APPROVAL_REFUSE_REASONS",
     "EXECUTOR_IDENTITY",
     "HUMAN_APPROVE_STEPS",
     "OnlyWhenApproveError",

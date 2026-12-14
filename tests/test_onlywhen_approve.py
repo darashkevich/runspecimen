@@ -46,6 +46,11 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from runspecimen.approve import (  # noqa: E402
+    APPROVAL_CONTRACT_HASH_MISMATCH,
+    APPROVAL_EVENT_MISMATCH,
+    APPROVAL_EXPIRED,
+    APPROVAL_RUN_IDENTITY_MISMATCH,
+    APPROVAL_SOURCE_HASH_MISMATCH,
     CONFIRM_PHRASE,
     PLANTED_OR_EDITED_APPROVAL,
     approve_contract,
@@ -74,6 +79,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_LIVE_INPUT_RELPATH,
     DEFAULT_RUN_ID,
+    ENGINE_APPROVAL_REFUSE_REASONS,
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
     OnlyWhenApproveError,
@@ -89,6 +95,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     promote_authorized_budget_patch,
     run_budget_patch_after_approval,
 )
+import runspecimen.onlywhen_approve as onlywhen_approve_mod  # noqa: E402
 from runspecimen.preflight import preflight  # noqa: E402
 from runspecimen.run import run_contract  # noqa: E402
 from runspecimen.onlywhen_budget import (  # noqa: E402
@@ -1047,6 +1054,26 @@ class OnlyWhenApproveAuthMatchHardeningTests(_OnlyWhenApproveWorkspace):
             binding.expected_after_sha256.lower(),
             binding.live_input_sha256.lower(),
         )
+
+
+class OnlyWhenApproveRefuseReasonTableTests(unittest.TestCase):
+    def test_reason_table_keys_are_shared_engine_constants(self) -> None:
+        """P3: refuse-table keys must be the same constants approve.py returns."""
+        expected = {
+            PLANTED_OR_EDITED_APPROVAL,
+            APPROVAL_EVENT_MISMATCH,
+            APPROVAL_CONTRACT_HASH_MISMATCH,
+            APPROVAL_SOURCE_HASH_MISMATCH,
+            APPROVAL_RUN_IDENTITY_MISMATCH,
+            APPROVAL_EXPIRED,
+        }
+        self.assertEqual(ENGINE_APPROVAL_REFUSE_REASONS, frozenset(expected))
+        table = onlywhen_approve_mod._APPROVAL_REASON_REFUSE_CODES
+        self.assertEqual(set(table), expected)
+        # Same object identity as engine raise/return sites (not just equal text).
+        for const in expected:
+            self.assertIn(const, table)
+            self.assertIs(const, next(k for k in table if k == const))
 
 
 if __name__ == "__main__":
