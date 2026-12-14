@@ -1054,6 +1054,187 @@ def _prose_currency_at(text: str, index: int, *, facing: str) -> tuple[str, int,
     return None
 
 
+def _prose_is_letter_or_number(ch: str) -> bool:
+    """True for Unicode letter (``L*``) or number (``N*``) characters."""
+    if not ch:
+        return False
+    cat = unicodedata.category(ch)
+    return cat.startswith("L") or cat.startswith("N")
+
+
+def _prose_skip_space_left(text: str, idx: int) -> int:
+    probe = idx
+    while probe > 0 and (
+        text[probe - 1] == " "
+        or ord(text[probe - 1]) in {0x00A0, 0x2009, 0x202F}
+    ):
+        probe -= 1
+    return probe
+
+
+def _prose_skip_space_right(text: str, idx: int) -> int:
+    probe = idx
+    while probe < len(text) and (
+        text[probe] == " "
+        or ord(text[probe]) in {0x00A0, 0x2009, 0x202F}
+    ):
+        probe += 1
+    return probe
+
+
+def _prose_infix_plus_right(text: str, plus_idx: int) -> bool:
+    """True when ``+`` at ``plus_idx`` introduces another amount (arithmetic)."""
+    if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
+        return False
+    after = _prose_skip_space_right(text, plus_idx + 1)
+    if after < len(text) and text[after].isdigit():
+        return True
+    nxt = _prose_currency_at(text, after, facing="right")
+    if nxt is None:
+        return False
+    _raw, _cs, ce = nxt
+    probe_num = _prose_skip_space_right(text, ce)
+    return probe_num < len(text) and text[probe_num].isdigit()
+
+
+def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
+    """True when ``+`` at ``plus_idx`` follows a prior amount (arithmetic)."""
+    if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
+        return False
+    prev = plus_idx - 1
+    while prev >= 0 and (
+        text[prev] == " " or ord(text[prev]) in {0x00A0, 0x2009, 0x202F}
+    ):
+        prev -= 1
+    return prev >= 0 and text[prev].isdigit()
+
+
+def _prose_paren_encloses_only_token(
+    text: str, open_idx: int, token_start: int, token_end: int
+) -> bool:
+    """True when ``(`` at ``open_idx`` wraps only this money token (no other N/L)."""
+    depth = 0
+    for k in range(open_idx, len(text)):
+        ch = text[k]
+        if ch == "(":
+            depth += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth != 0:
+                continue
+            for p in range(open_idx + 1, k):
+                if token_start <= p < token_end:
+                    continue
+                if _prose_is_letter_or_number(text[p]):
+                    return False
+            return True
+        if depth == 1 and _prose_is_letter_or_number(ch):
+            if not (token_start <= k < token_end):
+                return False
+    return False
+
+
+def _prose_is_arrow_dash(text: str, idx: int, *, facing: str) -> bool:
+    """True when a dash at ``idx`` is a textual arrow, not a money sign.
+
+    ``facing='left'``: recognize ``->`` toward the token (with whitespace
+    after ``>``, as in ``match -> 12.00``) and ``<-`` further outward.
+    ``facing='right'``: recognize only ``->`` with whitespace after ``>``.
+    Trailing ``€12.00<-`` keeps the dash as a money sign (``<`` is a
+    separator).
+    """
+    if idx < 0 or idx >= len(text):
+        return False
+    if unicodedata.normalize("NFKC", text[idx]) != "-":
+        return False
+    if idx + 1 < len(text) and text[idx + 1] == ">":
+        after = idx + 2
+        if after >= len(text):
+            return True
+        return text[after] == " " or ord(text[after]) in {
+            0x00A0,
+            0x2009,
+            0x202F,
+        }
+    if facing == "left" and idx > 0 and text[idx - 1] == "<":
+        return True
+    return False
+
+
+def _prose_neighborhood_is_signed(
+    text: str, token_start: int, token_end: int
+) -> bool:
+    """Fail-closed signed check: walk out across non-letter/non-number chars.
+
+    After a money token is identified, walk left and right through every
+    character that is not Unicode ``L*`` / ``N*``. If a ``_PROSE_SIGN_CHARS``
+    code point is reached before a letter/number, the token is signed.
+    Parentheses that wrap only this token also count as signed. Infix
+    ``+`` between amounts is arithmetic (not a money sign). Textual arrows
+    ``->`` / ``<-`` are not money signs. Formula prose
+    ``(€12.00 + €18.00 + €9.00)`` is not treated as signing each addend.
+    """
+    # Walk left across punctuation / symbols / spaces / signs.
+    i = token_start - 1
+    while i >= 0:
+        ch = text[i]
+        if _prose_is_letter_or_number(ch):
+            break
+        if ch in _PROSE_SIGN_CHARS:
+            if _prose_is_arrow_dash(text, i, facing="left"):
+                i -= 1
+                continue
+            if _prose_infix_plus_left(text, i):
+                break
+            return True
+        if ch == "(":
+            if _prose_paren_encloses_only_token(
+                text, i, token_start, token_end
+            ):
+                return True
+            # Non-enclosing ``(`` (formula / noise): keep walking for signs.
+            i -= 1
+            continue
+        i -= 1
+
+    # Walk right.
+    j = token_end
+    while j < len(text):
+        ch = text[j]
+        if _prose_is_letter_or_number(ch):
+            break
+        if ch in _PROSE_SIGN_CHARS:
+            if _prose_is_arrow_dash(text, j, facing="right"):
+                j += 1
+                continue
+            if _prose_infix_plus_right(text, j):
+                break
+            return True
+        if ch == ")":
+            # Enclosing ``)``: find matching ``(`` to the left of the token.
+            k = token_start - 1
+            enclosed = False
+            while k >= 0 and not _prose_is_letter_or_number(text[k]):
+                if text[k] == "(":
+                    if _prose_paren_encloses_only_token(
+                        text, k, token_start, token_end
+                    ):
+                        return True
+                    enclosed = True
+                    break
+                k -= 1
+            # Non-enclosing ``)``: keep walking for trailing signs
+            # (``€12.00)-``).
+            if not enclosed:
+                j += 1
+                continue
+            break
+        j += 1
+
+    return False
+
+
 def _expand_prose_money_token(
     text: str, num_start: int, num_end: int
 ) -> tuple[int, int, bool, list[str]]:
@@ -1063,9 +1244,8 @@ def _expand_prose_money_token(
     Identifier-glued hyphens (``charge-99.00``) are not treated as signs and
     are not consumed; callers should skip those numbers as non-money.
 
-    Parentheses count as a sign only when they **tightly wrap** the money
-    token (``(€12.00)``, ``(12.00)``). Formula prose such as
-    ``(€12.00 + €18.00 + €9.00)`` does not mark the inner amounts signed.
+    Immediate adjacent signs set ``signed``; separator-tolerant signed
+    detection is applied afterward via ``_prose_neighborhood_is_signed``.
     """
     start = num_start
     end = num_end
@@ -1084,43 +1264,17 @@ def _expand_prose_money_token(
             return False
         return pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_")
 
-    def _skip_space_left(idx: int) -> int:
-        probe = idx
-        while probe > 0 and (
-            text[probe - 1] == " "
-            or ord(text[probe - 1]) in {0x00A0, 0x2009, 0x202F}
-        ):
-            probe -= 1
-        return probe
-
-    def _skip_space_right(idx: int) -> int:
-        probe = idx
-        while probe < len(text) and (
-            text[probe] == " "
-            or ord(text[probe]) in {0x00A0, 0x2009, 0x202F}
-        ):
-            probe += 1
-        return probe
-
     # Grow left: spaces, then minus-type sign or currency (not bare '(' yet).
     growing = True
     while growing:
         growing = False
-        probe = _skip_space_left(start)
+        probe = _prose_skip_space_left(text, start)
         if probe <= 0:
             break
         cursor = probe - 1
         if text[cursor] in _PROSE_SIGN_CHARS:
-            # Infix ``+`` between amounts (``12.00 + 18.00``) is not a sign.
-            if unicodedata.normalize("NFKC", text[cursor]) == "+":
-                prev = cursor - 1
-                while prev >= 0 and (
-                    text[prev] == " "
-                    or ord(text[prev]) in {0x00A0, 0x2009, 0x202F}
-                ):
-                    prev -= 1
-                if prev >= 0 and text[prev].isdigit():
-                    break
+            if _prose_infix_plus_left(text, cursor):
+                break
             if _is_id_glued_hyphen(cursor):
                 # ``EUR-12.00``: hyphen after a currency marker is a sign,
                 # not identifier glue (unlike ``charge-99.00``).
@@ -1154,23 +1308,12 @@ def _expand_prose_money_token(
     growing = True
     while growing:
         growing = False
-        cursor = _skip_space_right(end)
+        cursor = _prose_skip_space_right(text, end)
         if cursor >= len(text):
             break
         if text[cursor] in _PROSE_SIGN_CHARS:
-            # Infix ``+`` before another *amount* is arithmetic, not a
-            # trailing money sign. ``12.00+EUR`` (marker, no following number)
-            # remains a signed money token.
-            if unicodedata.normalize("NFKC", text[cursor]) == "+":
-                after = _skip_space_right(cursor + 1)
-                if after < len(text) and text[after].isdigit():
-                    break
-                nxt = _prose_currency_at(text, after, facing="right")
-                if nxt is not None:
-                    _raw, _cs, ce = nxt
-                    probe_num = _skip_space_right(ce)
-                    if probe_num < len(text) and text[probe_num].isdigit():
-                        break
+            if _prose_infix_plus_right(text, cursor):
+                break
             signed = True
             end = cursor + 1
             growing = True
@@ -1185,13 +1328,16 @@ def _expand_prose_money_token(
         break
 
     # Matched parentheses tightly wrapping the expanded token → signed.
-    left = _skip_space_left(start)
-    right = _skip_space_right(end)
+    left = _prose_skip_space_left(text, start)
+    right = _prose_skip_space_right(text, end)
     if (
         left > 0
         and text[left - 1] == "("
         and right < len(text)
         and text[right] == ")"
+        and _prose_paren_encloses_only_token(
+            text, left - 1, start, end
+        )
     ):
         signed = True
         start = left - 1
@@ -1253,15 +1399,22 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             # Plain integers count only when currency-adjacent.
             continue
 
+        # Fail-closed neighborhood walk (signs across any non-L*/N* separators).
+        if markers or money_shaped:
+            if _prose_neighborhood_is_signed(text, token_start, token_end):
+                signed = True
+
         # Signed money-shaped / currency-adjacent tokens refuse before glue
         # skips (``-12.00`` is signed money, not an identifier).
         if signed and (markers or money_shaped):
             if _already_covered(token_start, token_end):
                 continue
             covered.append((token_start, token_end))
+            # Prefer a span that includes the nearby sign when walking finds it.
+            refuse_start, refuse_end = token_start, token_end
             raise OnlyWhenFindingError(
                 "free prose contains signed money figure "
-                f"{text[token_start:token_end]!r}; amounts must be non-negative"
+                f"{text[refuse_start:refuse_end]!r}; amounts must be non-negative"
             )
 
         # If expansion found no currency and the number is glued to letters

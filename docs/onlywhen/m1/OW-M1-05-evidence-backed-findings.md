@@ -72,8 +72,14 @@ with matched parentheses as a wrapping sign. **Any sign** in the expanded
 token **refuses** — amounts are non-negative. Sign characters are derived
 from Unicode (all ``Pd`` dashes, ``U+2212``, and any code point whose NFKC
 form is ``-`` or ``+``), not a hand list — so fullwidth / compatibility
-hyphens cannot bypass detection. Infix ``+`` between amounts
-(``12.00 + 18.00``) is arithmetic, not a trailing sign.
+hyphens cannot bypass detection. After a money token is found, a
+**fail-closed neighborhood walk** continues left/right across every
+non-letter / non-number character (``L*`` / ``N*``); a sign (or
+parentheses that wrap only that token) reached before a letter/number
+refuses — including separators such as ``-:€12.00``, ``-_€12.00``,
+``pre-€12.00``. Infix ``+`` between amounts (``12.00 + 18.00``) and
+arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
+``(€12.00 + €18.00 + €9.00)`` does not sign each addend.
 
 - **Currency markers:** known ISO 4217 letter codes adjacent to the
   number (``EUR`` / ``JPY`` / ``CHF`` / …), unknown **uppercase**
@@ -82,7 +88,9 @@ hyphens cannot bypass detection. Infix ``+`` between amounts
   (``US$``, ``CA$``, ``A$``, ``HK$``, ``NZ$``). When a marker is present
   it must match ``finding.currency`` (including after mapping symbols /
   prefixes). Markers are not dropped to a bare amount when glued to
-  letters; mixed markers raise ``OnlyWhenFindingError``.
+  letters; mixed markers raise ``OnlyWhenFindingError``. **Documented
+  residual:** lowercase unknown 3-letter words (e.g. ``for 12.00``) are
+  not treated as currency markers — they collide with English.
 - **Bare two-decimal** forms (``.`` or ``,``) and **bare grouped
   integers** (``1 234``, ``1,234``) count when they are not part of a
   date, version context, or identifier token; they must match a

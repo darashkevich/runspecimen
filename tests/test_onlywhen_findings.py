@@ -2730,6 +2730,92 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
             [(Decimal("12.00"), "KRW")],
         )
 
+    def _amountless_eur_title(self, finding_id: str, title: str) -> Finding:
+        cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="X",
+            date="2026-11-01",
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=title,
+            summary="Observation",
+            currency="EUR",
+            amount=None,
+            evidence=(cite,),
+            calculation=CalculationTrace(
+                expression="observation note",
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label="note",
+                        amount=None,
+                        currency=None,
+                        row_ids=(cite.row_id,),
+                    ),
+                ),
+            ),
+            labels=("observation",),
+        )
+
+    def test_p2_separator_signed_money_make_finding_refuses(self) -> None:
+        """Separators between sign and marker cannot smuggle positive money."""
+        titles = (
+            "Paid -:€12.00",
+            "Paid -_€12.00",
+            "Paid -/€12.00",
+            "Paid －:€12.00",
+            "Paid -.€12.00",
+            "Paid -*$12.00",
+            "Total €12.00:-",
+            "Total (:€12.00:)",
+            "pre-€12.00",
+        )
+        for title in titles:
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._amountless_eur_title(
+                        finding_id="finding-sep-signed",
+                        title=title,
+                    )
+                self.assertIn("signed", str(ctx.exception).lower())
+
+        # Bare word-glued id without currency marker remains non-money.
+        ok = self._amountless_eur_title(
+            finding_id="finding-charge-id-ok",
+            title="charge-99.00",
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p2_separator_sign_punctuation_property(self) -> None:
+        """Every ASCII punct p × sign s: s+p+marker and marker+p+s refuse."""
+        ascii_punct = [
+            chr(c)
+            for c in range(0x21, 0x7F)
+            if not chr(c).isalnum() and chr(c) not in {'"', "'", "`", "\\"}
+        ]
+        signs = sorted(_PROSE_SIGN_CHARS, key=ord)
+        for sign in signs:
+            for p in ascii_punct:
+                cases = (
+                    f"{sign}{p}€12.00",
+                    f"{sign}{p}{p}EUR 12.00",
+                    f"€12.00{p}{sign}",
+                )
+                for body in cases:
+                    with self.subTest(body=body):
+                        with self.assertRaises(OnlyWhenFindingError):
+                            _money_figures_in_text(body)
+
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
