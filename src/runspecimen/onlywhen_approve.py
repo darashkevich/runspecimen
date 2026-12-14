@@ -49,7 +49,7 @@ import stat
 import sys
 import warnings
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import PurePosixPath, Path
 from typing import Any, Mapping
 
 from runspecimen.approve import (
@@ -60,7 +60,7 @@ from runspecimen.approve import (
     latest_approval_event,
     load_approval,
 )
-from runspecimen.atomic import atomic_write_bytes, atomic_write_json
+from runspecimen.atomic import atomic_write_bytes_via_dir_fd
 from runspecimen.contract import Contract, load_contract
 from runspecimen.errors import (
     ApprovalError,
@@ -114,7 +114,7 @@ from runspecimen.onlywhen_snapshots import (
     read_workspace_relpath_bytes,
 )
 import runspecimen.onlywhen_snapshots as _snaps
-from runspecimen.paths import ensure_dir, resolve_workspace, run_state_dir
+from runspecimen.paths import resolve_workspace, run_state_dir
 from runspecimen.postflight import postflight
 from runspecimen.preflight import preflight
 from runspecimen.run import run_contract
@@ -183,6 +183,8 @@ _PROTECTED_READ_ONLY_RELPATHS: frozenset[str] = frozenset(
 )
 
 # Reviewed executor template. Writes the pinned applied output (not live).
+# Atomic write uses held parent dir fds (O_DIRECTORY|O_NOFOLLOW) + exclusive
+# temp leaf + os.replace with dir_fds — no path-based tempfile writer.
 _REVIEWED_EXECUTOR_SOURCE = '''\
 """Reviewed OnlyWhen typed-budget-patch executor (OW-M1-07).
 
@@ -192,9 +194,10 @@ budget.json (promotion is post-approval under lease). Not an approve path.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
-import tempfile
+import stat
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -217,37 +220,248 @@ def _money(value: object, label: str) -> Decimal:
     return amount
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
-    text = json.dumps(payload, indent=2, sort_keys=False) + "\\n"
-    data = text.encode("utf-8")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
+def _cloexec(flags: int) -> int:
+    if hasattr(os, "O_CLOEXEC"):
+        return flags | os.O_CLOEXEC
+    return flags
+
+
+def _open_dir_nofollow(parent_fd: int | None, name: str) -> int:
+    flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        if parent_fd is None:
+            return os.open(name, flags)
+        return os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+            raise SystemExit(f"refusing symlink directory: {name}") from exc
+        raise
+
+
+def _mkdir_dir_nofollow(parent_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        if getattr(exc, "errno", None) not in {errno.EEXIST}:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink directory: {name}") from exc
+            raise
+    return _open_dir_nofollow(parent_fd, name)
+
+
+def _walk_dir_parts_nofollow(
+    dir_parts: tuple[str, ...], *, create: bool
+) -> tuple[list[int], int]:
+    """Open ``.`` then each dir component with O_DIRECTORY|O_NOFOLLOW.
+
+    Returns ``(owned_fds, leaf_parent_fd)``. Caller must close every fd in
+    ``owned_fds`` (leaf parent is included).
+    """
+    root_fd = _open_dir_nofollow(None, ".")
+    owned = [root_fd]
+    current = root_fd
+    try:
+        for name in dir_parts:
+            child = (
+                _mkdir_dir_nofollow(current, name)
+                if create
+                else _open_dir_nofollow(current, name)
+            )
+            owned.append(child)
+            current = child
+    except Exception:
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return owned, current
+
+
+def _read_bytes_via_dirfd(relpath: str) -> bytes:
+    """Read a regular leaf via held parent dir fds + O_NOFOLLOW (no path read)."""
+    parts = Path(relpath).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise SystemExit(f"refusing path: {relpath!r}")
+    *dir_parts, leaf = parts
+    owned, current = _walk_dir_parts_nofollow(tuple(dir_parts), create=False)
+    try:
+        try:
+            existing = os.stat(leaf, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise SystemExit(f"immutable input missing: {relpath}") from exc
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            raise
+        if stat.S_ISLNK(existing.st_mode):
+            raise SystemExit(f"refusing symlink leaf: {leaf}")
+        if not stat.S_ISREG(existing.st_mode):
+            raise SystemExit(f"refusing non-regular leaf: {leaf}")
+        flags = _cloexec(os.O_RDONLY)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(leaf, flags, dir_fd=current)
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            raise
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or stat.S_ISLNK(opened.st_mode):
+                raise SystemExit(f"refusing non-regular leaf: {leaf}")
+            chunks: list[bytes] = []
+            while True:
+                block = os.read(fd, 1024 * 1024)
+                if not block:
+                    break
+                chunks.append(block)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
-def main() -> None:
-    patch_path = Path(PATCH_RELPATH)
-    input_path = Path(INPUT_RELPATH)
-    applied_path = Path(APPLIED_RELPATH)
-    if not patch_path.is_file() or patch_path.is_symlink():
-        raise SystemExit("immutable patch input missing or is a symlink")
-    if not input_path.is_file() or input_path.is_symlink():
-        raise SystemExit("immutable live-budget input missing or is a symlink")
-    if applied_path.exists() or applied_path.is_symlink():
+def _assert_absent_via_dirfd(relpath: str) -> None:
+    """Refuse if leaf exists (including as a symlink) via nofollow dirfd walk.
+
+    Missing parent directories mean the leaf is absent (OK). A symlink as a
+    parent component is still refused (fail closed).
+    """
+    parts = Path(relpath).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise SystemExit(f"refusing applied path: {relpath!r}")
+    *dir_parts, leaf = parts
+    root_fd = _open_dir_nofollow(None, ".")
+    owned = [root_fd]
+    try:
+        current = root_fd
+        for name in dir_parts:
+            try:
+                child = _open_dir_nofollow(current, name)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ENOENT:
+                    return
+                raise
+            owned.append(child)
+            current = child
+        try:
+            os.stat(leaf, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            if getattr(exc, "errno", None) == errno.ENOENT:
+                return
+            raise
         raise SystemExit(
             "applied output already exists; engine refuses overwrite"
         )
+    finally:
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
-    patch = json.loads(patch_path.read_text(encoding="utf-8"))
+
+def _atomic_write_json_via_dirfd(relpath: str, payload: dict) -> None:
+    text = json.dumps(payload, indent=2, sort_keys=False) + "\\n"
+    data = text.encode("utf-8")
+    parts = Path(relpath).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise SystemExit(f"refusing applied path: {relpath!r}")
+    *dir_parts, leaf = parts
+    owned, current = _walk_dir_parts_nofollow(tuple(dir_parts), create=True)
+    try:
+        try:
+            existing = os.stat(leaf, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            raise
+        else:
+            if stat.S_ISLNK(existing.st_mode):
+                raise SystemExit(f"refusing symlink leaf: {leaf}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise SystemExit(f"refusing non-regular leaf: {leaf}")
+        flags = _cloexec(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        tmp_name = None
+        fd = -1
+        try:
+            for _ in range(128):
+                candidate = f".{leaf}.{os.urandom(8).hex()}.tmp"
+                try:
+                    fd = os.open(candidate, flags, 0o644, dir_fd=current)
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                        raise SystemExit(
+                            f"refusing symlink temp leaf: {candidate}"
+                        ) from exc
+                    raise
+                tmp_name = candidate
+                break
+            if tmp_name is None or fd < 0:
+                raise SystemExit("could not create exclusive temp leaf via dir_fd")
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write during atomic dir_fd write")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+                fd = -1
+            os.replace(tmp_name, leaf, src_dir_fd=current, dst_dir_fd=current)
+            tmp_name = None
+            os.fsync(current)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=current)
+                except OSError:
+                    pass
+            raise
+    finally:
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def main() -> None:
+    _assert_absent_via_dirfd(APPLIED_RELPATH)
+
+    patch = json.loads(_read_bytes_via_dirfd(PATCH_RELPATH).decode("utf-8"))
     if patch.get("schema_kind") != "onlywhen.typed_budget_patch":
         raise SystemExit("patch schema_kind mismatch")
     if patch.get("category_id") != "subscriptions":
@@ -269,7 +483,7 @@ def main() -> None:
     ):
         raise SystemExit("patch planned_annual_total_eur_after mismatch")
 
-    doc = json.loads(input_path.read_text(encoding="utf-8"))
+    doc = json.loads(_read_bytes_via_dirfd(INPUT_RELPATH).decode("utf-8"))
     if doc.get("currency") != "EUR":
         raise SystemExit("budget currency must be EUR")
     if _money(doc.get("planned_annual_total_eur"), "planned_annual") != HANDOFF_ANNUAL_BEFORE:
@@ -295,7 +509,7 @@ def main() -> None:
 
     doc["categories"] = updated_categories
     doc["planned_annual_total_eur"] = f"{HANDOFF_ANNUAL_AFTER:.2f}"
-    _atomic_write_json(applied_path, doc)
+    _atomic_write_json_via_dirfd(APPLIED_RELPATH, doc)
     print("onlywhen.typed-budget-patch.v1 applied")
 
 
@@ -439,8 +653,8 @@ def _assert_pinned_relpath(relpath: str, expected: str, *, label: str) -> str:
     return cleaned
 
 
-def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Path:
-    """Refuse prepare-time writes that alias protected before/after fixtures."""
+def _assert_prepare_write_relpath_allowed(relpath: str) -> None:
+    """Refuse prepare writes except to the pinned binding/input/executor paths."""
     if relpath not in _PINNED_PREPARE_WRITE_RELPATHS:
         raise OnlyWhenApproveError(
             f"disk writer destination {relpath!r} is not a pinned prepare path"
@@ -453,8 +667,12 @@ def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Pat
         raise OnlyWhenApproveError(
             "prepare must not write the live budget target"
         )
+
+
+def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Path:
+    """Refuse prepare-time writes that alias protected before/after fixtures."""
+    _assert_prepare_write_relpath_allowed(relpath)
     dest = workspace / relpath
-    ensure_dir(dest.parent)
     try:
         assert_proposal_target_path_safe(workspace, relpath, must_exist=False)
     except OnlyWhenSnapshotError as exc:
@@ -477,13 +695,36 @@ def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Pat
 
 
 def _atomic_write_pinned_bytes(workspace: Path, relpath: str, data: bytes) -> Path:
-    dest = _assert_prepare_write_destination_safe(workspace, relpath)
+    """Atomically write a pinned prepare leaf via held parent dir fd.
+
+    Mirrors OW-M1-06 rehearsal writes: ``_held_dir_walk`` (create parents)
+    + ``atomic_write_bytes_via_dir_fd`` so a parent-component symlink swap
+    cannot redirect the write outside the workspace.
+
+    Full destination-safe alias checks (not only the relpath allowlist) run
+    **before** any leaf byte is written — after parent dirs are held/created —
+    and again after the write (TOCTOU).
+    """
+    _assert_prepare_write_relpath_allowed(relpath)
+    parts = PurePosixPath(relpath).parts
+    *dir_parts, leaf = parts
     try:
-        atomic_write_bytes(dest, data)
-    except PathEscapeError as exc:
-        raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
-    _assert_prepare_write_destination_safe(workspace, relpath)
-    return dest
+        with _snaps._held_dir_walk(
+            workspace, dir_parts, create=True, label=relpath
+        ) as (parent_fd, _parent_path):
+            # Parents exist under the held walk; refuse unsafe destinations
+            # before atomic_write_bytes_via_dir_fd mutates any leaf.
+            _assert_prepare_write_destination_safe(workspace, relpath)
+            try:
+                atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
+            except PathEscapeError as exc:
+                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
+            except OSError as exc:
+                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"pinned write path refused: {exc}") from exc
+    # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
+    return _assert_prepare_write_destination_safe(workspace, relpath)
 
 
 def _atomic_write_pinned_json(
@@ -971,11 +1212,29 @@ def lookup_promote_events_for_binding(
 
 
 def _write_derived_promote_receipt(
+    workspace: Path,
     state_dir: Path,
     body: Mapping[str, Any],
 ) -> None:
-    """Optional convenience mirror of the completed promote. Never authoritative."""
-    ensure_dir(state_dir)
+    """Optional convenience mirror of the completed promote. Never authoritative.
+
+    Opens every ``state_dir`` component under ``workspace`` via
+    ``_held_dir_walk`` (``O_DIRECTORY|O_NOFOLLOW``) before
+    ``atomic_write_bytes_via_dir_fd``. Path ``os.open`` on the final
+    directory alone is insufficient: an intermediate symlink would still
+    redirect the write.
+    """
+    try:
+        rel = state_dir.relative_to(workspace)
+    except ValueError as exc:
+        raise OnlyWhenApproveError(
+            "promote receipt state_dir escapes workspace"
+        ) from exc
+    dir_parts = PurePosixPath(rel.as_posix()).parts
+    if not dir_parts or any(p in {"", ".", ".."} for p in dir_parts):
+        raise OnlyWhenApproveError(
+            f"invalid promote receipt state_dir relative path: {rel.as_posix()!r}"
+        )
     receipt = {
         "schema_kind": SCHEMA_KIND_PROMOTE_RECEIPT,
         "schema_version": CURRENT_APPROVE_BIND_SCHEMA_VERSION,
@@ -985,10 +1244,27 @@ def _write_derived_promote_receipt(
         "derived_only": True,
         "authoritative": False,
     }
-    atomic_write_json(_promote_receipt_path(state_dir), receipt)
+    data = (
+        json.dumps(receipt, indent=2, sort_keys=True, separators=(",", ": "))
+        + "\n"
+    ).encode("utf-8")
+    try:
+        with _snaps._held_dir_walk(
+            workspace, dir_parts, create=True, label="promote-receipt"
+        ) as (dir_fd, _dir_path):
+            atomic_write_bytes_via_dir_fd(dir_fd, PROMOTE_RECEIPT_FILENAME, data)
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(
+            f"promote receipt path refused: {exc}"
+        ) from exc
+    except PathEscapeError as exc:
+        raise OnlyWhenApproveError(
+            f"promote receipt write refused: {exc}"
+        ) from exc
 
 
 def _append_promote_completed(
+    workspace: Path,
     state_dir: Path,
     body: Mapping[str, Any],
 ) -> None:
@@ -997,8 +1273,8 @@ def _append_promote_completed(
     log.append(PROMOTE_COMPLETED_EVENT, dict(body))
     # Receipts are non-authoritative; I/O failure must not undo a completed promote.
     try:
-        _write_derived_promote_receipt(state_dir, body)
-    except OSError as exc:
+        _write_derived_promote_receipt(workspace, state_dir, body)
+    except (OSError, OnlyWhenApproveError, PathEscapeError) as exc:
         warnings.warn(
             f"derived promote receipt write failed (non-authoritative; "
             f"promote_completed already durable): {exc}",
@@ -1026,7 +1302,7 @@ def _recover_or_refuse_started_promote(
     )
     live_digest = _sha256_hex(live_now)
     if after_digest and live_digest == after_digest:
-        _append_promote_completed(state_dir, started_body)
+        _append_promote_completed(workspace, state_dir, started_body)
         return after_digest
     if before_digest and live_digest == before_digest:
         raise OnlyWhenApproveError(
@@ -1236,7 +1512,7 @@ def _promote_under_lease(
                     "post-promote live bytes differ from validated applied bytes"
                 )
 
-            _append_promote_completed(state_dir, auth_body)
+            _append_promote_completed(workspace, state_dir, auth_body)
             return bound_digest
     except LeaseError as exc:
         raise OnlyWhenApproveError(str(exc)) from exc
