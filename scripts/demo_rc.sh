@@ -26,7 +26,7 @@ cp "$repo_dir/examples/demo_contract.json" "$demo_dir/contract.json"
 cp "$repo_dir/work/compute.py" "$demo_dir/work/compute.py"
 
 echo ""
-echo "=== RunSpecimen RC Demo ==="
+echo "=== RunSpecimen demo ==="
 echo "Workspace: $demo_dir"
 echo "This runs the REAL CLI ceremony (not a simulation)."
 echo ""

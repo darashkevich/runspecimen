@@ -17,7 +17,7 @@ clone or a pip/Homebrew install on a clean machine.
 
 ```bash
 # 1. Install from PyPI (stdlib-only, no extra dependencies)
-pip install --pre runspecimen==0.2.0rc17
+python3 -m pip install runspecimen==0.2.0
 
 # 2. Create a fresh demo workspace
 runspecimen init-demo --workspace ~/runspecimen-demo
@@ -28,13 +28,31 @@ runspecimen doctor --workspace .
 runspecimen validate --workspace . --contract contract.json
 ```
 
-## Option B: From git clone
+Pin the version. `0.2.0` is the current stable release, so pip needs no `--pre`.
+
+## Option B: From Homebrew
+
+```bash
+brew tap darashkevich/runspecimen
+brew install runspecimen
+runspecimen --version   # 0.2.0
+
+runspecimen init-demo --workspace ~/runspecimen-demo
+cd ~/runspecimen-demo
+runspecimen doctor --workspace .
+runspecimen validate --workspace . --contract contract.json
+```
+
+Or as a one-liner: `brew install darashkevich/runspecimen/runspecimen`. The tap
+pins the published PyPI `0.2.0` sdist.
+
+## Option C: From git clone
 
 ```bash
 # 1. Clone and install
 git clone https://github.com/darashkevich/runspecimen
 cd runspecimen
-pip install .
+python3 -m pip install .
 
 # 2. Create a fresh demo workspace (or use the in-tree example)
 runspecimen init-demo --workspace ~/runspecimen-demo
@@ -117,10 +135,13 @@ A successful verify means:
 {
   "ok": true,
   "certificate_id": "...",
-  "approval_hash": "...",
-  "contract_hash": "...",
-  "run_result": "success",
-  "postflight_passed": true
+  "event_chain": "ok",
+  "event_head": "...",
+  "campaign_id": "demo-campaign",
+  "run_id": "run-001",
+  "confirm_channel": "local_tty",
+  "confirm_channel_note": null,
+  "evidence_binding": null
 }
 ```
 
@@ -128,7 +149,7 @@ A successful verify means:
 
 | Step | Typical time |
 |------|-------------|
-| Install (`pip install`) | 2–5 seconds |
+| Install (`pip install` / Homebrew) | 2–5 seconds |
 | `init-demo` | <1 second |
 | `doctor` + `validate` | <1 second |
 | **approve** (interactive) | 5–15 seconds (typing APPROVE) |
@@ -158,7 +179,8 @@ demo that bypasses approval. It drives the same CLI ceremony documented above.
 ## Not covered by this demo
 
 - **Isolation backends:** Default is `none` (not confined). See the contract
-  `isolation` field for opt-in `sandbox-exec` or `bwrap`.
+  `isolation` field for opt-in `sandbox-exec`, `bwrap`, `docker`, `podman`,
+  or `microvm`. Those backends are not an OS sandbox.
 - **Signed receipts:** Optional Ed25519/HMAC signing is separate from base
   verification. See [ED25519_RECEIPTS.md](ED25519_RECEIPTS.md).
 - **Predecessor chains:** This demo has no predecessor. Multi-run campaigns
