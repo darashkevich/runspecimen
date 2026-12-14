@@ -220,6 +220,16 @@ def _money(value: object, label: str) -> Decimal:
     return amount
 
 
+def _require_dir_fd_support() -> None:
+    """Fail closed unless POSIX dir_fd + O_DIRECTORY + O_NOFOLLOW exist."""
+    if os.name != "posix":
+        raise SystemExit("reviewed executor requires POSIX dir_fd path walks")
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise SystemExit(
+            "reviewed executor requires O_DIRECTORY and O_NOFOLLOW"
+        )
+
+
 def _cloexec(flags: int) -> int:
     if hasattr(os, "O_CLOEXEC"):
         return flags | os.O_CLOEXEC
@@ -227,9 +237,8 @@ def _cloexec(flags: int) -> int:
 
 
 def _open_dir_nofollow(parent_fd: int | None, name: str) -> int:
-    flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    _require_dir_fd_support()
+    flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if parent_fd is None:
             return os.open(name, flags)
@@ -303,9 +312,8 @@ def _read_bytes_via_dirfd(relpath: str) -> bytes:
             raise SystemExit(f"refusing symlink leaf: {leaf}")
         if not stat.S_ISREG(existing.st_mode):
             raise SystemExit(f"refusing non-regular leaf: {leaf}")
-        flags = _cloexec(os.O_RDONLY)
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        _require_dir_fd_support()
+        flags = _cloexec(os.O_RDONLY | os.O_NOFOLLOW)
         try:
             fd = os.open(leaf, flags, dir_fd=current)
         except OSError as exc:
@@ -401,9 +409,8 @@ def _atomic_write_json_via_dirfd(relpath: str, payload: dict) -> None:
                 raise SystemExit(f"refusing symlink leaf: {leaf}")
             if not stat.S_ISREG(existing.st_mode):
                 raise SystemExit(f"refusing non-regular leaf: {leaf}")
-        flags = _cloexec(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        _require_dir_fd_support()
+        flags = _cloexec(os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
         tmp_name = None
         fd = -1
         try:
@@ -459,6 +466,7 @@ def _atomic_write_json_via_dirfd(relpath: str, payload: dict) -> None:
 
 
 def main() -> None:
+    _require_dir_fd_support()
     _assert_absent_via_dirfd(APPLIED_RELPATH)
 
     patch = json.loads(_read_bytes_via_dirfd(PATCH_RELPATH).decode("utf-8"))
