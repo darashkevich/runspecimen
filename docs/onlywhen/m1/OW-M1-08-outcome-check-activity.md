@@ -50,8 +50,11 @@ protected-mode / Docker-proof refusals.
 5. Re-reads live `budget.json` under the workspace lease via dirfd
    `O_NOFOLLOW` + fstat and re-checks financial equality + after-digest
    binding **immediately before** minting (TOCTOU close).
-6. Mints a module-private live `OutcomeCheckSuccess` (private marker) and
-   seals `ActivityView(state=verified, verified=True)`.
+6. Mints a live `OutcomeCheckSuccess` via the closure live-token registry
+   (no importable marker) and seals `ActivityView(state=verified,
+   verified=True)` with closure-registered seal meta binding proposal /
+   verify receipt / contract_version / promote_completed hash /
+   contract_hash / campaign_id / run_id / live flag.
 
 On verify failure after `promote_completed`: returns `executed` with
 `needs_reconciliation=True` (side effect remains visible).  
@@ -78,10 +81,12 @@ type. OnlyWhen does **not** fork this checker — it calls the engine.
 ## Closed public mint (T10)
 
 - `OutcomeCheckSuccess` is **not** in `onlywhen_budget.__all__`.
-- Bare construction raises (requires the live marker).
+- Bare construction raises (requires a closure-registered live token from
+  `_mint_live_outcome_check_success`; former `_LIVE_OUTCOME_MARKER` /
+  `_OUTCOME_SEAL_MARKER` names are not forge vectors).
 - `activity_view_from_outcome_check_success` removed from the public API.
 - `ActivityView(state=verified)` / `dataclasses.replace` still cannot forge
-  a seal.
+  a seal (seal identity + meta live only in the closure registry).
 
 ## State helpers
 
