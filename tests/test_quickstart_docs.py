@@ -2,17 +2,84 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from tests.helpers import ROOT, SRC
+from tests.helpers import ROOT, SRC, approve
 
 QUICKSTART = ROOT / "docs" / "QUICKSTART.md"
 DEMO_RC = ROOT / "scripts" / "demo_rc.sh"
+
+# Stable verify fields documented in QUICKSTART.md (values for hashes vary).
+VERIFY_STATIC_FIELDS = {
+    "ok": True,
+    "campaign_id": "demo-campaign",
+    "run_id": "run-001",
+    "confirm_channel": "local_tty_approve",
+    "confirm_channel_note": None,
+    "evidence_binding": None,
+    "event_chain": "ok",
+}
+VERIFY_DYNAMIC_KEYS = ("certificate_id", "event_head")
+
+
+def _expected_verify_json_from_quickstart() -> dict:
+    text = QUICKSTART.read_text(encoding="utf-8")
+    match = re.search(r"## Expected output\s+```json\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if match is None:
+        raise AssertionError("QUICKSTART.md missing Expected output JSON fence")
+    return json.loads(match.group(1))
+
+
+def _live_verify_payload() -> dict:
+    """Drive init-demo → approve → … → verify via the real CLI modules."""
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
+    from runspecimen.cli import main
+    from runspecimen.contract import load_contract
+    from runspecimen.postflight import postflight
+    from runspecimen.preflight import preflight
+    from runspecimen.run import run_contract
+
+    parent = Path(tempfile.mkdtemp(prefix="rs-quickstart-verify-"))
+    ws = parent / "demo"
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = main(["init-demo", "--workspace", str(ws)])
+    if rc != 0:
+        raise AssertionError(f"init-demo failed: {err.getvalue()}")
+    contract_path = ws / "contract.json"
+    contract = load_contract(contract_path)
+    approve(ws, contract_path)
+    preflight(contract_path=contract_path, workspace=ws)
+    run_contract(contract_path=contract_path, workspace=ws)
+    postflight(contract_path=contract_path, workspace=ws)
+    verify_out, verify_err = io.StringIO(), io.StringIO()
+    with redirect_stdout(verify_out), redirect_stderr(verify_err):
+        verify_rc = main(
+            [
+                "verify",
+                "--workspace",
+                str(ws),
+                "--contract",
+                str(contract_path),
+                "--campaign-id",
+                contract.campaign_id,
+                "--run-id",
+                contract.run_id,
+            ]
+        )
+    if verify_rc != 0:
+        raise AssertionError(f"verify failed: {verify_err.getvalue()}")
+    return json.loads(verify_out.getvalue())
 
 
 class QuickstartDocTests(unittest.TestCase):
@@ -80,6 +147,42 @@ class QuickstartDocTests(unittest.TestCase):
         for cmd in ["init-demo", "doctor", "validate", "approve"]:
             self.assertIn(f"runspecimen {cmd}", completed.stdout)
             self.assertIn(f"runspecimen {cmd}", quickstart_text)
+
+    def test_quickstart_verify_json_matches_live_cli(self) -> None:
+        """Pin Expected output JSON fields (incl. confirm_channel) to live verify."""
+        documented = _expected_verify_json_from_quickstart()
+        live = _live_verify_payload()
+
+        self.assertEqual(set(documented), set(live), "documented verify keys must match live CLI")
+        for key, expected in VERIFY_STATIC_FIELDS.items():
+            self.assertEqual(
+                documented.get(key),
+                expected,
+                f"QUICKSTART.md verify field {key!r} must document {expected!r}",
+            )
+            self.assertEqual(
+                live.get(key),
+                expected,
+                f"live verify field {key!r} must be {expected!r}",
+            )
+            self.assertEqual(
+                documented.get(key),
+                live.get(key),
+                f"QUICKSTART.md verify field {key!r} drifted from live CLI",
+            )
+        for key in VERIFY_DYNAMIC_KEYS:
+            self.assertIn(key, documented)
+            self.assertIsInstance(live.get(key), str)
+            self.assertTrue(live[key], f"live {key} must be non-empty")
+
+        text = QUICKSTART.read_text(encoding="utf-8")
+        lowered = text.lower().replace("run-id", "run id")
+        self.assertIn("local_tty_approve", text)
+        self.assertNotIn('"confirm_channel": "local_tty"', text)
+        # After the ceremony the lease is released; refusal is run-ID reuse.
+        self.assertNotIn("No second run can start", text)
+        self.assertIn("run id not reusable", lowered)
+        self.assertIn("run already in phase='postflighted'; refuse re-entry", text)
 
     def test_quickstart_timing_table_present(self) -> None:
         text = QUICKSTART.read_text(encoding="utf-8")

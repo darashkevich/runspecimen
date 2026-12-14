@@ -46,12 +46,13 @@ runspecimen validate --workspace . --contract contract.json
 Or as a one-liner: `brew install darashkevich/runspecimen/runspecimen`. The tap
 pins the published PyPI `0.2.0` sdist.
 
-## Option C: From git clone
+## Option C: From git clone (tagged 0.2.0)
 
 ```bash
-# 1. Clone and install
+# 1. Clone the published v0.2.0 tag and install
 git clone https://github.com/darashkevich/runspecimen
 cd runspecimen
+git checkout v0.2.0
 python3 -m pip install .
 
 # 2. Create a fresh demo workspace (or use the in-tree example)
@@ -62,6 +63,9 @@ cd ~/runspecimen-demo
 runspecimen doctor --workspace .
 runspecimen validate --workspace . --contract contract.json
 ```
+
+Installing from an untagged `main`/dev checkout is a development build, not the
+published `0.2.0` release. Prefer Option A/B, or check out `v0.2.0` as above.
 
 ## The ceremony: approve → lease → receipt → verify
 
@@ -102,7 +106,7 @@ runspecimen run --workspace . --contract contract.json
 
 Execute the approved command (`python3 work/compute.py`) with:
 - Bounded wall-clock timeout (30 seconds)
-- Bounded stdout/stderr capture (64 KB each)
+- Bounded stdout/stderr capture (64 KiB each)
 - Process-group cleanup on timeout or signals
 
 ### Step 4: Postflight
@@ -139,7 +143,7 @@ A successful verify means:
   "event_head": "...",
   "campaign_id": "demo-campaign",
   "run_id": "run-001",
-  "confirm_channel": "local_tty",
+  "confirm_channel": "local_tty_approve",
   "confirm_channel_note": null,
   "evidence_binding": null
 }
@@ -172,9 +176,13 @@ demo that bypasses approval. It drives the same CLI ceremony documented above.
 ## What this proves
 
 1. **TTY approval works:** You typed `APPROVE` yourself
-2. **Lease enforcement works:** No second run can start
-3. **Provenance binding works:** Source drift would be blocked
-4. **Receipt verification works:** Independent recalculation matches
+2. **Provenance binding works:** Source drift would be blocked
+3. **Receipt verification works:** Independent recalculation matches
+4. **Run ID reuse is blocked:** Attempting to run again is refused — run ID not reusable
+   (same wording as `scripts/demo_rc.sh`). The live refusal is
+   `run already in phase='postflighted'; refuse re-entry`. After the
+   ceremony the workspace lease is released; the refusal is phase/re-entry,
+   not a still-held lease.
 
 ## Not covered by this demo
 
