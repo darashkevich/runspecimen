@@ -42,6 +42,9 @@ from runspecimen.onlywhen_findings import (
     finding_prose_display_lines as _finding_prose_display_lines,
     serialize_finding,
 )
+from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helper; semantics unchanged
+    _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
+)
 from runspecimen.onlywhen_policy import (
     DECISION_ALLOW,
     RESOURCE_KIND_BUDGET_FILE,
@@ -914,7 +917,10 @@ def _assert_card_rendered_claim_skeleton(
 
     Per-finding gates already cover one Finding. Proposal cards concatenate
     multiple findings' display lines; banned claims must not form across
-    adjacent findings (e.g. step label \"Verified\" + finding_id \"savings\").
+    findings. Matches the per-finding joint surface for prose: contiguous
+    sliding windows **and** ordered pairs (``_ordered_pairs_forbidden_hit``),
+    so an intervening alphanumeric field cannot bypass the gate (e.g. step
+    label \"Verified\" + later title \"savings\" with ``fb-x`` between them).
     """
     texts = [text for _field, text in lines]
     n = len(texts)
@@ -930,6 +936,13 @@ def _assert_card_rendered_claim_skeleton(
                     "card finding prose jointly contains forbidden claim "
                     f"language: {exc}"
                 ) from exc
+    # Same ordered-pair pass as onlywhen_findings (import; semantics unchanged).
+    pair_hit = _finding_ordered_pairs_forbidden_hit(texts)
+    if pair_hit is not None:
+        raise OnlyWhenBudgetError(
+            "card finding prose jointly contains forbidden claim language "
+            f"{pair_hit!r} (ordered pair across render sequence)"
+        )
 
 
 def _budget_json_bytes(payload: Mapping[str, Any]) -> bytes:

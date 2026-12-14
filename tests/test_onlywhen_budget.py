@@ -775,56 +775,151 @@ class OnlyWhenBudgetP1SymlinkSwapTests(unittest.TestCase):
 
 
 class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
-    def test_cross_finding_verified_savings_refused(self) -> None:
-        proposal = parse_proposal(
-            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
-        )
-        base = findings_from_fixture_pack(ROOT)[0]
+    def _finding_with_last_step(
+        self,
+        base,
+        *,
+        finding_id: str,
+        title: str,
+        last_label: str,
+        summary: str = "Observation only.",
+    ):
         steps = list(base.calculation.steps)
         last = steps[-1]
         steps[-1] = CalculationStep(
             op=last.op,
-            label="Verified",
+            label=last_label,
             amount=last.amount,
             currency=last.currency,
             row_ids=last.row_ids,
         )
-        calc_a = CalculationTrace(
+        calc = CalculationTrace(
             expression=base.calculation.expression,
             result_amount=base.calculation.result_amount,
             result_currency=base.calculation.result_currency,
             steps=tuple(steps),
         )
-        finding_a = make_finding(
-            finding_id="finding-a-step",
+        return make_finding(
+            finding_id=finding_id,
             kind=base.kind,
             certainty=base.certainty,
-            title="Observation A",
-            summary="Observation only.",
+            title=title,
+            summary=summary,
             currency="EUR",
             amount=base.amount,
             evidence=base.evidence,
-            calculation=calc_a,
+            calculation=calc,
             labels=(LABEL_OBSERVATION,),
         )
-        finding_b = make_finding(
-            finding_id="savings",
+
+    def _plain_finding(
+        self,
+        base,
+        *,
+        finding_id: str,
+        title: str,
+        summary: str = "Observation only.",
+    ):
+        return make_finding(
+            finding_id=finding_id,
             kind=base.kind,
             certainty=base.certainty,
-            title="Observation B",
-            summary="Observation only.",
+            title=title,
+            summary=summary,
             currency="EUR",
             amount=base.amount,
             evidence=base.evidence,
             calculation=base.calculation,
             labels=(LABEL_OBSERVATION,),
         )
+
+    def test_cross_finding_verified_savings_refused(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._finding_with_last_step(
+            base,
+            finding_id="finding-a-step",
+            title="Observation A",
+            last_label="Verified",
+        )
+        finding_b = self._plain_finding(
+            base, finding_id="savings", title="Observation B"
+        )
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(proposal, findings=(finding_a, finding_b))
         self.assertRegex(
             str(ctx.exception).lower(),
-            r"forbidden claim|verified savings|joint",
+            r"forbidden claim|verified savings|joint|ordered pair",
         )
+
+    def test_cross_finding_ordered_pair_with_intervening_id_refused(self) -> None:
+        # P2: contiguous windows miss Verified … fb-x … savings; ordered pairs must refuse.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._finding_with_last_step(
+            base,
+            finding_id="finding-a-step",
+            title="Observation A",
+            last_label="Verified",
+        )
+        finding_b = self._plain_finding(
+            base, finding_id="fb-x", title="savings"
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding_a, finding_b))
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"ordered pair|verified savings|forbidden claim",
+        )
+
+    def test_cross_finding_ordered_pair_intervening_summary_refused(self) -> None:
+        # Variant: intervening alphanumeric is B's finding_id + title sit after
+        # A's Verified with B summary unused — use title=savings and id intervening.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._finding_with_last_step(
+            base,
+            finding_id="finding-a-step",
+            title="Observation A",
+            last_label="Verified",
+        )
+        finding_b = self._plain_finding(
+            base,
+            finding_id="other-id",
+            title="Observation B",
+            summary="savings",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding_a, finding_b))
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"ordered pair|verified savings|forbidden claim",
+        )
+
+    def test_cross_finding_reverse_order_not_covered_by_ordered_pairs(self) -> None:
+        # Ordered pairs are forward-only (i < j). savings then later Verified does
+        # not form the banned skeleton; helper residual matches findings gate.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._plain_finding(
+            base, finding_id="finding-a", title="savings"
+        )
+        finding_b = self._finding_with_last_step(
+            base,
+            finding_id="finding-b-step",
+            title="Observation B",
+            last_label="Verified",
+        )
+        card = build_proposal_card(proposal, findings=(finding_a, finding_b))
+        self.assertEqual(len(card.findings), 2)
 
     def test_reconstruction_refuses_fabricated_citation(self) -> None:
         proposal = parse_proposal(
