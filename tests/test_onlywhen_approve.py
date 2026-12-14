@@ -30,7 +30,6 @@ import io
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -74,7 +73,6 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_EXECUTOR_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_LIVE_INPUT_RELPATH,
-    DEFAULT_PATCH_RELPATH,
     DEFAULT_RUN_ID,
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
@@ -83,6 +81,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     PROMOTE_LEGACY_EVENT,
     PROMOTE_RECEIPT_FILENAME,
     PROMOTE_STARTED_EVENT,
+    _REVIEWED_EXECUTOR_SOURCE,
     _atomic_write_pinned_bytes,
     _find_promote_events_for_auth,
     _write_derived_promote_receipt,
@@ -965,22 +964,59 @@ class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):
 
 
 class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
-    """P3 fail-closed regressions for promote receipt / prepare / executor I/O."""
+    """Fail-closed regressions for promote receipt / prepare / executor I/O."""
 
-    def test_promote_receipt_refuses_intermediate_state_dir_symlink(self) -> None:
-        """(a) Intermediate symlink in state_dir path must refuse before write."""
+    def _load_reviewed_executor_module(self):
+        """Import the reviewed executor source with cwd pinned to the workspace."""
+        import importlib.util
+
+        path = self.ws / "_reviewed_executor_under_test.py"
+        path.write_text(_REVIEWED_EXECUTOR_SOURCE, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(
+            "reviewed_ow_executor_under_test", path
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        prev = os.getcwd()
+        os.chdir(self.ws)
+        self.addCleanup(os.chdir, prev)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_promote_receipt_held_walk_refuses_where_path_open_writes(self) -> None:
+        """Held walk closes intermediate symlink that path os.open would follow."""
         real_run = (
-            self.ws / ".runspecimen" / "runs-real" / DEFAULT_CAMPAIGN_ID / DEFAULT_RUN_ID
+            self.ws
+            / ".runspecimen"
+            / "runs-real"
+            / DEFAULT_CAMPAIGN_ID
+            / DEFAULT_RUN_ID
         )
         real_run.mkdir(parents=True)
-        runs_link = self.ws / ".runspecimen" / "runs"
-        runs_link.symlink_to("runs-real")
+        (self.ws / ".runspecimen").mkdir(exist_ok=True)
+        (self.ws / ".runspecimen" / "runs").symlink_to("runs-real")
         state_dir = (
-            self.ws / ".runspecimen" / "runs" / DEFAULT_CAMPAIGN_ID / DEFAULT_RUN_ID
+            self.ws
+            / ".runspecimen"
+            / "runs"
+            / DEFAULT_CAMPAIGN_ID
+            / DEFAULT_RUN_ID
         )
-        marker = real_run / "untouched.marker"
-        marker.write_text("keep\n", encoding="utf-8")
-        marker_bytes = marker.read_bytes()
+
+        # Path open of the final directory only guards the last component, so an
+        # intermediate ``runs`` symlink still yields a writable dir fd.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        path_fd = os.open(str(state_dir), flags)
+        try:
+            atomic_write_bytes_via_dir_fd(path_fd, "path-open-canary", b"through\n")
+        finally:
+            os.close(path_fd)
+        canary = real_run / "path-open-canary"
+        self.assertTrue(canary.is_file())
+        canary.unlink()
 
         with self.assertRaises(OnlyWhenApproveError) as ctx:
             _write_derived_promote_receipt(
@@ -994,7 +1030,6 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
             )
         self.assertIn("symlink", str(ctx.exception).lower())
         self.assertFalse((real_run / PROMOTE_RECEIPT_FILENAME).exists())
-        self.assertEqual(marker.read_bytes(), marker_bytes)
 
     def test_pinned_write_refuses_unsafe_destination_before_any_byte(self) -> None:
         """(b) Alias of a protected fixture must refuse before dirfd write."""
@@ -1029,39 +1064,78 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
         self.assertEqual(protected.read_bytes(), protected_bytes)
         self.assertEqual(dest.read_bytes(), protected_bytes)
 
-    def test_reviewed_executor_refuses_symlink_swap_on_input_read(self) -> None:
-        """(c) Symlink leaf on live-budget input must refuse via dirfd read."""
+    def test_reviewed_executor_read_refuses_leaf_swap_between_lstat_and_open(
+        self,
+    ) -> None:
+        """O_NOFOLLOW open closes TOCTOU after a successful nofollow lstat.
+
+        Plants a regular leaf so early is_symlink-style checks would pass, then
+        swaps it to a symlink only when the read helper opens the leaf — the
+        gap the old planted-before-start test never covered.
+        """
         proposal = self._proposal_for_live_budget()
         prepare_budget_approve_binding(self.ws, proposal, now_unix=NOW_UNIX)
         input_path = self.ws / DEFAULT_LIVE_INPUT_RELPATH
+        self.assertTrue(input_path.is_file())
+        self.assertFalse(input_path.is_symlink())
+        good_bytes = input_path.read_bytes()
+
         external = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: shutil.rmtree(external, ignore_errors=True))
         bait = external / "bait-budget.json"
-        bait.write_text(
-            json.dumps({"currency": "EUR", "planned_annual_total_eur": "999.00"})
-            + "\n",
-            encoding="utf-8",
+        bait.write_bytes(
+            b'{"currency":"EUR","planned_annual_total_eur":"999.00",'
+            b'"categories":[]}\n'
         )
-        input_path.unlink()
-        input_path.symlink_to(bait)
 
-        executor = self.ws / DEFAULT_EXECUTOR_RELPATH
-        self.assertTrue(executor.is_file())
-        self.assertTrue((self.ws / DEFAULT_PATCH_RELPATH).is_file())
-        proc = subprocess.run(
-            [sys.executable, str(executor)],
-            cwd=str(self.ws),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        combined = (proc.stdout + proc.stderr).lower()
-        self.assertTrue(
-            "symlink" in combined or "missing" in combined,
-            msg=proc.stdout + proc.stderr,
-        )
-        self.assertFalse((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).exists())
+        exe = self._load_reviewed_executor_module()
+        leaf_name = Path(exe.INPUT_RELPATH).name
+        real_open = os.open
+        swapped = {"done": False}
+
+        def open_after_swap(path, flags, mode=0o777, *, dir_fd=None):
+            name = path if isinstance(path, str) else os.fsdecode(path)
+            # Swap only on the leaf open after nofollow lstat already succeeded.
+            if (
+                not swapped["done"]
+                and name == leaf_name
+                and dir_fd is not None
+                and (flags & os.O_RDONLY) == os.O_RDONLY
+                and (flags & os.O_CREAT) == 0
+                and (flags & os.O_DIRECTORY) == 0
+            ):
+                swapped["done"] = True
+                input_path.unlink()
+                input_path.symlink_to(bait)
+                self.assertTrue(input_path.is_symlink())
+            if dir_fd is None:
+                return real_open(path, flags, mode)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with patch.object(exe.os, "open", side_effect=open_after_swap):
+            with self.assertRaises(SystemExit) as ctx:
+                exe._read_bytes_via_dirfd(exe.INPUT_RELPATH)
+        self.assertIn("symlink", str(ctx.exception).lower())
+        self.assertTrue(swapped["done"])
+        self.assertTrue(input_path.is_symlink())
+        # Bait must not have been consumed as a successful read result.
+        self.assertNotEqual(bait.read_bytes(), good_bytes)
+
+    def test_reviewed_executor_refuses_without_dir_fd_nofollow_support(self) -> None:
+        """Executor startup fails closed when O_NOFOLLOW is unavailable."""
+        exe = self._load_reviewed_executor_module()
+        saved = os.O_NOFOLLOW
+        try:
+            delattr(os, "O_NOFOLLOW")
+            with self.assertRaises(SystemExit) as ctx:
+                exe._require_dir_fd_support()
+            self.assertIn("o_nofollow", str(ctx.exception).lower())
+            with self.assertRaises(SystemExit) as ctx_main:
+                exe.main()
+            self.assertIn("o_nofollow", str(ctx_main.exception).lower())
+        finally:
+            if not hasattr(os, "O_NOFOLLOW"):
+                os.O_NOFOLLOW = saved  # type: ignore[attr-defined]
 
 
 if __name__ == "__main__":

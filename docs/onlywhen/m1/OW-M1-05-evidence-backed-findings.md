@@ -48,12 +48,13 @@ deserialize, and again at ``assert_evidence_bound`` using index amounts):
   still cannot inflate ``result_amount`` / ``sum`` step amounts past the
   cited sum, and still require currency identity.
 - **Prose money figures** (title, summary, labels, expression, step labels)
-  for ``certainty=observed`` and ``certainty=estimate`` (with or without a
-  structured ``amount``): every money-looking figure must equal
-  ``finding.amount`` (when set) or a cited evidence amount (fail closed).
-  ``uncertain_merchant_match`` is excluded — structured calculation already
-  binds amounts, and free-prose hedging is expected without claiming a
-  verified total.
+  for ``certainty=observed``, ``certainty=estimate``, and
+  ``certainty=uncertain_merchant_match`` (with or without a structured
+  ``amount``): every money-looking figure must equal ``finding.amount``
+  (when set) or a cited evidence amount (fail closed). Hedging words are
+  allowed; mismatched figures refuse. When a currency marker appears in
+  prose it must match ``finding.currency`` (``€``→EUR, ``$``→USD,
+  ``£``→GBP).
 - **Serialize path:** ``Finding.to_dict`` / ``serialize_finding`` re-run the
   same construction invariants (including arithmetic), so
   ``object.__new__`` / ``setattr`` bypasses cannot emit an inconsistent
@@ -61,21 +62,48 @@ deserialize, and again at ``assert_evidence_bound`` using index amounts):
 
 ### Prose money-figure parser
 
-Whole-token parse (not suffix / substring grabs):
+Structural whole-token parse (not form-by-form patches); ASCII digits
+``[0-9]`` only. Money scanning uses the **same NFKC-normalized text** as
+the prose allowlist. A money token is:
 
-- **Currency-adjacent** forms (``EUR`` / ``USD`` / ``GBP`` / ``CHF`` / ``€``
-  before or after) always count, including integer amounts (``EUR 99`` →
-  ``99.00``).
-- **Bare two-decimal** forms (``.`` or ``,``) count when they are not part
-  of a date, version context, or identifier token.
+``[sign?] [currency?] [sign?] NUMBER [sign?] [currency?] [sign?]``
+
+with matched parentheses as a wrapping sign. **Any sign** in the expanded
+token **refuses** — amounts are non-negative. Sign characters are derived
+from Unicode (all ``Pd`` dashes, ``U+2212``, and any code point whose NFKC
+form is ``-`` or ``+``), not a hand list — so fullwidth / compatibility
+hyphens cannot bypass detection. After a money token is found, a
+**fail-closed neighborhood walk** continues left/right across every
+non-letter / non-number character (``L*`` / ``N*``); a sign (or
+parentheses that wrap only that token) reached before a letter/number
+refuses — including separators such as ``-:€12.00``, ``-_€12.00``,
+``pre-€12.00``. Infix ``+`` between amounts (``12.00 + 18.00``) and
+arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
+``(€12.00 + €18.00 + €9.00)`` does not sign each addend.
+
+- **Currency markers:** known ISO 4217 letter codes adjacent to the
+  number (``EUR`` / ``JPY`` / ``CHF`` / …), unknown **uppercase**
+  3-letter tokens (``XYZ``, ``BTC``) which **refuse**, symbols ``€`` /
+  ``$`` / ``£`` / ``¥`` / ``₹`` / ``₩``, and letter-glued dollars
+  (``US$``, ``CA$``, ``A$``, ``HK$``, ``NZ$``). When a marker is present
+  it must match ``finding.currency`` (including after mapping symbols /
+  prefixes). Markers are not dropped to a bare amount when glued to
+  letters; mixed markers raise ``OnlyWhenFindingError``. **Documented
+  residual:** lowercase unknown 3-letter words (e.g. ``for 12.00``) are
+  not treated as currency markers — they collide with English.
+- **Bare two-decimal** forms (``.`` or ``,``) and **bare grouped
+  integers** (``1 234``, ``1,234``) count when they are not part of a
+  date, version context, or identifier token; they must match a
+  cite/amount or **refuse**.
 - **Grouping** (space, NBSP, thin/narrow space, apostrophe, ``.`` / ``,``
-  thousands) is consumed as one number (``1 234.00``, ``1.234,56``,
-  ``1,234.56``). Ambiguous forms such as ``EUR 1,234`` (thousands vs
-  decimals unclear) **refuse** rather than matching a suffix.
-- **Non-money exclusions:** dotted / slashed / ISO dates
-  (``12.11.2024``, ``12/11/2024``, ``2024-11-12``); version-like figures
-  after ``schema`` / ``version`` / ``ver`` / ``v``; identifier-glued
-  tokens such as ``charge-99.00``.
+  thousands) is consumed as one number. Ambiguous forms such as
+  ``EUR 1,234`` **refuse** rather than matching a suffix.
+- **Non-money exclusions:** dotted / slashed / ISO dates; version-like
+  figures after ``schema`` / ``version`` / ``ver`` / ``v``; identifier-
+  glued tokens such as ``charge-99.00``. Formula prose like
+  ``(€12.00 + €18.00 + €9.00)`` does **not** treat the outer parentheses
+  as a sign on each addend. Unicode digits do not parse as money
+  (``[0-9]`` only; allowlist also refuses them in free prose).
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via

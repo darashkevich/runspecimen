@@ -31,6 +31,7 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     CurrencyTotal,
     analyze_charges_csv_text,
 )
+from runspecimen import onlywhen_findings as _onlywhen_findings  # noqa: E402
 from runspecimen.onlywhen_findings import (  # noqa: E402
     CERTAINTY_ESTIMATE,
     CERTAINTY_OBSERVED,
@@ -44,6 +45,8 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     EvidenceCitation,
     Finding,
     OnlyWhenFindingError,
+    _PROSE_SIGN_CHARS,
+    _money_figures_in_text,
     assert_evidence_bound,
     build_november_total_finding,
     build_uncertain_merchant_match_finding,
@@ -2161,6 +2164,657 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             expression="about 12,00",
         )
         self.assertEqual(ok_est.certainty, CERTAINTY_ESTIMATE)
+
+    def _uncertain_amount_finding(
+        self,
+        *,
+        finding_id: str,
+        title: str = "Possible match (uncertain)",
+        summary: str = "Merchant match is uncertain; confirm before acting.",
+        expression: str | None = None,
+        labels: tuple[str, ...] | None = None,
+        step_label: str = "candidate row note",
+    ) -> Finding:
+        expr = (
+            expression
+            if expression is not None
+            else "uncertain match -> 12.00 EUR"
+        )
+        labs = labels if labels is not None else (
+            LABEL_UNCERTAIN_MERCHANT_MATCH,
+            "estimate",
+            "observation",
+        )
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+            certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+            title=title,
+            summary=summary,
+            currency="EUR",
+            amount=Decimal("12.00"),
+            evidence=(self.cite,),
+            calculation=CalculationTrace(
+                expression=expr,
+                result_amount=Decimal("12.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label=step_label,
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=(self.cite.row_id,),
+                    ),
+                ),
+            ),
+            labels=labs,
+        )
+
+    def test_p2_1_uncertain_merchant_match_prose_money_must_match(self) -> None:
+        """P2-1: uncertain_merchant_match cannot smuggle mismatched prose money."""
+        with self.assertRaises(OnlyWhenFindingError) as title_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-title-smuggle",
+                title="Likely total EUR 999.00",
+            )
+        self.assertIn("999.00", str(title_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-summary-smuggle",
+                summary="Likely about 999.00 in total; match uncertain.",
+            )
+        self.assertIn("999.00", str(summary_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-expr-smuggle",
+                expression="uncertain match claims 999.00 EUR",
+            )
+        self.assertIn("999.00", str(expr_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as label_ctx:
+            self._uncertain_amount_finding(
+                finding_id="finding-umm-label-smuggle",
+                labels=(
+                    LABEL_UNCERTAIN_MERCHANT_MATCH,
+                    "estimate",
+                    "observation",
+                    "likely EUR 999.00",
+                ),
+            )
+        self.assertIn("999.00", str(label_ctx.exception))
+
+        # Hedging without mismatched figures is allowed.
+        ok = self._uncertain_amount_finding(
+            finding_id="finding-umm-hedge-ok",
+            title="Likely match for Streamlight (uncertain)",
+            summary="Possibly the same merchant; confirm before acting.",
+            expression="uncertain match -> 12.00 EUR",
+        )
+        self.assertEqual(ok.certainty, CERTAINTY_UNCERTAIN_MERCHANT_MATCH)
+        serialize_finding(ok)
+
+    def test_p2_2_signed_prose_money_figures_refused(self) -> None:
+        """P2-2: leading -, trailing -, and (...) signed prose money refuse."""
+        with self.assertRaises(OnlyWhenFindingError) as lead_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-lead",
+                title="Total EUR -999.00",
+            )
+        self.assertIn("signed", str(lead_ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as mid_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-credit",
+                title="Credit -12.00 EUR",
+            )
+        self.assertIn("signed", str(mid_ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as trail_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-trail",
+                title="Total 99.00-",
+            )
+        self.assertIn("signed", str(trail_ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as paren_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-paren",
+                title="Total (999.00) EUR",
+            )
+        self.assertIn("signed", str(paren_ctx.exception).lower())
+
+        # P3-C identifier glue still excluded (not treated as signed money).
+        ok = self._amountless_note(
+            finding_id="finding-signed-id-ok",
+            title="charge-99.00",
+            summary="Observation",
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p3_1_prose_currency_must_match_finding_currency(self) -> None:
+        """P3-1: prose currency marker must match finding.currency."""
+        with self.assertRaises(OnlyWhenFindingError) as usd_ctx:
+            self._amountless_note(
+                finding_id="finding-prose-usd-on-eur",
+                title="Paid USD 12.00",
+            )
+        self.assertIn("currency", str(usd_ctx.exception).lower())
+        self.assertIn("USD", str(usd_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as dollar_ctx:
+            self._amountless_note(
+                finding_id="finding-prose-dollar-on-eur",
+                title="Paid $12.00",
+            )
+        self.assertIn("currency", str(dollar_ctx.exception).lower())
+
+        ok = self._amountless_note(
+            finding_id="finding-prose-eur-ok",
+            title="Paid EUR 12.00",
+            expression="observation of €12.00",
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p3_2_bare_grouped_integers_are_money(self) -> None:
+        """P3-2: bare grouped integers extract as money (match or refuse)."""
+        with self.assertRaises(OnlyWhenFindingError) as space_ctx:
+            self._amountless_note(
+                finding_id="finding-bare-grouped-space",
+                title="Total 1 234",
+            )
+        self.assertIn("1234.00", str(space_ctx.exception))
+
+        with self.assertRaises(OnlyWhenFindingError) as comma_ctx:
+            self._amountless_note(
+                finding_id="finding-bare-grouped-comma",
+                title="Total 1,234",
+            )
+        # Ambiguous thousands-vs-decimals → refuse (fail closed).
+        self.assertIn("ambiguous", str(comma_ctx.exception).lower())
+
+        big = EvidenceCitation(
+            row_id="charge-big-int",
+            amount=Decimal("1234.00"),
+            currency="EUR",
+            merchant_alias="BigCo",
+            date="2026-11-01",
+            source_relpath=self.source,
+        )
+        ok = self._amountless_note(
+            finding_id="finding-bare-grouped-ok",
+            title="Total 1 234",
+            evidence=(big,),
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p3_3_unicode_digits_do_not_parse_as_money(self) -> None:
+        """P3-3: Arabic-Indic digits refuse; ASCII [0-9] only in money patterns."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._amountless_note(
+                finding_id="finding-arabic-indic",
+                title="Total EUR \u0661\u0662.\u0660\u0660",
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "disallowed" in msg or "signed" in msg or "money" in msg,
+            msg=str(ctx.exception),
+        )
+
+    def test_p2_sign_before_currency_marker_refused(self) -> None:
+        """P2: leading sign before currency marker is signed money, not positive."""
+        for title in (
+            "-€12.00",
+            "-EUR12.00",
+            "- EUR 12.00",
+            "-$12.00",
+            "\u2212€12.00",
+            "\u2013EUR 12.00",
+            "\u2014$12.00",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    _money_figures_in_text(title)
+                self.assertIn("signed", str(ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenFindingError) as find_ctx:
+            self._amountless_note(
+                finding_id="finding-sign-before-eur",
+                title="Total -€12.00",
+            )
+        self.assertIn("signed", str(find_ctx.exception).lower())
+
+    def test_p3_1_letter_glued_dollar_is_currency_marker(self) -> None:
+        """P3-1: US$/CA$/A$ count as currency markers (not bare 12.00)."""
+        self.assertEqual(
+            _money_figures_in_text("US$12.00"),
+            [(Decimal("12.00"), "USD")],
+        )
+        self.assertEqual(
+            _money_figures_in_text("CA$12.00"),
+            [(Decimal("12.00"), "CAD")],
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._amountless_note(
+                finding_id="finding-us-dollar-on-eur",
+                title="Paid US$12.00",
+            )
+        self.assertIn("currency", str(ctx.exception).lower())
+        self.assertIn("USD", str(ctx.exception))
+
+    def test_p3_residual_iso_code_adjacent_must_match_currency(self) -> None:
+        """P3-residual: JPY/CHF/GBP adjacent to amounts must match finding.currency."""
+        for title, code in (
+            ("Paid JPY 12.00", "JPY"),
+            ("Paid CHF 12.00", "CHF"),
+            ("Paid 12.00 GBP", "GBP"),
+        ):
+            with self.subTest(title=title):
+                hits = _money_figures_in_text(title)
+                self.assertEqual(hits, [(Decimal("12.00"), code)])
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._amountless_note(
+                        finding_id=f"finding-iso-{code.lower()}",
+                        title=title,
+                    )
+                self.assertIn("currency", str(ctx.exception).lower())
+                self.assertIn(code, str(ctx.exception))
+
+    def test_p3_3_money_patterns_ascii_digits_only_direct(self) -> None:
+        """P3-3 direct: `_money_figures_in_text` / `_PROSE_*` ignore Unicode digits."""
+        arabic_digits = "\u0661\u0662.\u0660\u0660"
+        arabic = f"Total EUR {arabic_digits}"
+        # No allowlist involved — parser must not extract Arabic-Indic digits.
+        self.assertEqual(_money_figures_in_text(arabic), [])
+        # Every `_PROSE_*` regex must use `[0-9]` (not `\d`) for digit classes.
+        prose_res = [
+            (name, getattr(_onlywhen_findings, name))
+            for name in dir(_onlywhen_findings)
+            if name.startswith("_PROSE_") and name.endswith("_RE")
+        ]
+        self.assertTrue(prose_res)
+        for name, cre in prose_res:
+            self.assertNotIn(r"\d", cre.pattern, msg=name)
+        # Number-candidate pattern must not match Arabic-Indic digit runs.
+        cand = getattr(_onlywhen_findings, "_PROSE_NUM_CANDIDATE_RE", None)
+        self.assertIsNotNone(cand)
+        self.assertIsNone(cand.search(arabic_digits))
+        self.assertIsNone(cand.search(arabic))
+        # Control: ASCII digits still extract with currency bound.
+        self.assertEqual(
+            _money_figures_in_text("Total EUR 12.00"),
+            [(Decimal("12.00"), "EUR")],
+        )
+
+
+class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
+    """Table-driven structural money-token matrix (parser-level)."""
+
+    SIGN_CHARS = ("-", "\u2212", "\u2013", "\u2014")  # ASCII, minus, en, em
+
+    def _expect_signed(self, text: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _money_figures_in_text(text)
+        self.assertIn("signed", str(ctx.exception).lower(), msg=text)
+
+    def _expect_currency(
+        self, text: str, amount: str, currency: str | None
+    ) -> None:
+        hits = _money_figures_in_text(text)
+        self.assertEqual(hits, [(Decimal(amount), currency)], msg=text)
+
+    def test_matrix_sign_positions_and_markers(self) -> None:
+        """Any sign refuses; mismatched currency extracts with code; unsigned match OK."""
+        # (label, unsigned_text, expected_currency)
+        markers: list[tuple[str, str, str | None]] = [
+            ("none", "12.00", None),
+            ("euro_sym_prefix", "€12.00", "EUR"),
+            ("euro_sym_prefix_space", "€ 12.00", "EUR"),
+            ("eur_prefix", "EUR12.00", "EUR"),
+            ("eur_prefix_space", "EUR 12.00", "EUR"),
+            ("eur_suffix", "12.00EUR", "EUR"),
+            ("eur_suffix_space", "12.00 EUR", "EUR"),
+            ("dollar_prefix", "$12.00", "USD"),
+            ("us_dollar", "US$12.00", "USD"),
+            ("pound_prefix", "£12.00", "GBP"),
+            ("jpy_prefix_space", "JPY 12.00", "JPY"),
+            ("jpy_suffix_space", "12.00 JPY", "JPY"),
+        ]
+
+        for marker_label, unsigned, currency in markers:
+            with self.subTest(marker=marker_label, sign="none"):
+                self._expect_currency(unsigned, "12.00", currency)
+
+            for sign in self.SIGN_CHARS:
+                # Leading sign before whole token.
+                with self.subTest(marker=marker_label, sign=sign, pos="leading"):
+                    self._expect_signed(f"{sign}{unsigned}")
+                # Trailing sign after whole token.
+                with self.subTest(marker=marker_label, sign=sign, pos="trailing"):
+                    self._expect_signed(f"{unsigned}{sign}")
+
+            # Sign after a prefix marker (EUR -12.00 / €-12.00) when marker is prefix.
+            if marker_label in {
+                "euro_sym_prefix",
+                "eur_prefix",
+                "eur_prefix_space",
+                "dollar_prefix",
+                "us_dollar",
+                "pound_prefix",
+                "jpy_prefix_space",
+            }:
+                for sign in self.SIGN_CHARS:
+                    if marker_label == "euro_sym_prefix":
+                        body = f"€{sign}12.00"
+                    elif marker_label == "eur_prefix":
+                        body = f"EUR{sign}12.00"
+                    elif marker_label == "eur_prefix_space":
+                        body = f"EUR {sign}12.00"
+                    elif marker_label == "dollar_prefix":
+                        body = f"${sign}12.00"
+                    elif marker_label == "us_dollar":
+                        body = f"US${sign}12.00"
+                    elif marker_label == "pound_prefix":
+                        body = f"£{sign}12.00"
+                    else:
+                        body = f"JPY {sign}12.00"
+                    with self.subTest(
+                        marker=marker_label, sign=sign, pos="after_marker"
+                    ):
+                        self._expect_signed(body)
+
+            # Parentheses wrap.
+            with self.subTest(marker=marker_label, sign="parens"):
+                self._expect_signed(f"({unsigned})")
+
+        # Id-like exclusion preserved.
+        self.assertEqual(_money_figures_in_text("charge-99.00"), [])
+
+    def test_matrix_finding_currency_mismatch_refuses(self) -> None:
+        """Mismatched extracted currency refuses at finding construction."""
+        cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="X",
+            date="2026-11-01",
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        mismatches = (
+            "Paid USD 12.00",
+            "Paid $12.00",
+            "Paid US$12.00",
+            "Paid JPY 12.00",
+            "Paid 12.00 GBP",
+            "Paid CHF 12.00",
+            "Paid £12.00",
+        )
+        for title in mismatches:
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        finding_id="finding-matrix-fx",
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title=title,
+                        summary="Observation",
+                        currency="EUR",
+                        amount=None,
+                        evidence=(cite,),
+                        calculation=CalculationTrace(
+                            expression="observation note",
+                            result_amount=None,
+                            result_currency="EUR",
+                            steps=(
+                                CalculationStep(
+                                    op="note",
+                                    label="note",
+                                    amount=None,
+                                    currency=None,
+                                    row_ids=(cite.row_id,),
+                                ),
+                            ),
+                        ),
+                        labels=("observation",),
+                    )
+                self.assertIn("currency", str(ctx.exception).lower())
+
+        ok = make_finding(
+            finding_id="finding-matrix-eur-ok",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="Paid EUR 12.00",
+            summary="Observation",
+            currency="EUR",
+            amount=None,
+            evidence=(cite,),
+            calculation=CalculationTrace(
+                expression="observation of 12.00",
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label="note",
+                        amount=None,
+                        currency=None,
+                        row_ids=(cite.row_id,),
+                    ),
+                ),
+            ),
+            labels=("observation",),
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_matrix_raises_only_onlywhen_finding_error(self) -> None:
+        """Matrix inputs must raise OnlyWhenFindingError — never NameError/etc."""
+        samples = [
+            "-€12.00",
+            "EUR-12.00",
+            "12.00-",
+            "(12.00)",
+            "€12.00$",
+            "EUR12.00USD",
+            "US$12.00",
+            "JPY 12.00",
+            "XYZ 12.00",
+            "BTC12.00",
+            "¥12.00",
+            "Paid －€12.00",
+            "Paid ﹣€12.00",
+            "Paid US$－12.00",
+            "charge-99.00",
+            "EUR 12.00",
+            "(€12.00 + €18.00 + €9.00)",
+        ]
+        for text in samples:
+            with self.subTest(text=text):
+                try:
+                    _money_figures_in_text(text)
+                except OnlyWhenFindingError:
+                    pass
+                except Exception as exc:  # noqa: BLE001 — assert type
+                    self.fail(
+                        f"{text!r} raised {type(exc).__name__}: {exc}"
+                    )
+
+    def test_p2a_nfkc_and_derived_sign_codepoints_refuse(self) -> None:
+        """P2-A: every Pd / NFKC→-/+ sign refuses at marker positions."""
+        # Explicit compatibility hyphens that NFKC-fold to ASCII '-'.
+        for text in (
+            "Paid －€12.00",
+            "Paid ﹣€12.00",
+            "Paid US$－12.00",
+            "Paid JPY－12.00",
+            "Paid USD－12.00",
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    _money_figures_in_text(text)
+                self.assertIn("signed", str(ctx.exception).lower())
+
+        marker_styles = (
+            ("euro", "€", "12.00", None),  # prefix symbol
+            ("dollar", "$", "12.00", None),
+            ("us_dollar", "US$", "12.00", None),
+            ("eur_prefix", "EUR", "12.00", " "),  # optional space insert
+            ("jpy_prefix", "JPY", "12.00", " "),
+            ("eur_suffix", None, "12.00", "EUR"),  # suffix marker
+        )
+        # Property: every derived sign codepoint at each position refuses.
+        self.assertGreater(len(_PROSE_SIGN_CHARS), 10)
+        for sign in sorted(_PROSE_SIGN_CHARS, key=ord):
+            for style, pre, num, mid_or_suf in marker_styles:
+                if style == "eur_suffix":
+                    unsigned = f"{num} {mid_or_suf}"
+                    before = f"{sign}{unsigned}"
+                    between = f"{num}{sign}{mid_or_suf}"
+                    after = f"{unsigned}{sign}"
+                elif mid_or_suf == " ":
+                    unsigned = f"{pre} {num}"
+                    before = f"{sign}{unsigned}"
+                    between = f"{pre}{sign}{num}"
+                    after = f"{unsigned}{sign}"
+                else:
+                    unsigned = f"{pre}{num}"
+                    before = f"{sign}{unsigned}"
+                    between = f"{pre}{sign}{num}"
+                    after = f"{unsigned}{sign}"
+                for pos, body in (
+                    ("before", before),
+                    ("between", between),
+                    ("after", after),
+                ):
+                    with self.subTest(
+                        sign=f"U+{ord(sign):04X}", style=style, pos=pos
+                    ):
+                        with self.assertRaises(OnlyWhenFindingError) as ctx:
+                            _money_figures_in_text(body)
+                        msg = str(ctx.exception).lower()
+                        self.assertTrue(
+                            "signed" in msg or "currency" in msg,
+                            msg=f"{body!r} -> {ctx.exception}",
+                        )
+
+    def test_p2b_mixed_currency_markers_raise_onlywhen_error(self) -> None:
+        """P2-B: mixed markers must OnlyWhenFindingError (not NameError)."""
+        for text in ("€12.00$", "EUR12.00USD", "US$12.00€"):
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    _money_figures_in_text(text)
+                self.assertNotIsInstance(ctx.exception, NameError)
+                self.assertIn("currency", str(ctx.exception).lower())
+
+    def test_p3_residual_unknown_codes_and_yen_symbols(self) -> None:
+        """P3-residual: unknown UPPER codes refuse; ¥/₹/₩ bind (not bare)."""
+        for text in ("XYZ 12.00", "BTC12.00", "AAA 12.00"):
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    _money_figures_in_text(text)
+                self.assertIn("unrecognized", str(ctx.exception).lower())
+
+        self.assertEqual(
+            _money_figures_in_text("¥12.00"),
+            [(Decimal("12.00"), "JPY")],
+        )
+        self.assertEqual(
+            _money_figures_in_text("₹12.00"),
+            [(Decimal("12.00"), "INR")],
+        )
+        self.assertEqual(
+            _money_figures_in_text("₩12.00"),
+            [(Decimal("12.00"), "KRW")],
+        )
+
+    def _amountless_eur_title(self, finding_id: str, title: str) -> Finding:
+        cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="X",
+            date="2026-11-01",
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=title,
+            summary="Observation",
+            currency="EUR",
+            amount=None,
+            evidence=(cite,),
+            calculation=CalculationTrace(
+                expression="observation note",
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label="note",
+                        amount=None,
+                        currency=None,
+                        row_ids=(cite.row_id,),
+                    ),
+                ),
+            ),
+            labels=("observation",),
+        )
+
+    def test_p2_separator_signed_money_make_finding_refuses(self) -> None:
+        """Separators between sign and marker cannot smuggle positive money."""
+        titles = (
+            "Paid -:€12.00",
+            "Paid -_€12.00",
+            "Paid -/€12.00",
+            "Paid －:€12.00",
+            "Paid -.€12.00",
+            "Paid -*$12.00",
+            "Total €12.00:-",
+            "Total (:€12.00:)",
+            "pre-€12.00",
+        )
+        for title in titles:
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._amountless_eur_title(
+                        finding_id="finding-sep-signed",
+                        title=title,
+                    )
+                self.assertIn("signed", str(ctx.exception).lower())
+
+        # Bare word-glued id without currency marker remains non-money.
+        ok = self._amountless_eur_title(
+            finding_id="finding-charge-id-ok",
+            title="charge-99.00",
+        )
+        self.assertIsNone(ok.amount)
+
+    def test_p2_separator_sign_punctuation_property(self) -> None:
+        """Every ASCII punct p × sign s: s+p+marker and marker+p+s refuse."""
+        ascii_punct = [
+            chr(c)
+            for c in range(0x21, 0x7F)
+            if not chr(c).isalnum() and chr(c) not in {'"', "'", "`", "\\"}
+        ]
+        signs = sorted(_PROSE_SIGN_CHARS, key=ord)
+        for sign in signs:
+            for p in ascii_punct:
+                cases = (
+                    f"{sign}{p}€12.00",
+                    f"{sign}{p}{p}EUR 12.00",
+                    f"€12.00{p}{sign}",
+                )
+                for body in cases:
+                    with self.subTest(body=body):
+                        with self.assertRaises(OnlyWhenFindingError):
+                            _money_figures_in_text(body)
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
