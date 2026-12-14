@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import traceback
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import ROOT, SRC
 
@@ -26,11 +28,13 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
     FINDING_PROSE_DISPLAY_ORDER,
+    OnlyWhenFindingError,
     build_november_total_finding,
     finding_prose_display_lines,
 )
 from runspecimen.onlywhen_private_answers import (  # noqa: E402
     CLOUD_ALLOWED_QUERIES,
+    CLOUD_PERIOD_LABEL_RE,
     DEFAULT_KEPT_LOCAL,
     DEFAULT_RECURRING_QUERY,
     DISCLOSABLE_ITEM_FIELDS,
@@ -302,6 +306,21 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
                 currency="ZZZ",
             )
 
+    def test_currency_refusal_traceback_omits_rejected_code(self) -> None:
+        """P2: nested findings currency errors must not appear in traceback."""
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("12.00"),
+                currency="ZZZ",
+            )
+        tb = "".join(traceback.format_exception(ctx.exception))
+        self.assertNotIn("ZZZ", tb)
+        self.assertNotIn("unknown currency", tb.casefold())
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIn("value refused", str(ctx.exception))
+
     def test_hardened_scanner_catches_en_dash_soft_hyphen_zwsp(self) -> None:
         en_dash = "4111\u20131111\u20131111\u20131111"
         soft_hyphen = "4111\u00ad1111\u00ad1111\u00ad1111"
@@ -552,6 +571,52 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         self.assertIsNone(restored.finding)
         self.assertEqual(restored.finding_id, finding.finding_id)
 
+    def test_finding_validation_traceback_omits_merchant_cause(self) -> None:
+        """P2: injected OnlyWhenFindingError merchant text must not reach tb."""
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        leak = OnlyWhenFindingError("prose refused for Cafe Alba evidence")
+        # Defence-in-depth path: PrivateAnswerPreview.__post_init__ re-validates.
+        with mock.patch(
+            "runspecimen.onlywhen_private_answers.serialize_finding",
+            side_effect=leak,
+        ):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                PrivateAnswerPreview(
+                    schema_version=1,
+                    preview_id="pa-finding-cause",
+                    query=DEFAULT_RECURRING_QUERY,
+                    period_label="2026-11",
+                    transmission_state=TRANSMISSION_STATE_PREVIEW,
+                    transmitted=False,
+                    disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                    kept_local=DEFAULT_KEPT_LOCAL,
+                    items=minimize_charge_rows(charges.rows),
+                    model_destination=ModelDestination(
+                        kind="local", label="On this Mac"
+                    ),
+                    finding=finding,
+                )
+        tb = "".join(traceback.format_exception(ctx.exception))
+        self.assertNotIn("Cafe Alba", tb)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIn("value refused", str(ctx.exception))
+
+        # Render path also drops __cause__.
+        with mock.patch(
+            "runspecimen.onlywhen_private_answers.serialize_finding",
+            side_effect=leak,
+        ):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+                render_finding_for_private_answers(finding)
+        tb2 = "".join(traceback.format_exception(ctx2.exception))
+        self.assertNotIn("Cafe Alba", tb2)
+        self.assertIsNone(ctx2.exception.__cause__)
+        self.assertIn("value refused", str(ctx2.exception))
+
 
 class PrivateAnswersDisclosedFieldsTests(unittest.TestCase):
     """P2: disclosed_fields must exactly equal fields items emit."""
@@ -669,6 +734,28 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
             preview_from_dict(raw)
         self.assertNotIn("Cafe Alba", str(ctx3.exception))
         self.assertNotIn("Cafe Alba", repr(ctx3.exception))
+
+    def test_cloud_period_label_rejects_unicode_and_fullwidth_digits(self) -> None:
+        """P3-1: CLOUD_PERIOD_LABEL_RE must use ASCII [0-9], not Unicode \\d."""
+        self.assertIsNotNone(CLOUD_PERIOD_LABEL_RE.fullmatch("2026-11"))
+        # Arabic-Indic year digits + ASCII month (would match Unicode \\d).
+        arabic_indic = "\u0662\u0660\u0662\u0666-11"
+        self.assertIsNone(CLOUD_PERIOD_LABEL_RE.fullmatch(arabic_indic))
+        # Full-width digits.
+        fullwidth = "\uff12\uff10\uff12\uff16-\uff11\uff11"
+        self.assertIsNone(CLOUD_PERIOD_LABEL_RE.fullmatch(fullwidth))
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-cloud-unicode-period",
+                period_label=arabic_indic,
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+        self.assertIn("value refused", str(ctx.exception))
+        self.assertNotIn(arabic_indic, str(ctx.exception))
 
     def test_kept_local_must_match_closed_inventory(self) -> None:
         charges = _november_charges()

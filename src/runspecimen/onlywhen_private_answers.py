@@ -152,7 +152,8 @@ DEFAULT_NOVEMBER_PERIOD_LABEL = "2026-11"
 # merchant / email / path leaking into serialized preview JSON. Local-only
 # previews still accept free text subject to account-id scanning.
 CLOUD_ALLOWED_QUERIES = frozenset({DEFAULT_RECURRING_QUERY})
-CLOUD_PERIOD_LABEL_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+# ASCII digits only — Unicode / full-width digits must not fullmatch.
+CLOUD_PERIOD_LABEL_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
 _MAX_STRING_CHARS = 16 * 1024
 _MAX_LIST_LEN = 256
@@ -260,11 +261,13 @@ def _require_iso_currency(obj: Any, label: str = "currency") -> str:
     """ISO 4217 via onlywhen_findings' currency validator."""
     try:
         return _require_currency_code(obj, label)
-    except OnlyWhenFindingError as exc:
-        # Never echo the rejected code/text into logs/cards.
+    except OnlyWhenFindingError:
+        # Never echo the rejected code/text into logs/cards/tracebacks.
+        # ``from None`` drops __cause__ so findings messages (e.g. unknown
+        # code 'ZZZ') cannot leak via traceback.format_exception.
         raise OnlyWhenPrivateAnswersError(
             f"{label} must be a known ISO 4217 alphabetic code; value refused"
-        ) from exc
+        ) from None
 
 
 def _require_cloud_safe_envelope_strings(
@@ -721,10 +724,12 @@ class PrivateAnswerPreview:
             # Re-run findings gates (construction already did; defence in depth).
             try:
                 serialize_finding(self.finding)
-            except OnlyWhenFindingError as exc:
+            except OnlyWhenFindingError:
+                # Drop __cause__ so merchant/path text in findings errors
+                # cannot leak via traceback.format_exception.
                 raise OnlyWhenPrivateAnswersError(
                     "attached finding failed findings validation; value refused"
-                ) from exc
+                ) from None
             attached_id = self.finding.finding_id
             if (
                 resolved_finding_id is not None
@@ -968,10 +973,12 @@ def render_finding_for_private_answers(
     try:
         serialize_finding(finding)
         lines = finding_prose_display_lines(finding)
-    except OnlyWhenFindingError as exc:
+    except OnlyWhenFindingError:
+        # Drop __cause__ so merchant/path text in findings errors cannot
+        # leak via traceback.format_exception.
         raise OnlyWhenPrivateAnswersError(
             "finding prose failed OnlyWhen findings validation; value refused"
-        ) from exc
+        ) from None
     seen_keys = [key for key, _ in lines]
     allowed = set(FINDING_PROSE_DISPLAY_ORDER)
     if any(key not in allowed for key in seen_keys):
