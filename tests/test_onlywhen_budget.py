@@ -902,9 +902,9 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             r"ordered pair|verified savings|forbidden claim",
         )
 
-    def test_cross_finding_reverse_order_not_covered_by_ordered_pairs(self) -> None:
-        # Ordered pairs are forward-only (i < j). savings then later Verified does
-        # not form the banned skeleton; helper residual matches findings gate.
+    def test_cross_finding_reverse_order_ordered_pairs_refused(self) -> None:
+        # OW-M1-05 both-direction ordered pairs: savings then later Verified
+        # must refuse (same helper as findings; card must not weaken it).
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
@@ -918,8 +918,12 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             title="Observation B",
             last_label="Verified",
         )
-        card = build_proposal_card(proposal, findings=(finding_a, finding_b))
-        self.assertEqual(len(card.findings), 2)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding_a, finding_b))
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"ordered pair|verified savings|forbidden claim",
+        )
 
     def test_reconstruction_refuses_fabricated_citation(self) -> None:
         proposal = parse_proposal(

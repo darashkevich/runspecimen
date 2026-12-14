@@ -918,9 +918,10 @@ def _assert_card_rendered_claim_skeleton(
     Per-finding gates already cover one Finding. Proposal cards concatenate
     multiple findings' display lines; banned claims must not form across
     findings. Matches the per-finding joint surface for prose: contiguous
-    sliding windows **and** ordered pairs (``_ordered_pairs_forbidden_hit``),
-    so an intervening alphanumeric field cannot bypass the gate (e.g. step
-    label \"Verified\" + later title \"savings\" with ``fb-x`` between them).
+    sliding windows **and** ordered pairs in **both concat directions**
+    (``_ordered_pairs_forbidden_hit``), so an intervening alphanumeric field
+    cannot bypass the gate (e.g. step label \"Verified\" + later title
+    \"savings\" with ``fb-x`` between them, or the reverse order).
     """
     texts = [text for _field, text in lines]
     n = len(texts)
