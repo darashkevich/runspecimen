@@ -42,11 +42,14 @@ protected-mode / Docker-proof refusals.
 2. Requires chained `promote_started` **and** `promote_completed` for this
    authorization (`lookup_promote_events_for_binding`).
 3. Requires live `budget.json` financially equals `budget-after.json`.
-4. Calls engine ``verify_run_receipt`` (live provenance) — the engine's
-   issuance ordering accepts the **exact** bound trailing promote rule
-   (zero events, or `promote_started`, or `promote_started` then
-   `promote_completed`, each bound to run / approval / proposal / contract /
-   before+after digests).
+4. Calls engine ``verify_run_receipt`` with
+   ``require_trailing_promote=True`` (live provenance). That flag requires
+   the **exact** bound trailing trail after ``certificate_issued``:
+   ``promote_started`` then ``promote_completed`` (each bound to run /
+   approval / proposal / contract / before+after digests). Zero events or
+   started-only trails are refused for Outcome Check (they remain valid
+   only for plain engine receipts when the flag is false — see engine
+   trailing promote rule below).
 5. Re-reads live `budget.json` under the workspace lease via dirfd
    `O_NOFOLLOW` + fstat and re-checks financial equality + after-digest
    binding **immediately before** minting (TOCTOU close).
@@ -93,8 +96,11 @@ type. OnlyWhen does **not** fork this checker — it calls the engine.
 - `activity_proposed` / `activity_awaiting_auth` / `activity_authorized`
 - `activity_executing` / `activity_executed`
 - `activity_failed` / `activity_outcome_unknown`
-- `derive_budget_activity_state` — honest view from binding + events (never
-  mints verified)
+- `derive_budget_activity_state` — honest view from binding + events + live
+  after-state (never mints verified). Clean `executed` only when both
+  promote events exist and live matches promote `after_digest` + after
+  fixture; orphan completed or live mismatch → `outcome_unknown` or
+  `executed` with `needs_reconciliation=True`
 - `assert_activity_transition_allowed` / `transition_record`
 
 `open_proposal_card` (OW-M1-06) still returns `card_opened` with
