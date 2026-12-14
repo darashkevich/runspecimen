@@ -23,13 +23,27 @@ calls. No network. No source mutation.
 ## Evidence binding
 
 Every citation must resolve to a real ``EvidenceCitation`` evidence-index
-entry. Matching requires equal ``row_id``, quantized amount, currency,
-merchant, **date**, and exact ``source_relpath`` (wrong-file attribution
-refuses). Citation ``row_id`` values on a finding must be **unique** (no
-double-counting). Bare ``ChargeRow`` index values are refused because they
-cannot bind source. Fabricated row ids or mismatched fields fail closed via
-``assert_evidence_bound``. Calculation ``row_ids`` must be a subset of cited
-evidence.
+entry. Matching requires equal ``row_id`` (index entry ``raw.row_id`` must
+equal the citation key), quantized amount, currency, merchant, **date**, and
+exact ``source_relpath`` (wrong-file attribution refuses). Citation
+``row_id`` values on a finding must be **unique** (no double-counting). When
+``addend`` calculation steps are present, their ``row_ids`` must be a **1:1
+multiset match** with evidence citations (each row used at most once as an
+addend), and addend amounts must sum exactly to ``result_amount``. Bare
+``ChargeRow`` index values are refused because they cannot bind source.
+Fabricated row ids or mismatched fields fail closed via
+``assert_evidence_bound``. Other calculation ``row_ids`` must still be a
+subset of cited evidence.
+
+Money amounts (finding / citation / calculation) must be **finite**,
+**non-negative**, and **cent-aligned** (no sub-cent inputs).
+``schema_version`` and calculation ``op`` are validated on every construction
+path including ``Finding`` / ``CalculationStep`` ``__post_init__``.
+
+The handoff November builder validates that every **cited** row is EUR and
+dated in November, and **refuses** when the CSV analysis carries parse
+warnings or dropped rows (fail closed — no confident ``observed`` total from
+partial parses).
 
 Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 ``onlywhen_snapshots.read_workspace_relpath_bytes`` (held dir fds,
@@ -61,7 +75,9 @@ race):
       `finding_id`, `title`, `summary`, `labels` (in order),
       `calculation.expression`, step labels (in order) — plus every
       contiguous sliding window of that prose list;
-   4. every ordered pair of payload-walk strings.
+   4. every ordered pair of payload-walk strings **in both concat
+      directions** (so payload-walk order cannot hide `verified`+`savings`
+      across labels vs step labels).
    Renderers / dashboards **must** display prose fields in that canonical
    order. Splits such as `title='verifi'` + `summary='ed'` +
    `expression='savings = 12.00'`, `title`/`summary`/`labels`, and
@@ -70,6 +86,13 @@ race):
    out-of-render-order** fields is not required to refuse.
 5. **Payload walk:** serialize/deserialize share the same joint surface as
    construction (defence in depth).
+6. **Bounds first:** label / evidence / step / `row_ids` counts and all
+   string lengths are enforced **before** joint or skeleton scans on
+   deserialize (and on direct construction before prose gates).
+7. **Uncertain consistency:** `kind` / `certainty` /
+   `uncertain_merchant_match` label agreement is enforced in
+   `Finding.__post_init__` (including `dataclasses.replace`). Auto-labeling
+   cannot push labels past the 32-label cap.
 
 Every currency field (`Finding.currency`, `CalculationTrace.result_currency`,
 `CalculationStep.currency` when set, `EvidenceCitation.currency`) must be an
