@@ -887,6 +887,12 @@ def _require_money(
         raise
     if not allow_negative and quantized < 0:
         raise OnlyWhenBudgetError(f"{label} must be >= 0 (limit/total)")
+    # Match findings `_require_money_amount`: Decimal("-0.00") == 0 but is
+    # signed; refuse and normalize unsigned zero to 0.00.
+    if quantized == 0 and quantized.is_signed():
+        raise OnlyWhenBudgetError(f"{label} must not be signed zero")
+    if quantized == 0:
+        return Decimal("0.00")
     return quantized
 
 
@@ -979,12 +985,17 @@ def _patch_from_before_after(
     _reject_unknown(
         annual, {"before", "after"}, "before_after.planned_annual_total_eur"
     )
+    if "currency" not in before_after:
+        raise OnlyWhenBudgetError(
+            "before_after.currency is required "
+            f"(first pack requires {HANDOFF_CURRENCY!r}; no silent default)"
+        )
     return parse_typed_budget_patch(
         {
             "schema_kind": SCHEMA_KIND_TYPED_BUDGET_PATCH,
             "schema_version": CURRENT_BUDGET_SCHEMA_VERSION,
             "category_id": before_after.get("category_id"),
-            "currency": before_after.get("currency", HANDOFF_CURRENCY),
+            "currency": before_after.get("currency"),
             "limit_eur_before": limit.get("before"),
             "limit_eur_after": limit.get("after"),
             "planned_annual_total_eur_before": annual.get("before"),
@@ -1497,20 +1508,22 @@ def proposal_card_from_dict(
     contract_version = _require_int(raw.get("contract_version"), "contract_version")
     patch_raw = raw.get("patch")
     before_after = raw.get("before_after")
-    typed_from_before_after: TypedBudgetPatch | None = None
-    if isinstance(before_after, Mapping):
-        typed_from_before_after = _patch_from_before_after(
-            before_after, contract_version=contract_version
+    # before_after is required on reconstruction so a lone patch cannot diverge
+    # from the card's displayed money (e.g. omit before_after, set after=999).
+    if not isinstance(before_after, Mapping):
+        raise OnlyWhenBudgetError(
+            "before_after is required on proposal card reconstruction"
         )
+    typed_from_before_after = _patch_from_before_after(
+        before_after, contract_version=contract_version
+    )
     if patch_raw is None:
-        if typed_from_before_after is None:
-            raise OnlyWhenBudgetError("patch must be an object")
         typed = typed_from_before_after
     else:
         if not isinstance(patch_raw, Mapping):
             raise OnlyWhenBudgetError("patch must be an object")
         typed = parse_typed_budget_patch(patch_raw)
-        if typed_from_before_after is not None and typed != typed_from_before_after:
+        if typed != typed_from_before_after:
             raise OnlyWhenBudgetError(
                 "before_after must match patch money/category/currency "
                 "(conflicting card representations refused)"

@@ -1013,6 +1013,20 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             parse_typed_budget_patch(payload)
         self.assertRegex(str(ctx.exception).lower(), r"cent|sub-cent|exact")
 
+    def test_signed_zero_money_refused(self) -> None:
+        # P3: Decimal("-0.00") == 0 but is_signed(); match findings gate.
+        for raw in ("-0.00", "-0.0", "-0"):
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw) as ctx:
+                budget_mod._require_money(raw, "limit_eur")
+            self.assertIn("signed zero", str(ctx.exception).lower())
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod._require_money(Decimal(raw), "limit_eur")
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["limit_eur_before"] = "-0.00"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            parse_typed_budget_patch(payload)
+        self.assertIn("signed zero", str(ctx.exception).lower())
+
 
 class OnlyWhenBudgetP3RehearsalCardTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1063,6 +1077,38 @@ class OnlyWhenBudgetP3RehearsalCardTests(unittest.TestCase):
             str(ctx.exception).lower(),
             r"before_after|conflict|match",
         )
+
+    def test_missing_before_after_with_diverging_patch_refused(self) -> None:
+        # P3: omit before_after and set patch after=999 — must not reconstruct.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        payload.pop("before_after", None)
+        payload["patch"] = handoff_subscriptions_limit_patch().to_dict()
+        payload["patch"]["limit_eur_after"] = "999.00"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload)
+        self.assertIn("before_after", str(ctx.exception).lower())
+
+    def test_before_after_missing_currency_refused(self) -> None:
+        # P3: no silent EUR default (parity with patch_from_proposal).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        before_after = dict(payload["before_after"])
+        before_after.pop("currency", None)
+        payload["before_after"] = before_after
+        # Drop patch so reconstruction goes through _patch_from_before_after only.
+        payload.pop("patch", None)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload)
+        self.assertRegex(str(ctx.exception).lower(), r"currency")
 
     def test_byte_limit_refuses_before_mutation(self) -> None:
         # Allow every fixture read, but inflate only the pre-write encoding of
