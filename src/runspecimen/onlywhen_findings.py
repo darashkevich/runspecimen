@@ -524,6 +524,11 @@ def _require_money_amount(value: Decimal, label: str) -> Decimal:
         )
     if quantized < 0:
         raise OnlyWhenFindingError(f"{label} must not be negative")
+    # Decimal("-0.00") compares equal to 0 but is signed; refuse and normalize.
+    if quantized == 0 and quantized.is_signed():
+        raise OnlyWhenFindingError(f"{label} must not be signed zero")
+    if quantized == 0:
+        return Decimal("0.00")
     return quantized
 
 
@@ -612,48 +617,79 @@ def _assert_addend_citation_multiset(
     evidence: Sequence[EvidenceCitation],
     calculation: CalculationTrace,
 ) -> None:
-    """Require 1:1 addend↔citation multiset match; each row at most once.
+    """Require tight addend/sum arithmetic against cited evidence.
 
-    When any ``addend`` steps are present, the multiset of their ``row_ids``
-    must equal the multiset of citation ``row_id`` values, and the sum of
-    addend amounts must equal ``result_amount`` when both are present.
+    * Every ``addend`` step must carry **exactly one** ``row_id`` and a
+      non-``None`` amount equal to that citation's amount.
+    * The multiset of addend ``row_ids`` must equal the citation ``row_id``
+      multiset (each row used at most once).
+    * Addend amounts must sum exactly to ``result_amount`` when set.
+    * When there are **no** addend steps but at least one ``sum`` step,
+      ``result_amount`` must equal the sum of cited evidence amounts
+      (closes sum-only inflation).
     """
-    addend_ids: list[str] = []
-    addend_sum = Decimal("0.00")
-    saw_addend_amount = False
-    missing_addend_amount = False
-    for step in calculation.steps:
-        if step.op != _CALC_OP_ADDEND:
-            continue
-        addend_ids.extend(step.row_ids)
-        if step.amount is None:
-            missing_addend_amount = True
-        else:
-            saw_addend_amount = True
+    addend_steps = [s for s in calculation.steps if s.op == _CALC_OP_ADDEND]
+    sum_steps = [s for s in calculation.steps if s.op == _CALC_OP_SUM]
+    evidence_by_id = {cite.row_id: cite for cite in evidence}
+
+    if addend_steps:
+        addend_ids: list[str] = []
+        addend_sum = Decimal("0.00")
+        for step in addend_steps:
+            if len(step.row_ids) != 1:
+                raise OnlyWhenFindingError(
+                    "each calculation addend step must cite exactly one row_id"
+                )
+            rid = step.row_ids[0]
+            addend_ids.append(rid)
+            if step.amount is None:
+                raise OnlyWhenFindingError(
+                    "each calculation addend step must carry an amount"
+                )
+            cite = evidence_by_id.get(rid)
+            if cite is None:
+                raise OnlyWhenFindingError(
+                    f"calculation addend cites row_id {rid!r} not present "
+                    "in evidence"
+                )
+            if step.amount != cite.amount:
+                raise OnlyWhenFindingError(
+                    f"calculation addend amount for {rid!r} must equal cited "
+                    f"evidence amount (got {_decimal_str(step.amount)} != "
+                    f"{_decimal_str(cite.amount)})"
+                )
             addend_sum += step.amount
-    if not addend_ids:
+        if len(addend_ids) != len(set(addend_ids)):
+            raise OnlyWhenFindingError(
+                "calculation addends reuse a row_id more than once"
+            )
+        evidence_ids = [cite.row_id for cite in evidence]
+        if sorted(addend_ids) != sorted(evidence_ids):
+            raise OnlyWhenFindingError(
+                "calculation addend row_ids must be a 1:1 multiset match "
+                "with evidence citations"
+            )
+        if (
+            calculation.result_amount is not None
+            and addend_sum != calculation.result_amount
+        ):
+            raise OnlyWhenFindingError(
+                "calculation addend amounts must sum exactly to result_amount "
+                f"(got {_decimal_str(addend_sum)} != "
+                f"{_decimal_str(calculation.result_amount)})"
+            )
         return
-    if len(addend_ids) != len(set(addend_ids)):
-        raise OnlyWhenFindingError(
-            "calculation addends reuse a row_id more than once"
-        )
-    evidence_ids = [cite.row_id for cite in evidence]
-    if sorted(addend_ids) != sorted(evidence_ids):
-        raise OnlyWhenFindingError(
-            "calculation addend row_ids must be a 1:1 multiset match "
-            "with evidence citations"
-        )
-    if (
-        saw_addend_amount
-        and not missing_addend_amount
-        and calculation.result_amount is not None
-        and addend_sum != calculation.result_amount
-    ):
-        raise OnlyWhenFindingError(
-            "calculation addend amounts must sum exactly to result_amount "
-            f"(got {_decimal_str(addend_sum)} != "
-            f"{_decimal_str(calculation.result_amount)})"
-        )
+
+    # No addends: a bare sum step cannot inflate beyond cited amounts.
+    if sum_steps and calculation.result_amount is not None:
+        cited_sum = sum((cite.amount for cite in evidence), Decimal("0.00"))
+        if calculation.result_amount != cited_sum:
+            raise OnlyWhenFindingError(
+                "calculation result_amount must equal the sum of cited "
+                "evidence amounts when no addend steps are present "
+                f"(got {_decimal_str(calculation.result_amount)} != "
+                f"{_decimal_str(cited_sum)})"
+            )
 
 
 def _date_month_number(date: str) -> int | None:
@@ -1143,8 +1179,12 @@ def assert_evidence_bound(
       binds to its exact ``source_relpath`` (wrong-file attribution refuses).
       Bare ``ChargeRow`` index values are refused because they cannot bind
       source.
-    * When ``addend`` steps are present, their ``row_ids`` must be a 1:1
-      multiset match with evidence citations (each row used at most once).
+    * When ``addend`` steps are present, each must cite exactly one
+      ``row_id``, carry an amount, and form a 1:1 multiset match with
+      evidence citations (each row used at most once). Each addend amount
+      must equal the bound index row amount.
+    * When there are no addend steps but a ``sum`` step exists,
+      ``result_amount`` must equal the sum of cited amounts.
     * Fabricated evidence (missing ids or mismatched fields) raises
       ``OnlyWhenFindingError``.
     """
@@ -1155,6 +1195,7 @@ def assert_evidence_bound(
     _assert_unique_citation_row_ids(finding.evidence)
     _assert_addend_citation_multiset(finding.evidence, finding.calculation)
 
+    bound: dict[str, EvidenceCitation] = {}
     for cite in finding.evidence:
         raw = evidence_index.get(cite.row_id)
         if raw is None:
@@ -1205,6 +1246,7 @@ def assert_evidence_bound(
             raise OnlyWhenFindingError(
                 f"evidence date mismatch for {cite.row_id}"
             )
+        bound[cite.row_id] = raw
 
     # Calculation row_ids must also be a subset of cited evidence.
     cited = {e.row_id for e in finding.evidence}
@@ -1214,6 +1256,27 @@ def assert_evidence_bound(
                 raise OnlyWhenFindingError(
                     f"calculation cites row_id {rid!r} not present in evidence"
                 )
+
+    # Bind-time: each addend amount must equal the index row amount.
+    for step in finding.calculation.steps:
+        if step.op != _CALC_OP_ADDEND:
+            continue
+        if len(step.row_ids) != 1:
+            raise OnlyWhenFindingError(
+                "each calculation addend step must cite exactly one row_id"
+            )
+        if step.amount is None:
+            raise OnlyWhenFindingError(
+                "each calculation addend step must carry an amount"
+            )
+        rid = step.row_ids[0]
+        raw = bound[rid]
+        if _quantize_money(step.amount) != _quantize_money(raw.amount):
+            raise OnlyWhenFindingError(
+                f"calculation addend amount mismatch for {rid}: "
+                f"step {_decimal_str(step.amount)} != "
+                f"index {_decimal_str(raw.amount)}"
+            )
 
 
 def make_finding(
