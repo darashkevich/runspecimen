@@ -49,7 +49,7 @@ import stat
 import sys
 import warnings
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import PurePosixPath, Path
 from typing import Any, Mapping
 
 from runspecimen.approve import (
@@ -60,7 +60,7 @@ from runspecimen.approve import (
     latest_approval_event,
     load_approval,
 )
-from runspecimen.atomic import atomic_write_bytes, atomic_write_json
+from runspecimen.atomic import atomic_write_bytes_via_dir_fd
 from runspecimen.contract import Contract, load_contract
 from runspecimen.errors import (
     ApprovalError,
@@ -183,6 +183,8 @@ _PROTECTED_READ_ONLY_RELPATHS: frozenset[str] = frozenset(
 )
 
 # Reviewed executor template. Writes the pinned applied output (not live).
+# Atomic write uses held parent dir fds (O_DIRECTORY|O_NOFOLLOW) + exclusive
+# temp leaf + os.replace with dir_fds — no path-based tempfile writer.
 _REVIEWED_EXECUTOR_SOURCE = '''\
 """Reviewed OnlyWhen typed-budget-patch executor (OW-M1-07).
 
@@ -192,9 +194,10 @@ budget.json (promotion is post-approval under lease). Not an approve path.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
-import tempfile
+import stat
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -217,21 +220,122 @@ def _money(value: object, label: str) -> Decimal:
     return amount
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
+def _cloexec(flags: int) -> int:
+    if hasattr(os, "O_CLOEXEC"):
+        return flags | os.O_CLOEXEC
+    return flags
+
+
+def _open_dir_nofollow(parent_fd: int | None, name: str) -> int:
+    flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        if parent_fd is None:
+            return os.open(name, flags)
+        return os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+            raise SystemExit(f"refusing symlink directory: {name}") from exc
+        raise
+
+
+def _mkdir_dir_nofollow(parent_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        if getattr(exc, "errno", None) not in {errno.EEXIST}:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink directory: {name}") from exc
+            raise
+    return _open_dir_nofollow(parent_fd, name)
+
+
+def _atomic_write_json_via_dirfd(relpath: str, payload: dict) -> None:
     text = json.dumps(payload, indent=2, sort_keys=False) + "\\n"
     data = text.encode("utf-8")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
+    parts = Path(relpath).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise SystemExit(f"refusing applied path: {relpath!r}")
+    *dir_parts, leaf = parts
+    root_fd = _open_dir_nofollow(None, ".")
+    owned = [root_fd]
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        current = root_fd
+        for name in dir_parts:
+            child = _mkdir_dir_nofollow(current, name)
+            owned.append(child)
+            current = child
+        try:
+            existing = os.stat(leaf, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            raise
+        else:
+            if stat.S_ISLNK(existing.st_mode):
+                raise SystemExit(f"refusing symlink leaf: {leaf}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise SystemExit(f"refusing non-regular leaf: {leaf}")
+        flags = _cloexec(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        tmp_name = None
+        fd = -1
+        try:
+            for _ in range(128):
+                candidate = f".{leaf}.{os.urandom(8).hex()}.tmp"
+                try:
+                    fd = os.open(candidate, flags, 0o644, dir_fd=current)
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                        raise SystemExit(
+                            f"refusing symlink temp leaf: {candidate}"
+                        ) from exc
+                    raise
+                tmp_name = candidate
+                break
+            if tmp_name is None or fd < 0:
+                raise SystemExit("could not create exclusive temp leaf via dir_fd")
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write during atomic dir_fd write")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+                fd = -1
+            os.replace(tmp_name, leaf, src_dir_fd=current, dst_dir_fd=current)
+            tmp_name = None
+            os.fsync(current)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=current)
+                except OSError:
+                    pass
+            raise
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def main() -> None:
@@ -295,7 +399,7 @@ def main() -> None:
 
     doc["categories"] = updated_categories
     doc["planned_annual_total_eur"] = f"{HANDOFF_ANNUAL_AFTER:.2f}"
-    _atomic_write_json(applied_path, doc)
+    _atomic_write_json_via_dirfd(APPLIED_RELPATH, doc)
     print("onlywhen.typed-budget-patch.v1 applied")
 
 
@@ -438,8 +542,8 @@ def _assert_pinned_relpath(relpath: str, expected: str, *, label: str) -> str:
     return cleaned
 
 
-def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Path:
-    """Refuse prepare-time writes that alias protected before/after fixtures."""
+def _assert_prepare_write_relpath_allowed(relpath: str) -> None:
+    """Refuse prepare writes except to the pinned binding/input/executor paths."""
     if relpath not in _PINNED_PREPARE_WRITE_RELPATHS:
         raise OnlyWhenApproveError(
             f"disk writer destination {relpath!r} is not a pinned prepare path"
@@ -452,8 +556,12 @@ def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Pat
         raise OnlyWhenApproveError(
             "prepare must not write the live budget target"
         )
+
+
+def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Path:
+    """Refuse prepare-time writes that alias protected before/after fixtures."""
+    _assert_prepare_write_relpath_allowed(relpath)
     dest = workspace / relpath
-    ensure_dir(dest.parent)
     try:
         assert_proposal_target_path_safe(workspace, relpath, must_exist=False)
     except OnlyWhenSnapshotError as exc:
@@ -476,13 +584,29 @@ def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Pat
 
 
 def _atomic_write_pinned_bytes(workspace: Path, relpath: str, data: bytes) -> Path:
-    dest = _assert_prepare_write_destination_safe(workspace, relpath)
+    """Atomically write a pinned prepare leaf via held parent dir fd.
+
+    Mirrors OW-M1-06 rehearsal writes: ``_held_dir_walk`` (create parents)
+    + ``atomic_write_bytes_via_dir_fd`` so a parent-component symlink swap
+    cannot redirect the write outside the workspace.
+    """
+    _assert_prepare_write_relpath_allowed(relpath)
+    parts = PurePosixPath(relpath).parts
+    *dir_parts, leaf = parts
     try:
-        atomic_write_bytes(dest, data)
-    except PathEscapeError as exc:
-        raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
-    _assert_prepare_write_destination_safe(workspace, relpath)
-    return dest
+        with _snaps._held_dir_walk(
+            workspace, dir_parts, create=True, label=relpath
+        ) as (parent_fd, _parent_path):
+            try:
+                atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
+            except PathEscapeError as exc:
+                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
+            except OSError as exc:
+                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"pinned write path refused: {exc}") from exc
+    # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
+    return _assert_prepare_write_destination_safe(workspace, relpath)
 
 
 def _atomic_write_pinned_json(
@@ -947,7 +1071,20 @@ def _write_derived_promote_receipt(
         "derived_only": True,
         "authoritative": False,
     }
-    atomic_write_json(_promote_receipt_path(state_dir), receipt)
+    data = (
+        json.dumps(receipt, indent=2, sort_keys=True, separators=(",", ": "))
+        + "\n"
+    ).encode("utf-8")
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    dir_fd = os.open(str(state_dir), flags)
+    try:
+        atomic_write_bytes_via_dir_fd(dir_fd, PROMOTE_RECEIPT_FILENAME, data)
+    finally:
+        os.close(dir_fd)
 
 
 def _append_promote_completed(
