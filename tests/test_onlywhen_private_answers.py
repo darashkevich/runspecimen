@@ -30,8 +30,11 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     finding_prose_display_lines,
 )
 from runspecimen.onlywhen_private_answers import (  # noqa: E402
+    CLOUD_ALLOWED_QUERIES,
     DEFAULT_KEPT_LOCAL,
+    DEFAULT_RECURRING_QUERY,
     DISCLOSABLE_ITEM_FIELDS,
+    DISCLOSURE_ALIAS_RE,
     KEPT_LOCAL_INVENTORY,
     SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW,
     TRANSMISSION_STATE_PREVIEW,
@@ -182,6 +185,24 @@ class PrivateAnswersMinimizationTests(unittest.TestCase):
 class PrivateAnswersTypedFieldTests(unittest.TestCase):
     """P2: allowlist by type — alias / period / currency / amount."""
 
+    def _assert_exception_omits_rejected_value(
+        self, exc: BaseException, bad: str
+    ) -> None:
+        """Rejected free text must not be interpolated into str/repr(exc).
+
+        The fixed alias pattern message may contain the substring ``Merchant``;
+        still refuse ``got '…'`` echoes. Non-pattern needles must be absent.
+        """
+        msg = str(exc)
+        rep = repr(exc)
+        self.assertNotIn(f"got {bad!r}", msg)
+        self.assertNotIn(f"got {bad!r}", rep)
+        self.assertNotIn(f"got '{bad}'", msg)
+        self.assertNotIn(f'got "{bad}"', msg)
+        if bad not in DISCLOSURE_ALIAS_RE.pattern:
+            self.assertNotIn(bad, msg)
+            self.assertNotIn(bad, rep)
+
     def test_disclosure_alias_refuses_merchant_email_path(self) -> None:
         for bad in (
             "Cafe Alba",
@@ -192,39 +213,78 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
             "merchant A",
             "Merchant a",
         ):
-            with self.assertRaises(OnlyWhenPrivateAnswersError):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
                 MinimizedDisclosureItem(
                     disclosure_alias=bad,
                     period_kind="Monthly",
                     amount=Decimal("12.00"),
                     currency="EUR",
                 )
+            self._assert_exception_omits_rejected_value(ctx.exception, bad)
             raw = _base_preview_dict()
             raw["items"][0]["disclosure_alias"] = bad
-            with self.assertRaises(OnlyWhenPrivateAnswersError):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
                 preview_from_dict(raw)
+            self._assert_exception_omits_rejected_value(ctx2.exception, bad)
+
+    def test_refusal_messages_do_not_echo_rejected_free_text(self) -> None:
+        """P2: exception text/repr must not leak merchant/email/path values."""
+        samples = (
+            "Cafe Alba",
+            "user@example.com",
+            "/etc/passwd",
+            "Cafe Alba (2026-11-03)",
+        )
+        for bad in samples:
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                MinimizedDisclosureItem(
+                    disclosure_alias=bad,
+                    period_kind="Monthly",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                )
+            msg = str(ctx.exception)
+            self._assert_exception_omits_rejected_value(ctx.exception, bad)
+            self.assertIn("value refused", msg)
+            self.assertIn(DISCLOSURE_ALIAS_RE.pattern, msg)
+
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_pk:
+                MinimizedDisclosureItem(
+                    disclosure_alias="Merchant A",
+                    period_kind=bad,
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                )
+            self._assert_exception_omits_rejected_value(ctx_pk.exception, bad)
+            self.assertIn("value refused", str(ctx_pk.exception))
 
     def test_period_kind_closed_enum_refuses_card_group(self) -> None:
         # Repro: en-dash card group must not be accepted as period_kind.
         en_dash_card = "4111\u20131111\u20131111\u20131111"
-        with self.assertRaises(OnlyWhenPrivateAnswersError):
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             MinimizedDisclosureItem(
                 disclosure_alias="Merchant A",
                 period_kind=en_dash_card,
                 amount=Decimal("12.00"),
                 currency="EUR",
             )
+        self.assertNotIn(en_dash_card, str(ctx.exception))
+        self.assertNotIn(en_dash_card, repr(ctx.exception))
         raw = _base_preview_dict()
         raw["items"][0]["period_kind"] = en_dash_card
-        with self.assertRaises(OnlyWhenPrivateAnswersError):
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
             preview_from_dict(raw)
-        with self.assertRaises(OnlyWhenPrivateAnswersError):
+        self.assertNotIn(en_dash_card, str(ctx2.exception))
+        self.assertNotIn(en_dash_card, repr(ctx2.exception))
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx3:
             MinimizedDisclosureItem(
                 disclosure_alias="Merchant A",
                 period_kind="Weekly",
                 amount=Decimal("12.00"),
                 currency="EUR",
             )
+        self.assertNotIn("Weekly", str(ctx3.exception))
+        self.assertNotIn("Weekly", repr(ctx3.exception))
 
     def test_currency_uses_findings_iso_validator(self) -> None:
         with self.assertRaises(OnlyWhenPrivateAnswersError):
@@ -418,6 +478,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         restored = preview_from_dict(payload)
         # Ref alone does not restore Finding; display stays empty until attach.
         self.assertIsNone(restored.finding)
+        self.assertEqual(restored.finding_id, finding.finding_id)
         self.assertEqual(restored.finding_prose_display_lines(), ())
         # Injecting out-of-order prose lines is rejected and cannot change output.
         tampered = dict(payload)
@@ -433,6 +494,27 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             [k for k, _ in preview.finding_prose_display_lines()],
             [k for k, _ in finding_prose_display_lines(finding)],
         )
+
+    def test_finding_id_round_trips_without_finding_body(self) -> None:
+        """P3-1: wire finding_id persists; Finding body and display stay empty."""
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        preview = build_november_recurring_preview(charges, finding=finding)
+        self.assertEqual(preview.finding_id, finding.finding_id)
+        payload = preview.to_dict()
+        self.assertEqual(payload["finding"], {"finding_id": finding.finding_id})
+        restored = preview_from_dict(payload)
+        self.assertIsNone(restored.finding)
+        self.assertEqual(restored.finding_id, finding.finding_id)
+        self.assertEqual(restored.finding_prose_display_lines(), ())
+        # Second hop still emits the same local ref.
+        again = preview_from_dict(restored.to_dict())
+        self.assertEqual(again.to_dict()["finding"], {"finding_id": finding.finding_id})
+        self.assertIsNone(again.finding)
+        self.assertEqual(again.finding_prose_display_lines(), ())
 
     def test_attached_finding_wire_is_local_ref_only(self) -> None:
         """P2: preview JSON must not embed raw merchants/dates from Finding."""
@@ -468,6 +550,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         self.assertIn("Cafe Alba (2026-11-03)", step_labels)
         restored = preview_from_dict(payload)
         self.assertIsNone(restored.finding)
+        self.assertEqual(restored.finding_id, finding.finding_id)
 
 
 class PrivateAnswersDisclosedFieldsTests(unittest.TestCase):
@@ -521,9 +604,11 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
             charges,
             preview_id="pa-cloud-ok",
             period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
             model_destination=dest,
         )
         self.assertEqual(preview.model_destination.kind, "cloud")
+        self.assertIn(preview.query, CLOUD_ALLOWED_QUERIES)
         # destination.label remains account-scanned (#137 coverage + cloud path).
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             build_local_preview(
@@ -535,6 +620,55 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
                     label="4111\u22121111\u22121111\u22121111",
                 ),
             )
+
+    def test_cloud_intent_refuses_free_text_query_and_period_label(self) -> None:
+        """P3-2: cloud-intent envelope strings are closed forms only."""
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        merchant_query = "What did Cafe Alba charge me?"
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-cloud-query",
+                period_label="2026-11",
+                query=merchant_query,
+                model_destination=dest,
+            )
+        self.assertNotIn("Cafe Alba", str(ctx.exception))
+        self.assertNotIn("Cafe Alba", repr(ctx.exception))
+        self.assertIn("value refused", str(ctx.exception))
+
+        free_period = "November at Cafe Alba"
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            build_local_preview(
+                charges,
+                preview_id="pa-cloud-period",
+                period_label=free_period,
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+        self.assertNotIn("Cafe Alba", str(ctx2.exception))
+        self.assertNotIn(free_period, str(ctx2.exception))
+
+        # Local-only still accepts non-PAN free text (account-scanned only).
+        local = build_local_preview(
+            charges,
+            preview_id="pa-local-query",
+            period_label="November local review",
+            query=merchant_query,
+            model_destination=ModelDestination(kind="local", label="On this Mac"),
+        )
+        self.assertEqual(local.query, merchant_query)
+        self.assertIn("Cafe Alba", local.to_dict()["query"])
+
+        # Parse path: cloud destination + free-text query fails closed.
+        raw = _base_preview_dict()
+        raw["model_destination"] = dest.to_dict()
+        raw["query"] = merchant_query
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx3:
+            preview_from_dict(raw)
+        self.assertNotIn("Cafe Alba", str(ctx3.exception))
+        self.assertNotIn("Cafe Alba", repr(ctx3.exception))
 
     def test_kept_local_must_match_closed_inventory(self) -> None:
         charges = _november_charges()

@@ -83,9 +83,23 @@ runs. The full preview envelope (query, period_label, preview_id, kept_local,
 model_destination.label, items, and the local finding_id ref) is walked;
 `amount` uses the magnitude rule above at construction and on payload walk.
 Money amounts with 8–12 integer digits remain an accepted residual tradeoff
-(legitimate large money; PAN refuse starts at ≥13 integer digits). Attached
-Findings are process-local (wire: finding_id only) — never cloud disclosure /
-cloud destination (evidence carries raw merchants and paths).
+(legitimate large money; PAN refuse starts at ≥13 integer digits).
+
+**T7 residual (cloud envelope strings):** local-only previews may carry
+free-text `query` / `period_label` subject to the account-id walk above.
+Cloud-intent previews (`model_destination.kind=cloud`) further constrain
+those fields to closed forms — allowlisted query text (default recurring
+question) and `YYYY-MM` period labels — so caller merchant / email / path
+text cannot reach serialized preview JSON on a cloud-bound object. Refusal
+messages for typed fields (alias, period_kind, currency, disclosed /
+kept_local entries, etc.) never interpolate the rejected value.
+
+Attached Findings are process-local (wire: `finding_id` only; the id
+round-trips, the Finding body does not) — never cloud disclosure / cloud
+destination (evidence carries raw merchants and paths). OW-M1-10 does not
+persist Private Answers previews to disk; any future persistence must use
+existing atomic / `O_NOFOLLOW` write helpers (`runspecimen.atomic`,
+snapshot-style dirfd writes) — never ad-hoc open/write paths.
 
 ## Cloud disclosure (no send path)
 
