@@ -23,7 +23,7 @@ import stat
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from runspecimen.atomic import atomic_write_json
 from runspecimen.errors import PathEscapeError, RunSpecimenError
@@ -140,32 +140,61 @@ _PATCH_FIELDS = frozenset(
     }
 )
 
-# Module-private marker for Outcome Check → verified Activity sealing (T10).
-_OUTCOME_SEAL_MARKER = object()
+def _install_outcome_check_seal() -> tuple[
+    Callable[["OutcomeCheckSuccess"], object],
+    Callable[[object, str, int], bool],
+]:
+    """Mint/verify verified-Activity seals without an importable marker (T10).
 
+    Auth metadata lives in a per-process closure registry keyed by seal
+    identity. Importing module-private names is not enough to forge
+    ``state=verified``. Same-process residual: a caller that can inspect
+    this function's ``__closure__`` cells (or otherwise mutate process
+    memory) can still plant a registry entry — accepted residual. The
+    public ``OutcomeCheckSuccess`` mint remains the M1-07/08 residual.
+    """
+    import weakref
 
-@dataclass(frozen=True)
-class _OutcomeCheckSeal:
-    """Sealed Outcome Check token. Minted only by ``_seal_outcome_check_success``."""
-
-    _marker: object
-    proposal_id: str
-    verify_receipt_sha256: str
-    contract_version: int
-
-
-def _seal_outcome_check_success(result: OutcomeCheckSuccess) -> _OutcomeCheckSeal:
-    """Mint a verified-Activity seal from a typed Outcome Check success."""
-    if not isinstance(result, OutcomeCheckSuccess):
-        raise OnlyWhenBudgetError(
-            "outcome seal requires an OutcomeCheckSuccess result object"
-        )
-    return _OutcomeCheckSeal(
-        _marker=_OUTCOME_SEAL_MARKER,
-        proposal_id=result.proposal_id,
-        verify_receipt_sha256=result.verify_receipt_sha256,
-        contract_version=result.contract_version,
+    registry: weakref.WeakKeyDictionary[object, tuple[str, str, int]] = (
+        weakref.WeakKeyDictionary()
     )
+
+    class _OutcomeCheckSeal:
+        __slots__ = ("__weakref__",)
+
+    def mint(result: OutcomeCheckSuccess) -> object:
+        if not isinstance(result, OutcomeCheckSuccess):
+            raise OnlyWhenBudgetError(
+                "outcome seal requires an OutcomeCheckSuccess result object"
+            )
+        seal = _OutcomeCheckSeal()
+        registry[seal] = (
+            result.proposal_id,
+            result.verify_receipt_sha256,
+            result.contract_version,
+        )
+        return seal
+
+    def matches(seal: object, proposal_id: str, contract_version: int) -> bool:
+        if seal is None or not isinstance(seal, _OutcomeCheckSeal):
+            return False
+        try:
+            meta = registry.get(seal)
+        except TypeError:
+            # Non-weakrefable impostors fail closed.
+            return False
+        if meta is None:
+            return False
+        sealed_proposal_id, _digest, sealed_contract_version = meta
+        return (
+            sealed_proposal_id == proposal_id
+            and sealed_contract_version == contract_version
+        )
+
+    return mint, matches
+
+
+_seal_outcome_check_success, _outcome_seal_matches = _install_outcome_check_seal()
 
 
 __all__ = [
@@ -226,11 +255,21 @@ class OnlyWhenBudgetError(RunSpecimenError):
 
 @dataclass(frozen=True)
 class BudgetCategory:
-    """One budget category row (id + label + limit)."""
+    """One budget category row (id + label + limit).
+
+    ``limit_eur`` is a limit (not a delta): must be finite and >= 0.
+    """
 
     category_id: str
     label: str
     limit_eur: Decimal
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "limit_eur",
+            _require_limit_or_total_money(self.limit_eur, "limit_eur"),
+        )
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -242,13 +281,33 @@ class BudgetCategory:
 
 @dataclass(frozen=True)
 class BudgetDocument:
-    """Synthetic budget planning file (fixture schema v1)."""
+    """Synthetic budget planning file (fixture schema v1).
+
+    ``planned_annual_total_eur`` is a total (not a delta): must be finite
+    and >= 0. Category limits are validated by ``BudgetCategory``.
+    """
 
     schema: str
     currency: str
     planned_annual_total_eur: Decimal
     categories: tuple[BudgetCategory, ...]
     notes: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur, "planned_annual_total_eur"
+            ),
+        )
+        if not isinstance(self.categories, tuple):
+            raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
+        for index, cat in enumerate(self.categories):
+            if not isinstance(cat, BudgetCategory):
+                raise OnlyWhenBudgetError(
+                    f"categories[{index}] must be a BudgetCategory"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -268,7 +327,13 @@ class BudgetDocument:
 
 @dataclass(frozen=True)
 class TypedBudgetPatch:
-    """Exact typed patch for subscriptions limit + planned annual total."""
+    """Exact typed patch for subscriptions limit + planned annual total.
+
+    All money fields are absolute limit / total amounts (not deltas): each
+    must be finite and >= 0. There is no signed-delta money field in the
+    first pack; if a future field is a genuine delta, document
+    ``allow_negative`` at that entry point only.
+    """
 
     schema_version: int
     category_id: str
@@ -278,6 +343,34 @@ class TypedBudgetPatch:
     planned_annual_total_eur_before: Decimal
     planned_annual_total_eur_after: Decimal
     contract_version: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "limit_eur_before",
+            _require_limit_or_total_money(self.limit_eur_before, "limit_eur_before"),
+        )
+        object.__setattr__(
+            self,
+            "limit_eur_after",
+            _require_limit_or_total_money(self.limit_eur_after, "limit_eur_after"),
+        )
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur_before",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur_before,
+                "planned_annual_total_eur_before",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur_after",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur_after,
+                "planned_annual_total_eur_after",
+            ),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -494,8 +587,9 @@ class ActivityView:
     """Minimal Activity surface for proposal-card open semantics (not verified).
 
     ``state=verified`` / ``verified=True`` is sealed: construction and
-    ``dataclasses.replace`` require a module-private ``_OutcomeCheckSeal``
-    minted only by ``activity_view_from_outcome_check_success``.
+    ``dataclasses.replace`` require a seal minted only by
+    ``activity_view_from_outcome_check_success`` (closure registry; importing
+    module-private names is not enough to forge).
     """
 
     schema_version: int
@@ -504,9 +598,7 @@ class ActivityView:
     verified: bool
     card_opened: bool
     contract_version: int
-    _outcome_seal: _OutcomeCheckSeal | None = field(
-        default=None, repr=False, compare=False
-    )
+    _outcome_seal: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
@@ -538,12 +630,7 @@ class ActivityView:
 
         seal = self._outcome_seal
         if state == ACTIVITY_STATE_VERIFIED:
-            if (
-                not isinstance(seal, _OutcomeCheckSeal)
-                or seal._marker is not _OUTCOME_SEAL_MARKER
-                or seal.proposal_id != proposal_id
-                or seal.contract_version != contract_version
-            ):
+            if not _outcome_seal_matches(seal, proposal_id, contract_version):
                 raise OnlyWhenBudgetError(
                     "verified Activity requires a sealed OutcomeCheckSuccess "
                     "from activity_view_from_outcome_check_success"
@@ -696,32 +783,72 @@ def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> No
 
 
 def _decimal_str(value: Decimal) -> str:
-    quantized = _quantize_money(value)
+    quantized = _require_limit_or_total_money(value, "money")
     return f"{quantized:.2f}"
 
 
+def _assert_finite_money(value: Decimal, label: str) -> Decimal:
+    """Refuse every non-finite Decimal (NaN, sNaN, ±Infinity). Fail closed."""
+    if not isinstance(value, Decimal):
+        raise OnlyWhenBudgetError(f"{label} must be a Decimal money value")
+    # is_finite() is False for NaN / sNaN / ±Infinity; check before quantize
+    # because Decimal('NaN').quantize(...) quietly returns NaN.
+    if not value.is_finite():
+        raise OnlyWhenBudgetError(
+            f"{label} must be a finite money amount (non-finite refused)"
+        )
+    return value
+
+
 def _quantize_money(value: Decimal) -> Decimal:
+    _assert_finite_money(value, "money")
     try:
-        return value.quantize(Decimal("0.01"))
+        quantized = value.quantize(Decimal("0.01"))
     except (InvalidOperation, AttributeError) as exc:
         raise OnlyWhenBudgetError(f"invalid money value: {value!r}") from exc
+    # Defense in depth: quantize must not reintroduce non-finites.
+    return _assert_finite_money(quantized, "money")
 
 
-def _require_money(obj: Any, label: str) -> Decimal:
+def _require_limit_or_total_money(obj: Any, label: str) -> Decimal:
+    """Validate a limit or total money amount: finite Decimal, quantized, >= 0.
+
+    First-pack money fields are limits / totals, never signed deltas. Negatives
+    are refused here. If a future field is a genuine delta, add a dedicated
+    helper that documents ``allow_negative`` rather than widening this gate.
+    """
+    return _require_money(obj, label, allow_negative=False)
+
+
+def _require_money(
+    obj: Any, label: str, *, allow_negative: bool = False
+) -> Decimal:
+    """Parse/normalize money; refuse non-finite Decimals fail-closed.
+
+    ``allow_negative`` defaults False (limits / totals). Pass True only for a
+    field that genuinely represents a signed delta, and document that field.
+    """
     if isinstance(obj, bool):
         raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
-    if isinstance(obj, Decimal):
-        return _quantize_money(obj)
-    if isinstance(obj, int):
-        # Accept int majors (e.g. 35) but refuse bool (handled above).
-        return _quantize_money(Decimal(obj))
-    if isinstance(obj, str):
-        text = _require_str(obj, label)
-        try:
-            return _quantize_money(Decimal(text))
-        except (InvalidOperation, OnlyWhenBudgetError) as exc:
-            raise OnlyWhenBudgetError(f"invalid {label}: {text!r}") from exc
-    raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
+    try:
+        if isinstance(obj, Decimal):
+            quantized = _quantize_money(obj)
+        elif isinstance(obj, int):
+            # Accept int majors (e.g. 35) but refuse bool (handled above).
+            quantized = _quantize_money(Decimal(obj))
+        elif isinstance(obj, str):
+            text = _require_str(obj, label)
+            try:
+                quantized = _quantize_money(Decimal(text))
+            except (InvalidOperation, OnlyWhenBudgetError) as exc:
+                raise OnlyWhenBudgetError(f"invalid {label}: {text!r}") from exc
+        else:
+            raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
+    except OnlyWhenBudgetError:
+        raise
+    if not allow_negative and quantized < 0:
+        raise OnlyWhenBudgetError(f"{label} must be >= 0 (limit/total)")
+    return quantized
 
 
 def _require_relpath(path_str: Any, label: str) -> str:
@@ -911,6 +1038,19 @@ def apply_typed_budget_patch(
         raise OnlyWhenBudgetError("document must be a BudgetDocument")
     if not isinstance(patch, TypedBudgetPatch):
         raise OnlyWhenBudgetError("patch must be a TypedBudgetPatch")
+    # Re-validate money at apply: limits/totals must stay finite and >= 0
+    # even if a TypedBudgetPatch was built via object.__new__ bypass.
+    _require_limit_or_total_money(patch.limit_eur_before, "limit_eur_before")
+    _require_limit_or_total_money(patch.limit_eur_after, "limit_eur_after")
+    _require_limit_or_total_money(
+        patch.planned_annual_total_eur_before, "planned_annual_total_eur_before"
+    )
+    _require_limit_or_total_money(
+        patch.planned_annual_total_eur_after, "planned_annual_total_eur_after"
+    )
+    _require_limit_or_total_money(
+        document.planned_annual_total_eur, "planned_annual_total_eur"
+    )
     if document.currency != patch.currency:
         raise OnlyWhenBudgetError(
             f"currency mismatch: document {document.currency!r} vs "
@@ -923,6 +1063,7 @@ def apply_typed_budget_patch(
             f"patch={_decimal_str(patch.planned_annual_total_eur_before)})"
         )
     cat = document.category(patch.category_id)
+    _require_limit_or_total_money(cat.limit_eur, "limit_eur")
     if cat.limit_eur != patch.limit_eur_before:
         raise OnlyWhenBudgetError(
             "limit_eur_before does not match document category "
