@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -69,8 +71,10 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_APPLIED_OUTPUT_RELPATH,
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
+    DEFAULT_EXECUTOR_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_LIVE_INPUT_RELPATH,
+    DEFAULT_PATCH_RELPATH,
     DEFAULT_RUN_ID,
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
@@ -79,12 +83,15 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     PROMOTE_LEGACY_EVENT,
     PROMOTE_RECEIPT_FILENAME,
     PROMOTE_STARTED_EVENT,
+    _atomic_write_pinned_bytes,
     _find_promote_events_for_auth,
+    _write_derived_promote_receipt,
     format_tty_approve_command,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
     run_budget_patch_after_approval,
 )
+from runspecimen.atomic import atomic_write_bytes_via_dir_fd  # noqa: E402
 from runspecimen.preflight import preflight  # noqa: E402
 from runspecimen.run import run_contract  # noqa: E402
 from runspecimen.onlywhen_budget import (  # noqa: E402
@@ -955,6 +962,106 @@ class OnlyWhenApproveGateRegressionTests(_OnlyWhenApproveWorkspace):
         )
         self.assertFalse(status.protected_session_badge)
         self.assertNotEqual(status.mode, MODE_PROTECTED)
+
+
+class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
+    """P3 fail-closed regressions for promote receipt / prepare / executor I/O."""
+
+    def test_promote_receipt_refuses_intermediate_state_dir_symlink(self) -> None:
+        """(a) Intermediate symlink in state_dir path must refuse before write."""
+        real_run = (
+            self.ws / ".runspecimen" / "runs-real" / DEFAULT_CAMPAIGN_ID / DEFAULT_RUN_ID
+        )
+        real_run.mkdir(parents=True)
+        runs_link = self.ws / ".runspecimen" / "runs"
+        runs_link.symlink_to("runs-real")
+        state_dir = (
+            self.ws / ".runspecimen" / "runs" / DEFAULT_CAMPAIGN_ID / DEFAULT_RUN_ID
+        )
+        marker = real_run / "untouched.marker"
+        marker.write_text("keep\n", encoding="utf-8")
+        marker_bytes = marker.read_bytes()
+
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            _write_derived_promote_receipt(
+                self.ws,
+                state_dir,
+                {
+                    "proposal_id": "p",
+                    "run_id": DEFAULT_RUN_ID,
+                    "after_digest": "abc",
+                },
+            )
+        self.assertIn("symlink", str(ctx.exception).lower())
+        self.assertFalse((real_run / PROMOTE_RECEIPT_FILENAME).exists())
+        self.assertEqual(marker.read_bytes(), marker_bytes)
+
+    def test_pinned_write_refuses_unsafe_destination_before_any_byte(self) -> None:
+        """(b) Alias of a protected fixture must refuse before dirfd write."""
+        bindings = self.ws / "onlywhen" / "bindings"
+        bindings.mkdir(parents=True)
+        dest = self.ws / DEFAULT_LIVE_INPUT_RELPATH
+        protected = self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        protected_bytes = protected.read_bytes()
+        os.link(protected, dest)
+
+        write_calls: list[tuple[int, str, bytes]] = []
+        real_write = atomic_write_bytes_via_dir_fd
+
+        def _spy(dir_fd: int, name: str, data: bytes, **kwargs):
+            write_calls.append((dir_fd, name, data))
+            return real_write(dir_fd, name, data, **kwargs)
+
+        with patch(
+            "runspecimen.onlywhen_approve.atomic_write_bytes_via_dir_fd",
+            side_effect=_spy,
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                _atomic_write_pinned_bytes(
+                    self.ws, DEFAULT_LIVE_INPUT_RELPATH, b'{"evil":true}\n'
+                )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "alias" in msg or "protected" in msg or "hardlink" in msg,
+            msg=str(ctx.exception),
+        )
+        self.assertEqual(write_calls, [])
+        self.assertEqual(protected.read_bytes(), protected_bytes)
+        self.assertEqual(dest.read_bytes(), protected_bytes)
+
+    def test_reviewed_executor_refuses_symlink_swap_on_input_read(self) -> None:
+        """(c) Symlink leaf on live-budget input must refuse via dirfd read."""
+        proposal = self._proposal_for_live_budget()
+        prepare_budget_approve_binding(self.ws, proposal, now_unix=NOW_UNIX)
+        input_path = self.ws / DEFAULT_LIVE_INPUT_RELPATH
+        external = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(external, ignore_errors=True))
+        bait = external / "bait-budget.json"
+        bait.write_text(
+            json.dumps({"currency": "EUR", "planned_annual_total_eur": "999.00"})
+            + "\n",
+            encoding="utf-8",
+        )
+        input_path.unlink()
+        input_path.symlink_to(bait)
+
+        executor = self.ws / DEFAULT_EXECUTOR_RELPATH
+        self.assertTrue(executor.is_file())
+        self.assertTrue((self.ws / DEFAULT_PATCH_RELPATH).is_file())
+        proc = subprocess.run(
+            [sys.executable, str(executor)],
+            cwd=str(self.ws),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        combined = (proc.stdout + proc.stderr).lower()
+        self.assertTrue(
+            "symlink" in combined or "missing" in combined,
+            msg=proc.stdout + proc.stderr,
+        )
+        self.assertFalse((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).exists())
 
 
 if __name__ == "__main__":
