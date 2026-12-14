@@ -1,6 +1,16 @@
 # RunSpecimen
 
-RunSpecimen is a local safety and evidence layer for AI-driven research and engineering commands.
+**This workspace. This lease. This certificate.**
+
+For a local unattended research or engineering campaign, execute exactly one
+human-approved, bounded step against approved provenance; refuse unsafe or
+out-of-order advancement; verify declared outcomes; emit a receipt that can
+be checked independently.
+
+RunSpecimen is a local safety and evidence layer. It is **not** an OS sandbox,
+job scheduler, or remote execution fabric. It does not prove scientific claims.
+See the [threat model](docs/THREAT_MODEL.md) for the trusted boundary and
+residual risks.
 
 **Current package version (this branch):** `0.2.0`  
 **Latest release:** [v0.2.0](https://github.com/darashkevich/runspecimen/releases/tag/v0.2.0) / PyPI `runspecimen==0.2.0` (published 2026-12-07; identical bytes; checksum-only, not SLSA-attested).  
@@ -23,7 +33,28 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 
 ## What it does
 
+One workspace, one exclusive lease, one approved run at a time.
+
+| Step | Enforcement |
+| --- | --- |
+| **Approve** | Human confirmation on a local TTY or the supported remote human-confirm channel — agents cannot approve through the app |
+| **Preflight** | Rechecks approval, provenance, predecessor, outputs, lease |
+| **Run** | Bounded execution with wall-clock timeout and process-group cleanup |
+| **Postflight** | Assert outcomes and issue a tamper-evident certificate |
+| **Verify** | Independently recalculate hashes and compare to the receipt |
+
+The receipt binds this workspace's contract, source hashes, resolved interpreter,
+and declared outputs. Lifecycle commands take an exclusive workspace lease while
+they run; after postflight or a TTY abandon the lease is released, but a started
+run ID cannot be reused. A successor run requires a valid predecessor
+certificate. Agents see the read-only dashboard and status — they cannot
+approve, settle, or refuse through the app.
+
+<details>
+<summary>0.2.0 feature summary</summary>
+
 `0.2.0` includes opt-in `isolation` (`none` by default), a workspace `policy` file, `retain`, `digest`, and `diff`, process-group cleanup on SIGTERM/SIGHUP, and the #114 evidence surfaces (container isolation, Eval Integrity, reproduction receipts, tripwire, human presence, MCP pinning, PQ hybrid, attest/audit-pack). See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) and [docs/FAQ.md](docs/FAQ.md#what-does-ghsa-8357-m9wf-gjh9-change). `none` does not confine the process. `sandbox-exec`, `bwrap`, `docker`, `podman`, and `microvm` are not an OS sandbox; image backends record a local digest in the event log ([docs/ISOLATION_IMAGE.md](docs/ISOLATION_IMAGE.md)). Published `0.2.0rc12` rejects `isolation` and `policy`.
+</details>
 
 ## Requirements
 
@@ -51,7 +82,7 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 - [Human-presence receipts](docs/HUMAN_PRESENCE.md) — opt-in presence attestation at approval (not identity / not an OS sandbox)
 - [MCP tool pinning](docs/MCP_PINNING.md) — opt-in tool-definition pins + call receipts (not proof the MCP server is trustworthy)
 - [Eval Integrity Mode](docs/EVAL_INTEGRITY.md) — runner≠grader benchmark attestation (honest bounds)
-- [PQ-agile hybrid receipts (optional)](docs/PQ_HYBRID_RECEIPTS.md) — classical + optional PQ signatures (crypto-agility; classical verify of hybrid refused; not unbreakable PQ; not an OS sandbox)
+- [PQ-agile hybrid receipts (optional)](docs/PQ_HYBRID_RECEIPTS.md) — classical + optional PQ signatures (crypto-agility; classical verify of hybrid refused; does not prove PQ strength; not an OS sandbox)
 - [Open attestation / Audit Pack](docs/ATTEST.md) — in-toto/DSSE export (`runspecimen attest`) and Audit Pack companion; self-description when the agent can reach the key
 - [Ed25519 receipts (optional)](docs/ED25519_RECEIPTS.md) — offline public-key verify
 - [Phased roadmap](docs/ROADMAP_PHASED.md) — feature and UX pipeline
@@ -237,22 +268,28 @@ program running as you from adding a fake approval or running the job.
 
 ### Showcase receipt
 
+**This workspace. This lease. This certificate.**
+
 `examples/showcase/` holds a regeneratable postflight receipt with
-`outputs/result.json`. Live `verify` binds this machine's interpreter hash, so
-lead with a refresh (or treat the committed receipt as host-specific):
+`outputs/result.json`. The receipt binds **this machine's** interpreter hash —
+it is host-specific evidence, not a portable proof.
 
 ```bash
+# Regenerate the showcase receipt for this machine
 python3 scripts/refresh_showcase.py
+
+# Verify the receipt (recalculates hashes and compares)
 runspecimen verify --workspace examples/showcase \
   --contract examples/showcase/contract.json \
   --campaign-id showcase-campaign --run-id run-001
 ```
 
-`refresh_showcase.py` uses the library test hook `skip_tty_check`; that is not
-a production approval. Interactive TTY path: `scripts/demo_rc.sh`.
+`refresh_showcase.py` uses a library test hook (`skip_tty_check`); that is not
+a production approval. For a real TTY ceremony: `scripts/demo_rc.sh` or
+`runspecimen quickstart`.
 
-Any local `/.runspecimen/runs/demo-campaign/run-001` left from earlier RCs is
-**historical / pre-`runtime` certificate** and is **not** verifiable on rc2.
+Any local `/.runspecimen/runs/demo-campaign/run-001` from earlier RCs is
+**historical** and may not verify (pre-`runtime` certificate format).
 
 ## Contract surface (v1)
 
