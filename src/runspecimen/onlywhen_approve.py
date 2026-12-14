@@ -2,8 +2,9 @@
 
 Dry integration: generate a pinned RunSpecimen contract for the handoff typed
 budget patch, surface the exact ``runspecimen approve …`` command, document the
-human TTY step, and automate **only** ``preflight`` → ``run`` after a
-human-created approval.
+human TTY step, and automate **only** ``preflight`` → ``run`` → ``postflight``
+(then a leased promote of validated applied bytes onto live ``budget.json``)
+after a human-created approval.
 
 ``prepare_budget_approve_binding`` is **non-destructive** to the live
 ``budget.json``: it copies before-state into a pinned input capture, never
@@ -46,6 +47,7 @@ import os
 import shlex
 import stat
 import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -157,9 +159,10 @@ HUMAN_APPROVE_STEPS: tuple[str, ...] = (
     "Run the exact command shown on the proposal / binding card.",
     f"When prompted, type {CONFIRM_PHRASE} exactly. Agents must never type or "
     f"pipe {CONFIRM_PHRASE} and must never pass --human-invoked.",
-    "After approval settles, OnlyWhen may automate preflight then run for this "
-    "contract. The dashboard stays read-only and cannot approve through "
-    "the app.",
+    "After approval settles, OnlyWhen may automate preflight → run → "
+    "postflight for this contract, then promote validated applied bytes onto "
+    "live budget.json under lease. The dashboard stays read-only and cannot "
+    "approve through the app.",
 )
 
 # Prepare-time disk writers only (never the live budget target).
@@ -738,7 +741,6 @@ def _bind_or_verify_applied_digest(
     *,
     workspace: Path,
     binding: BudgetApproveBinding,
-    require_existing: bool = False,
 ) -> str:
     """Bind applied digest under the applied dirfd, or verify an existing bind."""
     expected = _applied_bind_payload(applied_bytes, binding)
@@ -792,12 +794,6 @@ def _bind_or_verify_applied_digest(
                     "(live unchanged)"
                 )
         return digest
-
-    if require_existing:
-        raise OnlyWhenApproveError(
-            "applied digest bind missing; refuse promote resume without a "
-            "prior validated bind"
-        )
 
     payload = (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode(
         "utf-8"
@@ -871,6 +867,20 @@ def _verified_event_log(state_dir: Path) -> EventLog:
     return log
 
 
+_LEGACY_PROMOTE_IDENTITY_KEYS: tuple[str, ...] = (
+    "approval_event_hash",
+    "proposal_id",
+    "proposal_revision",
+    "contract_hash",
+    "campaign_id",
+)
+
+
+def _legacy_promote_body_has_bind_identity(body: Mapping[str, Any]) -> bool:
+    """True when a legacy promote body carries approval/bind identity fields."""
+    return any(body.get(key) not in (None, "") for key in _LEGACY_PROMOTE_IDENTITY_KEYS)
+
+
 def _find_promote_events_for_auth(
     state_dir: Path,
     *,
@@ -878,7 +888,13 @@ def _find_promote_events_for_auth(
     contract: Contract,
     approval_event_hash: str,
 ) -> tuple[Any | None, Any | None]:
-    """Return (promote_started, promote_completed) for this authorization."""
+    """Return (promote_started, promote_completed) for this authorization.
+
+    Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
+    identity fields must match those fields. Bodies that only record ``run_id``
+    (pre-identity schema) still match on ``run_id`` alone — a documented residual
+    that cannot be tightened further without rewriting historical event bodies.
+    """
     log = _verified_event_log(state_dir)
     if not log.path.exists():
         return None, None
@@ -887,17 +903,19 @@ def _find_promote_events_for_auth(
     for rec in log.read_all():
         if rec.type == PROMOTE_LEGACY_EVENT:
             body = rec.body if isinstance(rec.body, dict) else {}
-            if (
-                body.get("run_id") == contract.run_id
-                or _promote_body_matches_auth(
+            if _legacy_promote_body_has_bind_identity(body):
+                if _promote_body_matches_auth(
                     body,
                     binding=binding,
                     contract=contract,
                     approval_event_hash=approval_event_hash,
-                )
-            ):
-                # Legacy single-shot event counts as both started and completed.
+                ):
+                    # Legacy single-shot event counts as both started and completed.
+                    return rec, rec
+            elif body.get("run_id") == contract.run_id:
+                # Residual: run_id-only legacy bodies have no bind identity to check.
                 return rec, rec
+            continue
         if not isinstance(rec.body, dict):
             continue
         if not _promote_body_matches_auth(
@@ -936,9 +954,19 @@ def _append_promote_completed(
     state_dir: Path,
     body: Mapping[str, Any],
 ) -> None:
+    """Append durable ``promote_completed``; derived receipt is best-effort only."""
     log = EventLog.for_state_dir(state_dir)
     log.append(PROMOTE_COMPLETED_EVENT, dict(body))
-    _write_derived_promote_receipt(state_dir, body)
+    # Receipts are non-authoritative; I/O failure must not undo a completed promote.
+    try:
+        _write_derived_promote_receipt(state_dir, body)
+    except OSError as exc:
+        warnings.warn(
+            f"derived promote receipt write failed (non-authoritative; "
+            f"promote_completed already durable): {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def _recover_or_refuse_started_promote(
@@ -982,13 +1010,14 @@ def _promote_under_lease(
     *,
     now_unix: int,
     byte_limit: int,
-    require_existing_bind: bool = False,
 ) -> str:
     """Validate, consume via ``promote_started``, mutate, then ``promote_completed``.
 
     The hash-chained event log is the single source of truth. Receipt files are
     derived only and never authorize. On failure before ``promote_started``,
-    live remains at the authorized before-state.
+    live remains at the authorized before-state. When ``promote_completed``
+    already exists and live matches the recorded after-state digest, return
+    that digest as an idempotent success acknowledgement.
     """
     try:
         with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
@@ -1011,10 +1040,19 @@ def _promote_under_lease(
             # Receipt presence/absence never authorizes (ignore orphan receipts).
 
             if completed is not None:
+                body = completed.body if isinstance(completed.body, dict) else {}
+                after_digest = str(body.get("after_digest", "")).lower()
+                live_now = read_workspace_relpath_bytes(
+                    workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+                )
+                live_digest = _sha256_hex(live_now)
+                if after_digest and live_digest == after_digest:
+                    # Idempotent ack: promote already durable and live matches.
+                    return after_digest
                 raise OnlyWhenApproveError(
                     "promote already completed for this authorization "
                     "(chained promote_completed present); refuse replay "
-                    "(live unchanged)"
+                    "(live does not match recorded after-state)"
                 )
 
             if started is not None:
@@ -1089,7 +1127,6 @@ def _promote_under_lease(
                     applied_bytes,
                     workspace=workspace,
                     binding=binding,
-                    require_existing=require_existing_bind,
                 )
 
             after_digest = _sha256_hex(applied_bytes)
@@ -1610,10 +1647,13 @@ def promote_authorized_budget_patch(
     """Promote-only resume after ``run`` reached ``completed`` / ``postflighted``.
 
     Needs no new approval document, but the existing approval must still pass
-    ``approval_is_valid`` (TTL / chain). Consume-once: refuses when a chained
-    promote receipt already exists (even after a live-file revert). Re-verifies
-    under lease that the approved run completed, the applied bytes match the
-    bound digest, and the live file still equals the authorized before digest.
+    ``approval_is_valid`` (TTL / chain). Consume-once is event-log gated: refuses
+    when a chained ``promote_completed`` already exists and live diverges from
+    the recorded after-state (including after a live-file revert). When live
+    already matches that after-state digest, resume is an idempotent success.
+    Re-verifies under lease that the approved run completed, the applied bytes
+    match the bound digest, and the live file still equals the authorized
+    before digest when a fresh promote is still required.
     """
     ws, contract, contract_path, parsed, clock = _authorize_binding_context(
         workspace, binding, proposal, now_unix=now_unix
@@ -1631,7 +1671,7 @@ def promote_authorized_budget_patch(
     # Honor or run contract postflight before promote.
     _ensure_contract_postflight(ws, contract, contract_path)
 
-    # Under lease: TTL + consume-once receipt + validate + write.
+    # Under lease: TTL + consume-once event-log gate + validate + write.
     _promote_under_lease(
         ws, binding, contract, now_unix=clock, byte_limit=byte_limit
     )
