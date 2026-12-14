@@ -783,50 +783,211 @@ def _assert_finding_arithmetic_invariant(
                 )
 
 
-# Money-looking figures in free prose (amount-less observed findings).
-_MONEY_FIGURE_RE = re.compile(
-    r"(?:"
-    r"(?:EUR|USD|GBP|CHF|€)\s*\d+(?:\.\d{2})?"
+# --- Prose money-figure parser (whole-token; fail closed on ambiguity) -----
+#
+# A span counts as money when:
+#   * it is adjacent to a currency marker (EUR/USD/GBP/CHF/€), or
+#   * it has exactly two decimal digits (`.` or `,`) and is not part of a
+#     date, version context, or identifier token.
+# Grouped thousands (space / nbsp / thin / narrow-nbsp / apostrophe / `.` /
+# `,`) are parsed as one number. Ambiguous forms refuse rather than matching
+# a suffix.
+_PROSE_GROUP_CHARS = "\u00a0\u2009\u202f'\u2019\u2018"
+_PROSE_NUM_BODY_RE = re.compile(
+    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+(?:[.,]\d{2})?"
     r"|"
-    r"\d+(?:\.\d{2})?\s*(?:EUR|USD|GBP|CHF|€)"
+    r"\d+[.,]\d{2}"
     r"|"
-    r"(?<![A-Za-z0-9.])\d+\.\d{2}(?![0-9])"
-    r")",
-    re.IGNORECASE,
+    r"\d+"
 )
-_MONEY_NUMBER_RE = re.compile(r"\d+(?:\.\d{2})?")
+_PROSE_CURRENCY_AMOUNT_RE = re.compile(
+    r"(?i)"
+    r"(?:(?P<cpre>EUR|USD|GBP|CHF|€)\s*(?P<npre>"
+    + _PROSE_NUM_BODY_RE.pattern
+    + r"))"
+    r"|"
+    r"(?:(?P<npost>"
+    + _PROSE_NUM_BODY_RE.pattern
+    + r")\s*(?P<cpost>EUR|USD|GBP|CHF|€))"
+)
+_PROSE_BARE_2DEC_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:"
+    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+[.,]\d{2}"
+    r"|"
+    r"\d+[.,]\d{2}"
+    r")"
+    r"(?![A-Za-z0-9_.-])"
+)
+_PROSE_DATE_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"
+    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+)
+_PROSE_VERSION_PREFIX_RE = re.compile(
+    r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*$"
+)
+
+
+def _parse_prose_money_number_body(body: str) -> Decimal:
+    """Parse one whole money-number token; refuse ambiguous forms."""
+    original = body
+    normalized = body.strip()
+    for ch in _PROSE_GROUP_CHARS:
+        normalized = normalized.replace(ch, " ")
+    normalized = re.sub(r" +", " ", normalized)
+    if not normalized:
+        raise OnlyWhenFindingError(
+            f"free prose contains invalid money figure {original!r}"
+        )
+
+    last_dot = normalized.rfind(".")
+    last_comma = normalized.rfind(",")
+    int_part: str
+    frac_part: str
+
+    if last_dot >= 0 and last_comma >= 0:
+        if last_dot > last_comma:
+            # US-style 1,234.56
+            frac = normalized[last_dot + 1 :]
+            left = normalized[:last_dot]
+            if not (frac.isdigit() and len(frac) == 2):
+                raise OnlyWhenFindingError(
+                    f"ambiguous money figure {original!r}"
+                )
+            int_part = left.replace(",", "").replace(" ", "")
+            frac_part = frac
+        else:
+            # EU-style 1.234,56
+            frac = normalized[last_comma + 1 :]
+            left = normalized[:last_comma]
+            if not (frac.isdigit() and len(frac) == 2):
+                raise OnlyWhenFindingError(
+                    f"ambiguous money figure {original!r}"
+                )
+            int_part = left.replace(".", "").replace(" ", "")
+            frac_part = frac
+    elif last_comma >= 0:
+        frac = normalized[last_comma + 1 :]
+        left = normalized[:last_comma]
+        if frac.isdigit() and len(frac) == 2:
+            int_part = left.replace(".", "").replace(" ", "")
+            frac_part = frac
+        else:
+            # e.g. 1,234 with no clear decimal → refuse (do not take suffix)
+            raise OnlyWhenFindingError(
+                f"ambiguous money figure {original!r}"
+            )
+    elif last_dot >= 0:
+        frac = normalized[last_dot + 1 :]
+        left = normalized[:last_dot]
+        if frac.isdigit() and len(frac) == 2:
+            int_part = left.replace(",", "").replace(" ", "")
+            frac_part = frac
+        else:
+            # e.g. 1.234 (thousands vs decimals) → refuse
+            raise OnlyWhenFindingError(
+                f"ambiguous money figure {original!r}"
+            )
+    else:
+        int_part = normalized.replace(" ", "")
+        frac_part = "00"
+
+    if not int_part.isdigit():
+        raise OnlyWhenFindingError(
+            f"ambiguous money figure {original!r}"
+        )
+    try:
+        return _require_money_amount(
+            Decimal(f"{int_part}.{frac_part}"), "prose amount"
+        )
+    except OnlyWhenFindingError as exc:
+        raise OnlyWhenFindingError(
+            f"free prose contains invalid money figure {original!r}"
+        ) from exc
+
+
+def _prose_range_excluded(
+    start: int, end: int, excluded: Sequence[tuple[int, int]]
+) -> bool:
+    for ex_start, ex_end in excluded:
+        if start < ex_end and end > ex_start:
+            return True
+    return False
+
+
+def _prose_identifier_boundary(text: str, start: int, end: int) -> bool:
+    """True when the span is glued to an identifier-like character."""
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_-"):
+        return True
+    if end < len(text) and (text[end].isalnum() or text[end] in "_-"):
+        return True
+    return False
+
+
+def _prose_version_context(text: str, start: int) -> bool:
+    return _PROSE_VERSION_PREFIX_RE.search(text[:start]) is not None
 
 
 def _money_figures_in_text(text: str) -> list[Decimal]:
-    """Parse money-looking figures from free prose (cent-aligned Decimals)."""
+    """Extract money figures from free prose (whole tokens; fail closed)."""
     if not isinstance(text, str) or not text:
         return []
+
+    excluded = [(m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)]
+    covered: list[tuple[int, int]] = []
     out: list[Decimal] = []
-    for match in _MONEY_FIGURE_RE.finditer(text):
-        num = _MONEY_NUMBER_RE.search(match.group(0))
-        if num is None:
+
+    def _cover(start: int, end: int) -> bool:
+        for c_start, c_end in covered:
+            if start < c_end and end > c_start:
+                return True
+        covered.append((start, end))
+        return False
+
+    for match in _PROSE_CURRENCY_AMOUNT_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if _prose_range_excluded(start, end, excluded):
             continue
-        try:
-            out.append(_require_money_amount(Decimal(num.group(0)), "prose amount"))
-        except OnlyWhenFindingError:
-            raise OnlyWhenFindingError(
-                f"free prose contains invalid money figure {num.group(0)!r}"
-            ) from None
+        if _prose_identifier_boundary(text, start, end):
+            continue
+        if _prose_version_context(text, start):
+            continue
+        body = match.group("npre") or match.group("npost")
+        if body is None:
+            continue
+        if _cover(start, end):
+            continue
+        out.append(_parse_prose_money_number_body(body))
+
+    for match in _PROSE_BARE_2DEC_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if _prose_range_excluded(start, end, excluded):
+            continue
+        if _prose_identifier_boundary(text, start, end):
+            continue
+        if _prose_version_context(text, start):
+            continue
+        if _cover(start, end):
+            continue
+        out.append(_parse_prose_money_number_body(match.group(0)))
+
     return out
 
 
-def _assert_amountless_observed_prose_money(finding: Finding) -> None:
-    """Amount-less observed findings: prose money figures must match a cite.
+def _assert_prose_money_figures(finding: Finding) -> None:
+    """Prose money figures must equal ``finding.amount`` or a cited amount.
 
-    Simple fail-closed gate so title/summary/expression/labels cannot claim
-    ``99.00`` / ``EUR 99`` when ``finding.amount`` is unset. Figures must
-    equal one of the cited evidence amounts.
+    Applies to ``observed`` and ``estimate`` findings (with or without a
+    structured ``amount``). ``uncertain_merchant_match`` is excluded: its
+    structured calculation already binds amounts, and free-prose hedging is
+    expected without claiming a verified total.
     """
-    if finding.amount is not None:
-        return
-    if finding.certainty != CERTAINTY_OBSERVED:
+    if finding.certainty not in {CERTAINTY_OBSERVED, CERTAINTY_ESTIMATE}:
         return
     allowed = {cite.amount for cite in finding.evidence}
+    if finding.amount is not None:
+        allowed.add(finding.amount)
     fields: list[tuple[str, str]] = [
         ("title", finding.title),
         ("summary", finding.summary),
@@ -841,7 +1002,8 @@ def _assert_amountless_observed_prose_money(finding: Finding) -> None:
             if figure not in allowed:
                 raise OnlyWhenFindingError(
                     f"{label} contains money figure {_decimal_str(figure)} "
-                    "that does not match any cited evidence amount"
+                    "that does not match finding.amount or any cited "
+                    "evidence amount"
                 )
 
 
@@ -889,7 +1051,7 @@ def _assert_finding_invariants(finding: Finding) -> None:
     if finding.amount is not None:
         _require_money_amount(finding.amount, "amount")
     _assert_finding_arithmetic_invariant(finding)
-    _assert_amountless_observed_prose_money(finding)
+    _assert_prose_money_figures(finding)
     _assert_finding_prose_gates(finding)
 
 
