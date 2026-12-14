@@ -32,8 +32,9 @@ from tests.helpers import ROOT, SRC, approve
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from runspecimen.approve import CONFIRM_PHRASE  # noqa: E402
+from runspecimen.approve import CONFIRM_PHRASE, latest_approval_event  # noqa: E402
 from runspecimen.certificate import CertificateError  # noqa: E402
+from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
     MODE_PROTECTED,
@@ -41,6 +42,7 @@ from runspecimen.coverage_status import (  # noqa: E402
     evaluate_coverage_status,
 )
 from runspecimen.dashboard import make_handler  # noqa: E402
+from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_AUTHORIZE_STATES,
     ACTIVITY_EXECUTE_STATES,
@@ -54,6 +56,7 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_STATE_VERIFIED,
     ACTIVITY_VERIFY_STATES,
     OnlyWhenActivityError,
+    _recheck_live_after_under_lease,
     activity_authorized,
     activity_awaiting_auth,
     activity_executed,
@@ -72,9 +75,15 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
     DEFAULT_RUN_ID,
+    PROMOTE_COMPLETED_EVENT,
+    PROMOTE_STARTED_EVENT,
     prepare_budget_approve_binding,
     run_budget_patch_after_approval,
 )
+from runspecimen.paths import run_state_dir  # noqa: E402
+from runspecimen.postflight import postflight  # noqa: E402
+from runspecimen.preflight import preflight  # noqa: E402
+from runspecimen.run import run_contract  # noqa: E402
 from runspecimen.onlywhen_budget import (  # noqa: E402
     DEFAULT_BUDGET_AFTER_RELPATH,
     DEFAULT_BUDGET_BEFORE_RELPATH,
@@ -346,6 +355,140 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(view.verified)
         self.assertFalse(activity_state_is_verified(view))
         self.assertEqual(self.live_path.read_bytes(), before_bytes)
+
+    def test_promote_before_postflight_refuses_to_seal(self) -> None:
+        # Reviewer probe: promote_* before certificate_issued must not seal.
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
+        body = {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": after_digest,
+        }
+        log = EventLog.for_state_dir(state_dir)
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+        postflight(contract_path=contract_path, workspace=self.ws)
+        # Make live look promoted so financial check is not the refusal reason.
+        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertFalse(view.verified)
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+
+    def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        body = {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": _sha256_file(self.live_path),
+        }
+        log = EventLog.for_state_dir(state_dir)
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+
+    def test_missing_promote_trail_refuses_to_seal(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        postflight(contract_path=contract_path, workspace=self.ws)
+        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"promote_started|promote_completed|outcome check",
+        )
+        self.assertFalse(
+            activity_state_is_verified(
+                activity_executed(binding, promote_completed_event_hash="a" * 64)
+            )
+        )
+
+    def test_empty_after_digest_toctou_refuses_to_seal(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        real_lookup = __import__(
+            "runspecimen.onlywhen_activity",
+            fromlist=["lookup_promote_events_for_binding"],
+        ).lookup_promote_events_for_binding
+
+        class _EmptyDigestCompleted:
+            def __init__(self, real) -> None:
+                self.event_hash = real.event_hash
+                body = dict(real.body) if isinstance(real.body, dict) else {}
+                body["after_digest"] = ""
+                self.body = body
+
+        def _lookup_empty_digest(*args, **kwargs):
+            started, completed = real_lookup(*args, **kwargs)
+            self.assertIsNotNone(completed)
+            return started, _EmptyDigestCompleted(completed)
+
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            side_effect=_lookup_empty_digest,
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_recheck_fails_closed_when_after_digest_missing(self) -> None:
+        self._prepare_approve_and_promote()
+        ok, reason = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": ""},
+            byte_limit=1_048_576,
+        )
+        self.assertFalse(ok)
+        self.assertIsNotNone(reason)
+        self.assertRegex(str(reason).lower(), r"after_digest|missing|refuse")
 
     def test_transition_record_tracks_authorize_execute_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()

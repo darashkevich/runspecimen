@@ -225,6 +225,103 @@ class TestCertificatePromoteTrail(RunSpecimenTestCase):
             verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
         self.assertRegex(str(ctx.exception).lower(), r"match|binding|foreign")
 
+    def test_require_trailing_promote_refuses_plain_receipt(self) -> None:
+        cpath = self._happy_path()
+        contract = load_contract(cpath)
+        # Default mode still accepts plain receipts.
+        plain = verify_run_receipt(
+            workspace=self.ws,
+            campaign_id="camp",
+            run_id="run-a",
+            contract=contract,
+            require_live_provenance=True,
+        )
+        self.assertTrue(plain["ok"])
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(
+                workspace=self.ws,
+                campaign_id="camp",
+                run_id="run-a",
+                contract=contract,
+                require_live_provenance=True,
+                require_trailing_promote=True,
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"exact bound trailing promote|promote_started|promote_completed",
+        )
+
+    def test_require_trailing_promote_refuses_started_only(self) -> None:
+        cpath = self._happy_path()
+        self._append_bound_promote(started_only=True)
+        contract = load_contract(cpath)
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(
+                workspace=self.ws,
+                campaign_id="camp",
+                run_id="run-a",
+                contract=contract,
+                require_trailing_promote=True,
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"exact bound trailing promote|only")
+
+    def test_require_trailing_promote_accepts_started_then_completed(self) -> None:
+        cpath = self._happy_path()
+        self._append_bound_promote()
+        contract = load_contract(cpath)
+        result = verify_run_receipt(
+            workspace=self.ws,
+            campaign_id="camp",
+            run_id="run-a",
+            contract=contract,
+            require_live_provenance=True,
+            require_trailing_promote=True,
+        )
+        self.assertTrue(result["ok"])
+
+    def test_require_trailing_promote_refuses_promote_before_certificate(self) -> None:
+        # Reviewer probe shape: promote_* appended before postflight leaves an
+        # empty trailing trail; require mode must refuse (plain verify still ok).
+        cpath = write_contract(self.ws, "contract.json", base_contract())
+        approve(self.ws, cpath)
+        preflight(contract_path=cpath, workspace=self.ws)
+        run_contract(contract_path=cpath, workspace=self.ws)
+        state_dir = run_state_dir(self.ws, "camp", "run-a")
+        log = EventLog.for_state_dir(state_dir)
+        approval = latest_approval_event(state_dir)
+        assert approval is not None
+        contract = load_contract(cpath)
+        body = _promote_body(
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+            approval_event_hash=str(approval.event_hash),
+            contract_hash=contract.contract_hash,
+        )
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+        postflight(contract_path=cpath, workspace=self.ws)
+        plain = verify_run_receipt(
+            workspace=self.ws,
+            campaign_id="camp",
+            run_id="run-a",
+            contract=contract,
+            require_live_provenance=True,
+        )
+        self.assertTrue(plain["ok"])
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(
+                workspace=self.ws,
+                campaign_id="camp",
+                run_id="run-a",
+                contract=contract,
+                require_live_provenance=True,
+                require_trailing_promote=True,
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"only after certificate_issued|exact bound trailing promote|trailing",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
