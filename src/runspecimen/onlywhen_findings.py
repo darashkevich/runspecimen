@@ -15,16 +15,16 @@ CSV loads reuse ``onlywhen_snapshots.read_workspace_relpath_bytes`` via
 Prose / serializer gate
 -----------------------
 Free-text prose (title, summary, labels, calculation expression / step
-labels) is **allowlisted** after NFKC to ASCII printable, the euro sign, and
-Latin-1 Supplement / Latin Extended-A **letters**. Disallowed scripts and
-symbol sets fail closed. An alphanumeric **skeleton** check (kept on top)
-refuses banned claim phrases such as \"verified savings\", including when
-split across fields. Joint checks (construct / serialize / deserialize):
-(1) each non-evidence string alone; (2) full payload-walk concat; (3)
-prose-only concat in **canonical render order**
-(``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
-step labels) plus every contiguous sliding window of that list;
-(4) ordered pairs over the payload-walk strings **in both concat
+labels) is **allowlisted** after NFKC to ASCII printable, the euro and
+pound signs, and Latin-1 Supplement / Latin Extended-A **letters**.
+Disallowed scripts and symbol sets fail closed. An alphanumeric
+**skeleton** check (kept on top) refuses banned claim phrases such as
+\"verified savings\", including when split across fields. Joint checks
+(construct / serialize / deserialize): (1) each non-evidence string alone;
+(2) full payload-walk concat; (3) prose-only concat in **canonical render
+order** (``finding_id``, ``title``, ``summary``, ``labels``,
+``expression``, step labels) plus every contiguous sliding window of that
+list; (4) ordered pairs over the payload-walk strings **in both concat
 directions**. Renderers must display prose in that canonical order.
 Reassembly across 3+ non-adjacent, out-of-render-order fields is an
 accepted residual. Mentions such as \"Not verified savings\" are
@@ -786,47 +786,131 @@ def _assert_finding_arithmetic_invariant(
 # --- Prose money-figure parser (whole-token; fail closed on ambiguity) -----
 #
 # A span counts as money when:
-#   * it is adjacent to a currency marker (EUR/USD/GBP/CHF/€), or
+#   * it is adjacent to a currency marker (EUR/USD/GBP/CHF/€/$/£), or
 #   * it has exactly two decimal digits (`.` or `,`) and is not part of a
-#     date, version context, or identifier token.
+#     date, version context, or identifier token, or
+#   * it is an unambiguous grouped integer (``1 234``, ``1,234``) that must
+#     match a cite/amount or refuse.
 # Grouped thousands (space / nbsp / thin / narrow-nbsp / apostrophe / `.` /
 # `,`) are parsed as one number. Ambiguous forms refuse rather than matching
-# a suffix.
+# a suffix. Patterns use ASCII digits ``[0-9]`` only (Unicode digits refuse
+# via the prose allowlist / do not parse as money). Signed prose figures
+# (leading ``-``, trailing ``-``, or parentheses) are refused — amounts are
+# non-negative. When a currency marker is present it must match
+# ``finding.currency``.
 _PROSE_GROUP_CHARS = "\u00a0\u2009\u202f'\u2019\u2018"
-_PROSE_NUM_BODY_RE = re.compile(
-    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+(?:[.,]\d{2})?"
+_PROSE_GROUP_CLASS = r"\s\u00a0\u2009\u202f'\u2019\u2018.,"
+_PROSE_CUR_MARK = r"EUR|USD|GBP|CHF|€|\$|£"
+_PROSE_CURRENCY_SYMBOL_TO_CODE: dict[str, str] = {
+    "EUR": "EUR",
+    "USD": "USD",
+    "GBP": "GBP",
+    "CHF": "CHF",
+    "€": "EUR",
+    "$": "USD",
+    "£": "GBP",
+}
+# ASCII digits only — do not use ``\d`` (would match Arabic-Indic etc.).
+_PROSE_NUM_BODY = (
+    r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+(?:[.,][0-9]{2})?"
     r"|"
-    r"\d+[.,]\d{2}"
+    r"[0-9]+[.,][0-9]{2}"
     r"|"
-    r"\d+"
+    r"[0-9]+"
 )
+_PROSE_NUM_BODY_RE = re.compile(_PROSE_NUM_BODY)
 _PROSE_CURRENCY_AMOUNT_RE = re.compile(
     r"(?i)"
-    r"(?:(?P<cpre>EUR|USD|GBP|CHF|€)\s*(?P<npre>"
-    + _PROSE_NUM_BODY_RE.pattern
+    r"(?:(?P<cpre>"
+    + _PROSE_CUR_MARK
+    + r")\s*(?P<npre>"
+    + _PROSE_NUM_BODY
     + r"))"
     r"|"
     r"(?:(?P<npost>"
-    + _PROSE_NUM_BODY_RE.pattern
-    + r")\s*(?P<cpost>EUR|USD|GBP|CHF|€))"
+    + _PROSE_NUM_BODY
+    + r")\s*(?P<cpost>"
+    + _PROSE_CUR_MARK
+    + r"))"
 )
 _PROSE_BARE_2DEC_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])"
     r"(?:"
-    r"\d{1,3}(?:[\s\u00a0\u2009\u202f'\u2019\u2018.,]\d{3})+[.,]\d{2}"
+    r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+[.,][0-9]{2}"
     r"|"
-    r"\d+[.,]\d{2}"
+    r"[0-9]+[.,][0-9]{2}"
     r")"
     r"(?![A-Za-z0-9_.-])"
 )
+# Bare grouped integers without a decimal part (``1 234``, ``1,234``).
+_PROSE_BARE_GROUPED_INT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+"
+    r"(?![A-Za-z0-9_.,])"
+)
+# Signed / parenthesized money — domain is non-negative; refuse these forms.
+# Identifier-glued hyphens (``charge-99.00``) are excluded via lookbehind.
+_PROSE_SIGNED_MONEY_RE = re.compile(
+    r"(?i)"
+    r"(?:"
+    # currency then leading minus then number
+    r"(?:" + _PROSE_CUR_MARK + r")\s*-\s*(?:" + _PROSE_NUM_BODY + r")"
+    r"|"
+    # leading minus then number then currency
+    r"-\s*(?:" + _PROSE_NUM_BODY + r")\s*(?:" + _PROSE_CUR_MARK + r")"
+    r"|"
+    # leading minus then bare two-decimal / grouped money number
+    r"(?<![A-Za-z0-9_])-\s*(?:"
+    r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+[.,][0-9]{2}"
+    r"|"
+    r"[0-9]+[.,][0-9]{2}"
+    r"|"
+    r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+"
+    r")"
+    r"|"
+    # trailing minus after a money-like number (currency-adjacent or bare)
+    r"(?:"
+    r"(?:" + _PROSE_CUR_MARK + r")\s*(?:" + _PROSE_NUM_BODY + r")"
+    r"|"
+    r"(?:" + _PROSE_NUM_BODY + r")\s*(?:" + _PROSE_CUR_MARK + r")"
+    r"|"
+    r"(?<![A-Za-z0-9_.-])(?:[0-9]+[.,][0-9]{2}"
+    r"|[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+(?:[.,][0-9]{2})?)"
+    r")"
+    r"-(?![A-Za-z0-9_])"
+    r"|"
+    # parentheses around a money number, optional currency before/after
+    r"(?:(?:" + _PROSE_CUR_MARK + r")\s*)?"
+    r"\(\s*(?:" + _PROSE_NUM_BODY + r")\s*\)"
+    r"(?:\s*(?:" + _PROSE_CUR_MARK + r"))?"
+    r")"
+)
 _PROSE_DATE_RE = re.compile(
-    r"\b\d{4}-\d{2}-\d{2}\b"
-    r"|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"
-    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b"
+    r"|\b[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4}\b"
+    r"|\b[0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4}\b"
 )
 _PROSE_VERSION_PREFIX_RE = re.compile(
     r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*$"
 )
+
+
+def _ascii_digit_str(value: str) -> bool:
+    """True when ``value`` is non-empty and contains only ASCII digits."""
+    return bool(value) and all("0" <= ch <= "9" for ch in value)
+
+
+def _map_prose_currency_marker(marker: str) -> str:
+    """Map a prose currency marker to an ISO code; refuse unknowns."""
+    key = marker.strip()
+    mapped = _PROSE_CURRENCY_SYMBOL_TO_CODE.get(key)
+    if mapped is None:
+        mapped = _PROSE_CURRENCY_SYMBOL_TO_CODE.get(key.upper())
+    if mapped is None:
+        raise OnlyWhenFindingError(
+            f"unrecognized prose currency marker {marker!r}"
+        )
+    return mapped
 
 
 def _parse_prose_money_number_body(body: str) -> Decimal:
@@ -851,7 +935,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             # US-style 1,234.56
             frac = normalized[last_dot + 1 :]
             left = normalized[:last_dot]
-            if not (frac.isdigit() and len(frac) == 2):
+            if not (_ascii_digit_str(frac) and len(frac) == 2):
                 raise OnlyWhenFindingError(
                     f"ambiguous money figure {original!r}"
                 )
@@ -861,7 +945,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             # EU-style 1.234,56
             frac = normalized[last_comma + 1 :]
             left = normalized[:last_comma]
-            if not (frac.isdigit() and len(frac) == 2):
+            if not (_ascii_digit_str(frac) and len(frac) == 2):
                 raise OnlyWhenFindingError(
                     f"ambiguous money figure {original!r}"
                 )
@@ -870,7 +954,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
     elif last_comma >= 0:
         frac = normalized[last_comma + 1 :]
         left = normalized[:last_comma]
-        if frac.isdigit() and len(frac) == 2:
+        if _ascii_digit_str(frac) and len(frac) == 2:
             int_part = left.replace(".", "").replace(" ", "")
             frac_part = frac
         else:
@@ -881,7 +965,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
     elif last_dot >= 0:
         frac = normalized[last_dot + 1 :]
         left = normalized[:last_dot]
-        if frac.isdigit() and len(frac) == 2:
+        if _ascii_digit_str(frac) and len(frac) == 2:
             int_part = left.replace(",", "").replace(" ", "")
             frac_part = frac
         else:
@@ -893,7 +977,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
         int_part = normalized.replace(" ", "")
         frac_part = "00"
 
-    if not int_part.isdigit():
+    if not _ascii_digit_str(int_part):
         raise OnlyWhenFindingError(
             f"ambiguous money figure {original!r}"
         )
@@ -917,10 +1001,15 @@ def _prose_range_excluded(
 
 
 def _prose_identifier_boundary(text: str, start: int, end: int) -> bool:
-    """True when the span is glued to an identifier-like character."""
-    if start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_-"):
+    """True when the span is glued to an identifier-like character.
+
+    Hyphen is **not** an identifier glue here: money-adjacent ``-`` is a
+    sign (handled by the signed-money refuse path). Identifier forms such
+    as ``charge-99.00`` stay excluded via lookbehind on bare patterns.
+    """
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
         return True
-    if end < len(text) and (text[end].isalnum() or text[end] in "_-"):
+    if end < len(text) and (text[end].isalnum() or text[end] == "_"):
         return True
     return False
 
@@ -929,14 +1018,35 @@ def _prose_version_context(text: str, start: int) -> bool:
     return _PROSE_VERSION_PREFIX_RE.search(text[:start]) is not None
 
 
-def _money_figures_in_text(text: str) -> list[Decimal]:
-    """Extract money figures from free prose (whole tokens; fail closed)."""
+def _assert_no_signed_prose_money(
+    text: str, excluded: Sequence[tuple[int, int]]
+) -> None:
+    """Refuse signed / parenthesized money figures (domain is non-negative)."""
+    for match in _PROSE_SIGNED_MONEY_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if _prose_range_excluded(start, end, excluded):
+            continue
+        if _prose_version_context(text, start):
+            continue
+        # Identifier-glued leading hyphen (charge-99.00) is not signed money.
+        if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+            continue
+        raise OnlyWhenFindingError(
+            "free prose contains signed money figure "
+            f"{match.group(0)!r}; amounts must be non-negative"
+        )
+
+
+def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
+    """Extract ``(amount, currency_or_None)`` from free prose (fail closed)."""
     if not isinstance(text, str) or not text:
         return []
 
     excluded = [(m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)]
+    _assert_no_signed_prose_money(text, excluded)
+
     covered: list[tuple[int, int]] = []
-    out: list[Decimal] = []
+    out: list[tuple[Decimal, str | None]] = []
 
     def _cover(start: int, end: int) -> bool:
         for c_start, c_end in covered:
@@ -954,11 +1064,17 @@ def _money_figures_in_text(text: str) -> list[Decimal]:
         if _prose_version_context(text, start):
             continue
         body = match.group("npre") or match.group("npost")
-        if body is None:
+        marker = match.group("cpre") or match.group("cpost")
+        if body is None or marker is None:
             continue
         if _cover(start, end):
             continue
-        out.append(_parse_prose_money_number_body(body))
+        out.append(
+            (
+                _parse_prose_money_number_body(body),
+                _map_prose_currency_marker(marker),
+            )
+        )
 
     for match in _PROSE_BARE_2DEC_RE.finditer(text):
         start, end = match.start(), match.end()
@@ -970,7 +1086,19 @@ def _money_figures_in_text(text: str) -> list[Decimal]:
             continue
         if _cover(start, end):
             continue
-        out.append(_parse_prose_money_number_body(match.group(0)))
+        out.append((_parse_prose_money_number_body(match.group(0)), None))
+
+    for match in _PROSE_BARE_GROUPED_INT_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if _prose_range_excluded(start, end, excluded):
+            continue
+        if _prose_identifier_boundary(text, start, end):
+            continue
+        if _prose_version_context(text, start):
+            continue
+        if _cover(start, end):
+            continue
+        out.append((_parse_prose_money_number_body(match.group(0)), None))
 
     return out
 
@@ -978,12 +1106,16 @@ def _money_figures_in_text(text: str) -> list[Decimal]:
 def _assert_prose_money_figures(finding: Finding) -> None:
     """Prose money figures must equal ``finding.amount`` or a cited amount.
 
-    Applies to ``observed`` and ``estimate`` findings (with or without a
-    structured ``amount``). ``uncertain_merchant_match`` is excluded: its
-    structured calculation already binds amounts, and free-prose hedging is
-    expected without claiming a verified total.
+    Applies to ``observed``, ``estimate``, and ``uncertain_merchant_match``
+    findings (with or without a structured ``amount``). Hedging words are
+    allowed; mismatched money figures refuse. When a currency marker is
+    present in prose it must match ``finding.currency``.
     """
-    if finding.certainty not in {CERTAINTY_OBSERVED, CERTAINTY_ESTIMATE}:
+    if finding.certainty not in {
+        CERTAINTY_OBSERVED,
+        CERTAINTY_ESTIMATE,
+        CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+    }:
         return
     allowed = {cite.amount for cite in finding.evidence}
     if finding.amount is not None:
@@ -998,7 +1130,15 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     for index, step in enumerate(finding.calculation.steps):
         fields.append((f"calculation.steps[{index}].label", step.label))
     for label, text in fields:
-        for figure in _money_figures_in_text(text):
+        for figure, prose_currency in _money_figures_in_text(text):
+            if (
+                prose_currency is not None
+                and prose_currency != finding.currency
+            ):
+                raise OnlyWhenFindingError(
+                    f"{label} contains currency {prose_currency} that does "
+                    f"not match finding.currency {finding.currency}"
+                )
             if figure not in allowed:
                 raise OnlyWhenFindingError(
                     f"{label} contains money figure {_decimal_str(figure)} "
@@ -1132,8 +1272,10 @@ def _is_allowed_prose_char(ch: str) -> bool:
     # ASCII printable (space through ~), including digits and punctuation.
     if 0x20 <= code <= 0x7E:
         return True
-    # Euro sign (explicitly allowed for money copy).
+    # Euro / pound signs (explicitly allowed for money copy).
     if ch == "€" or code == 0x20AC:
+        return True
+    if ch == "£" or code == 0x00A3:
         return True
     # Latin-1 Supplement letters only (U+00C0..U+00FF letter code points).
     if 0x00C0 <= code <= 0x00FF and ch.isalpha():
@@ -1153,8 +1295,8 @@ def _assert_prose_allowlist_only(text: Any, label: str) -> str:
             raise OnlyWhenFindingError(
                 f"{label} contains disallowed character {ch!r} "
                 f"(U+{ord(ch):04X}) after NFKC; free-text prose allows only "
-                "ASCII printable, the euro sign, and Latin-1 Supplement / "
-                "Latin Extended-A letters"
+                "ASCII printable, the euro/pound signs, and Latin-1 "
+                "Supplement / Latin Extended-A letters"
             )
     return value
 
