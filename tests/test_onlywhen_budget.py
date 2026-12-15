@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 import unittest
 from decimal import Decimal
@@ -1217,6 +1219,8 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
     def test_p2a_bind_error_omits_amounts(self) -> None:
         # Force amount-mismatch bind path; card wrapper must not echo money
         # on the message, __cause__, __context__, or formatted traceback.
+        # Seal evidence_hashes to the mutated bytes so hash check passes and
+        # the bind amount-mismatch path is what refuses.
         ws = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
         stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
@@ -1224,12 +1228,14 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         csv_text = (
             ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
         ).read_text(encoding="utf-8")
-        (stmt / "november-charges.csv").write_text(
-            csv_text.replace("12.00", "999.00", 1), encoding="utf-8"
-        )
-        proposal = parse_proposal(
-            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
-        )
+        mutated = csv_text.replace("12.00", "999.00", 1)
+        mutated_bytes = mutated.encode("utf-8")
+        (stmt / "november-charges.csv").write_bytes(mutated_bytes)
+        raw_proposal = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw_proposal["evidence_hashes"] = {
+            "november-charges.csv": hashlib.sha256(mutated_bytes).hexdigest()
+        }
+        proposal = parse_proposal(raw_proposal)
         finding = findings_from_fixture_pack(ROOT)[0]
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
@@ -1250,6 +1256,163 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         )
         self.assertNotIn("999.00", formatted)
         self.assertNotIn("12.00", formatted)
+
+    def test_p2_evidence_hashes_refuse_changed_csv_same_amounts(self) -> None:
+        # Sealed evidence_hashes must match nofollow-loaded bytes; a CSV with
+        # identical amounts but different bytes must refuse (fails on 6484176).
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        (stmt / "november-charges.csv").write_text(
+            csv_text + "\n", encoding="utf-8"
+        )
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        sealed = proposal.evidence_hashes["november-charges.csv"]
+        self.assertEqual(
+            sealed,
+            hashlib.sha256(
+                (
+                    ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+                ).read_bytes()
+            ).hexdigest(),
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(finding,), workspace=ws
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"evidence_hashes|does not match sealed",
+        )
+
+    def test_p2_card_claim_check_near_linear_for_300_lines(self) -> None:
+        # Cubic window loop on 6484176 took ~33s for 300 lines; near-linear
+        # joint helpers must finish well under a few seconds.
+        lines = [
+            (f"f{i}", f"observation note line number {i} about dining")
+            for i in range(300)
+        ]
+        t0 = time.perf_counter()
+        budget_mod._assert_card_rendered_claim_skeleton(lines)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 2.0, f"claim check too slow: {elapsed:.3f}s")
+
+    def test_p3_typed_budget_patch_direct_construction_enforces_schema(self) -> None:
+        # Direct TypedBudgetPatch(schema_version=999) skipped parser on 6484176.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            TypedBudgetPatch(
+                schema_version=999,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"schema_version|unsupported")
+
+    def test_p3_typed_budget_patch_direct_construction_enforces_contract(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION + 99,
+            )
+        self.assertIn("contract_version", str(ctx.exception).lower())
+
+    def test_p3_typed_budget_patch_direct_construction_enforces_category(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id="",
+                currency="EUR",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        self.assertIn("category_id", str(ctx.exception).lower())
+
+    def test_p3_card_claim_maps_allowlist_and_length_distinctly(self) -> None:
+        # 6484176 mapped every FindingError to forbidden-claim language.
+        allow_err = OnlyWhenFindingError(
+            "card.finding_prose contains disallowed character '\\x01' "
+            "(U+0001) after NFKC; free-text prose allows only ASCII; got 1.00"
+        )
+        length_err = OnlyWhenFindingError(
+            "card.finding_prose exceeds max length 16384 characters; saw 999.00"
+        )
+
+        def _boom_allow(*_a, **_k):  # noqa: ANN001
+            raise allow_err
+
+        real = budget_mod.assert_user_visible_finding_text
+        budget_mod.assert_user_visible_finding_text = _boom_allow  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "assert_user_visible_finding_text", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_a:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Observation"),)
+            )
+        msg_a = str(ctx_a.exception).lower()
+        self.assertIn("allowlist", msg_a)
+        self.assertNotIn("forbidden claim", msg_a)
+        self._assert_amount_free_exception(ctx_a.exception)
+
+        def _boom_len(*_a, **_k):  # noqa: ANN001
+            raise length_err
+
+        budget_mod.assert_user_visible_finding_text = _boom_len  # type: ignore[method-assign]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_l:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Observation"),)
+            )
+        msg_l = str(ctx_l.exception).lower()
+        self.assertIn("max length", msg_l)
+        self.assertNotIn("forbidden claim", msg_l)
+        self._assert_amount_free_exception(ctx_l.exception)
+
+    def test_p3_json_integer_signed_zero_refused_on_load(self) -> None:
+        # json.loads turns JSON -0 into int 0; string '-0' already refuses.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        rel = "docs/onlywhen/fixtures/budget/budget-negzero.json"
+        path = ws / rel
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            '      "limit_eur": -0\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "signed-zero-probe"\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            load_budget_document_nofollow(ws, rel)
+        self.assertRegex(str(ctx.exception).lower(), r"signed zero")
 
     def test_p2b_build_refuses_fabricated_citation(self) -> None:
         proposal = parse_proposal(
@@ -1531,7 +1694,14 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self._assert_amount_free_exception(ctx.exception)
 
     def test_p3_joint_claim_skeleton_amount_free(self) -> None:
-        # _assert_card_rendered_claim_skeleton wraps assert_user_visible (~958).
+        # Joint near-linear path must refuse cross-line claims without amounts.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Verified"), ("summary", "savings"))
+            )
+        self.assertIn("forbidden claim", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        # Mapping still amount-free when assert_user_visible raises claim+money.
         leak = OnlyWhenFindingError(
             "forbidden claim with money got 1.00 != 12.00 and 999.00"
         )
@@ -1544,12 +1714,12 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.addCleanup(
             lambda: setattr(budget_mod, "assert_user_visible_finding_text", real)
         )
-        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx2:
             budget_mod._assert_card_rendered_claim_skeleton(
-                (("title", "Verified"), ("summary", "savings"))
+                (("title", "Observation only"),)
             )
-        self.assertIn("forbidden claim", str(ctx.exception).lower())
-        self._assert_amount_free_exception(ctx.exception)
+        self.assertIn("forbidden claim", str(ctx2.exception).lower())
+        self._assert_amount_free_exception(ctx2.exception)
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
