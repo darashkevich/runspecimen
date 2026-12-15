@@ -388,7 +388,10 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         self.assertTrue((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).is_file())
 
         findings = findings_from_fixture_pack(ROOT)
-        card = build_proposal_card(proposal, findings=findings)
+        # Parent #133 requires workspace/evidence_index when findings are bound.
+        card = build_proposal_card(
+            proposal, findings=findings, workspace=ROOT
+        )
         opened = open_proposal_card(card, now_unix=NOW_UNIX)
         self.assertFalse(activity_state_is_verified(opened))
         self.assertFalse(opened.verified)

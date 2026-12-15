@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from runspecimen.atomic import (
     atomic_write_bytes,
+    atomic_write_bytes_via_dir_fd,
     atomic_write_json,
     atomic_write_text,
     read_json,
@@ -343,6 +345,41 @@ class TestAtomicWriteSymlinkEdgeCases(unittest.TestCase):
             with self.assertRaises(PathEscapeError) as ctx:
                 atomic_write_bytes(target, b"data")
             self.assertIn("symlink", str(ctx.exception).lower())
+
+
+class TestAtomicWriteBytesViaDirFd(unittest.TestCase):
+    """P3: temp mode 0o600 under umask 0; tmp_prefix leaf validation."""
+
+    def test_temp_created_mode_0600_under_umask_0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            old_umask = os.umask(0)
+            try:
+                dir_fd = os.open(str(td_path), os.O_RDONLY)
+                try:
+                    atomic_write_bytes_via_dir_fd(dir_fd, "leaf.bin", b"secret")
+                finally:
+                    os.close(dir_fd)
+                mode = stat.S_IMODE((td_path / "leaf.bin").stat().st_mode)
+                self.assertEqual(mode, 0o600)
+            finally:
+                os.umask(old_umask)
+
+    def test_tmp_prefix_refuses_slash_and_dotdot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            dir_fd = os.open(str(td_path), os.O_RDONLY)
+            try:
+                with self.assertRaises(PathEscapeError):
+                    atomic_write_bytes_via_dir_fd(
+                        dir_fd, "leaf.bin", b"x", tmp_prefix="../escape."
+                    )
+                with self.assertRaises(PathEscapeError):
+                    atomic_write_bytes_via_dir_fd(
+                        dir_fd, "leaf.bin", b"x", tmp_prefix="sub/dir."
+                    )
+            finally:
+                os.close(dir_fd)
 
 
 if __name__ == "__main__":
