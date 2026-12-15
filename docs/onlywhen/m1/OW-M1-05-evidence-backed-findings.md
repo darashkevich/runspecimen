@@ -81,16 +81,12 @@ refuses — including separators such as ``-:€12.00``, ``-_€12.00``,
 arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
 ``(€12.00 + €18.00 + €9.00)`` does not sign each addend.
 
-- **Currency markers:** known ISO 4217 letter codes adjacent to the
-  number (``EUR`` / ``JPY`` / ``CHF`` / …), unknown **uppercase**
-  3-letter tokens (``XYZ``, ``BTC``) which **refuse**, symbols ``€`` /
-  ``$`` / ``£`` / ``¥`` / ``₹`` / ``₩``, and letter-glued dollars
-  (``US$``, ``CA$``, ``A$``, ``HK$``, ``NZ$``). When a marker is present
-  it must match ``finding.currency`` (including after mapping symbols /
-  prefixes). Markers are not dropped to a bare amount when glued to
-  letters; mixed markers raise ``OnlyWhenFindingError``. **Documented
-  residual:** lowercase unknown 3-letter words (e.g. ``for 12.00``) are
-  not treated as currency markers — they collide with English.
+- **Currency markers:** only **known ISO 4217** letter codes adjacent to
+  the number (``EUR`` / ``JPY`` / ``CHF`` / …), symbols ``€`` / ``$`` /
+  ``£`` / ``¥`` / ``₹`` / ``₩``, and letter-glued dollars (``US$``,
+  ``CA$``, ``A$``, ``HK$``, ``NZ$``). Unknown 3-letter tokens (``XYZ``,
+  ``BTC``, ``INV``) are **not** markers. When a marker is present it must
+  match ``finding.currency``. Mixed markers raise ``OnlyWhenFindingError``.
 - **Bare two-decimal** forms (``.`` or ``,``) and **bare grouped
   integers** (``1 234``, ``1,234``) count when they are not part of a
   date, version context, or identifier token; they must match a
@@ -98,12 +94,30 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
 - **Grouping** (space, NBSP, thin/narrow space, apostrophe, ``.`` / ``,``
   thousands) is consumed as one number. Ambiguous forms such as
   ``EUR 1,234`` **refuse** rather than matching a suffix.
-- **Non-money exclusions:** dotted / slashed / ISO dates; version-like
-  figures after ``schema`` / ``version`` / ``ver`` / ``v``; identifier-
-  glued tokens such as ``charge-99.00``. Formula prose like
-  ``(€12.00 + €18.00 + €9.00)`` does **not** treat the outer parentheses
-  as a sign on each addend. Unicode digits do not parse as money
-  (``[0-9]`` only; allowlist also refuses them in free prose).
+- **Non-money exclusions (parser):** dotted / slashed / ISO dates;
+  version-like figures after ``schema`` / ``version`` / ``ver`` / ``v``;
+  identifier-glued tokens such as ``charge-99.00`` (not extracted as
+  money). Formula prose like ``(€12.00 + €18.00 + €9.00)`` does **not**
+  treat the outer parentheses as a sign on each addend. Unicode digits do
+  not parse as money (``[0-9]`` only; prose allowlist also refuses them).
+- **Parser-independent digit allowlist (backstop):** after NFKC, blank
+  **only** (a) spans of extracted and amount-validated money figures,
+  (b) tokens that **exactly** equal an allowed citation/row id, and
+  (c) validated calendar dates (digit-bounded) whose match is followed by
+  end of text, whitespace, or punctuation from ``. , ; : ! ? ) ]`` that
+  is **not** itself followed by a digit (optional whitespace between
+  punct and digit). A date directly followed by a digit or by a
+  separator+digit is **not** blanked. There is **no** letter-led /
+  ``#``-led identifier blanking and **no** invoice numeric-ref blanking:
+  uncited invoice/order numbers in prose refuse (cite the row id instead).
+  Then **any remaining digit** refuses, except a standalone integer of
+  **1–2 digits with no leading zero** whose nearest non-space neighbours
+  are not a digit, a currency symbol or ISO code, or one of
+  ``. , · ' - /``, and that is not directly attached to letters. A ``:``
+  before the integer is fine (``Summary: 1 merchant, €12.00``).
+  Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``) refuse.
+  Out of scope: ``999·00`` / ``999٫00`` (prose allowlist) and amounts as
+  words.
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via
