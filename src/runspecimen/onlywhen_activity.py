@@ -776,9 +776,12 @@ def verify_and_seal_budget_activity(
        missing ``after_digest`` fails closed)
 
     On verify failure after a completed promote, returns ``executed`` with
-    ``needs_reconciliation=True`` (side effect remains visible). Unknown
-    promote paths return ``outcome_unknown`` with reconciliation required.
-    Never types ``APPROVE``. Never mutates the live budget.
+    ``needs_reconciliation=True`` (side effect remains visible). Incomplete
+    promote trails (``promote_started`` alone, or orphan ``promote_completed``
+    without ``promote_started``) return ``outcome_unknown`` with
+    reconciliation required — same parity as ``derive_budget_activity_state``.
+    Never types ``APPROVE``. Never mutates the live budget. Never seals
+    verified on an incomplete or orphan promote trail.
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
@@ -824,10 +827,22 @@ def verify_and_seal_budget_activity(
             run_id=contract.run_id,
         )
 
+    if completed is not None and started is None:
+        # Orphan promote_completed without promote_started — never seal
+        # verified (parity with derive_budget_activity_state).
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
+
     if completed is None or started is None:
+        # Defensive: both incomplete-trail branches handled above.
         raise OnlyWhenActivityError(
             "Outcome Check requires chained promote_started and "
-            "promote_completed (promote_started alone is not enough to seal)"
+            "promote_completed; incomplete promote trail cannot seal"
         )
 
     completed_body = completed.body if isinstance(completed.body, dict) else {}
