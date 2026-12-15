@@ -106,19 +106,23 @@ def atomic_write_bytes_via_dir_fd(
                 written += n
             os.fsync(fd)
         finally:
-            os.close(fd)
+            # Release ownership before close so a raising close() cannot be
+            # retried by the outer cleanup (never double-close).
+            close_fd = fd
             fd = -1
+            os.close(close_fd)
 
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         tmp_name = None
         os.fsync(dir_fd)
     except Exception:
         if fd >= 0:
+            close_fd = fd
+            fd = -1
             try:
-                os.close(fd)
+                os.close(close_fd)
             except OSError:
                 pass
-            fd = -1
         if tmp_name is not None:
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)

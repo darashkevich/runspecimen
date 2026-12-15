@@ -180,6 +180,7 @@ _PROTECTED_BUDGET_RELPATHS: frozenset[str] = frozenset(
 
 _MAX_STRING_CHARS = 16 * 1024
 _MAX_CATEGORIES = 64
+_MAX_CARD_FINDINGS = 64
 _BUDGET_DOC_FIELDS = frozenset(
     {
         "schema",
@@ -663,7 +664,7 @@ class ProposalCard:
                 f"proposal card operation must be 'budget_limit_patch'; "
                 f"got {operation!r}"
             )
-        if not isinstance(self.rehearsal_authoritative, bool):
+        if type(self.rehearsal_authoritative) is not bool:
             raise OnlyWhenBudgetError("rehearsal_authoritative must be a bool")
         if self.rehearsal_authoritative:
             raise OnlyWhenBudgetError(
@@ -676,6 +677,10 @@ class ProposalCard:
             )
         if not isinstance(self.findings, tuple):
             raise OnlyWhenBudgetError("findings must be a tuple of Finding objects")
+        if len(self.findings) > _MAX_CARD_FINDINGS:
+            raise OnlyWhenBudgetError(
+                f"findings exceeds max {_MAX_CARD_FINDINGS}"
+            )
 
         rebuilt: list[Finding] = []
         # Raise outside except so amount-bearing Finding errors are not chained.
@@ -1462,7 +1467,12 @@ def _json_parse_int_refuse_signed_zero(token: str) -> int:
     """``json.loads`` parse_int hook: refuse the JSON ``-0`` number token."""
     if token == "-0":
         raise OnlyWhenBudgetError("JSON number must not be signed zero")
-    return int(token)
+    try:
+        return int(token)
+    except ValueError as exc:
+        # CPython refuses integers beyond the digit limit (~4300); map to an
+        # amount-free budget error (do not echo the oversized token).
+        raise OnlyWhenBudgetError("JSON integer exceeds conversion limits") from exc
 
 
 def _json_parse_float_refuse_signed_zero(token: str) -> float:
@@ -1546,29 +1556,6 @@ def _assert_finding_sources_operator_selected(
                 )
 
 
-def _assert_evidence_bindings_match_workspace(
-    workspace: Path | str,
-    bindings: Mapping[str, str],
-    *,
-    byte_limit: int,
-) -> None:
-    """Nofollow-read each bound source and require sealed sha256 match."""
-    for source, expected in sorted(bindings.items()):
-        try:
-            raw = read_workspace_relpath_bytes(
-                workspace, source, byte_limit=byte_limit
-            )
-        except OnlyWhenSnapshotError as exc:
-            raise OnlyWhenBudgetError(
-                f"evidence source read refused for {source!r}: {exc}"
-            ) from exc
-        actual = _sha256_hex(raw)
-        if actual != expected.lower():
-            raise OnlyWhenBudgetError(
-                f"evidence source {source!r} does not match sealed evidence_hashes"
-            )
-
-
 def _load_evidence_index_for_sources(
     workspace: Path | str,
     sources: Collection[str],
@@ -1635,7 +1622,12 @@ def _bind_card_findings(
     allowed_sources: Collection[str],
     evidence_bindings: Mapping[str, str] | None = None,
 ) -> None:
-    """Require onlywhen_findings evidence binding for card findings."""
+    """Require onlywhen_findings evidence binding for card findings.
+
+    The evidence index must be derived from (or verified equal to an index
+    derived from) workspace CSV bytes whose sealed digests matched. A
+    caller-supplied index alone skips digest verification and is refused.
+    """
     if not findings:
         return
     if not allowed_sources:
@@ -1648,24 +1640,23 @@ def _bind_card_findings(
         raise OnlyWhenBudgetError(
             "evidence_bindings keys must match operator-selected evidence sources"
         )
-    index: Mapping[str, Any] | None = evidence_index
-    if index is None:
-        if workspace is None:
-            raise OnlyWhenBudgetError(
-                "proposal card with findings requires "
-                "evidence_index or workspace for evidence binding"
-            )
-        index = _load_evidence_index_for_sources(
-            workspace,
-            allowed_sources,
-            byte_limit=byte_limit,
-            evidence_bindings=bindings,
+    # Fail closed: without workspace bytes, sealed digests cannot be checked
+    # and a stale/cached index must not bind citations on its own.
+    if workspace is None:
+        raise OnlyWhenBudgetError(
+            "proposal card with findings requires workspace for evidence binding"
         )
-    elif workspace is not None and bindings:
-        # Index supplied, but sealed digests still bind to on-disk bytes.
-        _assert_evidence_bindings_match_workspace(
-            workspace, bindings, byte_limit=byte_limit
+    derived = _load_evidence_index_for_sources(
+        workspace,
+        allowed_sources,
+        byte_limit=byte_limit,
+        evidence_bindings=bindings,
+    )
+    if evidence_index is not None and dict(evidence_index) != derived:
+        raise OnlyWhenBudgetError(
+            "evidence_index does not match sealed workspace evidence"
         )
+    index: Mapping[str, Any] = derived
     # Raise outside the except body so sanitized bind failures do not retain
     # amount-bearing Finding errors on __cause__ / __context__ (P2-A).
     bind_failure: OnlyWhenBudgetError | None = None
@@ -1726,11 +1717,18 @@ def _assert_card_matches_sealed_proposal(
         raise OnlyWhenBudgetError(
             "contract_version must match sealed proposal revision"
         )
-    sealed = patch_from_proposal(proposal)
-    if typed != sealed:
-        raise OnlyWhenBudgetError(
+    # Same strict canonical-string check as build_proposal_card /
+    # assert_proposal_matches_patch — Decimal equality would accept '4E1'
+    # against '40.00' while construction refuses.
+    match_failure: OnlyWhenBudgetError | None = None
+    try:
+        assert_proposal_matches_patch(proposal, typed)
+    except OnlyWhenBudgetError:
+        match_failure = OnlyWhenBudgetError(
             "card money/category/currency must match sealed proposal revision"
         )
+    if match_failure is not None:
+        raise match_failure
 
 
 def _after_rehearsal_sources_loaded(workspace: Path) -> None:
@@ -2058,6 +2056,10 @@ def build_proposal_card(
             "budget_limit_patch must remain propose_only for proposal cards"
         )
 
+    if len(findings) > _MAX_CARD_FINDINGS:
+        raise OnlyWhenBudgetError(
+            f"findings exceeds max {_MAX_CARD_FINDINGS}"
+        )
     validated_findings: list[Finding] = []
     validate_failure: OnlyWhenBudgetError | None = None
     for finding in findings:
@@ -2114,9 +2116,10 @@ def proposal_card_from_dict(
 
     Reconstruction requires a sealed ``proposal`` so money and expiry cannot
     drift under the same ``proposal_id`` / revision. When findings are present,
-    evidence binding uses operator-selected sources from that proposal
-    (``evidence_index`` or ``workspace`` CSV loads) and verifying the card
-    ``evidence`` digests match the attached findings.
+    evidence binding requires ``workspace`` CSV bytes whose sealed digests
+    match (a caller-supplied ``evidence_index`` is verified against that
+    derived index) and verifying the card ``evidence`` digests match the
+    attached findings.
     """
     if not isinstance(raw, Mapping):
         raise OnlyWhenBudgetError("proposal card must be an object")
@@ -2213,6 +2216,10 @@ def proposal_card_from_dict(
     findings_raw = raw.get("findings", [])
     if not isinstance(findings_raw, list):
         raise OnlyWhenBudgetError("findings must be an array")
+    if len(findings_raw) > _MAX_CARD_FINDINGS:
+        raise OnlyWhenBudgetError(
+            f"findings exceeds max {_MAX_CARD_FINDINGS}"
+        )
     findings: list[Finding] = []
     findings_failure: OnlyWhenBudgetError | None = None
     for index, item in enumerate(findings_raw):
@@ -2251,6 +2258,10 @@ def proposal_card_from_dict(
                 "evidence must be an empty array when findings are absent"
             )
 
+    rehearsal_raw = raw.get("rehearsal_authoritative", False)
+    if type(rehearsal_raw) is not bool:
+        raise OnlyWhenBudgetError("rehearsal_authoritative must be a bool")
+
     return ProposalCard(
         schema_version=_require_schema_version(
             _require_int(raw.get("schema_version"), "schema_version")
@@ -2263,7 +2274,7 @@ def proposal_card_from_dict(
         expires_at_unix=expires_at_unix,
         approval_method=_require_str(raw.get("approval_method"), "approval_method"),
         operation=operation,
-        rehearsal_authoritative=bool(raw.get("rehearsal_authoritative", False)),
+        rehearsal_authoritative=rehearsal_raw,
         contract_version=contract_version,
         findings=tuple(findings),
     )
@@ -2300,11 +2311,15 @@ def open_proposal_card(
             break
     if open_rebuild_failure is not None:
         raise open_rebuild_failure
-    derived = ()
+    if len(rebuilt) > _MAX_CARD_FINDINGS:
+        raise OnlyWhenBudgetError(
+            f"findings exceeds max {_MAX_CARD_FINDINGS}"
+        )
+    derived_lines: list[tuple[str, str]] = []
     open_prose_failure: OnlyWhenBudgetError | None = None
     for finding in rebuilt:
         try:
-            derived = derived + _finding_prose_display_lines(finding)
+            derived_lines.extend(_finding_prose_display_lines(finding))
         except OnlyWhenFindingError:
             open_prose_failure = _amount_free_findings_validator_error(
                 "open finding prose derivation failed"
@@ -2312,6 +2327,7 @@ def open_proposal_card(
             break
     if open_prose_failure is not None:
         raise open_prose_failure
+    derived = tuple(derived_lines)
     expected = card.finding_prose_display_lines()
     if derived != expected:
         raise OnlyWhenBudgetError(
