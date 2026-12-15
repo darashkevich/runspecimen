@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import traceback
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -1174,7 +1175,8 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
 
     def test_p2a_bind_error_omits_amounts(self) -> None:
-        # Force amount-mismatch bind path; card wrapper must not echo money.
+        # Force amount-mismatch bind path; card wrapper must not echo money
+        # on the message, __cause__, __context__, or formatted traceback.
         ws = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
         stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
@@ -1193,11 +1195,21 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             build_proposal_card(
                 proposal, findings=(finding,), workspace=ws
             )
-        err = str(ctx.exception)
+        exc = ctx.exception
+        err = str(exc)
         self.assertIn("amount mismatch", err.lower())
         self.assertNotIn("999.00", err)
         self.assertNotIn("12.00", err)
         self.assertNotRegex(err, r"cited\s+\d")
+        self.assertIsNone(exc.__cause__)
+        context_text = "" if exc.__context__ is None else str(exc.__context__)
+        self.assertNotIn("999.00", context_text)
+        self.assertNotIn("12.00", context_text)
+        formatted = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+        self.assertNotIn("999.00", formatted)
+        self.assertNotIn("12.00", formatted)
 
     def test_p2b_build_refuses_fabricated_citation(self) -> None:
         proposal = parse_proposal(

@@ -1177,15 +1177,21 @@ def _bind_card_findings(
         index = _load_evidence_index_for_sources(
             workspace, allowed_sources, byte_limit=byte_limit
         )
+    # Raise outside the except body so sanitized bind failures do not retain
+    # amount-bearing Finding errors on __cause__ / __context__ (P2-A).
+    bind_failure: OnlyWhenBudgetError | None = None
     for index_i, finding in enumerate(findings):
         try:
             assert_evidence_bound(finding, index)
         except OnlyWhenFindingError as exc:
-            raise OnlyWhenBudgetError(
+            bind_failure = OnlyWhenBudgetError(
                 "findings["
                 f"{index_i}] evidence binding failed: "
                 f"{_sanitize_evidence_bind_error(str(exc))}"
-            ) from exc
+            )
+            break
+    if bind_failure is not None:
+        raise bind_failure
 
 
 def _assert_card_matches_sealed_proposal(
