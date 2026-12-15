@@ -1324,9 +1324,12 @@ _PROSE_VERSION_TOKEN_RE = re.compile(
     r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*"
 )
 _PROSE_ISO_CODE_RE = re.compile(r"[A-Za-z]{3}")
-# Structural RHS-total binder: up to this many letter tokens may sit between
-# a total-intent trigger and the bound money figure (hedges, ``a total of``).
-_PROSE_TOTAL_BIND_MAX_GAP_TOKENS = 4
+# Structural total binder hard cap (prefix trigger → money, same clause).
+_PROSE_TOTAL_BIND_MAX_GAP_TOKENS = 12
+# Postfix money → total-intent uses a smaller window.
+_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS = 4
+# Clause / group boundaries that end a bind window.
+_PROSE_CLAUSE_BREAK_CHARS = frozenset(".;:\n\r([")
 # Multi-word total-intent lemma families (token stream; whitespace-insensitive).
 _PROSE_COME_TO_LEMMAS = frozenset({"come", "came", "comes", "coming"})
 _PROSE_ADD_UP_LEMMAS = frozenset({"add", "adds", "added", "adding"})
@@ -1344,6 +1347,10 @@ _PROSE_SINGLE_TOTAL_LEMMAS = frozenset(
         "aggregating",
         "overall",
         "altogether",
+        "combined",
+        "combine",
+        "combines",
+        "combining",
     }
 )
 # Cap separator scan when looking for an immediate following letter word
@@ -3176,8 +3183,9 @@ def _iter_total_intent_triggers(
 
     Families: ``total*``, ``sum*``, come/came/comes/coming to, amount* to,
     add/adds/added/adding up to, ``equal*`` (optional ``to``), work* out to,
-    tally / aggregate / overall / altogether, ``in all``. Tokenisation already
-    whitespace-normalises (``came  to`` ≡ ``came to``).
+    tally / aggregate / overall / altogether / combined, ``in all``,
+    ``all told``. Tokenisation already whitespace-normalises
+    (``came  to`` ≡ ``came to``).
     """
     triggers: list[tuple[int, int]] = []
     index = 0
@@ -3223,6 +3231,10 @@ def _iter_total_intent_triggers(
             triggers.append((start, tokens[index + 1][2]))
             index += 2
             continue
+        if word == "all" and index + 1 < n and tokens[index + 1][0] == "told":
+            triggers.append((start, tokens[index + 1][2]))
+            index += 2
+            continue
         if _prose_is_equal_star(word):
             if index + 1 < n and tokens[index + 1][0] == "to":
                 triggers.append((start, tokens[index + 1][2]))
@@ -3250,6 +3262,47 @@ def _count_gap_tokens_between(
     return sum(1 for _word, start, end in tokens if start >= left and end <= right)
 
 
+def _prose_clause_break_between(text: str, left: int, right: int) -> bool:
+    """True when a clause/group boundary sits in ``[left, right)``."""
+    if left < 0:
+        left = 0
+    if right > len(text):
+        right = len(text)
+    for index in range(left, right):
+        if text[index] in _PROSE_CLAUSE_BREAK_CHARS:
+            return True
+    return False
+
+
+def _prose_merchant_starts_in_gap(
+    merchant_spans: Sequence[tuple[int, int]], left: int, right: int
+) -> bool:
+    """True when an evidence merchant span begins inside ``[left, right)``."""
+    return any(left <= start < right for start, _end in merchant_spans)
+
+
+def _prose_bind_window_ok(
+    text: str,
+    *,
+    tokens: Sequence[tuple[str, int, int]],
+    left: int,
+    right: int,
+    max_tokens: int,
+    merchant_spans: Sequence[tuple[int, int]] = (),
+    other_trigger_starts: Sequence[int] = (),
+) -> bool:
+    """True when ``left..right`` stays in-clause under the token hard cap."""
+    if right < left:
+        return False
+    if _prose_clause_break_between(text, left, right):
+        return False
+    if _prose_merchant_starts_in_gap(merchant_spans, left, right):
+        return False
+    if any(left <= start < right for start in other_trigger_starts):
+        return False
+    return _count_gap_tokens_between(tokens, left, right) <= max_tokens
+
+
 def _count_template_claimed_totals(
     text: str,
     *,
@@ -3260,17 +3313,23 @@ def _count_template_claimed_totals(
     """Claimed totals via structural total-intent triggers (not exact phrases).
 
     After merchant masking, letter-tokenise the field (whitespace-insensitive).
-    Each total-intent trigger with no left-hand money operand binds the first
-    money figure within ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens
-    after the trigger (hedges and ``a total of`` allowed). ``across`` binds
-    the last money figure before the word. Mismatch vs evidence sum refuses
-    upstream.
+
+    - Prefix: a total-intent trigger with no left-hand money binds the first
+      following money figure in the same clause (stop at ``. ; :`` / newline /
+      ``(`` / ``[``, another trigger, or a merchant-row start), capped at
+      ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens.
+    - Postfix: a money figure followed in-clause by a total-intent trigger
+      within ``_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS`` tokens also binds
+      (``€12 in total``, ``€12.00 altogether``).
+    - ``across`` binds the last money figure before the word.
     """
     if not figures or len(figures) != len(covered):
         return []
     # E3: mask merchants before lemma scan (same surface as equation routing).
     scan = _mask_text_spans(text, merchant_spans) if merchant_spans else text
     tokens = _prose_letter_tokens(scan)
+    triggers = _iter_total_intent_triggers(tokens)
+    trigger_starts = [start for start, _end in triggers]
     claimed: list[Decimal] = []
     # ``across``: last money before the word (may have money on either side).
     for word, ws, _we in tokens:
@@ -3282,18 +3341,44 @@ def _count_template_claimed_totals(
                 before = amount
         if before is not None:
             claimed.append(before)
-    # RHS total-intent without a left-hand money operand.
-    for ps, pe in _iter_total_intent_triggers(tokens):
+    # Prefix: total-intent → money (no left-hand money operand).
+    for ps, pe in triggers:
         if any(
             end <= ps
             for (_amount, _currency), (_start, end) in zip(figures, covered)
         ):
             continue
+        other_starts = [start for start in trigger_starts if start != ps]
         for (amount, _currency), (start, _end) in zip(figures, covered):
             if start < pe:
                 continue
-            gap = _count_gap_tokens_between(tokens, pe, start)
-            if gap > _PROSE_TOTAL_BIND_MAX_GAP_TOKENS:
+            if not _prose_bind_window_ok(
+                scan,
+                tokens=tokens,
+                left=pe,
+                right=start,
+                max_tokens=_PROSE_TOTAL_BIND_MAX_GAP_TOKENS,
+                merchant_spans=merchant_spans,
+                other_trigger_starts=other_starts,
+            ):
+                break
+            claimed.append(amount)
+            break
+    # Postfix: money → total-intent (``€12 in total`` / ``€12 altogether``).
+    for (amount, _currency), (_m_start, m_end) in zip(figures, covered):
+        for ts, _te in triggers:
+            if ts < m_end:
+                continue
+            other_starts = [start for start in trigger_starts if start != ts]
+            if not _prose_bind_window_ok(
+                scan,
+                tokens=tokens,
+                left=m_end,
+                right=ts,
+                max_tokens=_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS,
+                merchant_spans=merchant_spans,
+                other_trigger_starts=other_starts,
+            ):
                 break
             claimed.append(amount)
             break
@@ -3311,9 +3396,8 @@ def _assert_count_templates_bound(
 ) -> None:
     """E4/P2-3: count N and claimed totals must match evidence.
 
-    Structural total-intent triggers (``total*``, ``came to``, ``add up to``,
-    ``equal*``, …) bind a following money figure inside a short token window
-    to the evidence sum, with or without a preceding count noun.
+    Structural total-intent triggers bind a money figure in the same clause
+    (prefix or postfix) to the evidence sum, with or without a count noun.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     evidence_sum = sum((cite.amount for cite in finding.evidence), Decimal("0.00"))

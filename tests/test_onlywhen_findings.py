@@ -5097,6 +5097,76 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         )
                     self.assertIn("total", str(ctx.exception).lower())
 
+    def test_p2_postfix_total_intent_binds_evidence(self) -> None:
+        """P2: money then total-intent (``€12 in total``) binds to evidence sum."""
+        cites, steps = self._november_trace()
+        refuse = (
+            "€12 in total",
+            "€12 total",
+            "12.00 EUR in total",
+            "€12.00 altogether",
+            "€12.00 overall",
+            "€12.00 in all",
+            "€12.00 combined",
+            "€12.00 all told",
+        )
+        for text in refuse:
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-p2-postfix-refuse",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    self.assertIn("total", str(ctx.exception).lower())
+        ok = self._solo(
+            finding_id="finding-p2-postfix-ok",
+            title="€39 in total",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+        # Single-row charged line stays accepted (no total-intent after money).
+        solo = self._solo(
+            finding_id="finding-p2-postfix-solo",
+            title="Cafe Alba charged €12.00",
+        )
+        self.assertEqual(solo.amount, Decimal("12.00"))
+
+    def test_p3_total_bind_window_extends_past_four_hedges(self) -> None:
+        """P3: clause-bounded window (cap 12) catches 5+ hedge tokens."""
+        cites, steps = self._november_trace()
+        refuse = (
+            "Charges came to only about roughly exactly just €12.00",
+            "Charges came to only about roughly exactly just nearly €12.00",
+            "Charges came to only about roughly exactly just nearly effectively €12.00",
+        )
+        for text in refuse:
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p3-hedge-window",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                self.assertIn("total", str(ctx.exception).lower())
+
     def test_p2_claimed_total_structural_binder_keep_accepts(self) -> None:
         """P2: structural binder keep-accepts + non-money ordinary prose."""
         cites, steps = self._november_trace()
@@ -5106,6 +5176,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12+€18+€9=€39",
             "Charges came to €39",
             "Charges came to about €39",
+            "€39 in total",
         ):
             with self.subTest(ok=text):
                 ok = self._solo(
