@@ -74,6 +74,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
+    DEFAULT_PROPOSAL_SEAL_RELPATH,
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
@@ -220,6 +221,30 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         authorized = activity_authorized(binding, previous=awaiting)
         executing = activity_executing(binding, previous=authorized)
         self.assertFalse(activity_state_is_verified(executing))
+
+        # Promote trail must carry lease-verified seal *file bytes* digest
+        # (not only the canonical seal-field digest on the binding).
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+        self.assertNotEqual(
+            seal_bytes_sha256.lower(),
+            binding.proposal_seal_sha256.lower(),
+            msg="fixture assumes seal file bytes digest ≠ canonical field digest",
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        self.assertEqual(
+            str(started.body.get("proposal_seal_sha256", "")).lower(),
+            seal_bytes_sha256,
+        )
+        self.assertEqual(
+            str(completed.body.get("proposal_seal_sha256", "")).lower(),
+            seal_bytes_sha256,
+        )
 
         sealed = verify_and_seal_budget_activity(
             self.ws, binding, proposal, now_unix=NOW_UNIX + 20
@@ -424,6 +449,8 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         approval = latest_approval_event(state_dir)
         self.assertIsNotNone(approval)
         after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
+        # Promote events record lease-verified seal *file bytes* digest.
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         body = {
             "campaign_id": contract.campaign_id,
             "run_id": contract.run_id,
@@ -431,7 +458,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             "proposal_id": binding.proposal_id,
             "proposal_revision": binding.proposal_revision,
             "contract_hash": binding.contract_hash.lower(),
-            "proposal_seal_sha256": binding.proposal_seal_sha256.lower(),
+            "proposal_seal_sha256": seal_bytes_sha256,
             "before_digest": binding.live_input_sha256.lower(),
             "after_digest": after_digest,
         }
@@ -456,6 +483,8 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
         approval = latest_approval_event(state_dir)
         self.assertIsNotNone(approval)
+        # Duplicate trail must still carry lease-verified seal bytes digest.
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         body = {
             "campaign_id": contract.campaign_id,
             "run_id": contract.run_id,
@@ -463,7 +492,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             "proposal_id": binding.proposal_id,
             "proposal_revision": binding.proposal_revision,
             "contract_hash": binding.contract_hash.lower(),
-            "proposal_seal_sha256": binding.proposal_seal_sha256.lower(),
+            "proposal_seal_sha256": seal_bytes_sha256,
             "before_digest": binding.live_input_sha256.lower(),
             "after_digest": _sha256_file(self.live_path),
         }

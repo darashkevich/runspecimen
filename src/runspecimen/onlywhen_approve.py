@@ -1252,6 +1252,11 @@ def lookup_promote_events_for_binding(
     Does not mutate disk. Requires a still-valid approval (TTL / chain). Used by
     OW-M1-08 Outcome Check wiring to bind verified Activity to the promote
     events from M1-07.
+
+    Promote bodies record the lease-verified seal *file bytes* digest. This
+    lookup re-reads the seal once, refuses a forged binding claim against the
+    approval-bound seal field, and matches ``proposal_seal_sha256`` on promote
+    events to that bytes digest (same identity promote recorded under lease).
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
@@ -1266,6 +1271,20 @@ def lookup_promote_events_for_binding(
             "contract hash changed since binding; refuse stale promote lookup"
         )
     _require_valid_approval(ws, contract, now_unix=clock)
+    # Single seal read: field claim check + bytes digest for promote matching.
+    _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
+        _read_approval_bound_proposal_seal(ws)
+    )
+    disk_field = str(seal_doc.get("proposal_seal_sha256", "")).lower()
+    if not disk_field:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal missing proposal_seal_sha256"
+        )
+    if binding.proposal_seal_sha256.lower() != disk_field:
+        raise OnlyWhenApproveError(
+            "binding proposal seal does not match approval-bound seal; "
+            "refuse forged binding"
+        )
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
     approval_rec = latest_approval_event(state_dir)
     if approval_rec is None:
@@ -1275,6 +1294,7 @@ def lookup_promote_events_for_binding(
         binding=binding,
         contract=contract,
         approval_event_hash=str(approval_rec.event_hash),
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
     )
 
 

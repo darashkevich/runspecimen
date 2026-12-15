@@ -831,6 +831,27 @@ def verify_and_seal_budget_activity(
         )
 
     completed_body = completed.body if isinstance(completed.body, dict) else {}
+    started_body = started.body if isinstance(started.body, dict) else {}
+
+    # Re-read seal bytes and require promote trail matches that digest (same
+    # lease-verified identity promote recorded). Closes a mid-verify seal swap
+    # between lookup and mint; never seals verified on mismatch.
+    try:
+        _seal_raw, _seal_doc, seal_bytes_sha256 = (
+            _approve._read_approval_bound_proposal_seal(ws)
+        )
+    except OnlyWhenApproveError as exc:
+        raise OnlyWhenActivityError(str(exc)) from exc
+    for label, body in (
+        ("promote_started", started_body),
+        ("promote_completed", completed_body),
+    ):
+        recorded = str(body.get("proposal_seal_sha256", "")).lower()
+        if not recorded or recorded != seal_bytes_sha256.lower():
+            raise OnlyWhenActivityError(
+                f"{label} proposal_seal_sha256 does not match lease-verified "
+                "proposal seal bytes digest; refuse Outcome Check"
+            )
 
     # Live after-state must match the expected fixture (executed side effect).
     try:
