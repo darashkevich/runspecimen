@@ -16,6 +16,13 @@ from tests.helpers import ROOT, SRC
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+
+def _format_exception(exc: BaseException) -> str:
+    """Python 3.9-safe traceback text (single-arg form is 3.10+)."""
+    return "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__)
+    )
+
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
     MODE_PROTECTED,
@@ -317,7 +324,7 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
                 amount=Decimal("12.00"),
                 currency="ZZZ",
             )
-        tb = "".join(traceback.format_exception(ctx.exception))
+        tb = _format_exception(ctx.exception)
         self.assertNotIn("ZZZ", tb)
         self.assertNotIn("unknown currency", tb.casefold())
         self.assertIsNone(ctx.exception.__cause__)
@@ -334,7 +341,7 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
                 (
                     str(exc),
                     repr(exc),
-                    "".join(traceback.format_exception(exc)),
+                    _format_exception(exc),
                 )
             )
             for needle in needles:
@@ -703,7 +710,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
                     ),
                     finding=finding,
                 )
-        tb = "".join(traceback.format_exception(ctx.exception))
+        tb = _format_exception(ctx.exception)
         self.assertNotIn("Cafe Alba", tb)
         self.assertIsNone(ctx.exception.__cause__)
         self.assertIsNone(ctx.exception.__context__)
@@ -716,7 +723,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         ):
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
                 render_finding_for_private_answers(finding)
-        tb2 = "".join(traceback.format_exception(ctx2.exception))
+        tb2 = _format_exception(ctx2.exception)
         self.assertNotIn("Cafe Alba", tb2)
         self.assertIsNone(ctx2.exception.__cause__)
         self.assertIsNone(ctx2.exception.__context__)
@@ -903,7 +910,7 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
                 disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
             )
         self.assertNotIn("Cafe Alba", str(ctx2.exception))
-        blob = "".join(traceback.format_exception(ctx2.exception))
+        blob = _format_exception(ctx2.exception)
         self.assertNotIn("alice@example.com", blob)
         self.assertIsNone(ctx2.exception.__context__)
 
