@@ -86,8 +86,12 @@ payment, …) — a letter word alone is not enough; (I4/A3) equality lexicon
 includes equals/gives/yields/… plus lemma/inflection forms (gave, leaves,
 net, so, amounting to, …); (A2) a short same-sentence letter-only gap
 (≤4 words) between two numeric operands is candidate equality unless the
-gap is on the safe-connector allowlist (and/or/vs/versus/then/per/across/
-from/to, or a gap that starts with a count noun). Subtraction (spaced
+**entire** gap exactly matches a safe-connector allowlist (and/or/vs/
+versus/then/per/across/from/to) — a leading count noun never makes a
+money–money gap safe; (C1) a de-separated letter stream of each
+same-sentence gap is substring-searched for equality stems of length ≥4
+(no word-count limit; fragmented ``eq uals`` / ``eq-uals`` refuse). Short
+lexicon words (is/are/so/net/to) stay token-based. Subtraction (spaced
 ``-`` / ``−``, ``minus``, ``less``), unknown verbal operators, dangling
 operators, and incomplete parses refuse.
 """
@@ -1168,12 +1172,79 @@ _PROSE_SAFE_CONNECTORS = frozenset(
         "to",  # price-change / range end (paired with from)
     }
 )
-_PROSE_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?]")
+# Real sentence end: terminator followed by whitespace (not ``eq.uals``).
+_PROSE_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?](?:\s|$)")
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
 _LETTER_WORD_RE = re.compile(r"[A-Za-z]+")
 # Soft-equality candidate: at most this many letter words in the gap (A2).
 _PROSE_SOFT_EQ_MAX_WORDS = 4
+# C1: equality stems (≥4 letters) searched in the de-separated letter stream.
+# Short lexicon words (is/are/so/net/to) stay token-based only.
+_PROSE_EQ_LETTER_STEMS = frozenset(
+    {
+        "equal",
+        "equals",
+        "equaled",
+        "equalled",
+        "total",
+        "totals",
+        "totalled",
+        "totaled",
+        "totalling",
+        "totaling",
+        "give",
+        "gives",
+        "gave",
+        "given",
+        "giving",
+        "yield",
+        "yields",
+        "yielded",
+        "yielding",
+        "make",
+        "makes",
+        "made",
+        "come",
+        "comes",
+        "came",
+        "coming",
+        "amount",
+        "amounts",
+        "amounting",
+        "sums",
+        "leave",
+        "leaves",
+        "left",
+        "leaving",
+        "bring",
+        "brings",
+        "brought",
+        "result",
+        "results",
+        "work",
+        "works",
+        "worksout",
+        "sumto",
+        "addsup",
+        "addsupto",
+        "comesto",
+        "cameto",
+        "amountsto",
+        "amountingto",
+        "resultsin",
+        "equalto",
+        "isequalto",
+        "bringsto",
+        "broughtto",
+        "bringsitto",
+        "broughtitto",
+    }
+)
+# Longest-first for stable substring preference (not required for correctness).
+_PROSE_EQ_LETTER_STEMS_SORTED = tuple(
+    sorted(_PROSE_EQ_LETTER_STEMS, key=len, reverse=True)
+)
 # Subset-sum expansion for validated intermediate equation totals.
 _MAX_SUBSET_SUM_ADDENDS = 16
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
@@ -2629,6 +2700,34 @@ def _gap_contains_equality_token(words: Sequence[str]) -> bool:
     return False
 
 
+def _gap_letter_stream(gap: str) -> str:
+    """C1: NFKC + casefold letter-only stream (drop spaces/punct/format)."""
+    nfkc = unicodedata.normalize("NFKC", gap).casefold()
+    out: list[str] = []
+    for ch in nfkc:
+        # Drop format/control (Cf includes ZWSP / soft hyphen after NFKC may remain).
+        if unicodedata.category(ch) in {"Cf", "Cc", "Mn"}:
+            continue
+        if ch.isalpha():
+            out.append(ch)
+    return "".join(out)
+
+
+def _gap_contains_equality_letter_stem(gap: str) -> bool:
+    """C1: de-separated letter stream contains an equality stem (≥4 letters).
+
+    No word-count limit. Same-sentence only (caller skips sentence boundaries).
+    Incidental substrings (``totally`` → ``total``) are intentional fail-closed.
+    """
+    stream = _gap_letter_stream(gap)
+    if len(stream) < 4:
+        return False
+    for stem in _PROSE_EQ_LETTER_STEMS_SORTED:
+        if stem in stream:
+            return True
+    return False
+
+
 def _gap_is_soft_equality_candidate(gap: str, words: Sequence[str]) -> bool:
     """A2: short same-sentence letter gap → candidate equality unless safe."""
     if not words:
@@ -2651,10 +2750,11 @@ def _prose_money_gap_role(gap: str) -> str | None:
     ``unknown`` (letter-bearing non-operator / long safe prose), or
     ``None`` (empty / punctuation-only).
 
-    B3: any equality-lexicon token in the gap forces equality. A2: a short
-    letter-only gap (≤4 words, no sentence boundary) that is not an exact
-    safe-connector match is treated as equality so it must Decimal-validate
-    or refuse — never silently skip.
+    B3: any equality-lexicon token in the gap forces equality. C1: a
+    de-separated letter-stream stem hit (same sentence, ≥4-letter stems)
+    forces equality with no word-count limit. A2: a short letter-only gap
+    (≤4 words, no sentence boundary) that is not an exact safe-connector
+    match is treated as equality so it must Decimal-validate or refuse.
     """
     nfkc = unicodedata.normalize("NFKC", gap)
     # Token collapse keeps symbols (``+``, ``=``); word collapse is letters only.
@@ -2666,6 +2766,11 @@ def _prose_money_gap_role(gap: str) -> str | None:
     if collapsed in _PROSE_EQ_GAP_PHRASES or word_collapsed in _PROSE_EQ_GAP_PHRASES:
         return "equality"
     if _gap_contains_equality_token(words):
+        return "equality"
+    # C1: fragmented lexicon stems across separators (same sentence only).
+    if not _gap_has_sentence_boundary(nfkc) and _gap_contains_equality_letter_stem(
+        nfkc
+    ):
         return "equality"
     if _gap_is_clean_equality_symbol(nfkc):
         return "equality"

@@ -4465,6 +4465,65 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         msg=str(ctx.exception),
                     )
 
+    def test_c1_fragmented_lexicon_stems_refuse(self) -> None:
+        """C1: de-separated letter-stream stem hits force equality (no word cap)."""
+        cites, steps = self._november_trace()
+        for text in (
+            "€30.00 which somehow eq uals roughly €39.00",
+            "€30.00 aa bb eq-uals cc €39.00",
+            "€30.00 aa bb eq.uals cc €39.00",
+            "€30.00 aa bb eq_uals cc €39.00",
+            "€30.00 e q u a l s €39.00",
+            "€30.00 please note eq uals here €39.00",
+            "€30.00 maybe this eq-uals that €39.00",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-c1-frag",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "equation" in msg
+                        or "agree" in msg
+                        or "trace" in msg
+                        or "sum" in msg,
+                        msg=str(ctx.exception),
+                    )
+        # Keep-accepts that must survive C1.
+        for title in (
+            "3 charges totalling €12.00",
+            "Summary: 1 merchant, €12.00",
+            "Total €39.00 across 3 charges",
+            "Counts: 2 services, amount €12.00",
+            "(€12.00 + €18.00 + €9.00 = €39.00)",
+            "€12+€18+€9=€39",
+            "12 + 18 + 9 = 39",
+            "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
+        ):
+            with self.subTest(ok=title):
+                ok = self._solo(
+                    finding_id="finding-c1-keep",
+                    title=title,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
     def test_b1_count_noun_prefix_cannot_smuggle_equality(self) -> None:
         """B1/B3: count noun before a lexicon word never makes a money gap safe."""
         cites, steps = self._november_trace()
@@ -4994,6 +5053,107 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             try:
                 self._solo(
                     finding_id="finding-a2-soft-fuzz",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+            except OnlyWhenFindingError:
+                continue
+            accepts += 1
+            if len(examples) < 8:
+                examples.append(text)
+        self.assertEqual(
+            accepts,
+            0,
+            msg=f"ACCEPT count={accepts}; examples={examples!r}",
+        )
+
+    def test_c1_fragmented_stem_separator_seeded_fuzz(self) -> None:
+        """C1 fuzz: separators inside lexicon stems in 5–10 word gaps → 0 ACCEPT."""
+        import random
+
+        cites, steps = self._november_trace()
+        rng = random.Random(20261219)
+        stems = (
+            "equals",
+            "equal",
+            "totals",
+            "totalling",
+            "gives",
+            "gave",
+            "yields",
+            "amounts",
+            "leaves",
+            "brings",
+            "results",
+            "works",
+        )
+        separators = (" ", "-", ".", "_", "\u200b", "\u00ad")
+        fillers = (
+            "aa",
+            "bb",
+            "cc",
+            "dd",
+            "ee",
+            "which",
+            "somehow",
+            "roughly",
+            "please",
+            "note",
+            "here",
+            "maybe",
+            "this",
+            "that",
+            "quite",
+            "nearly",
+        )
+        lefts = (
+            ("€30.00", Decimal("30.00")),
+            ("€12.00", Decimal("12.00")),
+            ("30.00", Decimal("30.00")),
+        )
+        rights = (
+            ("€39.00", Decimal("39.00")),
+            ("39", Decimal("39.00")),
+            ("€18.00", Decimal("18.00")),
+            ("99", Decimal("99.00")),
+        )
+
+        def _frag_stem(stem: str) -> str:
+            parts: list[str] = []
+            for i, ch in enumerate(stem):
+                parts.append(ch)
+                if i < len(stem) - 1:
+                    parts.append(rng.choice(separators))
+            return "".join(parts)
+
+        cases: list[str] = []
+        seen: set[str] = set()
+        while len(cases) < 400:
+            left, l_amt = rng.choice(lefts)
+            right, r_amt = rng.choice(rights)
+            if l_amt == r_amt:
+                continue
+            stem = rng.choice(stems)
+            frag = _frag_stem(stem)
+            # 5–10 letter words around the fragmented stem.
+            n_words = rng.randint(5, 10)
+            words = [rng.choice(fillers) for _ in range(n_words)]
+            insert_at = rng.randint(0, n_words)
+            words.insert(insert_at, frag)
+            text = f"{left} {' '.join(words)} {right}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        accepts = 0
+        examples: list[str] = []
+        for text in cases:
+            try:
+                self._solo(
+                    finding_id="finding-c1-frag-fuzz",
                     title=text,
                     amount=Decimal("39.00"),
                     evidence=cites,

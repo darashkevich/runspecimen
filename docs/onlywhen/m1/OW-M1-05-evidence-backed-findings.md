@@ -163,14 +163,18 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   (``and``, ``or``, ``vs``, ``versus``, ``then``, ``per``, ``across``,
   ``from``, ``to``) — a leading count noun never makes a money–money gap
   safe (B1); (B3) any equality-lexicon token in a gap (lemma-aware token
-  scan) forces equality validation. Bare 1–2 digit ints followed by a count
-  noun are A1 counts and are not equation operands (``3 charges totalling
-  €12.00``). Subtraction (spaced ``-`` / ``−``, ``minus``, ``less``), unknown
-  verbal operators, dangling operators, and incomplete parses refuse.
-  Validated **sub-sums** of the addend multiset may appear as money figures.
-  Operator listings without equality refuse. Separately, one prose field must
-  not show a validated money amount more times than evidence citations,
-  calculation-step amounts, and ``finding.amount`` together support.
+  scan) forces equality validation; (C1) a de-separated letter stream of
+  each same-sentence gap is substring-searched for equality stems of length
+  ≥4 (no word-count limit; fragmented ``eq uals`` / ``eq-uals`` refuse;
+  incidental ``totally``→``total`` is fail-closed). Bare 1–2 digit ints
+  followed by a count noun are A1 counts and are not equation operands
+  (``3 charges totalling €12.00``). Subtraction (spaced ``-`` / ``−``,
+  ``minus``, ``less``), unknown verbal operators, dangling operators, and
+  incomplete parses refuse. Validated **sub-sums** of the addend multiset
+  may appear as money figures. Operator listings without equality refuse.
+  Separately, one prose field must not show a validated money amount more
+  times than evidence citations, calculation-step amounts, and
+  ``finding.amount`` together support.
 - **Intentional fail-closed residuals (pinned by tests):** short counts
   after id keywords refuse even when a cited money figure is also present
   (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).
