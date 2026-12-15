@@ -32,6 +32,7 @@ import os
 import shutil
 import sys
 import tempfile
+import traceback
 import unittest
 import warnings
 from pathlib import Path
@@ -151,6 +152,40 @@ class _OnlyWhenApproveWorkspace(unittest.TestCase):
             "sha256": digest,
         }
         return parse_proposal(raw)
+
+    def _rewrite_proposal(
+        self,
+        proposal,
+        *,
+        operation: str | None = None,
+        target_sha256: str | None = None,
+        canonical_arguments: dict | None = None,
+    ):
+        raw = proposal.to_dict()
+        if operation is not None:
+            raw["operation"] = operation
+        if target_sha256 is not None:
+            raw["target"] = {
+                "path": raw["target"]["path"],
+                "sha256": target_sha256,
+            }
+        if canonical_arguments is not None:
+            raw["canonical_arguments"] = {
+                **raw["canonical_arguments"],
+                **canonical_arguments,
+            }
+        return parse_proposal(raw)
+
+    def _assert_amount_free_exception(self, exc: BaseException) -> None:
+        """Refuse amount-bearing exception text / cause / context (PR #133 pattern)."""
+        leak_amounts = ("99.00", "35.00", "40.00", "1200.00", "1205.00", "12.00")
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        for amount in leak_amounts:
+            self.assertNotIn(amount, str(exc))
+        # Also scan formatted message lines (not full traceback source).
+        for amount in leak_amounts:
+            self.assertNotIn(amount, "".join(traceback.format_exception_only(type(exc), exc)))
 
     def _unique_live_bytes(self) -> bytes:
         """Financially equal to before, with a unique notes marker."""
@@ -435,6 +470,136 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         )
         self.assertTrue(budget_documents_financially_equal(live, before))
         self.assertFalse((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).exists())
+
+
+class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
+    """Run/resume must bind to sealed money, target.sha256, and operation."""
+
+    def _prepare_and_approve(self):
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        return proposal, binding
+
+    def _prepare_approve_run_only(self):
+        proposal, binding = self._prepare_and_approve()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        return proposal, binding
+
+    def test_binding_seals_operation_target_and_money_digest(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(binding.operation, "budget_limit_patch")
+        self.assertEqual(binding.target_path, DEFAULT_LIVE_BUDGET_RELPATH)
+        self.assertEqual(binding.target_sha256, proposal.target.sha256.lower())
+        self.assertEqual(len(binding.canonical_arguments_sha256), 64)
+        payload = binding.to_dict()
+        self.assertEqual(payload["operation"], "budget_limit_patch")
+        self.assertEqual(
+            payload["canonical_arguments_sha256"],
+            binding.canonical_arguments_sha256,
+        )
+
+    def test_run_refuses_rewritten_money_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal,
+            canonical_arguments={"limit_eur_after": "99.00"},
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("money", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_run_refuses_rewritten_target_sha256_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal,
+            target_sha256="a" * 64,
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("target.sha256", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_run_refuses_rewritten_operation_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(proposal, operation="read_snapshot")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("operation", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_resume_refuses_rewritten_money_amount_free(self) -> None:
+        proposal, binding = self._prepare_approve_run_only()
+        tampered = self._rewrite_proposal(
+            proposal,
+            canonical_arguments={"planned_annual_total_eur_after": "99.00"},
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("money", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_resume_refuses_rewritten_target_sha256_amount_free(self) -> None:
+        proposal, binding = self._prepare_approve_run_only()
+        tampered = self._rewrite_proposal(
+            proposal,
+            target_sha256="b" * 64,
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("target.sha256", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_resume_refuses_rewritten_operation_amount_free(self) -> None:
+        proposal, binding = self._prepare_approve_run_only()
+        tampered = self._rewrite_proposal(proposal, operation="read_snapshot")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("operation", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_run_and_resume_accept_identical_sealed_proposal(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        # Positive: same sealed proposal succeeds through run+promote.
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
+        after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
+        self.assertTrue(budget_documents_financially_equal(live, after))
 
 
 class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):

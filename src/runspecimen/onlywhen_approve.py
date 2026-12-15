@@ -17,18 +17,22 @@ under the lease (``O_NOFOLLOW`` + fstat), validates them against the expected
 after-state and the bound proposal/contract/before digests **before** any
 replace, then writes those exact validated bytes (write-loop + fsync + parent
 dir fsync). Every promote path re-checks ``approval_is_valid`` (TTL / chain).
-Promote is **at most once** per authorization with the hash-chained event
-log as the trust anchor (same model as approvals): under the lease, after
-validation, append a durable ``promote_started`` event **before** any live
-mutation; then rename + fsyncs; then append ``promote_completed``. A receipt
-file is only a derived convenience and never authorizes anything. If
-``promote_started`` exists without ``promote_completed`` and live already
-equals the bound after-state, recovery appends ``promote_completed`` only
-(no mutation). If live is still before (or anything else) after
-``promote_started``, refuse and require a fresh human approval — never
-re-apply. ``promote_authorized_budget_patch`` is the promote-only resume
-seam after ``run`` reaches ``completed`` / ``postflighted`` (no new
-approval document; still requires a non-expired approval).
+Run and resume also re-bind the caller proposal to the sealed approved
+proposal: ``operation``, ``target`` (path + sha256), and a digest of
+``canonical_arguments`` (money) recorded at prepare — amount-free refusals
+on mismatch. Promote is **at most once** per authorization with the
+hash-chained event log as the trust anchor (same model as approvals): under
+the lease, after validation, append a durable ``promote_started`` event
+**before** any live mutation; then rename + fsyncs; then append
+``promote_completed``. A receipt file is only a derived convenience and
+never authorizes anything. If ``promote_started`` exists without
+``promote_completed`` and live already equals the bound after-state,
+recovery appends ``promote_completed`` only (no mutation). If live is still
+before (or anything else) after ``promote_started``, refuse and require a
+fresh human approval — never re-apply. ``promote_authorized_budget_patch``
+is the promote-only resume seam after ``run`` reaches ``completed`` /
+``postflighted`` (no new approval document; still requires a non-expired
+approval).
 
 Production approve still requires an interactive TTY and the exact phrase
 ``APPROVE``. This module never types or pipes ``APPROVE``, never adds a web /
@@ -71,7 +75,7 @@ from runspecimen.errors import (
     RunSpecimenError,
 )
 from runspecimen.events import EventLog
-from runspecimen.hashutil import hash_source
+from runspecimen.hashutil import canonical_json_bytes, hash_source, sha256_bytes
 from runspecimen.lease import hold_workspace_lease
 from runspecimen.onlywhen_budget import (
     DEFAULT_BUDGET_AFTER_RELPATH,
@@ -535,7 +539,9 @@ class BudgetApproveBinding:
     """Contract + exact TTY approve command for one proposal revision.
 
     Displaying this object or its command does **not** settle approval and does
-    **not** mark Activity verified.
+    **not** mark Activity verified. Sealed ``operation``, ``target_*``, and
+    ``canonical_arguments_sha256`` bind run/resume to the approved proposal
+    (money / target / operation) without storing raw amounts in errors.
     """
 
     schema_version: int
@@ -552,6 +558,10 @@ class BudgetApproveBinding:
     live_input_sha256: str
     authorization_reference: AuthorizationReference
     contract_version: int
+    operation: str
+    target_path: str
+    target_sha256: str
+    canonical_arguments_sha256: str
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -570,6 +580,10 @@ class BudgetApproveBinding:
             "live_input_sha256": self.live_input_sha256,
             "authorization_reference": self.authorization_reference.to_dict(),
             "contract_version": self.contract_version,
+            "operation": self.operation,
+            "target_path": self.target_path,
+            "target_sha256": self.target_sha256,
+            "canonical_arguments_sha256": self.canonical_arguments_sha256,
             # Explicit non-claims for UX / threat-model honesty.
             "settles_approval": False,
             "marks_activity_verified": False,
@@ -1515,10 +1529,13 @@ def prepare_budget_approve_binding(
     clock = _require_unix_clock(now_unix)
 
     if isinstance(proposal, Mapping):
+        prepare_parse_failure: OnlyWhenApproveError | None = None
         try:
             parsed = parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            raise OnlyWhenApproveError(f"invalid proposal: {exc}") from exc
+        except OnlyWhenSchemaError:
+            prepare_parse_failure = OnlyWhenApproveError("invalid proposal")
+        if prepare_parse_failure is not None:
+            raise prepare_parse_failure
     elif isinstance(proposal, Proposal):
         parsed = proposal
     else:
@@ -1536,18 +1553,32 @@ def prepare_budget_approve_binding(
         )
 
     handoff = handoff_subscriptions_limit_patch()
-    typed = patch if patch is not None else patch_from_proposal(parsed)
+    patch_mismatch: OnlyWhenApproveError | None = None
+    try:
+        typed = patch if patch is not None else patch_from_proposal(parsed)
+    except OnlyWhenBudgetError:
+        patch_mismatch = OnlyWhenApproveError(
+            "proposal money fields are not a valid typed budget patch"
+        )
+        typed = None  # type: ignore[assignment]
+    if patch_mismatch is not None:
+        raise patch_mismatch
     if not isinstance(typed, TypedBudgetPatch):
         raise OnlyWhenApproveError("patch must be a TypedBudgetPatch")
     if typed != handoff:
         raise OnlyWhenApproveError(
-            "approve binding is pinned to the handoff subscriptions patch "
-            "(€35→€40 / €1200→€1205); arbitrary TypedBudgetPatch refused"
+            "approve binding is pinned to the handoff subscriptions patch; "
+            "arbitrary TypedBudgetPatch refused"
         )
+    money_mismatch: OnlyWhenApproveError | None = None
     try:
         assert_proposal_matches_patch(parsed, typed)
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenApproveError(str(exc)) from exc
+    except OnlyWhenBudgetError:
+        money_mismatch = OnlyWhenApproveError(
+            "proposal money fields do not match sealed handoff patch"
+        )
+    if money_mismatch is not None:
+        raise money_mismatch
 
     try:
         decision = evaluate_operation(
@@ -1695,6 +1726,12 @@ def prepare_budget_approve_binding(
         live_input_sha256=live_digest,
         authorization_reference=auth,
         contract_version=CURRENT_CONTRACT_VERSION,
+        operation=parsed.operation,
+        target_path=parsed.target.path,
+        target_sha256=parsed.target.sha256.lower(),
+        canonical_arguments_sha256=_canonical_arguments_sha256(
+            parsed.canonical_arguments
+        ),
     )
 
 
@@ -1738,13 +1775,63 @@ def _parse_proposal_arg(
     proposal: Proposal | Mapping[str, Any],
 ) -> Proposal:
     if isinstance(proposal, Mapping):
+        parse_failure: OnlyWhenApproveError | None = None
         try:
             return parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            raise OnlyWhenApproveError(f"invalid proposal: {exc}") from exc
+        except OnlyWhenSchemaError:
+            # Amount-free: schema errors may echo money literals.
+            parse_failure = OnlyWhenApproveError("invalid proposal")
+        if parse_failure is not None:
+            raise parse_failure
     if isinstance(proposal, Proposal):
         return proposal
     raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
+
+
+def _canonical_arguments_sha256(args: Mapping[str, str]) -> str:
+    """Digest of sealed proposal money/category/currency map (no raw amounts)."""
+    return sha256_bytes(canonical_json_bytes(dict(args)))
+
+
+def _assert_proposal_matches_sealed_binding(
+    parsed: Proposal,
+    binding: BudgetApproveBinding,
+) -> None:
+    """Bind run/resume to the full sealed approved proposal (amount-free).
+
+    Compares operation, target (path + sha256), and canonical_arguments digest
+    against values recorded at prepare. Failures never echo money literals and
+    never set ``__cause__`` / ``__context__`` from validator exceptions.
+    """
+    if binding.proposal_id != parsed.proposal_id:
+        raise OnlyWhenApproveError("binding proposal_id mismatch")
+    if binding.proposal_revision != parsed.revision:
+        raise OnlyWhenApproveError(
+            "binding proposal_revision mismatch; revision bump requires fresh review"
+        )
+    if binding.contract_version != parsed.contract_version:
+        raise OnlyWhenApproveError(
+            "proposal contract_version does not match sealed approved proposal"
+        )
+    if parsed.operation != binding.operation:
+        raise OnlyWhenApproveError(
+            "proposal operation does not match sealed approved proposal"
+        )
+    if parsed.target.path != binding.target_path:
+        raise OnlyWhenApproveError(
+            "proposal target.path does not match sealed approved proposal"
+        )
+    if parsed.target.sha256.lower() != binding.target_sha256.lower():
+        raise OnlyWhenApproveError(
+            "proposal target.sha256 does not match sealed approved proposal"
+        )
+    if (
+        _canonical_arguments_sha256(parsed.canonical_arguments)
+        != binding.canonical_arguments_sha256.lower()
+    ):
+        raise OnlyWhenApproveError(
+            "proposal money fields do not match sealed approved proposal"
+        )
 
 
 def _authorize_binding_context(
@@ -1760,12 +1847,9 @@ def _authorize_binding_context(
     clock = _require_unix_clock(now_unix)
     parsed = _parse_proposal_arg(proposal)
 
-    if binding.proposal_id != parsed.proposal_id:
-        raise OnlyWhenApproveError("binding proposal_id mismatch")
-    if binding.proposal_revision != parsed.revision:
-        raise OnlyWhenApproveError(
-            "binding proposal_revision mismatch; revision bump requires fresh review"
-        )
+    # Full sealed-proposal bind (money / target / operation), amount-free.
+    _assert_proposal_matches_sealed_binding(parsed, binding)
+
     if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
         raise OnlyWhenApproveError("proposal/binding expired; refuse execution")
 
