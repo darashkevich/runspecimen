@@ -79,13 +79,17 @@ trace addends or a non-empty sub-multiset. Mixed money/bare chains are
 checked jointly. Invariants: (I1) every ``=``/eq-symbol in the field must
 be consumed by a validated equation; (I2) an unclassifiable
 punctuation gap after an open/completed equation refuses when another
-numeric operand follows; (I3) the small-int allowlist admits a bare 1–2
-digit integer only when a letter-bearing word separates it from every
-money token and equation span; (I4) equality lexicon includes equals,
-equal to, is, are, makes, gives, yields, comes to, adds up to, sums to,
-totals, totalling/totaling, results in, amounts to, works out to, and
-``=``. Subtraction (spaced ``-`` / ``−``, ``minus``, ``less``), unknown
-verbal operators, dangling operators, and incomplete parses refuse.
+numeric operand follows; (I3/A1) when a field contains money or an
+equation, a residual bare 1–2 digit integer is admitted only when
+immediately followed by an allowlisted count noun (merchant, charge,
+payment, …) — a letter word alone is not enough; (I4/A3) equality lexicon
+includes equals/gives/yields/… plus lemma/inflection forms (gave, leaves,
+net, so, amounting to, …); (A2) a short same-sentence letter-only gap
+(≤4 words) between two numeric operands is candidate equality unless the
+gap is on the safe-connector allowlist (and/or/vs/versus/then/per/across/
+from/to, or a gap that starts with a count noun). Subtraction (spaced
+``-`` / ``−``, ``minus``, ``less``), unknown verbal operators, dangling
+operators, and incomplete parses refuse.
 """
 
 from __future__ import annotations
@@ -1001,27 +1005,53 @@ _BACKSTOP_ID_KEYWORDS = frozenset(
         "id",
     }
 )
-# Displayed money-equation markers between extracted money tokens (I4).
+# Displayed money-equation markers between extracted money tokens (I4 / A3).
+# Exact phrases plus lemma/inflection defence-in-depth forms.
 _PROSE_EQ_GAP_PHRASES = frozenset(
     {
         "=",
         "equals",
+        "equal",
+        "equaled",
+        "equalled",
         "equal to",
         "is equal to",
         "is",
         "are",
         "makes",
         "gives",
+        "gave",
+        "given",
+        "giving",
         "yields",
+        "yielded",
+        "yielding",
         "comes to",
+        "come to",
+        "came to",
+        "coming to",
         "adds up to",
         "sums to",
         "totals",
+        "total",
+        "totalled",
+        "totaled",
         "totalling",
         "totaling",
         "results in",
         "amounts to",
+        "amounting to",
         "works out to",
+        "leaves",
+        "left",
+        "leaving",
+        "brings",
+        "brought",
+        "brings it to",
+        "brought it to",
+        "net",
+        "nets",
+        "so",
     }
 )
 # Equality symbols that must be consumed by a validated equation (I1).
@@ -1032,9 +1062,63 @@ _PROSE_EQ_WRAP_PUNCT = frozenset("%.;:()[]{}~*,'\"`!?#/\\|_^")
 _PROSE_OP_GAP_TOKENS = frozenset({"+", "plus", "and"})
 # Subtraction between money / bare digit tokens refuses (fail closed).
 _PROSE_SUB_GAP_TOKENS = frozenset({"-", "−", "minus", "less"})
+# A1: bare small ints beside money/equations require a following count noun.
+_PROSE_COUNT_NOUNS = frozenset(
+    {
+        "merchant",
+        "merchants",
+        "charge",
+        "charges",
+        "payment",
+        "payments",
+        "subscription",
+        "subscriptions",
+        "item",
+        "items",
+        "transaction",
+        "transactions",
+        "renewal",
+        "renewals",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "time",
+        "times",
+        "account",
+        "accounts",
+        "card",
+        "cards",
+        # Minimal pinned-test entry: ``Counts: 2 services, amount €12.00``.
+        "service",
+        "services",
+    }
+)
+# A2: short letter gaps between operands are candidate equality unless the
+# whole gap is one of these safe connectors (not soft-equality verbs).
+_PROSE_SAFE_CONNECTORS = frozenset(
+    {
+        "and",  # listing amounts / clauses, not equality
+        "or",  # alternatives, not equality
+        "vs",  # comparison without claiming equal values
+        "versus",  # same as vs
+        "then",  # sequence / narrative, not equality
+        "per",  # rate phrasing (``€12.00 per 1 month``)
+        "across",  # aggregate listing (``€39.00 across 3 charges``)
+        "from",  # price-change / range start (``€12.00 from 9.00 to 12.00``)
+        "to",  # price-change / range end (paired with from)
+    }
+)
+_PROSE_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?]")
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
 _LETTER_WORD_RE = re.compile(r"[A-Za-z]+")
+# Soft-equality candidate: at most this many letter words in the gap (A2).
+_PROSE_SOFT_EQ_MAX_WORDS = 4
 # Subset-sum expansion for validated intermediate equation totals.
 _MAX_SUBSET_SUM_ADDENDS = 16
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
@@ -2215,6 +2299,26 @@ def _letter_word_between(text: str, start: int, end: int) -> bool:
     return _LETTER_WORD_RE.search(text, start, end) is not None
 
 
+def _next_letter_word(text: str, start: int) -> str | None:
+    """Return the next letter-bearing word at/after ``start``, if any."""
+    match = _LETTER_WORD_RE.search(text, start)
+    if match is None:
+        return None
+    return match.group(0).casefold()
+
+
+def _followed_by_count_noun(text: str, end: int) -> bool:
+    """True when the next letter word after ``end`` is an A1 count noun."""
+    word = _next_letter_word(text, end)
+    return word is not None and word in _PROSE_COUNT_NOUNS
+
+
+def _run_inside_spans(
+    start: int, end: int, spans: Sequence[tuple[int, int]]
+) -> bool:
+    return any(span_start <= start and end <= span_end for span_start, span_end in spans)
+
+
 def _backstop_small_integer_allowed(
     original: str,
     start: int,
@@ -2229,9 +2333,12 @@ def _backstop_small_integer_allowed(
     Neighbour checks use the **pre-blank** ``original`` text so a run next to
     a blanked money / date / id span (across whitespace) still refuses.
 
-    I3: a bare 1–2 digit integer is admitted only when a letter-bearing word
-    separates it from every money token and every equation span (never by
-    punctuation or whitespace alone).
+    A1: when the field contains any money figure or equation span, a bare
+    1–2 digit integer outside those equation spans is admitted only when
+    immediately followed by an allowlisted count noun (not merely any
+    letter-bearing word). Digits inside a validated equation span are
+    already checked by the equation pass. Fields with neither money nor
+    equations keep the prior letter-word separation behaviour.
     """
     run = original[start:end]
     if not (1 <= len(run) <= 2):
@@ -2272,7 +2379,14 @@ def _backstop_small_integer_allowed(
             return False
         if _backstop_neighbor_is_currency(original, right, facing="right"):
             return False
-    # I3: letter-bearing word must separate from money and equation spans.
+    has_money_or_equation = bool(money_spans) or bool(equation_spans)
+    if has_money_or_equation:
+        # Validated equation operands are not residual soft-equality leaks.
+        if _run_inside_spans(start, end, equation_spans):
+            return True
+        # A1: count noun required; a letter word alone is not enough.
+        return _followed_by_count_noun(original, end)
+    # No money/equation in the field: keep letter-word separation (legacy I3).
     for span_start, span_end in (*money_spans, *equation_spans):
         if end <= span_start:
             if not _letter_word_between(original, end, span_start):
@@ -2391,18 +2505,75 @@ def _gap_is_clean_equality_symbol(gap: str) -> bool:
     return compact[i:j] in _PROSE_EQ_SYMBOL_CORES
 
 
+def _prose_gap_letter_words(gap: str) -> list[str]:
+    """Letter-bearing words in a gap, casefolded."""
+    return [match.group(0).casefold() for match in _LETTER_WORD_RE.finditer(gap)]
+
+
+def _gap_is_letter_and_punct_only(gap: str) -> bool:
+    """True when every non-space char is a letter or punctuation (no digits)."""
+    for ch in gap:
+        if ch.isspace() or ch.isalpha():
+            continue
+        if ch.isdigit():
+            return False
+        # Allow punctuation / symbols; reject other categories lightly.
+        if unicodedata.category(ch)[0] in {"L", "P", "S", "Z"}:
+            continue
+        return False
+    return True
+
+
+def _gap_has_sentence_boundary(gap: str) -> bool:
+    """True when the gap contains a sentence terminator (A2 same-sentence)."""
+    return _PROSE_SENTENCE_BOUNDARY_RE.search(gap) is not None
+
+
+def _gap_is_safe_connector(words: Sequence[str]) -> bool:
+    """A2 allowlist: gaps that must not be forced into equality validation."""
+    if not words:
+        return False
+    # Count-phrase continuation: ``3 charges totalling €12.00``.
+    if words[0] in _PROSE_COUNT_NOUNS:
+        return True
+    collapsed = " ".join(words)
+    return collapsed in _PROSE_SAFE_CONNECTORS
+
+
+def _gap_is_soft_equality_candidate(gap: str, words: Sequence[str]) -> bool:
+    """A2: short same-sentence letter gap → candidate equality unless safe."""
+    if not words:
+        return False
+    if len(words) > _PROSE_SOFT_EQ_MAX_WORDS:
+        return False
+    if _gap_has_sentence_boundary(gap):
+        return False
+    if not _gap_is_letter_and_punct_only(gap):
+        return False
+    if _gap_is_safe_connector(words):
+        return False
+    return True
+
+
 def _prose_money_gap_role(gap: str) -> str | None:
     """Classify a gap between amount tokens.
 
     Returns ``equality``, ``operator`` (addition), ``subtraction``,
-    ``unknown`` (letter-bearing non-operator), or ``None`` (empty /
-    punctuation-only).
+    ``unknown`` (letter-bearing non-operator / long safe prose), or
+    ``None`` (empty / punctuation-only).
+
+    A2: a short letter-only gap (≤4 words, no sentence boundary) that is
+    not on the safe-connector allowlist is treated as equality so it must
+    Decimal-validate or refuse — never silently skip.
     """
     nfkc = unicodedata.normalize("NFKC", gap)
+    # Token collapse keeps symbols (``+``, ``=``); word collapse is letters only.
     collapsed = " ".join(nfkc.split()).casefold()
+    words = _prose_gap_letter_words(nfkc)
+    word_collapsed = " ".join(words)
     if not collapsed:
         return None
-    if collapsed in _PROSE_EQ_GAP_PHRASES:
+    if collapsed in _PROSE_EQ_GAP_PHRASES or word_collapsed in _PROSE_EQ_GAP_PHRASES:
         return "equality"
     if _gap_is_clean_equality_symbol(nfkc):
         return "equality"
@@ -2415,8 +2586,11 @@ def _prose_money_gap_role(gap: str) -> str | None:
         if any(ch.isspace() for ch in nfkc):
             return "subtraction"
         return None
-    if any(ch.isalpha() for ch in collapsed):
+    if words:
+        if _gap_is_soft_equality_candidate(nfkc, words):
+            return "equality"
         return "unknown"
+    # Punctuation-only (or symbols without letters).
     return None
 
 
@@ -2548,17 +2722,41 @@ def _span_overlaps(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bo
     return any(start < ex_end and end > ex_start for ex_start, ex_end in spans)
 
 
+def _collect_allowed_id_spans(
+    text: str, allowed_ids: AbstractSet[str]
+) -> list[tuple[int, int]]:
+    """Exact citation/row-id token spans (same rules as digit-allowlist blanking)."""
+    spans: list[tuple[int, int]] = []
+    for aid in allowed_ids:
+        if not aid:
+            continue
+        start = 0
+        while True:
+            idx = text.find(aid, start)
+            if idx < 0:
+                break
+            end = idx + len(aid)
+            left_ok = idx == 0 or not _backstop_id_token_char(text[idx - 1])
+            right_ok = end >= len(text) or not _backstop_id_token_char(text[end])
+            if left_ok and right_ok:
+                spans.append((idx, end))
+            start = idx + 1
+    spans.sort()
+    return spans
+
+
 def _collect_unified_equation_operands(
     text: str,
     *,
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
+    allowed_id_spans: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[Decimal, int, int]]:
     """Build pre-blank operands: money tokens plus bare ints/decimals.
 
-    Calendar-date digit spans are excluded so ``2026-11-03`` is not treated
-    as subtraction between operands. Numbers inside money spans are not
-    double-counted.
+    Calendar-date digit spans and exact cited row-id spans are excluded so
+    ``2026-11-03`` / ``Invoice 2026/11/0042`` are not treated as equation
+    operands. Numbers inside money spans are not double-counted.
     """
     if len(figures) != len(covered):
         raise OnlyWhenFindingError("inconsistent money token stream")
@@ -2572,6 +2770,8 @@ def _collect_unified_equation_operands(
         if _span_overlaps(start, end, covered):
             continue
         if _span_overlaps(start, end, date_spans):
+            continue
+        if _span_overlaps(start, end, allowed_id_spans):
             continue
         if _prose_version_context(nfkc, start):
             continue
@@ -2726,14 +2926,19 @@ def _assert_unified_prose_equations(
     finding: Finding,
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
+    allowed_ids: AbstractSet[str] = frozenset(),
 ) -> list[tuple[int, int]]:
     """Single pre-blank equation pass over money + bare numeric operands.
 
     Returns validated equation character spans for the I3 digit allowlist.
     """
     nfkc = unicodedata.normalize("NFKC", text)
+    id_spans = _collect_allowed_id_spans(nfkc, allowed_ids)
     operands = _collect_unified_equation_operands(
-        nfkc, figures=figures, covered=covered
+        nfkc,
+        figures=figures,
+        covered=covered,
+        allowed_id_spans=id_spans,
     )
     if len(operands) < 2:
         # I1: a lone ``=`` with fewer than two operands still refuses.
@@ -2839,6 +3044,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             finding=finding,
             figures=figures,
             covered=covered,
+            allowed_ids=allowed_ids,
         )
         _assert_no_residual_digits(
             text,

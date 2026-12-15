@@ -3234,7 +3234,15 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(uncited=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(finding_id="finding-p2b-uncited-id", title=title)
-                self.assertIn("residual digit", str(ctx.exception).lower())
+                msg = str(ctx.exception).lower()
+                # Residual digits, or soft-eq / lexicon ``total`` between
+                # id fragments and money (A2/A3) — both fail closed.
+                self.assertTrue(
+                    "residual digit" in msg
+                    or "equation" in msg
+                    or "agree" in msg,
+                    msg=str(ctx.exception),
+                )
 
         # Exact cited row ids blank under the digit allowlist → ACCEPT.
         for title, row_id in (
@@ -3290,7 +3298,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     self._solo(finding_id="finding-p2-digit-shape", title=title)
                 msg = str(ctx.exception).lower()
                 self.assertTrue(
-                    "residual digit" in msg or "money figure" in msg,
+                    "residual digit" in msg
+                    or "money figure" in msg
+                    or "equation" in msg
+                    or "gap" in msg,
                     msg=f"unexpected refusal: {ctx.exception}",
                 )
 
@@ -4373,7 +4384,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     )
 
     def test_i3_small_int_requires_letter_word_separation(self) -> None:
-        """I3: bare small ints need a letter word vs money/equation spans."""
+        """I3/A1: beside money, bare ints need an allowlisted count noun."""
         cites, steps = self._november_trace()
         # Legitimate counts still accept.
         for title in (
@@ -4392,10 +4403,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
         # Punctuation / whitespace alone next to money must refuse.
+        # A letter word that is not a count noun also refuses (A1).
         for text in (
             "€12.00; 39",
             "€12.00 39",
             "39, €12.00",
+            "€12.00 leaves 39",
+            "€12.00 quietly 39",
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
@@ -4450,6 +4464,111 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         or "agree" in msg,
                         msg=str(ctx.exception),
                     )
+
+    def test_a1_count_noun_allowlist_and_soft_eq_outside_lexicon(self) -> None:
+        """A1/A2/A3: soft equality outside exact lexicon must REFUSE."""
+        cites, steps = self._november_trace()
+        for text in (
+            "€30.00 leaves 39",
+            "€39.00 leaves 30",
+            "€30.00 leaves €39.00",
+            "€30.00 brings it to 39",
+            "€30.00 net 39",
+            "€30.00 so 39",
+            "€30.00 leaves 99",
+            "€30.00 gave 39",
+            "€30.00 come to 39",
+            "€30.00 came to 39",
+            "€30.00 equal 39",
+            "€30.00 total 39",
+            "€30.00 yielded 39",
+            "€30.00 amounting to 39",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-a1-soft-eq",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "equation" in msg
+                        or "agree" in msg
+                        or "trace" in msg
+                        or "digit" in msg
+                        or "sum" in msg,
+                        msg=str(ctx.exception),
+                    )
+        # A1 positive: allowlisted count nouns still accept.
+        for title in (
+            "Summary: 1 merchant, €12.00",
+            "3 charges observed for €12.00",
+            "2 payments near €12.00",
+            "1 subscription at €12.00",
+        ):
+            with self.subTest(ok=title):
+                ok = self._solo(
+                    finding_id="finding-a1-count-ok",
+                    title=title,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_a2_safe_connector_allowlist_keeps_listings(self) -> None:
+        """A2: safe connectors / count-phrase gaps keep accepting."""
+        cites, steps = self._november_trace()
+        for title in (
+            "Total €39.00 across 3 charges",
+            "€12.00 from 9.00 to 12.00",
+            "Rate €12.00 per 1 month",
+        ):
+            with self.subTest(ok=title):
+                ok = self._solo(
+                    finding_id="finding-a2-safe",
+                    title=title,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+        # Non-safe short letter gap must refuse when sides disagree (A2).
+        for text in (
+            "€12.00 becomes 18",
+            "€12.00 roughly 18",
+            "€12.00 becomes 99",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-a2-unsafe",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
 
     def test_p2_subtraction_in_equation_refuses(self) -> None:
         """P2-B: subtraction markers in equations refuse (fail closed)."""
@@ -4657,9 +4776,12 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     text = f"12 + 18 = 30 {eq} {wrap('39.00')}"
             elif kind == "punct":
                 # Random punctuation gap between a completed equation and a
-                # trailing operand (I2 / P1 / P2).
+                # trailing operand (I2 / P1 / P2). Skip trails that make a
+                # true 12+18=30=30 chain when the gap itself contains ``=``.
                 gap = punct_gaps[i % len(punct_gaps)]
-                trailing = ("39", "39.00", "30", "99")[i % 4]
+                trailing = ("39", "39.00", "99", "18")[i % 4]
+                if "=" in gap and trailing in {"30", "30.00"}:
+                    trailing = "39"
                 if gap in {"(", "[", "{"}:
                     text = f"12.00 + 18.00 = 30.00 {gap}{trailing})"
                 elif gap in {")", "]", "}"}:
@@ -4700,6 +4822,225 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             0,
             msg=f"ACCEPT count={accepts}; examples={examples!r}",
         )
+
+    def test_a2_unlisted_soft_equality_seeded_fuzz(self) -> None:
+        """A2 fuzz: unlisted verbs/adverbs between money and a number → 0 ACCEPT."""
+        import random
+
+        cites, steps = self._november_trace()
+        rng = random.Random(20261216)
+        # 50+ unlisted English verbs/adverbs/inflections (not safe connectors).
+        soft_gaps = (
+            "leaves",
+            "left",
+            "leaving",
+            "gave",
+            "given",
+            "giving",
+            "come to",
+            "came to",
+            "coming to",
+            "equal",
+            "equaled",
+            "equalled",
+            "total",
+            "totalled",
+            "totaled",
+            "yielded",
+            "yielding",
+            "amounting to",
+            "brings",
+            "brought",
+            "brings it to",
+            "brought it to",
+            "net",
+            "nets",
+            "so",
+            "becomes",
+            "became",
+            "becoming",
+            "reaches",
+            "reached",
+            "reaching",
+            "hits",
+            "hit",
+            "hitting",
+            "means",
+            "meant",
+            "roughly",
+            "about",
+            "nearly",
+            "almost",
+            "around",
+            "approximately",
+            "somehow",
+            "quietly",
+            "clearly",
+            "effectively",
+            "ultimately",
+            "basically",
+            "essentially",
+            "practically",
+            "possibly",
+            "maybe",
+            "perhaps",
+            "shows",
+            "showed",
+            "showing",
+            "implies",
+            "implied",
+            "suggests",
+            "suggested",
+            "remains",
+            "remained",
+            "stays",
+            "stayed",
+            "reads",
+            "read",
+            "lands at",
+            "ends at",
+            "settles at",
+            "clocks",
+            "clocked",
+        )
+        self.assertGreaterEqual(len(soft_gaps), 50)
+        # Pair tables are amount-keyed so disagreeing sides stay disagreeing.
+        left_amounts = (
+            ("€30.00", Decimal("30.00")),
+            ("€39.00", Decimal("39.00")),
+            ("€12.00", Decimal("12.00")),
+            ("30.00", Decimal("30.00")),
+            ("EUR 30.00", Decimal("30.00")),
+        )
+        right_amounts = (
+            ("39", Decimal("39.00")),
+            ("30", Decimal("30.00")),
+            ("99", Decimal("99.00")),
+            ("12", Decimal("12.00")),
+            ("39.00", Decimal("39.00")),
+            ("€39.00", Decimal("39.00")),
+            ("18", Decimal("18.00")),
+        )
+        cases: list[str] = []
+        seen: set[str] = set()
+        for gap in soft_gaps:
+            for left, l_amt in left_amounts:
+                for right, r_amt in right_amounts[:4]:
+                    if l_amt == r_amt:
+                        continue
+                    text = f"{left} {gap} {right}"
+                    if text not in seen:
+                        seen.add(text)
+                        cases.append(text)
+        while len(cases) < 400:
+            left, l_amt = rng.choice(left_amounts)
+            right, r_amt = rng.choice(right_amounts)
+            if l_amt == r_amt:
+                continue
+            text = f"{left} {rng.choice(soft_gaps)} {right}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        accepts = 0
+        examples: list[str] = []
+        for text in cases:
+            try:
+                self._solo(
+                    finding_id="finding-a2-soft-fuzz",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+            except OnlyWhenFindingError:
+                continue
+            accepts += 1
+            if len(examples) < 8:
+                examples.append(text)
+        self.assertEqual(
+            accepts,
+            0,
+            msg=f"ACCEPT count={accepts}; examples={examples!r}",
+        )
+
+    def test_a1_a2_allowlist_positive_seeded_fuzz(self) -> None:
+        """Positive fuzz: count nouns + safe connectors with true values ACCEPT."""
+        import random
+
+        cites, steps = self._november_trace()
+        rng = random.Random(20261217)
+        count_nouns = (
+            "merchant",
+            "merchants",
+            "charge",
+            "charges",
+            "payment",
+            "payments",
+            "subscription",
+            "subscriptions",
+            "item",
+            "items",
+            "transaction",
+            "transactions",
+            "month",
+            "months",
+            "year",
+            "years",
+            "account",
+            "accounts",
+            "card",
+            "cards",
+            "service",
+            "services",
+        )
+        connectors = ("across", "per", "from", "to", "vs", "versus", "then")
+        cases: list[str] = []
+        for noun in count_nouns:
+            cases.append(f"Summary: 1 {noun}, €12.00")
+            cases.append(f"3 {noun} observed for €12.00")
+        for conn in connectors:
+            if conn == "across":
+                cases.append("Total €39.00 across 3 charges")
+            elif conn == "per":
+                cases.append("Rate €12.00 per 1 month")
+            elif conn == "from":
+                cases.append("€12.00 from 9.00 to 12.00")
+            elif conn == "vs":
+                cases.append("€12.00 vs €18.00")
+            elif conn == "versus":
+                cases.append("€12.00 versus €18.00")
+            elif conn == "then":
+                cases.append("€12.00 then €18.00")
+            else:
+                cases.append("€9.00 to 12.00")
+        # Jittered count-noun positives.
+        for _ in range(40):
+            n = rng.choice(("1", "2", "3"))
+            noun = rng.choice(count_nouns)
+            cases.append(f"{n} {noun} near €12.00")
+        # Keep-accept equation shapes mixed in.
+        cases.extend(
+            [
+                "(€12.00 + €18.00 + €9.00 = €39.00)",
+                "€12+€18+€9=€39",
+                "12 + 18 + 9 = 39",
+                "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
+            ]
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                ok = self._solo(
+                    finding_id="finding-a1-a2-pos-fuzz",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

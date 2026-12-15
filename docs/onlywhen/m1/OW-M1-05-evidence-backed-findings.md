@@ -116,9 +116,16 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   ``. , · ' - /``, that is not directly attached to letters, and that is
   separated from every money token and every validated equation span by at
   least one letter-bearing word (never by punctuation or whitespace alone).
-  A ``:`` before the integer is fine when a letter word also separates it
-  from money (``Summary: 1 merchant, €12.00``; counts like ``3 charges``).
-  Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``) refuse.
+  When the field contains any money figure or equation span, a residual
+  bare 1–2 digit integer (outside validated equation spans) is admitted
+  **only** when immediately followed by an allowlisted count noun
+  (``merchant``, ``charge``, ``payment``, ``subscription``, ``item``,
+  ``transaction``, ``renewal``, ``day``, ``week``, ``month``, ``year``,
+  ``time``, ``account``, ``card``, plus pinned ``service``/``services``);
+  a letter word alone is not enough (``€30.00 leaves 39`` refuses).
+  ``Summary: 1 merchant, €12.00`` and counts like ``3 charges`` still
+  accept. Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``)
+  refuse.
   Id keywords (``order``, ``invoice``, ``inv``, ``ref``, ``reference``,
   ``receipt``, ``txn``, ``transaction``, ``no``, ``nr``, ``number``, ``id``,
   ``№``) may be separated from a following 1–2 digit run by any run of
@@ -137,8 +144,10 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   ``equals``, ``equal to``, ``is equal to``, ``is``, ``are``, ``makes``,
   ``gives``, ``yields``, ``comes to``, ``adds up to``, ``sums to``,
   ``totals``, ``totalling`` / ``totaling``, ``results in``, ``amounts to``,
-  ``works out to``; punct-wrapped ``=`` such as ``%=`` / ``.=`` / ``*=``
-  counts as equality) must parse as
+  ``works out to``, plus lemma/inflection defence forms such as ``gave``,
+  ``leaves``, ``net``, ``so``, ``equal``, ``total``, ``yielded``,
+  ``amounting to``, ``come to`` / ``came to``, ``brings it to``; punct-wrapped
+  ``=`` such as ``%=`` / ``.=`` / ``*=`` counts as equality) must parse as
   ``operand (op operand)* (= operand (op operand)*)+``. Every
   equality-separated side must evaluate (exact Decimal addition) to the
   same value; the leftmost addend multiset must equal the calculation-trace
@@ -147,14 +156,18 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   (I1) every ``=`` / eq-symbol in the field must be consumed by a validated
   equation; (I2) an unclassifiable punctuation gap after an open/completed
   equation refuses when another numeric operand follows (never a silent
-  break); (I3) small-int allowlist letter-word separation from money and
-  equation spans; (I4) the expanded equality lexicon above. Subtraction
-  (spaced ``-`` / ``−``, ``minus``, ``less``), unknown verbal operators,
-  dangling operators, and incomplete parses refuse. Validated **sub-sums**
-  of the addend multiset may appear as money figures. Operator listings
-  without equality refuse. Separately, one prose field must not show a
-  validated money amount more times than evidence citations,
-  calculation-step amounts, and ``finding.amount`` together support.
+  break); (I3/A1) count-noun allowlist for residual bare ints beside money;
+  (I4/A3) equality lexicon + lemmas; (A2) a short same-sentence letter-only
+  gap (≤4 words) between two numeric operands is candidate equality unless
+  the gap is on the safe-connector allowlist (``and``, ``or``, ``vs``,
+  ``versus``, ``then``, ``per``, ``across``, ``from``, ``to``, or a gap that
+  starts with a count noun). Subtraction (spaced ``-`` / ``−``, ``minus``,
+  ``less``), unknown verbal operators, dangling operators, and incomplete
+  parses refuse. Validated **sub-sums** of the addend multiset may appear as
+  money figures. Operator listings without equality refuse. Separately, one
+  prose field must not show a validated money amount more times than
+  evidence citations, calculation-step amounts, and ``finding.amount``
+  together support.
 - **Intentional fail-closed residuals (pinned by tests):** short counts
   after id keywords refuse even when a cited money figure is also present
   (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).
