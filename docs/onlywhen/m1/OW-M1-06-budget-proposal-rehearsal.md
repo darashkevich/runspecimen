@@ -125,7 +125,7 @@ private `_seed_rehearsal_copy_from_before` test helper). Both:
 
 `rehearse_budget_patch_on_copy` is further pinned to the handoff patch
 amounts. Policy still decides by **operation table only** (open M1-02 P3)
-— see threat-model **T14**.
+— see threat-model **T16**.
 
 ## API
 
