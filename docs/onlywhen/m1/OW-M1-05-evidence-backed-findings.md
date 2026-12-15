@@ -101,21 +101,23 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   treat the outer parentheses as a sign on each addend. Unicode digits do
   not parse as money (``[0-9]`` only; prose allowlist also refuses them).
 - **Parser-independent digit allowlist (backstop):** after NFKC, blank
-  (a) spans of extracted and amount-validated money figures, (b) tokens
-  that exactly equal allowed citation/row ids, and (c) validated calendar
-  dates matched with digit boundaries ``(?<!\d)...(?!\d)`` (letter-glued
-  ``ref23.10.25`` is blanked as a date). Any **remaining digit** refuses,
-  except a standalone integer of at most three digits that is not
-  preceded or followed (ignoring whitespace) by another digit, a currency
-  symbol or ISO code, or one of ``. , · - : '``. Uncited letter-led
-  ``#`` / hyphen identifiers (``INV-2026-0042``, ``#A-12345``) and
-  three-or-more-segment slash/hyphen numeric references
-  (``2026/11/0042``) may keep digits only when no currency marker or
-  decimal separator sits inside the token or directly after it. Spaced /
-  split forms such as ``999 . 00``, ``9 9 9``, ``999,-``, ``999.-``, and
-  NBSP ``999 00`` therefore refuse even when the structural parser missed
-  them. Out of scope: ``999·00`` / ``999٫00`` (already refused by the
-  prose allowlist) and amounts written as words.
+  **only** (a) spans of extracted and amount-validated money figures,
+  (b) tokens that **exactly** equal an allowed citation/row id, and
+  (c) validated calendar dates (digit-bounded) whose match is followed by
+  end of text, whitespace, or punctuation from ``. , ; : ! ? ) ]`` that
+  is **not** itself followed by a digit (optional whitespace between
+  punct and digit). A date directly followed by a digit or by a
+  separator+digit is **not** blanked. There is **no** letter-led /
+  ``#``-led identifier blanking and **no** invoice numeric-ref blanking:
+  uncited invoice/order numbers in prose refuse (cite the row id instead).
+  Then **any remaining digit** refuses, except a standalone integer of
+  **1–2 digits with no leading zero** whose nearest non-space neighbours
+  are not a digit, a currency symbol or ISO code, or one of
+  ``. , · ' - /``, and that is not directly attached to letters. A ``:``
+  before the integer is fine (``Summary: 1 merchant, €12.00``).
+  Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``) refuse.
+  Out of scope: ``999·00`` / ``999٫00`` (prose allowlist) and amounts as
+  words.
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via

@@ -3197,22 +3197,54 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         )
 
     def test_p2b_iso_only_markers_and_identifier_hyphens(self) -> None:
-        """P2-b: INV/order ids accept; Refund-999.00 USD still refused."""
+        """P2-b: dates/counts accept; uncited invoice ids refuse; Refund still refused."""
         for title in (
             "Paid EUR 12.00 on 2026-11-12.",
             "on 12.11.2026, €12.00 was charged",
-            "ref INV-2026-0042: €12.00",
-            "order #A-12345 €12.00",
-            "Invoice 2026/11/0042 total €12.00",
             "3 charges totalling €12.00",
             "Paid €12.00 ref23.10.25",
             "ref23.10.25.€12.00",
+            "Summary: 1 merchant, €12.00",
+            "Counts: 2 services, amount €12.00",
         ):
             with self.subTest(title=title):
                 ok = self._solo(finding_id="finding-p2b-ok", title=title)
                 self.assertEqual(ok.amount, Decimal("12.00"))
                 figs = _money_figures_in_text(title)
                 self.assertEqual(figs, [(Decimal("12.00"), "EUR")])
+
+        # Spec change: uncited invoice/order numbers refuse (cite the row id).
+        for title in (
+            "ref INV-2026-0042: €12.00",
+            "order #A-12345 €12.00",
+            "Invoice 2026/11/0042 total €12.00",
+        ):
+            with self.subTest(uncited=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(finding_id="finding-p2b-uncited-id", title=title)
+                self.assertIn("residual digit", str(ctx.exception).lower())
+
+        # Exact cited row ids blank under the digit allowlist → ACCEPT.
+        for title, row_id in (
+            ("ref INV-2026-0042: €12.00", "INV-2026-0042"),
+            ("order #A-12345 €12.00", "#A-12345"),
+            ("Invoice 2026/11/0042 total €12.00", "2026/11/0042"),
+        ):
+            with self.subTest(cited=title, row_id=row_id):
+                cited = EvidenceCitation(
+                    row_id=row_id,
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias="X",
+                    date="2026-11-01",
+                    source_relpath=self.source,
+                )
+                ok = self._solo(
+                    finding_id="finding-p2b-cited-id",
+                    title=title,
+                    evidence=(cited,),
+                )
+                self.assertEqual(ok.amount, Decimal("12.00"))
 
         # Identifier-hyphen money with following currency remains money.
         figs = _money_figures_in_text("Refund-999.00 USD")
@@ -3244,6 +3276,33 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(title=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(finding_id="finding-p2-digit-shape", title=title)
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "residual digit" in msg or "money figure" in msg,
+                    msg=f"unexpected refusal: {ctx.exception}",
+                )
+
+    def test_p2_digit_allowlist_exemption_holes_refuse(self) -> None:
+        """P2: former id/date/currency-left blanking holes refuse."""
+        for title in (
+            "INV-999 00",
+            "A-999 00",
+            "Invoice 2026/11/999 00",
+            "row-999\u00a000",
+            "#A/999\u200900",
+            "US$INV-999",
+            "$A-999",
+            "EUR INV-999",
+            "2026-11-12999",
+            "01/02/2026999",
+            "2026-11-12/999",
+            "id 999",
+            "999 charges",
+            "12 + 987",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(finding_id="finding-p2-hole", title=title)
                 msg = str(ctx.exception).lower()
                 self.assertTrue(
                     "residual digit" in msg or "money figure" in msg,
@@ -3350,6 +3409,88 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text in cases:
             try:
                 self._solo(finding_id="finding-p2-digit-fuzz", title=text)
+            except OnlyWhenFindingError:
+                continue
+            accept_empty += 1
+            if len(escapes) < 8:
+                escapes.append(text)
+        self.assertEqual(
+            accept_empty,
+            0,
+            msg=(
+                f"ACCEPT_EMPTY count={accept_empty} of {len(cases)}; "
+                f"examples={escapes!r}"
+            ),
+        )
+
+    def test_p2_digit_allowlist_seeded_fuzz_exemption_smuggling(self) -> None:
+        """P2: third fuzz (≥5000, seed 0xd9304e02) — id/date/currency smuggling."""
+        import random
+
+        rng = random.Random(0xD9304E02)
+        dates = (
+            "2026-11-12",
+            "01/02/2026",
+            "12.11.26",
+            "23.10.2025",
+            "15/5/25",
+            "05-06-2025",
+        )
+        id_heads = (
+            "INV-",
+            "A-",
+            "row-",
+            "#A/",
+            "#A-",
+            "US$INV-",
+            "$A-",
+            "EUR INV-",
+            "id ",
+            "ref ",
+            "Invoice ",
+        )
+        nine_forms = (
+            "999",
+            "999 00",
+            "999\u00a000",
+            "999\u200900",
+            "999.00",
+            "999 . 00",
+            "9 9 9",
+            "999,-",
+            "999.-",
+            "999. 0",
+        )
+        cases: list[str] = []
+        seen: set[str] = set()
+        while len(seen) < 5200:
+            nine = rng.choice(nine_forms)
+            mode = rng.randint(0, 5)
+            if mode == 0:
+                text = f"{rng.choice(id_heads)}{nine}"
+            elif mode == 1:
+                text = f"{rng.choice(dates)}{nine}"
+            elif mode == 2:
+                text = f"{rng.choice(dates)}/{nine}"
+            elif mode == 3:
+                text = f"Paid €12.00 {rng.choice(id_heads)}{nine}"
+            elif mode == 4:
+                text = f"{rng.choice(id_heads)}{nine} EUR"
+            else:
+                text = (
+                    f"{rng.choice(id_heads)}{nine} "
+                    f"{rng.choice(dates)} #{rng.randrange(20_000)}"
+                )
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        self.assertGreaterEqual(len(cases), 5000)
+
+        accept_empty = 0
+        escapes: list[str] = []
+        for text in cases:
+            try:
+                self._solo(finding_id="finding-p2-smuggle-fuzz", title=text)
             except OnlyWhenFindingError:
                 continue
             accept_empty += 1
@@ -3501,10 +3642,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             )
             for rid in ids
         )
+        # Digit-free step labels: residual digit allowlist refuses bare digits
+        # in prose, including ``note-0``-style labels.
+        note_words = tuple(f"note{'x' * (i + 1)}" for i in range(n))
         steps = tuple(
             CalculationStep(
                 op="note",
-                label=f"note-{i}",
+                label=note_words[i],
                 amount=None,
                 currency=None,
                 row_ids=ids,
@@ -3537,8 +3681,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         # still fit under the joint char budget after other payload strings.
         overhead = 512  # finding_id/title/summary/expression/op/currency/…
         label_budget = max(32, (_MAX_JOINT_SKELETON_CHARS - overhead) // _MAX_LABELS)
+        # Digit-free labels (``l00…`` would refuse under the digit allowlist).
         labels = tuple(
-            f"l{i:02d}" + ("x" * (label_budget - 3)) for i in range(_MAX_LABELS)
+            ("lab" + ("x" * (i + 1))).ljust(label_budget, "y")[:label_budget]
+            for i in range(_MAX_LABELS)
         )
         t0 = time.perf_counter()
         make_finding(
