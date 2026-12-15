@@ -3843,6 +3843,225 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 labels=(123,),  # type: ignore[arg-type]
             )
 
+    def test_p2_neighbour_check_uses_pre_blank_text(self) -> None:
+        """P2: ``Total 99 9.00 EUR`` with only charge-3 cited must refuse."""
+        cite9 = EvidenceCitation(
+            row_id="charge-3",
+            amount=Decimal("9.00"),
+            currency="EUR",
+            merchant_alias="X",
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p2-preblank-neighbour",
+                title="Total 99 9.00 EUR",
+                amount=Decimal("9.00"),
+                evidence=(cite9,),
+                result_amount=Decimal("9.00"),
+            )
+        self.assertIn("residual digit", str(ctx.exception).lower())
+
+    def test_p2_leading_decimal_fraction_is_not_integer(self) -> None:
+        """P2: ``Paid .12 EUR`` must not parse as 12 against EUR 12."""
+        figs = _money_figures_in_text("Paid .12 EUR")
+        self.assertEqual(figs, [(Decimal("0.12"), "EUR")])
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p2-leading-frac",
+                title="Paid .12 EUR",
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "money figure" in msg or "residual digit" in msg,
+            msg=str(ctx.exception),
+        )
+        _assert_exc_amount_free(self, ctx.exception, "0.12", ".12")
+
+    def test_p2_date_after_currency_keeps_marker(self) -> None:
+        """P2: ``Paid 12.00 USD 2026-11-12`` keeps USD on 12.00."""
+        figs = _money_figures_in_text("Paid 12.00 USD 2026-11-12")
+        self.assertEqual(figs, [(Decimal("12.00"), "USD")])
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p2-date-keeps-usd",
+                title="Paid 12.00 USD 2026-11-12",
+            )
+        self.assertIn("currency", str(ctx.exception).lower())
+        self.assertIn("USD", str(ctx.exception))
+
+    def test_p2_id_hyphen_clears_prefix_only(self) -> None:
+        """P2: ``Refund-12.00 EUR-`` stays signed (trailing hyphen)."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _money_figures_in_text("Refund-12.00 EUR-")
+        self.assertIn("signed", str(ctx.exception).lower())
+        # Prefix-only id hyphen still extracts unsigned money.
+        self.assertEqual(
+            _money_figures_in_text("Refund-12.00 EUR"),
+            [(Decimal("12.00"), "EUR")],
+        )
+
+    def test_p2_short_uncited_identifiers_refuse(self) -> None:
+        """P2: ``Order #42`` / ``Invoice INV_42`` refuse with only charge-1."""
+        for title in ("Order #42", "Invoice INV_42"):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2-short-id",
+                        title=title,
+                    )
+                self.assertIn("residual digit", str(ctx.exception).lower())
+        # Owner digit rule unchanged: small counts still accept.
+        ok = self._solo(
+            finding_id="finding-p2-short-id-ok",
+            title="Summary: 1 merchant, €12.00",
+        )
+        self.assertEqual(ok.amount, Decimal("12.00"))
+
+    def test_p2_suffix_currency_infix_plus_is_arithmetic(self) -> None:
+        """P2: ``12.00 EUR + 18.00 EUR`` must not refuse as mixed markers."""
+        figs = _money_figures_in_text("12.00 EUR + 18.00 EUR")
+        self.assertEqual(
+            figs,
+            [(Decimal("12.00"), "EUR"), (Decimal("18.00"), "EUR")],
+        )
+        cite18 = EvidenceCitation(
+            row_id="charge-2",
+            amount=Decimal("18.00"),
+            currency="EUR",
+            merchant_alias="Y",
+            date="2026-11-02",
+            source_relpath=self.source,
+        )
+        ok = self._solo(
+            finding_id="finding-p2-suffix-plus",
+            title="12.00 EUR + 18.00 EUR",
+            amount=Decimal("30.00"),
+            evidence=(self.cite, cite18),
+            expression="12.00 + 18.00 = 30.00",
+            result_amount=Decimal("30.00"),
+            steps=(
+                CalculationStep(
+                    op="addend",
+                    label="a",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(self.cite.row_id,),
+                ),
+                CalculationStep(
+                    op="addend",
+                    label="b",
+                    amount=Decimal("18.00"),
+                    currency="EUR",
+                    row_ids=("charge-2",),
+                ),
+                CalculationStep(
+                    op="sum",
+                    label="t",
+                    amount=Decimal("30.00"),
+                    currency="EUR",
+                    row_ids=(self.cite.row_id, "charge-2"),
+                ),
+            ),
+        )
+        self.assertEqual(ok.amount, Decimal("30.00"))
+
+    def test_p2_displayed_equation_must_match_trace(self) -> None:
+        """P2: ``12+12+12=39`` refuses when addends disagree with the trace."""
+        cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="A",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="B",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="C",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        steps = (
+            CalculationStep(
+                op="addend",
+                label="a",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=("charge-1",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="b",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                row_ids=("charge-2",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="c",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                row_ids=("charge-3",),
+            ),
+            CalculationStep(
+                op="sum",
+                label="t",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=("charge-1", "charge-2", "charge-3"),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as bad_sum:
+            self._solo(
+                finding_id="finding-p2-eq-bad-sum",
+                title="Ok",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 12.00 + 12.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        self.assertIn("equation", str(bad_sum.exception).lower())
+
+        # Sum is arithmetically true and every figure is cited, but the
+        # addend multiset disagrees with the calculation trace.
+        with self.assertRaises(OnlyWhenFindingError) as bad_trace:
+            self._solo(
+                finding_id="finding-p2-eq-bad-trace",
+                title="Ok",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="9.00 + 9.00 + 9.00 + 12.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        self.assertIn("trace", str(bad_trace.exception).lower())
+
+        ok = self._solo(
+            finding_id="finding-p2-eq-ok",
+            title="Ok",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
