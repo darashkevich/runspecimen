@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import traceback
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -46,9 +47,14 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     EvidenceCitation,
     Finding,
     OnlyWhenFindingError,
+    _MAX_JOINT_SKELETON_CHARS,
+    _MAX_LABELS,
+    _MAX_PAYLOAD_SKELETON_STRINGS,
     _PROSE_SIGN_CHARS,
     _assert_uncertain_kind_certainty_labels,
+    _joint_forbidden_phrase_hit,
     _money_figures_in_text,
+    _ordered_pairs_forbidden_hit,
     assert_evidence_bound,
     build_november_total_finding,
     build_uncertain_merchant_match_finding,
@@ -61,6 +67,36 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     november_finding_from_workspace,
     serialize_finding,
 )
+
+
+def _assert_exc_amount_free(
+    test: unittest.TestCase, exc: BaseException, *forbidden_amounts: str
+) -> None:
+    """P3: money-figure refusals must not echo amounts in messages/tracebacks.
+
+    Formatted traceback is restricted to ``onlywhen_findings.py`` frames so
+    test call sites that pass amounts in arguments do not false-fail.
+    """
+    parts = [str(exc)]
+    if exc.__cause__ is not None:
+        parts.append(str(exc.__cause__))
+        parts.append(
+            "".join(
+                traceback.format_exception(
+                    type(exc.__cause__),
+                    exc.__cause__,
+                    exc.__cause__.__traceback__,
+                )
+            )
+        )
+    if exc.__context__ is not None and exc.__context__ is not exc.__cause__:
+        parts.append(str(exc.__context__))
+    for frame in traceback.extract_tb(exc.__traceback__):
+        if frame.filename.replace("\\", "/").endswith("onlywhen_findings.py"):
+            parts.append(f"{frame.filename}:{frame.lineno}:{frame.line or ''}")
+    blob = "\n".join(parts)
+    for amount in forbidden_amounts:
+        test.assertNotIn(amount, blob, msg=f"amount {amount!r} leaked in:\n{blob}")
 
 FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
 NOVEMBER = FIXTURES / "statements" / "november-charges.csv"
@@ -2032,7 +2068,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-eur-comma",
                 title="Total EUR 99,50",
             )
-        self.assertIn("99.50", str(eur_ctx.exception))
+        self.assertIn("money figure", str(eur_ctx.exception).lower())
+        _assert_exc_amount_free(self, eur_ctx.exception, "99.50", "99,50")
 
         # Bare Total 99,00 must be seen (and refuse vs cite 12.00).
         with self.assertRaises(OnlyWhenFindingError) as bare_ctx:
@@ -2040,7 +2077,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-bare-comma",
                 title="Total 99,00",
             )
-        self.assertIn("99.00", str(bare_ctx.exception))
+        self.assertIn("money figure", str(bare_ctx.exception).lower())
+        _assert_exc_amount_free(self, bare_ctx.exception, "99.00", "99,00")
 
         # 99,00 EUR must bind to 99.00, not a '00 EUR' suffix grab.
         with self.assertRaises(OnlyWhenFindingError) as post_ctx:
@@ -2048,7 +2086,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-post-comma",
                 title="Due 99,00 EUR",
             )
-        self.assertIn("99.00", str(post_ctx.exception))
+        self.assertIn("money figure", str(post_ctx.exception).lower())
+        _assert_exc_amount_free(self, post_ctx.exception, "99.00", "99,00")
 
         # Matching comma-decimal prose against the cited amount is allowed.
         ok = self._amountless_note(
@@ -2066,28 +2105,32 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-space",
                 title="Total 1 234.00",
             )
-        self.assertIn("1234.00", str(space_ctx.exception))
+        self.assertIn("money figure", str(space_ctx.exception).lower())
+        _assert_exc_amount_free(self, space_ctx.exception, "1234.00", "1 234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as nbsp_ctx:
             self._amountless_note(
                 finding_id="finding-p3b-nbsp",
                 title="Total 1\u00a0234.00",
             )
-        self.assertIn("1234.00", str(nbsp_ctx.exception))
+        self.assertIn("money figure", str(nbsp_ctx.exception).lower())
+        _assert_exc_amount_free(self, nbsp_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as thin_ctx:
             self._amountless_note(
                 finding_id="finding-p3b-thin",
                 title="Total 1\u2009234.00",
             )
-        self.assertIn("1234.00", str(thin_ctx.exception))
+        self.assertIn("money figure", str(thin_ctx.exception).lower())
+        _assert_exc_amount_free(self, thin_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as apos_ctx:
             self._amountless_note(
                 finding_id="finding-p3b-apos",
                 title="Total 1'234.00",
             )
-        self.assertIn("1234.00", str(apos_ctx.exception))
+        self.assertIn("money figure", str(apos_ctx.exception).lower())
+        _assert_exc_amount_free(self, apos_ctx.exception, "1234.00")
 
         # Ambiguous currency-adjacent form fails closed (no suffix match).
         with self.assertRaises(OnlyWhenFindingError) as amb_ctx:
@@ -2140,7 +2183,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 cite=self.cite,
                 title="Also mentions EUR 99,50",
             )
-        self.assertIn("99.50", str(amt_ctx.exception))
+        self.assertIn("money figure", str(amt_ctx.exception).lower())
+        _assert_exc_amount_free(self, amt_ctx.exception, "99.50", "99,50")
 
         with self.assertRaises(OnlyWhenFindingError) as est_ctx:
             self._amountless_note(
@@ -2220,21 +2264,24 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-umm-title-smuggle",
                 title="Likely total EUR 999.00",
             )
-        self.assertIn("999.00", str(title_ctx.exception))
+        self.assertIn("money figure", str(title_ctx.exception).lower())
+        _assert_exc_amount_free(self, title_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
             self._uncertain_amount_finding(
                 finding_id="finding-umm-summary-smuggle",
                 summary="Likely about 999.00 in total; match uncertain.",
             )
-        self.assertIn("999.00", str(summary_ctx.exception))
+        self.assertIn("money figure", str(summary_ctx.exception).lower())
+        _assert_exc_amount_free(self, summary_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
             self._uncertain_amount_finding(
                 finding_id="finding-umm-expr-smuggle",
                 expression="uncertain match claims 999.00 EUR",
             )
-        self.assertIn("999.00", str(expr_ctx.exception))
+        self.assertIn("money figure", str(expr_ctx.exception).lower())
+        _assert_exc_amount_free(self, expr_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as label_ctx:
             self._uncertain_amount_finding(
@@ -2246,7 +2293,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                     "likely EUR 999.00",
                 ),
             )
-        self.assertIn("999.00", str(label_ctx.exception))
+        self.assertIn("money figure", str(label_ctx.exception).lower())
+        _assert_exc_amount_free(self, label_ctx.exception, "999.00")
 
         # Hedging without mismatched figures is allowed.
         ok = self._uncertain_amount_finding(
@@ -2327,7 +2375,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-bare-grouped-space",
                 title="Total 1 234",
             )
-        self.assertIn("1234.00", str(space_ctx.exception))
+        self.assertIn("money figure", str(space_ctx.exception).lower())
+        _assert_exc_amount_free(self, space_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as comma_ctx:
             self._amountless_note(
@@ -2893,7 +2942,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p21-dual-euro",
                 title="Charges €12.00 €999.00",
             )
-        self.assertIn("999.00", str(ctx.exception))
+        self.assertIn("money figure", str(ctx.exception).lower())
+        _assert_exc_amount_free(self, ctx.exception, "999.00", "12.00")
 
     def test_p2_2_letter_hyphen_amount_with_following_currency(self) -> None:
         """P2-2: ``Refund-999.00 USD`` is money; ``charge-99.00`` still is not."""
@@ -2905,11 +2955,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p22-refund-hyphen",
                 title="Refund-999.00 EUR",
             )
-        self.assertIn("999.00", str(ctx.exception))
+        self.assertIn("money figure", str(ctx.exception).lower())
+        _assert_exc_amount_free(self, ctx.exception, "999.00")
         # Spaced signed form remains refused as signed money.
         with self.assertRaises(OnlyWhenFindingError) as signed_ctx:
             _money_figures_in_text("Credit -12.00 EUR")
         self.assertIn("signed", str(signed_ctx.exception).lower())
+        _assert_exc_amount_free(self, signed_ctx.exception, "12.00")
 
     def test_p2_3_sentence_terminator_after_money_shaped_number(self) -> None:
         """P2-3: trailing ``.`` after ``999.00`` is a sentence end, not an id tail."""
@@ -2920,7 +2972,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p23-sentence-dot",
                 title="The total was 999.00.",
             )
-        self.assertIn("999.00", str(ctx.exception))
+        self.assertIn("money figure", str(ctx.exception).lower())
+        _assert_exc_amount_free(self, ctx.exception, "999.00")
 
     def test_p2_4_single_decimal_never_truncated(self) -> None:
         """P2-4: ``Paid €12.5`` is 12.50 (or refuse), never silently 12.00."""
@@ -2931,7 +2984,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p24-single-decimal",
                 title="Paid €12.5",
             )
-        self.assertIn("12.50", str(ctx.exception))
+        self.assertIn("money figure", str(ctx.exception).lower())
+        _assert_exc_amount_free(self, ctx.exception, "12.50", "12.5")
         ok = self._solo(
             finding_id="finding-p24-ok",
             title="Paid €12.5",
@@ -2951,7 +3005,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         self.assertEqual(ok.amount, Decimal("12.50"))
 
     def test_p2_5_whitespace_grouping_must_not_cross_date(self) -> None:
-        """P2-5: ``2026-11-12 999.00 USD`` extracts 999.00, not a date bridge."""
+        """P2-5: date boundary must not hide glued money (space / . / - / digit)."""
         figs = _money_figures_in_text("2026-11-12 999.00 USD")
         self.assertEqual(figs, [(Decimal("999.00"), "USD")])
         with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -2959,7 +3013,24 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p25-date-amount",
                 title="2026-11-12 999.00 EUR",
             )
-        self.assertIn("999.00", str(ctx.exception))
+        self.assertIn("money figure", str(ctx.exception).lower())
+        _assert_exc_amount_free(self, ctx.exception, "999.00")
+
+        # Residual glued / adjacent forms that previously ACCEPTED empty.
+        for finding_id, title, expected in (
+            ("finding-p25-dot", "2026-11-12.999.00", [(Decimal("999.00"), None)]),
+            ("finding-p25-hyphen", "2026-11-01-999.00", [(Decimal("999.00"), None)]),
+            ("finding-p25-glued-day", "2026-11-12999.00", [(Decimal("999.00"), None)]),
+            ("finding-p25-slash", "2026-11-12/999.00", [(Decimal("999.00"), None)]),
+            ("finding-p25-comma", "2026-11-12,999.00", [(Decimal("999.00"), None)]),
+            ("finding-p25-euro", "2026-11-12€999", [(Decimal("999.00"), "EUR")]),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(_money_figures_in_text(title), expected)
+                with self.assertRaises(OnlyWhenFindingError) as glue_ctx:
+                    self._solo(finding_id=finding_id, title=title)
+                self.assertIn("money figure", str(glue_ctx.exception).lower())
+                _assert_exc_amount_free(self, glue_ctx.exception, "999.00")
 
     def test_p2_6_note_step_amount_must_be_allowed_or_none(self) -> None:
         """P2-6: note carrying 999.00 cannot bypass arithmetic binding."""
@@ -3052,7 +3123,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         self.assertIn("2026-11", str(mix_ctx.exception))
 
     def test_p2_8_joint_skeleton_excludes_row_ids_and_is_fast(self) -> None:
-        """P2-8: 32x32 note row_ids must stay fast (row_ids excluded + caps)."""
+        """P2-8: joint skeleton stays fast at allowed bounds (near-linear)."""
         import time
 
         n = 32
@@ -3098,8 +3169,70 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         )
         elapsed = time.perf_counter() - t0
         serialize_finding(finding)
-        # Pre-fix was ~7s; generous bound after excluding row_ids.
         self.assertLess(elapsed, 2.0, f"32x32 construct took {elapsed:.3f}s")
+
+        # Max label *count* at the allowed bound, with long label bodies that
+        # still fit under the joint char budget after other payload strings.
+        overhead = 512  # finding_id/title/summary/expression/op/currency/…
+        label_budget = max(32, (_MAX_JOINT_SKELETON_CHARS - overhead) // _MAX_LABELS)
+        labels = tuple(
+            f"l{i:02d}" + ("x" * (label_budget - 3)) for i in range(_MAX_LABELS)
+        )
+        t0 = time.perf_counter()
+        make_finding(
+            finding_id="finding-p28-max-labels",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title="Ok",
+            summary="Observation",
+            currency="EUR",
+            amount=Decimal("12.00"),
+            evidence=(self.cite,),
+            calculation=CalculationTrace(
+                expression="12.00 = 12.00",
+                result_amount=Decimal("12.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label="solo",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=(self.cite.row_id,),
+                    ),
+                ),
+            ),
+            labels=labels,
+        )
+        self.assertLess(
+            time.perf_counter() - t0,
+            2.0,
+            "max-label joint skeleton exceeded 2s",
+        )
+
+        # Joint-only bound cases: many mid-size strings + many short strings.
+        for label, n_str, length in (
+            ("joint-200x200", 200, 200),
+            ("joint-256-short", 256, 8),
+            ("joint-max-count", _MAX_PAYLOAD_SKELETON_STRINGS, 10),
+        ):
+            strings = ["x" * length for _ in range(n_str)]
+            self.assertLessEqual(n_str * length, _MAX_JOINT_SKELETON_CHARS)
+            t0 = time.perf_counter()
+            hit = _joint_forbidden_phrase_hit(strings, prose_strings=strings)
+            elapsed = time.perf_counter() - t0
+            self.assertIsNone(hit)
+            self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.3f}s")
+
+        # Ordered-pair evasion still fail-closed after the near-linear rewrite.
+        self.assertEqual(
+            _ordered_pairs_forbidden_hit(["verified", "savings"]),
+            "verified savings",
+        )
+        self.assertEqual(
+            _ordered_pairs_forbidden_hit(["savings", "verified"]),
+            "verified savings",
+        )
 
     def test_p3_ghost_note_row_ids_refused_without_bind(self) -> None:
         """P3: note row_ids must be ⊆ evidence ids on construct and deserialize."""

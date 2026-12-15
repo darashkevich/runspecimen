@@ -913,6 +913,12 @@ _PROSE_DATE_RE = re.compile(
     r"|\b[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4}\b"
     r"|\b[0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4}\b"
 )
+# ISO date prefix without requiring a trailing word boundary — used to peel
+# glued tails (``2026-11-12999.00`` → date ``2026-11-12`` + money ``999.00``).
+_PROSE_ISO_DATE_PREFIX_RE = re.compile(r"(?<![0-9])([0-9]{4}-[0-9]{2}-[0-9]{2})")
+# Characters that, immediately after a date, mean the date did not end on a
+# strict boundary and a following money figure may be glued.
+_PROSE_DATE_GLUE_CHARS = frozenset(".-")
 _PROSE_VERSION_PREFIX_RE = re.compile(
     r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*$"
 )
@@ -1027,6 +1033,51 @@ def _prose_range_excluded(
         if start < ex_end and end > ex_start:
             return True
     return False
+
+
+def _prose_date_spans(text: str) -> list[tuple[int, int]]:
+    """Date spans that must not contribute digits to money candidates.
+
+    Includes bounded ``_PROSE_DATE_RE`` hits and glued ISO ``YYYY-MM-DD``
+    prefixes that are real calendar dates followed immediately by a digit,
+    ``.``, ``-``, or a currency marker (so the date ends at a strict
+    boundary and the remainder can be scanned as money).
+    """
+    spans: list[tuple[int, int]] = [
+        (m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)
+    ]
+
+    def _covered(start: int, end: int) -> bool:
+        return _prose_range_excluded(start, end, spans)
+
+    for match in _PROSE_ISO_DATE_PREFIX_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if _covered(start, end):
+            continue
+        try:
+            calendar_date.fromisoformat(match.group(1))
+        except ValueError:
+            continue
+        if end >= len(text):
+            spans.append((start, end))
+            continue
+        nxt = text[end]
+        glued = (
+            nxt.isdigit()
+            or nxt in _PROSE_DATE_GLUE_CHARS
+            or _prose_currency_at(text, end, facing="right") is not None
+        )
+        if glued:
+            spans.append((start, end))
+    spans.sort()
+    return spans
+
+
+def _prose_immediately_after_date(
+    pos: int, date_spans: Sequence[tuple[int, int]]
+) -> bool:
+    """True when ``pos`` is the first index after a date span."""
+    return any(ex_end == pos for _ex_start, ex_end in date_spans)
 
 
 def _prose_version_context(text: str, start: int) -> bool:
@@ -1440,9 +1491,10 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
     text = unicodedata.normalize("NFKC", text)
 
     # Mask date spans before number scanning so whitespace thousands-grouping
-    # cannot bridge a date into a following amount (``2026-11-12 999.00``).
+    # cannot bridge a date into a following amount (``2026-11-12 999.00``),
+    # and so glued ISO tails (``2026-11-12999.00``) peel to a date + remainder.
     # Indices stay aligned with ``text`` (same-length space replacement).
-    excluded = [(m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)]
+    excluded = _prose_date_spans(text)
     scan_text = text
     if excluded:
         chars = list(text)
@@ -1467,6 +1519,19 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             return False
         return _prose_currency_at(text, cursor, facing="right") is not None
 
+    def _date_boundary_before_number(num_start: int) -> bool:
+        """Number starts at a date end, or after ``.`` / ``-`` glued to a date."""
+        if _prose_immediately_after_date(num_start, excluded):
+            return True
+        if num_start <= 0:
+            return False
+        prev = text[num_start - 1]
+        if prev in _PROSE_DATE_GLUE_CHARS and _prose_immediately_after_date(
+            num_start - 1, excluded
+        ):
+            return True
+        return False
+
     for match in _PROSE_NUM_CANDIDATE_RE.finditer(scan_text):
         num_start, num_end = match.start(), match.end()
         body = match.group(0)
@@ -1476,11 +1541,15 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
         if _prose_version_context(text, num_start):
             continue
 
+        after_date = _date_boundary_before_number(num_start)
+
         # Identifier-glued hyphen before the number (charge-99.00): not money.
         # Exceptions:
         # - hyphen after a currency marker (EUR-12.00) is a sign
         # - letter-hyphen-amount with a currency marker *after* the number
         #   (Refund-999.00 USD) is money
+        # - hyphen / digit immediately after a date boundary is not id-glue
+        #   (``2026-11-01-999.00``, ``2026-11-12999.00``)
         if num_start > 0 and text[num_start - 1] in _PROSE_SIGN_CHARS:
             hy = num_start - 1
             if unicodedata.normalize("NFKC", text[hy]) == "-" and hy > 0 and (
@@ -1488,7 +1557,7 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             ):
                 cur_hit = _prose_currency_at(text, hy, facing="left")
                 if cur_hit is None or cur_hit[2] != hy:
-                    if not _currency_follows_number(num_end):
+                    if not after_date and not _currency_follows_number(num_end):
                         continue
 
         token_start, token_end, signed, markers = _expand_prose_money_token(
@@ -1508,8 +1577,9 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
         # Word-glued letter-hyphen-amount with a following currency marker
         # (``Refund-999.00 USD``) is unsigned money: the hyphen is identifier
         # glue, not a sign. Spaced ``Credit -12.00 EUR`` stays signed via the
-        # neighborhood walk (space breaks id-glue).
-        if signed and markers:
+        # neighborhood walk (space breaks id-glue). Date-boundary hyphens
+        # (``2026-11-01-999.00``) are separators, not money signs.
+        if signed and (markers or after_date):
             hy = num_start - 1
             if (
                 num_start > 0
@@ -1520,11 +1590,10 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             ):
                 cur_hit = _prose_currency_at(text, hy, facing="left")
                 if cur_hit is None or cur_hit[2] != hy:
-                    # Id-glue hyphen: clear the expansion/neighborhood sign.
-                    signed = False
-                    # Token should not include the glued hyphen as a sign.
-                    if token_start <= hy < num_start:
-                        token_start = num_start
+                    if markers or after_date:
+                        signed = False
+                        if token_start <= hy < num_start:
+                            token_start = num_start
 
         # Signed money-shaped / currency-adjacent tokens refuse before glue
         # skips (``-12.00`` is signed money, not an identifier).
@@ -1532,19 +1601,22 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             if _already_covered(token_start, token_end):
                 continue
             covered.append((token_start, token_end))
-            # Prefer a span that includes the nearby sign when walking finds it.
-            refuse_start, refuse_end = token_start, token_end
             raise OnlyWhenFindingError(
-                "free prose contains signed money figure "
-                f"{text[refuse_start:refuse_end]!r}; amounts must be non-negative"
+                "free prose contains signed money figure; "
+                "amounts must be non-negative"
             )
 
         # If expansion found no currency and the number is glued to letters
         # on the left (other than via a currency marker), skip — e.g. ``v1.00``
         # already handled by version context; ``id99.00`` style.
+        # Date-boundary glue (digit/``.``/``-`` after a date) is not an id tail.
         if not markers:
-            if num_start > 0 and (
-                text[num_start - 1].isalnum() or text[num_start - 1] == "_"
+            if (
+                not after_date
+                and num_start > 0
+                and (
+                    text[num_start - 1].isalnum() or text[num_start - 1] == "_"
+                )
             ):
                 continue
             if num_end < len(text) and (
@@ -1552,8 +1624,13 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             ):
                 continue
             # Bare lookbehind for ``.`` id tails (``file.99.00``); trailing
-            # ``-`` is a sign handled above.
-            if num_start > 0 and text[num_start - 1] == ".":
+            # ``-`` is a sign handled above. Dot glued to a date
+            # (``2026-11-12.999.00``) is a date boundary, not an id tail.
+            if (
+                not after_date
+                and num_start > 0
+                and text[num_start - 1] == "."
+            ):
                 continue
             # Trailing ``.`` is an id continuation only when another digit
             # follows (``file.99.00``). A sentence terminator after a
@@ -1623,9 +1700,8 @@ def _assert_prose_money_figures(finding: Finding) -> None:
                 )
             if figure not in allowed:
                 raise OnlyWhenFindingError(
-                    f"{label} contains money figure {_decimal_str(figure)} "
-                    "that does not match finding.amount or any cited "
-                    "evidence amount"
+                    f"{label} contains a money figure that does not match "
+                    "finding.amount or any cited evidence amount"
                 )
 
 
@@ -1917,39 +1993,54 @@ def _canonical_prose_strings_from_payload(
 
 
 def _contiguous_window_forbidden_hit(strings: list[str]) -> str | None:
-    """Refuse if any contiguous window concat forms a banned claim skeleton."""
-    n = len(strings)
-    for start in range(n):
-        for end in range(start + 1, n + 1):
-            hit = _text_has_forbidden_phrase("".join(strings[start:end]))
-            if hit is not None:
-                return hit
-    return None
+    """Refuse if any contiguous window concat forms a banned claim skeleton.
+
+    Near-linear: ``claim_text_skeleton`` is character-wise, so the skeleton of
+    any contiguous join is a substring of the skeleton of the full join.
+    Checking the full concat once covers every window.
+    """
+    if not strings:
+        return None
+    return _text_has_forbidden_phrase("".join(strings))
 
 
 def _ordered_pairs_forbidden_hit(strings: list[str]) -> str | None:
     """Refuse if any ordered pair concat forms a banned claim skeleton.
 
-    Checks **both** concat directions across all prose/payload strings so a
-    later field + earlier field (e.g. step label ``savings`` then labels
-    ``verified`` in payload-walk order) cannot bypass the gate. The accepted
-    residual remains reassembly across 3+ non-adjacent, out-of-render-order
-    fields.
+    Near-linear straddle check: ``skeleton(left+right) == sk_left + sk_right``,
+    and per-string hits are already refused by the caller. A banned phrase can
+    only newly appear across a pair boundary, which is detected by matching
+    suffix/prefix splits of each banned skeleton across distinct indices.
+
+    Preserves fail-closed coverage for both concat directions (owner decision
+    on joint evasion). Residual: reassembly across 3+ non-adjacent,
+    out-of-render-order fields.
     """
-    n = len(strings)
-    for i in range(n):
-        left = strings[i]
-        if not left:
+    skeletons = [claim_text_skeleton(s) for s in strings if s]
+    if len(skeletons) < 2:
+        return None
+    for banned_skeleton, phrase in _BANNED_CLAIM_SKELETONS:
+        m = len(banned_skeleton)
+        if m < 2:
             continue
-        for j in range(n):
-            if i == j:
+        for split in range(1, m):
+            left_part = banned_skeleton[:split]
+            right_part = banned_skeleton[split:]
+            left_idxs = [
+                i for i, sk in enumerate(skeletons) if sk.endswith(left_part)
+            ]
+            if not left_idxs:
                 continue
-            right = strings[j]
-            if not right:
+            right_idxs = [
+                i for i, sk in enumerate(skeletons) if sk.startswith(right_part)
+            ]
+            if not right_idxs:
                 continue
-            hit = _text_has_forbidden_phrase(left + right)
-            if hit is not None:
-                return hit
+            # Any distinct (i, j) ordered pair straddling the banned phrase.
+            if len(left_idxs) >= 2 or len(right_idxs) >= 2:
+                return phrase
+            if left_idxs[0] != right_idxs[0]:
+                return phrase
     return None
 
 
@@ -1963,9 +2054,10 @@ def _joint_forbidden_phrase_hit(
     Caller already checks each string alone. This additionally checks:
 
     2. Full no-separator concat of every non-evidence payload-walk string.
-    3. Prose-only concat in canonical render order, plus every contiguous
-       sliding window of that prose list.
-    4. Ordered pairs over the payload-walk strings in both concat directions.
+    3. Prose-only concat in canonical render order (contiguous windows are
+       implied by the full prose skeleton concat).
+    4. Ordered-pair boundary straddles over the payload-walk strings (both
+       directions), in near-linear time.
 
     Residual (accepted): reassembly across 3+ fields that are non-adjacent
     **and** out of canonical render order.
