@@ -5185,6 +5185,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12.00 (in total, roughly)",
             "Total (€12.00)",
             "Total ([€12.00])",
+            # Premodifier / determiner soft-break claims (fail closed).
+            "€12.00. grand total",
+            "€12.00. net total",
+            "€12.00. running total",
+            "€12.00. final total",
+            "€12.00. monthly total",
+            "€12.00. it's total",
+            "€12.00. its total",
+            # Hedge stuffing must not push past content-word caps.
+            "€12.00 roughly about nearly exactly just total",
+            "€12.00 (in total roughly about nearly)",
+            # Single-letter merchant A must not blank stopword ``a``.
+            "€12.00. a total",
         )
         for text in refuse:
             with self.subTest(refuse=text):
@@ -5198,6 +5211,112 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
+
+    def test_p2_postfix_premodifier_hedge_merchant_corpus(self) -> None:
+        """Table-driven corpus: premodifiers, hedge caps, merchant stopwords."""
+        cites, steps = self._november_trace()
+        rows = (
+            ("ACCEPT", "Cafe Alba charged €12.00. Overall the receipts look fine."),
+            ("ACCEPT", "Paid €12.00. In total we discussed the audit later."),
+            ("ACCEPT", "Paid €12.00 (overall notes only, no sum claimed)."),
+            ("ACCEPT", "Cafe Alba charged €12.00. Altogether this month looked ordinary."),
+            ("ACCEPT", "€39. In total!"),
+            ("ACCEPT", "Cafe Alba: €12.00"),
+            ("ACCEPT", "Charges: Cafe Alba €12.00"),
+            ("ACCEPT", "Total: €39.00"),
+            ("REFUSE", "Includes €12.00 + €18.00 in November"),
+            ("REFUSE", "€12.00. grand total"),
+            ("REFUSE", "€12.00. net total"),
+            ("REFUSE", "€12.00. running total"),
+            ("REFUSE", "€12.00. final total"),
+            ("REFUSE", "€12.00. monthly total"),
+            ("REFUSE", "€12.00. it's total"),
+            ("REFUSE", "€12.00. its total"),
+            ("REFUSE", "€12.00 roughly about nearly exactly just total"),
+            ("REFUSE", "€12.00 (in total roughly about nearly)"),
+            ("REFUSE", "€12.00. a total"),
+            ("REFUSE", "€12.00. Overall fine. In total."),
+            ("REFUSE", "€12.00. in total"),
+            ("REFUSE", "Total: €12.00"),
+            ("REFUSE", "Charges totalling €12.00"),
+            ("REFUSE", "Charges came to €12.00"),
+            ("REFUSE", "€12.00 + €18.00 + €9.00 = €12.00"),
+        )
+        for expect, text in rows:
+            with self.subTest(expect=expect, text=text):
+                if text.startswith(("Cafe Alba:", "Charges: Cafe Alba")):
+                    if expect == "ACCEPT":
+                        ok = self._solo(
+                            finding_id="finding-corpus-solo",
+                            title=text,
+                        )
+                        self.assertEqual(ok.amount, Decimal("12.00"))
+                    else:
+                        with self.assertRaises(OnlyWhenFindingError):
+                            self._solo(
+                                finding_id="finding-corpus-solo-refuse",
+                                title=text,
+                            )
+                    continue
+                if expect == "ACCEPT":
+                    ok = self._solo(
+                        finding_id="finding-corpus-ok",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                    self.assertEqual(ok.amount, Decimal("39.00"))
+                else:
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-corpus-refuse",
+                            title=text,
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                        )
+        # E3: merchant alias ``Total Foods`` must not bind as total-intent.
+        foods = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total Foods",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Shop 99",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        ok = self._solo(
+            finding_id="finding-corpus-foods",
+            title="€12.00 at Total Foods and €18.00 at Shop 99",
+            amount=Decimal("39.00"),
+            evidence=foods,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
 
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""

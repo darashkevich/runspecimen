@@ -1326,8 +1326,12 @@ _PROSE_VERSION_TOKEN_RE = re.compile(
 _PROSE_ISO_CODE_RE = re.compile(r"[A-Za-z]{3}")
 # Structural total binder hard cap (prefix trigger → money, same clause).
 _PROSE_TOTAL_BIND_MAX_GAP_TOKENS = 12
-# Postfix money → total-intent uses a smaller window.
+# Postfix: content-word cap between money and trigger / inside fragments.
 _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS = 4
+# Soft-break short-fragment path: all-word count ceiling (incl. hedges).
+_PROSE_TOTAL_POSTFIX_SHORT_ALL_WORDS = 6
+# Absolute token safety bound (hedges + content) for postfix gaps/fragments.
+_PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS = 24
 # Clause / group boundaries that end a *prefix* bind window.
 # Runs of ``:`` / whitespace and an opening ``[`` / ``(`` right after the
 # trigger are not breaks — see ``_prose_prefix_gap_has_clause_break``.
@@ -1336,7 +1340,7 @@ _PROSE_CLAUSE_BREAK_CHARS = frozenset(".;:\n\r([")
 _PROSE_POSTFIX_HARD_BREAK_CHARS = frozenset("\n\r")
 # Soft breaks: lemma is evaluated as a short fragment after these.
 _PROSE_POSTFIX_SOFT_BREAK_CHARS = frozenset(".;([")
-# Hedge / filler tokens allowed in a short postfix fragment with the lemma.
+# Hedge / filler tokens: excluded from content-word gap/fragment caps.
 _PROSE_POSTFIX_HEDGE_FILLER = frozenset(
     {
         "roughly",
@@ -1370,6 +1374,36 @@ _PROSE_POSTFIX_HEDGE_FILLER = frozenset(
         "around",
         "almost",
         "precisely",
+    }
+)
+# Casefold merchant matches that must not blank ordinary stopwords / 1-grams.
+_MERCHANT_MATCH_STOPWORDS = frozenset(
+    {
+        "a",
+        "i",
+        "the",
+        "its",
+        "it",
+        "an",
+        "to",
+        "of",
+        "or",
+        "in",
+        "on",
+        "is",
+        "as",
+        "at",
+        "by",
+        "be",
+        "we",
+        "he",
+        "me",
+        "my",
+        "so",
+        "no",
+        "if",
+        "do",
+        "s",
     }
 )
 # Multi-word total-intent lemma families (token stream; whitespace-insensitive).
@@ -3030,7 +3064,12 @@ def _casefold_to_nfkc_index_map(nfkc: str) -> list[int]:
 def _collect_evidence_merchant_spans(
     text: str, merchants: AbstractSet[str]
 ) -> list[tuple[int, int]]:
-    """Evidence merchant-alias spans for E3 masking (NFKC / casefold)."""
+    """Evidence merchant-alias spans for E3 masking (NFKC / casefold).
+
+    One-character aliases and stopword aliases (``a`` / ``the`` / ``its``)
+    match only with exact case on the NFKC surface so ``€12.00. a total`` is
+    not suppressed by merchant ``A``.
+    """
     spans: list[tuple[int, int]] = []
     nfkc = unicodedata.normalize("NFKC", text)
     folded = nfkc.casefold()
@@ -3047,17 +3086,27 @@ def _collect_evidence_merchant_spans(
         if not alias_nfkc:
             continue
         alias_fold = alias_nfkc.casefold()
+        exact_case_only = len(alias_nfkc) < 2 or alias_fold in _MERCHANT_MATCH_STOPWORDS
         start = 0
         while True:
-            idx = folded.find(alias_fold, start)
-            if idx < 0:
-                break
-            fold_end = idx + len(alias_fold)
-            if fold_end > len(fold_map):
-                break
-            # Map folded hit back onto NFKC indices (ß→ss safe).
-            orig_start = fold_map[idx]
-            orig_end = fold_map[fold_end - 1] + 1
+            if exact_case_only:
+                idx = nfkc.find(alias_nfkc, start)
+                if idx < 0:
+                    break
+                orig_start = idx
+                orig_end = idx + len(alias_nfkc)
+                next_start = idx + 1
+            else:
+                idx = folded.find(alias_fold, start)
+                if idx < 0:
+                    break
+                fold_end = idx + len(alias_fold)
+                if fold_end > len(fold_map):
+                    break
+                # Map folded hit back onto NFKC indices (ß→ss safe).
+                orig_start = fold_map[idx]
+                orig_end = fold_map[fold_end - 1] + 1
+                next_start = idx + 1
             if not any(occupied[orig_start:orig_end]):
                 left_ok = (
                     orig_start == 0 or not nfkc[orig_start - 1].isalnum()
@@ -3069,7 +3118,7 @@ def _collect_evidence_merchant_spans(
                     spans.append((orig_start, orig_end))
                     for pos in range(orig_start, orig_end):
                         occupied[pos] = True
-            start = idx + 1
+            start = next_start
     spans.sort()
     return spans
 
@@ -3304,6 +3353,19 @@ def _count_gap_tokens_between(
     return sum(1 for _word, start, end in tokens if start >= left and end <= right)
 
 
+def _count_gap_content_tokens_between(
+    tokens: Sequence[tuple[str, int, int]], left: int, right: int
+) -> int:
+    """Count non-hedge letter tokens entirely in ``[left, right)``."""
+    return sum(
+        1
+        for word, start, end in tokens
+        if start >= left
+        and end <= right
+        and word not in _PROSE_POSTFIX_HEDGE_FILLER
+    )
+
+
 def _prose_gap_has_break_chars(
     text: str, left: int, right: int, break_chars: AbstractSet[str]
 ) -> bool:
@@ -3394,22 +3456,49 @@ def _prose_postfix_fragment_is_short_bind(
     trigger_start: int,
     trigger_end: int,
 ) -> bool:
-    """True when the fragment is only the lemma plus hedge/filler (cap 4)."""
+    """True when a soft-break fragment should bind to preceding money.
+
+    After ``.`` / ``;`` / ``(`` / ``[``, bind when the fragment contains the
+    lemma and either:
+
+    * (b) the lemma is the final word of the fragment, or
+    * (a) the fragment is short by *all* word count
+      (``<= _PROSE_TOTAL_POSTFIX_SHORT_ALL_WORDS``) and the lemma is the final
+      *content* word (trailing hedges alone do not unblock a headed clause).
+
+    Hard total-token safety bound applies either way. Long ordinary sentences
+    where the lemma heads a longer clause stay non-binding.
+    """
+    del text  # surface already tokenised; kept for call-site symmetry
     frag_tokens = [
         (word, start, end)
         for word, start, end in tokens
         if start >= frag_start and end <= frag_end
     ]
-    if len(frag_tokens) > _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS:
-        return False
     if not frag_tokens:
         return False
-    for word, start, end in frag_tokens:
-        if start < trigger_end and end > trigger_start:
-            continue  # lemma / multi-word trigger token
-        if word not in _PROSE_POSTFIX_HEDGE_FILLER:
-            return False
-    return True
+    if len(frag_tokens) > _PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS:
+        return False
+
+    def _overlaps_trigger(start: int, end: int) -> bool:
+        return start < trigger_end and end > trigger_start
+
+    # (b) lemma is the final word of the fragment.
+    _last_word, last_start, last_end = frag_tokens[-1]
+    if _overlaps_trigger(last_start, last_end):
+        return True
+    # (a) short by all-word count; lemma is the final content word.
+    if len(frag_tokens) > _PROSE_TOTAL_POSTFIX_SHORT_ALL_WORDS:
+        return False
+    content = [
+        (word, start, end)
+        for word, start, end in frag_tokens
+        if word not in _PROSE_POSTFIX_HEDGE_FILLER
+    ]
+    if not content:
+        return False
+    _c_word, c_start, c_end = content[-1]
+    return _overlaps_trigger(c_start, c_end)
 
 
 def _prose_bind_window_ok(
@@ -3446,9 +3535,10 @@ def _prose_postfix_bind_amount_for_trigger(
 ) -> Decimal | None:
     """Independent postfix bind for one total-intent trigger, or ``None``.
 
-    Never short-circuits other triggers. Soft-break lemmas bind only when the
-    following fragment is short (lemma + hedges, terminator = any non-body
-    char). Same-clause lemmas bind within the postfix token cap.
+    Never short-circuits other triggers. Soft-break lemmas bind when the
+    lemma is the final word, or the fragment is short by all-word count with
+    the lemma as the final content word. Same-clause lemmas bind under a
+    content-word gap cap (hedges free) with a hard total-token safety bound.
     """
     preceding: list[tuple[Decimal, int, int]] = []
     for (amount, _currency), (start, end) in zip(figures, covered):
@@ -3465,9 +3555,14 @@ def _prose_postfix_bind_amount_for_trigger(
         return None
     soft_at = _prose_postfix_last_soft_break(text, m_end, trigger_start)
     if soft_at is None:
-        # Same clause: light gap under the postfix token cap.
-        gap = _count_gap_tokens_between(tokens, m_end, trigger_start)
-        if gap > _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS:
+        # Same clause: content-word cap; hedges free; hard total-token bound.
+        total_gap = _count_gap_tokens_between(tokens, m_end, trigger_start)
+        if total_gap > _PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS:
+            return None
+        content_gap = _count_gap_content_tokens_between(
+            tokens, m_end, trigger_start
+        )
+        if content_gap > _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS:
             return None
         return amount
     frag_start = soft_at + 1
@@ -3511,8 +3606,9 @@ def _count_template_claimed_totals(
       allowed), capped at ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens.
     - Postfix: every total-intent trigger is evaluated independently (a
       non-binding lemma never suppresses a later one). Soft-break lemmas bind
-      the nearest preceding money when the fragment is short (lemma + hedges
-      only; any non-body char terminates; money inside the fragment wins).
+      the nearest preceding money when the lemma is final, or the fragment is
+      short by all-word count with the lemma as the final content word (money
+      inside the fragment wins).
     - ``across`` binds the last money figure before the word.
     """
     if not figures or len(figures) != len(covered):
