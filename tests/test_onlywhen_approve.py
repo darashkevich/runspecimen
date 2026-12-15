@@ -630,23 +630,22 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
                 "schema_version": 1,
                 "confirm_channel": confirm_channel,
             }
-        with (
-            patch(
-                "runspecimen.onlywhen_approve.load_approval",
-                return_value=synthetic,
-            ),
-            patch(
+        # Nested ``with`` (not parenthesized multi-context) for Python 3.9.
+        with patch(
+            "runspecimen.onlywhen_approve.load_approval",
+            return_value=synthetic,
+        ):
+            with patch(
                 "runspecimen.onlywhen_approve.approval_matches_latest_event",
                 return_value=(True, ""),
-            ),
-            patch(
-                "runspecimen.onlywhen_approve.approval_is_valid",
-                return_value=(True, ""),
-            ),
-        ):
-            return lookup_promote_events_for_binding(
-                self.ws, binding, now_unix=NOW_UNIX + 10
-            )
+            ):
+                with patch(
+                    "runspecimen.onlywhen_approve.approval_is_valid",
+                    return_value=(True, ""),
+                ):
+                    return lookup_promote_events_for_binding(
+                        self.ws, binding, now_unix=NOW_UNIX + 10
+                    )
 
     def test_lookup_refuses_remote_human_confirm(self) -> None:
         # P3: Outcome Check lookup itself pins confirm_channel (not only run).
