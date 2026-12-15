@@ -59,11 +59,13 @@ protected-mode / Docker-proof refusals.
    verify receipt / contract_version / promote_completed hash /
    contract_hash / campaign_id / run_id / live flag.
 
-On verify failure after `promote_completed`: returns `executed` with
-`needs_reconciliation=True` (side effect remains visible).  
-`promote_started` without `promote_completed`: returns `outcome_unknown`
-with reconciliation required. A mid-verify live swap also returns
-`executed` + reconciliation (never seals verified).
+On verify failure after a complete promote trail: returns `executed` with
+`needs_reconciliation=True` (side effect remains visible). Incomplete
+promote trails return `outcome_unknown` with reconciliation required —
+both `promote_started` without `promote_completed` and orphan
+`promote_completed` without `promote_started` (parity with
+`derive_budget_activity_state`; never seals verified). A mid-verify live
+swap also returns `executed` + reconciliation (never seals verified).
 
 ### Engine trailing promote rule
 
@@ -114,6 +116,9 @@ type. OnlyWhen does **not** fork this checker — it calls the engine.
 - Distinct authorize / execute / verify states; illegal transitions refuse
 - Live verify seals verified after promote; bare OutcomeCheckSuccess refused
 - `promote_started` without completed → `outcome_unknown` + reconciliation
+- Orphan `promote_completed` without started → `outcome_unknown` +
+  reconciliation (`test_verify_orphan_promote_completed_is_outcome_unknown`;
+  never verified)
 - Verify failure after promote → `executed` + reconciliation; live intact
 - Mid-verify live swap → never seals verified (`executed` + reconciliation)
 - Dashboard read-only + coverage refusal regressions

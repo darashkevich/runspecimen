@@ -1254,9 +1254,9 @@ def lookup_promote_events_for_binding(
 ) -> tuple[Any | None, Any | None]:
     """Public read of chained promote_started / promote_completed for a binding.
 
-    Does not mutate disk. Requires a still-valid approval (TTL / chain). Used by
-    OW-M1-08 Outcome Check wiring to bind verified Activity to the promote
-    events from M1-07.
+    Does not mutate disk. Requires a still-valid local-TTY approval (TTL /
+    chain / prepare-recorded ``confirm_channel``). Used by OW-M1-08 Outcome
+    Check wiring to bind verified Activity to the promote events from M1-07.
 
     Promote bodies record the lease-verified seal *file bytes* digest. This
     lookup re-reads the seal once, refuses a forged binding claim against the
@@ -1275,7 +1275,13 @@ def lookup_promote_events_for_binding(
         raise OnlyWhenApproveError(
             "contract hash changed since binding; refuse stale promote lookup"
         )
-    _require_valid_approval(ws, contract, now_unix=clock)
+    # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
+    _require_valid_approval(
+        ws,
+        contract,
+        now_unix=clock,
+        expected_confirm_channel=binding.approval_method,
+    )
     # Single seal read: field claim check + bytes digest for promote matching.
     _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
         _read_approval_bound_proposal_seal(ws)
