@@ -5005,36 +5005,44 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             blob += str(huge_ctx.exception.__cause__)
         self.assertNotIn("123456789012345678901234567", blob)
 
-    def test_p2_infix_plus_date_spans_precomputed_not_quadratic(self) -> None:
-        """P2: repeated ``12.00 +`` must stay sub-quadratic (date spans once)."""
+    def test_p2_dense_prose_near_cap_not_quadratic(self) -> None:
+        """P2: dense ~16 KiB inputs stay near-linear (version/date precompute)."""
         import time
 
         cites, steps = self._november_trace()
-        # 2000 × ``12.00 + `` = 16_000 chars, under the 16 KiB prose cap.
-        text = ("12.00 + " * 2000)[:16384]
-        self.assertLessEqual(len(text), 16384)
-        t0 = time.perf_counter()
-        with self.assertRaises(OnlyWhenFindingError):
-            self._solo(
-                finding_id="finding-p2-plus-cpu",
-                title=text,
-                amount=Decimal("39.00"),
-                evidence=cites,
-                expression="12.00 + 18.00 + 9.00 = 39.00",
-                result_amount=Decimal("39.00"),
-                steps=steps,
-            )
-        elapsed = time.perf_counter() - t0
-        # Generous bound for CI flake; 18f591b took ~25s at half this length.
-        self.assertLess(
-            elapsed,
-            2.0,
-            f"infix-plus scan too slow ({elapsed:.3f}s); date spans must "
-            "be precomputed once per field",
+        patterns = (
+            "12=12 ",
+            "v1.2.3 ",
+            "(42) ",
+            "#365 ",
+            "12.00 + ",
         )
+        for pattern in patterns:
+            text = (pattern * 3000)[:16384]
+            self.assertLessEqual(len(text), 16384)
+            t0 = time.perf_counter()
+            with self.assertRaises(OnlyWhenFindingError):
+                self._solo(
+                    finding_id="finding-p2-dense-cpu",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+            elapsed = time.perf_counter() - t0
+            with self.subTest(pattern=pattern, elapsed=elapsed):
+                # Generous CI bound; af76030 took 1.5–3.7s on these shapes.
+                self.assertLess(
+                    elapsed,
+                    2.0,
+                    f"{pattern!r} scan too slow ({elapsed:.3f}s); "
+                    "per-token prefix rescans must be precomputed",
+                )
 
     def test_p2_claimed_total_without_count_binds_evidence(self) -> None:
-        """P2-3: totalling/total/sum bind without a preceding count digit."""
+        """P2-3: totalling/EQ-gap synonyms bind without a preceding count."""
         cites, steps = self._november_trace()
         for text in (
             "Charges totalling €12.00",
@@ -5045,6 +5053,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Charges totaling €12.00",
             "Charges totalled €12.00",
             "Totals €12.00",
+            "Charges came to €12.00",
+            "Charges comes to €12.00",
+            "Charges amounts to €12.00",
+            "Charges adds up to €12.00",
+            "Charges equals €12.00",
+            "Charges works out to €12.00",
+            "Charges is a total of €12.00",
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
@@ -5063,11 +5078,12 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             **kwargs,
                         )
                     self.assertIn("total", str(ctx.exception).lower())
-        # Keep-accepts: count+total, total+across, bare equation.
+        # Keep-accepts: count+total, total+across, bare equation, came to.
         for text in (
             "3 charges totalling €39",
             "Total €39 across 3 charges",
             "€12+€18+€9=€39",
+            "Charges came to €39",
         ):
             with self.subTest(ok=text):
                 ok = self._solo(

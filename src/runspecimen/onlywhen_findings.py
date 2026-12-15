@@ -116,6 +116,7 @@ incomplete parses refuse.
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import unicodedata
@@ -1330,10 +1331,33 @@ _PROSE_DATE_SEPS = frozenset(".-/")
 # Characters that, immediately after a date, mean the date did not end on a
 # strict boundary and a following money figure may be glued.
 _PROSE_DATE_GLUE_CHARS = frozenset(".-/,")
+# Version/schema markers; ``$`` form is retained for single-shot prefix checks.
 _PROSE_VERSION_PREFIX_RE = re.compile(
     r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*$"
 )
+# Same markers without ``$`` for a single per-field finditer (P2 perf).
+_PROSE_VERSION_TOKEN_RE = re.compile(
+    r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*"
+)
 _PROSE_ISO_CODE_RE = re.compile(r"[A-Za-z]{3}")
+# RHS total/equality phrases that bind a following money figure when there is
+# no left-hand money operand (``Charges came to €12``). Ambiguous bare
+# ``is`` / ``are`` / ``so`` / ``=`` stay out; ``is a total of`` binds via
+# ``total``. ``across`` binds the preceding figure separately.
+_PROSE_RHS_TOTAL_PHRASES_SORTED = tuple(
+    sorted(
+        (
+            {
+                phrase
+                for phrase in _PROSE_EQ_GAP_PHRASES
+                if phrase not in {"=", "is", "are", "so"}
+            }
+            | (_PROSE_COUNT_TOTAL_WORDS - {"across"})
+        ),
+        key=len,
+        reverse=True,
+    )
+)
 
 
 def _ascii_digit_str(value: str) -> bool:
@@ -1723,7 +1747,25 @@ def _prose_digits_begin_calendar_date(
     return True
 
 
+def _prose_version_end_positions(text: str) -> list[int]:
+    """Indices where a number start is version/schema context (once per field).
+
+    Equivalent to ``_PROSE_VERSION_PREFIX_RE.search(text[:start])`` for each
+    candidate ``start``, without rescanning ``text[:start]`` per token.
+    """
+    return [match.end() for match in _PROSE_VERSION_TOKEN_RE.finditer(text)]
+
+
+def _prose_version_context_at(
+    start: int, version_ends: Sequence[int]
+) -> bool:
+    """True when ``start`` is exactly a precomputed version-token end."""
+    index = bisect.bisect_left(version_ends, start)
+    return index < len(version_ends) and version_ends[index] == start
+
+
 def _prose_version_context(text: str, start: int) -> bool:
+    """Fallback single-shot check; hot paths must use precomputed ends."""
     return _PROSE_VERSION_PREFIX_RE.search(text[:start]) is not None
 
 
@@ -2197,6 +2239,7 @@ def _extract_prose_money_figures(
     # and so glued ISO tails (``2026-11-12999.00``) peel to a date + remainder.
     # Indices stay aligned with ``text`` (same-length space replacement).
     excluded = _prose_date_spans(text)
+    version_ends = _prose_version_end_positions(text)
     scan_text = text
     if excluded:
         chars = list(text)
@@ -2240,7 +2283,7 @@ def _extract_prose_money_figures(
         # Date spans are masked to spaces; skip any residual overlap.
         if _prose_range_excluded(num_start, num_end, excluded):
             continue
-        if _prose_version_context(text, num_start):
+        if _prose_version_context_at(num_start, version_ends):
             continue
 
         after_date = _date_boundary_before_number(num_start)
@@ -3113,6 +3156,36 @@ def _prose_total_bind_gap_ok(text: str, word_end: int, money_start: int) -> bool
     return all(word in _PROSE_TOTAL_BIND_GAP_WORDS for word in words)
 
 
+def _iter_rhs_total_phrase_spans(scan: str) -> list[tuple[int, int]]:
+    """Longest-first, non-overlapping spans of RHS total/equality phrases."""
+    folded = scan.casefold()
+    occupied = [False] * len(folded)
+    hits: list[tuple[int, int]] = []
+    for phrase in _PROSE_RHS_TOTAL_PHRASES_SORTED:
+        needle = phrase.casefold()
+        if not needle:
+            continue
+        start = 0
+        while True:
+            idx = folded.find(needle, start)
+            if idx < 0:
+                break
+            end = idx + len(needle)
+            left_ok = idx == 0 or not folded[idx - 1].isalpha()
+            right_ok = end >= len(folded) or not folded[end].isalpha()
+            if (
+                left_ok
+                and right_ok
+                and not any(occupied[idx:end])
+            ):
+                hits.append((idx, end))
+                for pos in range(idx, end):
+                    occupied[pos] = True
+            start = idx + 1
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
 def _count_template_claimed_totals(
     text: str,
     *,
@@ -3120,37 +3193,40 @@ def _count_template_claimed_totals(
     covered: Sequence[tuple[int, int]],
     merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> list[Decimal]:
-    """P2-3: money figures that are the object of totalling/across/sum language.
+    """P2-3: money figures claimed as totals via totalling/EQ-gap language.
 
-    ``totalling`` / ``totalled`` / ``total`` / ``sum`` bind the first money
-    figure after the word when the gap has no unbound letter words.
-    ``across`` binds the last money figure before the word. A later ``vs €39``
-    must not satisfy a ``totalling €12`` claim. Binding does not require a
-    preceding count noun. Evidence merchant spans are masked so names like
-    ``Total Foods`` do not false-hit.
+    ``totalling`` / ``came to`` / ``equals`` / ``sum`` / … bind the first money
+    figure after the phrase when there is no left-hand money operand and the
+    gap has no unbound letter words. ``across`` binds the last money figure
+    before the word. A later ``vs €39`` must not satisfy a ``totalling €12``
+    claim. Binding does not require a preceding count noun. Evidence merchant
+    spans are masked so names like ``Total Foods`` do not false-hit.
     """
     if not figures or len(figures) != len(covered):
         return []
     # E3: mask merchants before lemma scan (same surface as equation routing).
     scan = _mask_text_spans(text, merchant_spans) if merchant_spans else text
     claimed: list[Decimal] = []
+    # ``across``: last money before the word (may have money on either side).
     for match in _LETTER_WORD_RE.finditer(scan):
-        word = match.group(0).casefold()
-        if word not in _PROSE_COUNT_TOTAL_WORDS:
+        if match.group(0).casefold() != "across":
             continue
-        ws, we = match.start(), match.end()
-        if word == "across":
-            before: Decimal | None = None
-            for (amount, _currency), (start, end) in zip(figures, covered):
-                if end <= ws:
-                    before = amount
-            if before is not None:
-                claimed.append(before)
+        ws = match.start()
+        before: Decimal | None = None
+        for (amount, _currency), (_start, end) in zip(figures, covered):
+            if end <= ws:
+                before = amount
+        if before is not None:
+            claimed.append(before)
+    # RHS total synonyms without a left-hand money operand.
+    for ps, pe in _iter_rhs_total_phrase_spans(scan):
+        if any(end <= ps for (_amount, _currency), (_start, end) in zip(
+            figures, covered
+        )):
             continue
-        # totalling / totaling / totalled / totaled / totals / total / sum
-        for (amount, _currency), (start, end) in zip(figures, covered):
-            if start >= we:
-                if not _prose_total_bind_gap_ok(scan, we, start):
+        for (amount, _currency), (start, _end) in zip(figures, covered):
+            if start >= pe:
+                if not _prose_total_bind_gap_ok(scan, pe, start):
                     break
                 claimed.append(amount)
                 break
@@ -3168,9 +3244,9 @@ def _assert_count_templates_bound(
 ) -> None:
     """E4/P2-3: count N and claimed totals must match evidence.
 
-    Totalling / totaling / totalled / totaled / totals / total / sum / sums /
-    across (and ``in total`` via ``total``) bind their money figure to the
-    evidence sum whether or not a count noun precedes them.
+    Totalling / came to / amounts to / equals / sum / across (and similar
+    EQ-gap phrases) bind their money figure to the evidence sum whether or
+    not a count noun precedes them, when there is no left-hand money operand.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     evidence_sum = sum((cite.amount for cite in finding.evidence), Decimal("0.00"))
@@ -3476,6 +3552,7 @@ def _collect_unified_equation_operands(
         raise OnlyWhenFindingError("inconsistent money token stream")
     nfkc = unicodedata.normalize("NFKC", text)
     date_spans = list(_prose_date_spans(nfkc))
+    version_ends = _prose_version_end_positions(nfkc)
     operands: list[tuple[Decimal, int, int]] = []
     for (amount, _currency), (start, end) in zip(figures, covered):
         operands.append((amount, start, end))
@@ -3489,7 +3566,7 @@ def _collect_unified_equation_operands(
             continue
         if _span_overlaps(start, end, merchant_spans):
             continue
-        if _prose_version_context(nfkc, start):
+        if _prose_version_context_at(start, version_ends):
             continue
         body = match.group(0)
         # A1 count phrases are not equation operands (B1).
