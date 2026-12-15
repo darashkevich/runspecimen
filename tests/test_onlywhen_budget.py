@@ -1340,6 +1340,56 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             r"evidence_hashes|does not match sealed",
         )
 
+    def test_p2_stale_evidence_index_cannot_bypass_sealed_csv_bytes(self) -> None:
+        # On 38740ee: cache finding+index from CSV A, change a merchant, seal
+        # proposal to CSV B's digest, pass workspace+cached index → digest
+        # matched B while citations validated against A's index. Index alone
+        # also skipped digest verification. Fail closed now.
+        from runspecimen.onlywhen_budget import _load_evidence_index_for_sources
+
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        (stmt / "november-charges.csv").write_text(csv_text, encoding="utf-8")
+        finding = findings_from_fixture_pack(ROOT)[0]
+        cached_index = _load_evidence_index_for_sources(
+            ws, [source], byte_limit=1024 * 1024
+        )
+        mutated = csv_text.replace("Cafe Alba", "Cafe StaleIndex", 1)
+        mutated_bytes = mutated.encode("utf-8")
+        (stmt / "november-charges.csv").write_bytes(mutated_bytes)
+        raw_proposal = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw_proposal["evidence_hashes"] = {
+            "november-charges.csv": hashlib.sha256(mutated_bytes).hexdigest()
+        }
+        proposal = parse_proposal(raw_proposal)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_ws:
+            build_proposal_card(
+                proposal,
+                findings=(finding,),
+                workspace=ws,
+                evidence_index=cached_index,
+            )
+        self.assertRegex(
+            str(ctx_ws.exception).lower(),
+            r"evidence_index|does not match sealed",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_idx:
+            build_proposal_card(
+                proposal,
+                findings=(finding,),
+                evidence_index=cached_index,
+            )
+        self.assertRegex(
+            str(ctx_idx.exception).lower(),
+            r"requires workspace",
+        )
+
     def test_p2_card_claim_check_near_linear_for_300_lines(self) -> None:
         # Cubic window loop on 6484176 took ~33s for 300 lines; near-linear
         # joint helpers must finish well under a few seconds.
@@ -1461,6 +1511,93 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             load_budget_document_nofollow(ws, rel)
         self.assertRegex(str(ctx.exception).lower(), r"signed zero")
+
+    def test_p3_canonical_equality_rejects_scientific_notation_asymmetry(self) -> None:
+        # On 38740ee: Decimal equality accepted '4E1' vs '40.00' on
+        # reconstruct while assert_proposal_matches_patch refused at build.
+        raw = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw["canonical_arguments"] = dict(raw["canonical_arguments"])
+        raw["canonical_arguments"]["limit_eur_after"] = "4E1"
+        proposal = parse_proposal(raw)
+        typed = TypedBudgetPatch(
+            schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+            category_id="subscriptions",
+            currency="EUR",
+            limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+            limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+            planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+            planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+            contract_version=CURRENT_CONTRACT_VERSION,
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_build:
+            assert_proposal_matches_patch(proposal, typed)
+        self.assertIn("canonical_arguments", str(ctx_build.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_recon:
+            budget_mod._assert_card_matches_sealed_proposal(
+                proposal=proposal,
+                proposal_id=proposal.proposal_id,
+                proposal_revision=proposal.revision,
+                target_path=proposal.target.path,
+                target_sha256=proposal.target.sha256,
+                typed=typed,
+                expires_at_unix=proposal.expires_at_unix,
+                operation=proposal.operation,
+                contract_version=proposal.contract_version,
+            )
+        self.assertRegex(
+            str(ctx_recon.exception).lower(),
+            r"must match sealed|canonical",
+        )
+
+    def test_p3_open_proposal_card_caps_findings_count(self) -> None:
+        # Cap must refuse oversized finding tuples (quadratic concat path).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        # Hard-code past the card findings cap (64); do not read the constant
+        # so this test still fails closed against 38740ee (no constant yet).
+        oversized = tuple([base] * 65)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=oversized, workspace=ROOT
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"findings exceeds max")
+
+    def test_p3_rehearsal_authoritative_requires_strict_bool(self) -> None:
+        # On 38740ee: bool([]) / bool(None) became False silently.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        for bad in ([], None, 0, "false"):
+            tainted = dict(payload)
+            tainted["rehearsal_authoritative"] = bad
+            with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                proposal_card_from_dict(tainted, proposal=proposal)
+            self.assertIn("rehearsal_authoritative", str(ctx.exception).lower())
+            self.assertIn("bool", str(ctx.exception).lower())
+        ok = dict(payload)
+        ok["rehearsal_authoritative"] = False
+        rebuilt = proposal_card_from_dict(ok, proposal=proposal)
+        self.assertIs(rebuilt.rehearsal_authoritative, False)
+
+    def test_p3_oversized_json_integer_maps_to_budget_error(self) -> None:
+        # On 38740ee: int('1'*5000) raised uncaught ValueError (digit limit).
+        huge = "1" * 5000
+        try:
+            budget_mod._loads_budget_json(f'{{"n": {huge}}}')
+        except OnlyWhenBudgetError as exc:
+            err = str(exc)
+            self.assertRegex(err.lower(), r"json integer|conversion limits")
+            self.assertNotIn(huge[:32], err)
+            self.assertNotIn("Exceeds the limit", err)
+        except ValueError as exc:
+            self.fail(f"uncaught ValueError from JSON int parse: {exc}")
+        else:
+            self.fail("expected OnlyWhenBudgetError for oversized JSON integer")
 
     def test_p2b_build_refuses_fabricated_citation(self) -> None:
         proposal = parse_proposal(

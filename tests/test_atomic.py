@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from runspecimen.atomic import (
     atomic_write_bytes,
@@ -408,6 +409,35 @@ class TestAtomicWriteBytesViaDirFd(unittest.TestCase):
             atomic_write_bytes_via_dir_fd(
                 0, "leaf.bin", b"x", tmp_prefix="sub/dir."
             )
+
+    def test_p3_close_raising_does_not_double_close(self) -> None:
+        # On 38740ee: if os.close raised after the write finally released the
+        # fd only after close returned, outer cleanup could close again.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            dir_fd = os.open(str(td_path), os.O_RDONLY)
+            close_calls: list[int] = []
+            real_close = os.close
+
+            def tracking_close(fd: int) -> None:  # noqa: ANN001
+                close_calls.append(fd)
+                if len(close_calls) == 1:
+                    # Close succeeds at the OS, then raises — old code retried.
+                    real_close(fd)
+                    raise OSError("simulated close failure")
+                real_close(fd)
+
+            try:
+                with mock.patch("runspecimen.atomic.os.close", tracking_close):
+                    with self.assertRaises(OSError) as ctx:
+                        atomic_write_bytes_via_dir_fd(
+                            dir_fd, "leaf.bin", b"payload"
+                        )
+                self.assertIn("simulated close failure", str(ctx.exception))
+                # Exactly one close attempt for the temp fd — never double-close.
+                self.assertEqual(len(close_calls), 1)
+            finally:
+                os.close(dir_fd)
 
 
 if __name__ == "__main__":
