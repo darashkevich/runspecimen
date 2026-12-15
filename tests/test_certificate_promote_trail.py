@@ -45,6 +45,7 @@ def _promote_body(
     contract_hash: str,
     proposal_id: str = "prop-budget-subs-limit",
     proposal_revision: int = 1,
+    proposal_seal_sha256: str | None = None,
     before_digest: str | None = None,
     after_digest: str | None = None,
 ) -> dict:
@@ -55,6 +56,7 @@ def _promote_body(
         "proposal_id": proposal_id,
         "proposal_revision": proposal_revision,
         "contract_hash": contract_hash.lower(),
+        "proposal_seal_sha256": (proposal_seal_sha256 or ("c" * 64)).lower(),
         "before_digest": (before_digest or ("b" * 64)).lower(),
         "after_digest": (after_digest or ("a" * 64)).lower(),
     }
