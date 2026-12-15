@@ -4908,6 +4908,103 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             )
         self.assertIn("inconsistent money token stream", str(ctx.exception))
 
+    def test_codex_p2_p3_ship_blockers_refuse(self) -> None:
+        """Codex review of 347c8c7: P2-1..P2-7 and P3-1..P3-3 must REFUSE."""
+        import dataclasses
+
+        cites, steps = self._cafe_pair_cites_and_steps()
+        sum_only = (
+            CalculationStep(
+                op="sum",
+                label="t",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=("charge-1", "charge-2", "charge-3"),
+            ),
+        )
+        # P2-1 / P2-2 / P2-3 / P3-1 with november/cafe evidence.
+        for text in (
+            "2 times €12.00 + €18.00 + €9.00 = €39.00",
+            "3 charges totalling €12.00 vs €39.00 last month",
+            "3 charges totalled €12.00",
+            "Große Straße, weiße Straße, Außenstelle: Cafe Alba 9999",
+            "12 + 18 + 9 = 39 +",
+            "=",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-codex-p2",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+        # P2-2 sum-only false equation.
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-codex-p2-2",
+                title="45 + 54 = 99",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="45 + 54 = 99",
+                result_amount=Decimal("39.00"),
+                steps=sum_only,
+            )
+        # P2-4 / P2-7 solo.
+        for text in (
+            "Invoice (42)",
+            "Order [42]",
+            "(Refund-12.00 EUR)-",
+            "Paid 2026-11-12 +€12.00",
+            "€12.00 =",
+        ):
+            with self.subTest(solo=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(finding_id="finding-codex-solo", title=text)
+        # P2-5 digit-only merchant must not blank Invoice #365.
+        cite365 = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="365",
+            date="2026-11-01",
+            source_relpath=self.source,
+        )
+        for text in ("Invoice #365", "Invoice #365 €12.00"):
+            with self.subTest(m365=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-codex-365",
+                        title=text,
+                        evidence=(cite365,),
+                    )
+        # P3-2: length / None before money extraction.
+        base = self._solo(finding_id="finding-codex-base")
+        with self.assertRaises(OnlyWhenFindingError) as long_ctx:
+            dataclasses.replace(base, summary=("x" * 16385) + " 999.00 EUR")
+        self.assertIn("max length", str(long_ctx.exception).lower())
+        with self.assertRaises(OnlyWhenFindingError) as none_ctx:
+            dataclasses.replace(base, summary=None)  # type: ignore[arg-type]
+        self.assertIn("non-empty string", str(none_ctx.exception).lower())
+        # P3-3: oversized figure must not leak through chained errors.
+        with self.assertRaises(OnlyWhenFindingError) as huge_ctx:
+            self._solo(
+                finding_id="finding-codex-huge",
+                title="Paid €123456789012345678901234567.89",
+            )
+        blob = str(huge_ctx.exception)
+        if huge_ctx.exception.__cause__ is not None:
+            blob += str(huge_ctx.exception.__cause__)
+        self.assertNotIn("123456789012345678901234567", blob)
+
     def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
         """P3: documented fail-closed residuals stay refused."""
         for title in (

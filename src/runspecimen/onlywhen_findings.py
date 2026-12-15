@@ -295,6 +295,8 @@ _MAX_STEPS = 256
 _MAX_LABELS = 32
 _MAX_ROW_IDS_PER_STEP = 256
 _MAX_GENERIC_LIST = 256
+# Bound prose money integer digits before Decimal ops (P3-3: no figure leak).
+_MAX_PROSE_MONEY_INT_DIGITS = 18
 # Joint skeleton work is near-linear (full concat + banned-skeleton
 # straddles). Cap collected strings and total characters so worst-case
 # findings stay bounded after row_ids are excluded from the walk
@@ -592,6 +594,11 @@ class Finding:
         currency_v = _require_currency_code(self.currency, "currency")
         if currency_v != self.currency:
             object.__setattr__(self, "currency", currency_v)
+        # P3-2: type/length before money extraction (None / oversized prose).
+        _require_str(self.title, "title")
+        _require_str(self.summary, "summary")
+        for index, lab in enumerate(self.labels):
+            _require_str(lab, f"labels[{index}]")
         if self.amount is not None:
             object.__setattr__(
                 self, "amount", _require_money_amount(self.amount, "amount")
@@ -1226,14 +1233,23 @@ _PROSE_CHARGE_COUNT_NOUNS = frozenset(
     }
 )
 # Count-template verbs/preps that bind the money to the evidence sum (E4).
+# Include past-tense inflections (totalled/totaled) — P2-3.
 _PROSE_COUNT_TOTAL_WORDS = frozenset(
     {
         "totalling",
         "totaling",
+        "totalled",
+        "totaled",
         "totals",
         "total",
         "across",
     }
+)
+# Trailing/leading dangling arithmetic markers (P3-1).
+_PROSE_DANGLING_OP_RE = re.compile(
+    r"(?:^|(?<=\s))(?:\+|plus|minus|less)(?:\s*$|\s+)|"
+    r"(?:\+|plus|minus|less)\s*$",
+    re.IGNORECASE,
 )
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
@@ -1396,14 +1412,20 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
 
     if not _ascii_digit_str(int_part):
         raise OnlyWhenFindingError("ambiguous money figure")
+    # P3-3: refuse oversized digit runs before Decimal so chained errors
+    # cannot echo the figure.
+    if len(int_part) > _MAX_PROSE_MONEY_INT_DIGITS:
+        raise OnlyWhenFindingError(
+            "free prose contains an invalid money figure"
+        ) from None
     try:
         return _require_money_amount(
             Decimal(f"{int_part}.{frac_part}"), "prose amount"
         )
-    except OnlyWhenFindingError as exc:
+    except OnlyWhenFindingError:
         raise OnlyWhenFindingError(
             "free prose contains an invalid money figure"
-        ) from exc
+        ) from None
 
 
 def _prose_range_excluded(
@@ -1826,6 +1848,8 @@ def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
 
     Includes suffix-currency forms such as ``12.00 EUR + 18.00 EUR`` where the
     character immediately before ``+`` is a letter of the ISO code, not a digit.
+    Digits inside calendar-date spans do not count (P2-7:
+    ``2026-11-12 +€12.00`` keeps the sign).
     """
     if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
         return False
@@ -1836,7 +1860,10 @@ def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
         prev -= 1
     if prev < 0:
         return False
+    date_spans = _prose_date_spans(text)
     if text[prev].isdigit():
+        if any(start <= prev < end for start, end in date_spans):
+            return False
         return True
     # Suffix currency marker ending at ``prev`` after an amount.
     hit = _prose_currency_at(text, prev + 1, facing="left")
@@ -1847,7 +1874,11 @@ def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
         text[before] == " " or ord(text[before]) in {0x00A0, 0x2009, 0x202F}
     ):
         before -= 1
-    return before >= 0 and text[before].isdigit()
+    if before < 0 or not text[before].isdigit():
+        return False
+    if any(start <= before < end for start, end in date_spans):
+        return False
+    return True
 
 
 def _prose_paren_encloses_only_token(
@@ -2285,8 +2316,11 @@ def _extract_prose_money_figures(
                                         break
                                     signed = True
                                     break
+                                # P2-7: keep scanning past ``)`` so
+                                # ``(Refund-12.00 EUR)-`` stays signed.
                                 if ch == ")":
-                                    break
+                                    j += 1
+                                    continue
                                 j += 1
 
         # Signed money-shaped / currency-adjacent tokens refuse before glue
@@ -2445,6 +2479,20 @@ def _backstop_pos_in_spans(
     return any(start <= pos < end for start, end in spans)
 
 
+def _merchant_span_digit_blankable(text: str, start: int, end: int) -> bool:
+    """P2-5: blank merchants only when letterful and not after an id keyword.
+
+    Digit-only aliases (``365``) and tokens after ``Invoice`` / ``Order`` /
+    ``#`` must not exempt residual digits from the invoice rule.
+    """
+    span = text[start:end]
+    if not any(ch.isalpha() for ch in span):
+        return False
+    if _backstop_id_keyword_before(text, start):
+        return False
+    return True
+
+
 def _backstop_collect_blanked_spans(
     text: str,
     *,
@@ -2454,7 +2502,9 @@ def _backstop_collect_blanked_spans(
 ) -> list[tuple[int, int]]:
     """Spans blanked by the digit allowlist (money / ids / dates / merchants)."""
     spans: list[tuple[int, int]] = list(covered)
-    spans.extend(merchant_spans)
+    for start, end in merchant_spans:
+        if _merchant_span_digit_blankable(text, start, end):
+            spans.append((start, end))
     for aid in allowed_ids:
         if not aid:
             continue
@@ -2626,12 +2676,16 @@ def _assert_no_residual_digits(
 
 
 def _backstop_char_is_id_sep(ch: str) -> bool:
-    """Whitespace / punctuation allowed between an id keyword and digits."""
+    """Whitespace / punctuation allowed between an id keyword and digits.
+
+    Includes opening/closing brackets (Ps/Pe) so ``Invoice (42)`` /
+    ``Order [42]`` refuse (P2-4).
+    """
     if ch.isspace():
         return True
-    if ch in ":#.-_/№\u2116":
+    if ch in ":#.-_/№\u2116()[]{}":
         return True
-    return unicodedata.category(ch) in {"Zs", "Pd", "Po"}
+    return unicodedata.category(ch) in {"Zs", "Pd", "Po", "Ps", "Pe"}
 
 
 def _backstop_word_is_id_keyword(word: str) -> bool:
@@ -2836,6 +2890,15 @@ def _evidence_amount_merchant_pairs(
     return pairs
 
 
+def _casefold_to_nfkc_index_map(nfkc: str) -> list[int]:
+    """Map each ``casefold(nfkc)`` index back to an ``nfkc`` index (P2-6)."""
+    mapping: list[int] = []
+    for index, ch in enumerate(nfkc):
+        for _ in ch.casefold():
+            mapping.append(index)
+    return mapping
+
+
 def _collect_evidence_merchant_spans(
     text: str, merchants: AbstractSet[str]
 ) -> list[tuple[int, int]]:
@@ -2843,6 +2906,7 @@ def _collect_evidence_merchant_spans(
     spans: list[tuple[int, int]] = []
     nfkc = unicodedata.normalize("NFKC", text)
     folded = nfkc.casefold()
+    fold_map = _casefold_to_nfkc_index_map(nfkc)
     # Search longest aliases first so ``Shop 99`` wins over shorter fragments.
     aliases = sorted(
         (m for m in merchants if m),
@@ -2855,23 +2919,27 @@ def _collect_evidence_merchant_spans(
         if not alias_nfkc:
             continue
         alias_fold = alias_nfkc.casefold()
-        # Rare casefold length changes cannot map indices; use exact surface.
-        if len(alias_fold) == len(alias_nfkc):
-            search_in, needle = folded, alias_fold
-        else:
-            search_in, needle = nfkc, alias_nfkc
         start = 0
         while True:
-            idx = search_in.find(needle, start)
+            idx = folded.find(alias_fold, start)
             if idx < 0:
                 break
-            end = idx + len(alias_nfkc)
-            if not any(occupied[idx:end]):
-                left_ok = idx == 0 or not nfkc[idx - 1].isalnum()
-                right_ok = end >= len(nfkc) or not nfkc[end].isalnum()
+            fold_end = idx + len(alias_fold)
+            if fold_end > len(fold_map):
+                break
+            # Map folded hit back onto NFKC indices (ß→ss safe).
+            orig_start = fold_map[idx]
+            orig_end = fold_map[fold_end - 1] + 1
+            if not any(occupied[orig_start:orig_end]):
+                left_ok = (
+                    orig_start == 0 or not nfkc[orig_start - 1].isalnum()
+                )
+                right_ok = (
+                    orig_end >= len(nfkc) or not nfkc[orig_end].isalnum()
+                )
                 if left_ok and right_ok:
-                    spans.append((idx, end))
-                    for pos in range(idx, end):
+                    spans.append((orig_start, orig_end))
+                    for pos in range(orig_start, orig_end):
                         occupied[pos] = True
             start = idx + 1
     spans.sort()
@@ -3002,19 +3070,63 @@ def _expected_count_for_noun(finding: Finding, noun: str) -> int | None:
     return None
 
 
+def _count_template_claimed_totals(
+    text: str,
+    *,
+    figures: Sequence[tuple[Decimal, str | None]],
+    covered: Sequence[tuple[int, int]],
+) -> list[Decimal]:
+    """P2-3: money figures that are the object of totalling/across language.
+
+    ``totalling`` / ``totalled`` / ``total`` bind the first money figure
+    after the word. ``across`` binds the last money figure before the word.
+    A later ``vs €39`` must not satisfy a ``totalling €12`` claim.
+    """
+    if not figures or len(figures) != len(covered):
+        return []
+    claimed: list[Decimal] = []
+    for match in _LETTER_WORD_RE.finditer(text):
+        word = match.group(0).casefold()
+        if word not in _PROSE_COUNT_TOTAL_WORDS:
+            continue
+        ws, we = match.start(), match.end()
+        if word == "across":
+            before: Decimal | None = None
+            for (amount, _currency), (start, end) in zip(figures, covered):
+                if end <= ws:
+                    before = amount
+            if before is not None:
+                claimed.append(before)
+            continue
+        # totalling / totaling / totalled / totaled / totals / total
+        for (amount, _currency), (start, end) in zip(figures, covered):
+            if start >= we:
+                claimed.append(amount)
+                break
+    return claimed
+
+
 def _assert_count_templates_bound(
     text: str,
     *,
     label: str,
     finding: Finding,
     figures: Sequence[tuple[Decimal, str | None]],
+    covered: Sequence[tuple[int, int]] = (),
 ) -> None:
-    """E4: count N and totalling/across money must match evidence."""
+    """E4/P2-3: count N and totalling/across money must match evidence."""
     nfkc = unicodedata.normalize("NFKC", text)
     evidence_sum = sum((cite.amount for cite in finding.evidence), Decimal("0.00"))
-    words = _prose_gap_letter_words(nfkc)
-    bind_sum = bool(figures) and any(
-        word in _PROSE_COUNT_TOTAL_WORDS for word in words
+    covered_spans = list(covered)
+    if not covered_spans and figures:
+        # Fall back to re-extract when caller has no spans.
+        try:
+            _figs, covered_spans = _extract_prose_money_figures(nfkc)
+            figures = _figs
+        except OnlyWhenFindingError:
+            covered_spans = []
+    claimed_totals = _count_template_claimed_totals(
+        nfkc, figures=figures, covered=covered_spans
     )
     # Scan bare ints that are A1 counts for charge/merchant templates.
     for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
@@ -3041,10 +3153,9 @@ def _assert_count_templates_bound(
                 f"{label} contains a count that does not match the cited "
                 "evidence"
             )
-        # Totalling/across/total language binds money to the evidence sum.
-        if bind_sum:
-            money_amounts = [amount for amount, _currency in figures]
-            if not any(amount == evidence_sum for amount in money_amounts):
+        # Totalling/across/total language binds the *claimed* total figure.
+        if claimed_totals:
+            if not all(amount == evidence_sum for amount in claimed_totals):
                 raise OnlyWhenFindingError(
                     f"{label} contains a count-template total that does not "
                     "equal the sum of cited charges"
@@ -3201,12 +3312,25 @@ def _assert_prose_amount_frequencies(
             )
 
 
+def _equation_binding_addends(finding: Finding) -> list[Decimal]:
+    """Addend multiset for equation binding (P2-2).
+
+    Prefer calculation-trace ``addend`` steps. When the trace is sum-only
+    (no addends), fall back to cited evidence amounts so false equations
+    cannot skip binding.
+    """
+    trace = _trace_addend_amounts(finding)
+    if trace:
+        return trace
+    return [cite.amount for cite in finding.evidence]
+
+
 def _assert_equation_left_right(
     left: Sequence[Decimal],
     right: Decimal,
     *,
     label: str,
-    trace_addends: Sequence[Decimal],
+    binding_addends: Sequence[Decimal],
 ) -> None:
     total = sum(left, Decimal("0.00"))
     if total != right:
@@ -3214,11 +3338,14 @@ def _assert_equation_left_right(
             f"{label} contains a displayed money equation that does not "
             "sum correctly"
         )
-    if not trace_addends:
+    if not binding_addends:
+        raise OnlyWhenFindingError(
+            f"{label} contains a displayed money equation that does not "
+            "match the calculation trace"
+        )
+    if sorted(left) == sorted(binding_addends):
         return
-    if sorted(left) == sorted(trace_addends):
-        return
-    if _is_addend_submultiset(left, trace_addends):
+    if _is_addend_submultiset(left, binding_addends):
         return
     raise OnlyWhenFindingError(
         f"{label} contains a displayed money equation that does not "
@@ -3370,7 +3497,7 @@ def _assert_unified_equation_stream(
     if not any(role == "equality" for role in roles):
         return empty
 
-    trace_addends = _trace_addend_amounts(finding)
+    binding_addends = _equation_binding_addends(finding)
     equation_ranges: list[tuple[int, int]] = []
     consumed_eq_roles: set[int] = set()
     index = 0
@@ -3443,13 +3570,100 @@ def _assert_unified_equation_stream(
             sides[0],
             expected,
             label=label,
-            trace_addends=trace_addends,
+            binding_addends=binding_addends,
         )
         end_index = index + sum(len(part) for part in sides)
         equation_ranges.append((index, end_index))
         consumed_eq_roles.update(eq_role_indices)
         index = end_index
     return equation_ranges, consumed_eq_roles
+
+
+def _assert_no_dangling_equation_ops(
+    text: str,
+    *,
+    operands: Sequence[tuple[Decimal, int, int]],
+    label: str,
+) -> None:
+    """P3-1: refuse trailing/leading dangling ``+`` / ``plus`` / empty sides."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    if operands:
+        head = nfkc[: operands[0][1]]
+        tail = nfkc[operands[-1][2] :]
+    else:
+        head = nfkc
+        tail = ""
+    for fragment in (head, tail):
+        compact = " ".join(fragment.split()).casefold().strip()
+        if not compact:
+            continue
+        # Lone / trailing operators or equality with an empty side.
+        if compact in {"+", "plus", "minus", "less", "=", "≈", "=>", "→", "⇒"}:
+            raise OnlyWhenFindingError(
+                f"{label} contains an incomplete displayed money equation"
+            )
+        if compact.startswith(("+", "plus ", "minus ", "less ")):
+            raise OnlyWhenFindingError(
+                f"{label} contains an incomplete displayed money equation"
+            )
+        if compact.endswith(("+", "plus", "minus", "less", "=", "≈")):
+            raise OnlyWhenFindingError(
+                f"{label} contains an incomplete displayed money equation"
+            )
+        # ``… = 39 +`` / ``+ …`` with residual op tokens after stripping spaces.
+        if _PROSE_DANGLING_OP_RE.search(fragment):
+            # Only refuse when the fragment has no digit (pure dangling op).
+            if not any("0" <= ch <= "9" for ch in fragment):
+                raise OnlyWhenFindingError(
+                    f"{label} contains an incomplete displayed money equation"
+                )
+
+
+def _assert_count_not_inside_equation(
+    text: str,
+    *,
+    label: str,
+    equation_spans: Sequence[tuple[int, int]],
+    money_spans: Sequence[tuple[int, int]],
+) -> None:
+    """P2-1: A1 counts immediately before an equation refuse (no silent drop)."""
+    if not equation_spans:
+        return
+    nfkc = unicodedata.normalize("NFKC", text)
+    for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
+        body = match.group(0)
+        start, end = match.start(), match.end()
+        if not _bare_int_is_count_operand(nfkc, start, end, body):
+            continue
+        noun_match = _LETTER_WORD_RE.search(nfkc, end)
+        if noun_match is None:
+            continue
+        after = noun_match.end()
+        for eq_start, eq_end in equation_spans:
+            if eq_start < after:
+                continue
+            between = nfkc[after:eq_start]
+            # Only whitespace/punct between count-noun and equation → refuse.
+            if _LETTER_WORD_RE.search(between) is None:
+                raise OnlyWhenFindingError(
+                    f"{label} contains a count or multiplier inside a "
+                    "displayed money equation"
+                )
+            break
+        # Also: count noun immediately before a money span that itself sits
+        # inside an equation span.
+        for m_start, m_end in money_spans:
+            if m_start < after:
+                continue
+            between = nfkc[after:m_start]
+            if _LETTER_WORD_RE.search(between) is not None:
+                break
+            if any(es <= m_start and m_end <= ee for es, ee in equation_spans):
+                raise OnlyWhenFindingError(
+                    f"{label} contains a count or multiplier inside a "
+                    "displayed money equation"
+                )
+            break
 
 
 def _assert_unified_prose_equations(
@@ -3475,6 +3689,9 @@ def _assert_unified_prose_equations(
         covered=covered,
         allowed_id_spans=id_spans,
         merchant_spans=merchant_spans,
+    )
+    _assert_no_dangling_equation_ops(
+        nfkc, operands=operands, label=label
     )
     if len(operands) < 2:
         # I1: a lone ``=`` with fewer than two operands still refuses.
@@ -3521,6 +3738,12 @@ def _assert_unified_prose_equations(
     equation_spans: list[tuple[int, int]] = []
     for start_i, end_i in equation_ranges:
         equation_spans.append((operands[start_i][1], operands[end_i - 1][2]))
+    _assert_count_not_inside_equation(
+        nfkc,
+        label=label,
+        equation_spans=equation_spans,
+        money_spans=covered,
+    )
     return equation_spans
 
 
@@ -3561,9 +3784,15 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     for index, step in enumerate(finding.calculation.steps):
         fields.append((f"calculation.steps[{index}].label", step.label))
     for label, text in fields:
-        # Digitless prose cannot carry money figures or residual digits.
         nfkc_probe = unicodedata.normalize("NFKC", text)
+        # P3-1: digitless fields still refuse lone ``=`` / dangling ops.
         if not any("0" <= ch <= "9" for ch in nfkc_probe):
+            _assert_equality_symbols_consumed(
+                nfkc_probe, consumed_eq_spans=(), label=label
+            )
+            _assert_no_dangling_equation_ops(
+                nfkc_probe, operands=(), label=label
+            )
             continue
         figures, covered = _extract_prose_money_figures(text)
         for figure, prose_currency in figures:
@@ -3605,6 +3834,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             label=label,
             finding=finding,
             figures=figures,
+            covered=covered,
         )
         _assert_no_residual_digits(
             text,
@@ -3657,6 +3887,11 @@ def _assert_finding_invariants(finding: Finding) -> None:
         kind=kind_v, certainty=certainty_v, labels=finding.labels
     )
     _require_currency_code(finding.currency, "currency")
+    # P3-2: validate free-prose type/length before money extraction.
+    _require_str(finding.title, "title")
+    _require_str(finding.summary, "summary")
+    for index, lab in enumerate(finding.labels):
+        _require_str(lab, f"labels[{index}]")
     if finding.amount is not None:
         _require_money_amount(finding.amount, "amount")
     _assert_finding_arithmetic_invariant(finding)
