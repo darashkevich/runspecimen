@@ -4909,6 +4909,24 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         finding_id="finding-p3-fail-closed",
                         title=title,
                     )
+        # E2 residual: list labels are 1–2 letter words only (no digits /
+        # longer phrases) so a label cannot smuggle a figure.
+        cites, steps = self._cafe_pair_cites_and_steps()
+        for title in (
+            "3 charges: €12.00 at Cafe Alba and €18.00 at Northline Transit",
+            "Full payment summary: €12.00 at Cafe Alba and €18.00 at Northline Transit",
+        ):
+            with self.subTest(e2_label=title):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-p3-e2-label",
+                        title=title,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
 
     def test_p2_currency_wrapped_false_equation_seeded_fuzz(self) -> None:
         """P2-1 fuzz: wrapped/chained/sub/bare false equations never ACCEPT."""

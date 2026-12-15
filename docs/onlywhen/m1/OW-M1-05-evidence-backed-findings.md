@@ -164,13 +164,16 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   values (money, or a bare int not an A1 count) ACCEPTs only when every
   adjacent pair is joined by (a) a fully validated Decimal equation/chain,
   (b) a money–merchant list template (``<money> (at|from|for|on|with)
-  <cited merchant>``; items separated by ``,`` / ``;`` / ``and`` / ``, and``),
-  (c) a whole-gap safe connector (``across`` / ``from`` / ``to`` / ``vs`` /
-  ``versus`` / ``or`` / ``then`` / ``per``, plus optional articles), or
-  (d) count templates (``<money> across N <count noun>`` /
-  ``N <count noun> totalling <money>``, via A1 count exclusion). Anything
-  else REFUSES. **D2:** a sentence boundary never makes a gap safe. Bare
-  1–2 digit ints followed by a count noun are A1 counts and are not
+  <cited merchant>``; items separated by ``,`` / ``;`` / ``and`` / ``, and``;
+  optional leading label of **one or two letter words** + ``:`` and optional
+  trailing ``.``; each item binds an evidence ``(merchant, amount, currency)``
+  pair), (c) a whole-gap safe connector (``across`` / ``from`` / ``to`` /
+  ``vs`` / ``versus`` / ``or``, plus optional articles; ``from``/``to`` need
+  both amounts on the same merchant), or (d) count templates (``<money>
+  across N <count noun>`` / ``N <count noun> totalling <money>``, via A1
+  count exclusion; ``N`` and totalling/across money bind to evidence).
+  Anything else REFUSES. **D2:** a sentence boundary never makes a gap safe.
+  Bare 1–2 digit ints followed by a count noun are A1 counts and are not
   equation operands. Subtraction (spaced ``-`` / ``−``, ``minus``,
   ``less``), unknown verbal operators, dangling operators, and incomplete
   parses refuse. Validated **sub-sums** of the addend multiset may appear
@@ -183,8 +186,13 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).
   Operator listings without an equality marker refuse
   (``Charges €12.00 and €18.00 observed``, ``Includes €12.00 + €18.00 in
-  November``). These are accepted residuals of fail-closed design, not
-  open escapes.
+  November``). Money–merchant **list labels** are limited to one or two
+  letter words with no digits before ``:`` — a digit-bearing or longer
+  label could smuggle a figure, so
+  ``3 charges: €12.00 at Cafe Alba and €18.00 at Northline Transit`` and
+  ``Full payment summary: €12.00 at Cafe Alba and €18.00 at Northline Transit``
+  refuse even when the list body would otherwise accept under E1/E2.
+  These are accepted residuals of fail-closed design, not open escapes.
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via

@@ -98,7 +98,11 @@ else REFUSES. **E1:** each list item binds an exact evidence
 ``(merchant, amount, currency)`` pair (NFKC/casefold merchant; Decimal
 equal amount; same currency) — merchant-only membership is not enough.
 **E2:** optional leading label (one or two letter words + ``:``) and
-trailing ``.`` around the list. **E3:** exact evidence merchant-alias
+trailing ``.`` around the list. Labels with digits or more than two
+letter words are an **intentional fail-closed residual** (a digit-bearing
+or long label could smuggle a figure) — e.g. ``3 charges: …`` and
+``Full payment summary: …`` refuse even when the list body is otherwise
+valid. **E3:** exact evidence merchant-alias
 spans are masked before lexicon/C1 routing and residual-digit checks.
 **E4:** count-template ``N`` must equal distinct cited charges (or
 merchants for ``merchant(s)``); totalling/across/total money must equal
