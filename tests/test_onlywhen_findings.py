@@ -429,14 +429,15 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
     def test_deserialize_ordered_pairs_canonical_order_ignores_shuffled_keys(
         self,
     ) -> None:
-        """P3b: early deserialize pairs use canonical prose order, not dict keys.
+        """P3b: joint payload-walk pairs refuse a verified/savings straddle.
 
         Split title='verified' + step label='savings' with a benign summary
-        gap and a valid equation expression (avoid lone ``savings =`` which
-        the equality-marker gate refuses before the joint check). Dict key
-        order puts calculation before title so a payload-walk pair check
-        would miss; canonical order must still refuse. make_finding must
-        still refuse the same split.
+        gap and a valid equation expression (avoid lone ``savings =``, which
+        the equality-marker gate refuses before the joint check). Pins that
+        the joint forbidden-phrase gate over payload-walk ordered pairs
+        refuses with jointly / ``verified saving``, and that the fixture
+        reaches that joint gate rather than the equality early-exit.
+        ``make_finding`` and shuffled-key ``finding_from_dict`` both refuse.
         """
         cite, calc, _source = _solo_cite_and_calc()
         savings_step = CalculationStep(
