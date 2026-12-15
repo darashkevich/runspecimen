@@ -65,34 +65,54 @@ word-internal suffixes of those keywords (``Invoices: 42``,
 ``12 + 987``) refuse. This backstop is a digit allowlist — not
 money-shape matching.
 
-Displayed money equations (token stream)
-----------------------------------------
-After extraction, each prose field is checked on the **validated money
-token stream** (not a bare-number regex). Gaps between consecutive money
-tokens that are an operator (``+``, ``plus``, ``and``) or an equality
-marker (``=``, ``equals``, ``is equal to``, ``totals``, ``sums to``,
-``comes to``) must form a consistent equation: left amounts sum to the
-right amount, and the left multiset equals the calculation-trace
-``addend`` multiset or a non-empty sub-multiset of it. Every equality
-link in a chain (``a + b = c = d``) must agree on the same total.
-Subtraction markers (``-``, ``−``, ``minus``, ``less``) and other
-letter-bearing unknown operator words between money tokens refuse.
-Operator gaps without a completable equation refuse (fail closed).
-Validated **sub-sums** of the addend multiset may appear as money
-figures (so ``12.00 EUR + 18.00 EUR = 30.00 EUR`` is allowed when
-``{12,18}`` is a sub-multiset of the addends). Separately, no validated
-amount may appear in one field more times than evidence citations,
-calculation-step amounts, and ``finding.amount`` together support.
-
-Bare digit equations (no money tokens)
---------------------------------------
-After blanking validated money spans, any remaining digit numbers joined
-by arithmetic operators and an equality marker (``12+12+12=39``,
-``12 plus 18 equals 31``) are evaluated against the same sum / addend
-rules, or refuse. Intentional fail-closed residuals include id-keyword
-hits on short counts (``Merchant id: 1 for €12.00``, ``There is no 12
-here but €12.00``) and operator listings without equality
-(``Charges €12.00 and €18.00 observed``).
+Displayed money / bare-digit equations (unified pre-blank stream)
+-----------------------------------------------------------------
+Before digit-allowlist blanking, each prose field is checked on a
+**unified operand stream** of every numeric operand on the NFKC surface:
+validated money tokens (any wrap) and bare integers/decimals outside
+money and calendar-date spans. Gaps that are operators (``+``, ``plus``,
+``and``) or equality markers (lexicon below, plus ``=`` / ``≈`` / ``=>`` /
+``→`` / ``⇒``) must form a complete equation
+``operand (op operand)* (= operand (op operand)*)+``. Every
+equality-separated side must evaluate (exact Decimal addition) to the
+same value; the leftmost addend multiset must equal the calculation
+trace addends or a non-empty sub-multiset. Mixed money/bare chains are
+checked jointly. Invariants: (I1) every ``=``/eq-symbol in the field must
+be consumed by a validated equation; (I2) an unclassifiable
+punctuation gap after an open/completed equation refuses when another
+numeric operand follows; (I3/A1) when a field contains money or an
+equation, a residual bare 1–2 digit integer is admitted only when
+immediately followed by an allowlisted count noun (merchant, charge,
+payment, …) — a letter word alone is not enough; (I4/A3) equality lexicon
+includes equals/gives/yields/… plus lemma/inflection forms) and C1
+letter-stream stem hits **route into equation validation only** — they are
+not the safety boundary. **D1 (final):** a field with two or more numeric
+values (money, or a bare int not consumed as an A1 count) ACCEPTs only when
+every adjacent pair is joined by (a) a fully validated Decimal equation /
+chain, (b) a money–merchant list template (``<money> (at|from|for|on|with)
+<cited merchant>`` items separated by ``,`` / ``;`` / ``and`` / ``, and``,
+with optional leading label and trailing ``.``), (c) a whole-gap safe
+connector (across / from / to / vs / versus / or, plus optional articles),
+or (d) the existing count templates (``<money> across N <count noun>`` /
+``N <count noun> totalling <money>``, via A1 count exclusion). Anything
+else REFUSES. **E1:** each list item binds an exact evidence
+``(merchant, amount, currency)`` pair (NFKC/casefold merchant; Decimal
+equal amount; same currency) — merchant-only membership is not enough.
+**E2:** optional leading label (one or two letter words + ``:``) and
+trailing ``.`` around the list. Labels with digits or more than two
+letter words are an **intentional fail-closed residual** (a digit-bearing
+or long label could smuggle a figure) — e.g. ``3 charges: …`` and
+``Full payment summary: …`` refuse even when the list body is otherwise
+valid. **E3:** exact evidence merchant-alias
+spans are masked before lexicon/C1 routing and residual-digit checks.
+**E4:** count-template ``N`` must equal distinct cited charges (or
+merchants for ``merchant(s)``); totalling/across/total money must equal
+the exact sum of cited charges. **E5:** ``per``/``then`` are not safe
+connectors; ``from``/``to`` require both amounts on the same merchant in
+evidence. **D2:** a sentence boundary never makes a gap safe. **D3:**
+lexicon/C1 matching is routing only. Subtraction (spaced ``-`` / ``−``,
+``minus``, ``less``), unknown verbal operators, dangling operators, and
+incomplete parses refuse.
 """
 
 from __future__ import annotations
@@ -1008,22 +1028,283 @@ _BACKSTOP_ID_KEYWORDS = frozenset(
         "id",
     }
 )
-# Displayed money-equation markers between extracted money tokens.
+# Displayed money-equation markers between extracted money tokens (I4 / A3).
+# Exact phrases plus lemma/inflection defence-in-depth forms.
 _PROSE_EQ_GAP_PHRASES = frozenset(
     {
         "=",
         "equals",
+        "equal",
+        "equaled",
+        "equalled",
+        "equal to",
         "is equal to",
-        "totals",
-        "sums to",
+        "is",
+        "are",
+        "makes",
+        "gives",
+        "gave",
+        "given",
+        "giving",
+        "yields",
+        "yielded",
+        "yielding",
         "comes to",
+        "come to",
+        "came to",
+        "coming to",
+        "adds up to",
+        "sums to",
+        "totals",
+        "total",
+        "totalled",
+        "totaled",
+        "totalling",
+        "totaling",
+        "results in",
+        "amounts to",
+        "amounting to",
+        "works out to",
+        "leaves",
+        "left",
+        "leaving",
+        "brings",
+        "brought",
+        "brings it to",
+        "brought it to",
+        "net",
+        "nets",
+        "so",
     }
 )
+# B3: individual equality-lexicon lemmas / surface forms for token scans.
+# Any gap token whose casefolded form or simple lemma hits this set is
+# equality, even when wrapped in other words (``charges totalling``).
+_PROSE_EQ_LEMMA_TOKENS = frozenset(
+    {
+        "equal",
+        "equals",
+        "equaled",
+        "equalled",
+        "is",
+        "are",
+        "make",
+        "makes",
+        "give",
+        "gives",
+        "gave",
+        "given",
+        "giving",
+        "yield",
+        "yields",
+        "yielded",
+        "yielding",
+        "come",
+        "comes",
+        "came",
+        "coming",
+        "add",
+        "adds",
+        "sum",
+        "sums",
+        "total",
+        "totals",
+        "totalled",
+        "totaled",
+        "totalling",
+        "totaling",
+        "result",
+        "results",
+        "amount",
+        "amounts",
+        "amounting",
+        "work",
+        "works",
+        "leave",
+        "leaves",
+        "left",
+        "leaving",
+        "bring",
+        "brings",
+        "brought",
+        "net",
+        "nets",
+        "so",
+    }
+)
+# Equality symbols that must be consumed by a validated equation (I1).
+_PROSE_EQ_SYMBOL_RE = re.compile(r"=>|⇒|→|≈|=")
+_PROSE_EQ_SYMBOL_CORES = frozenset({"=", "≈", "=>", "→", "⇒"})
+# Punctuation that may wrap a clean equality symbol in a gap (I1/P1).
+_PROSE_EQ_WRAP_PUNCT = frozenset("%.;:()[]{}~*,'\"`!?#/\\|_^")
 _PROSE_OP_GAP_TOKENS = frozenset({"+", "plus", "and"})
 # Subtraction between money / bare digit tokens refuses (fail closed).
 _PROSE_SUB_GAP_TOKENS = frozenset({"-", "−", "minus", "less"})
+# A1: bare small ints beside money/equations require a following count noun.
+_PROSE_COUNT_NOUNS = frozenset(
+    {
+        "merchant",
+        "merchants",
+        "charge",
+        "charges",
+        "payment",
+        "payments",
+        "subscription",
+        "subscriptions",
+        "item",
+        "items",
+        "transaction",
+        "transactions",
+        "renewal",
+        "renewals",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "time",
+        "times",
+        "account",
+        "accounts",
+        "card",
+        "cards",
+        # Allowlisted count noun (E4 binds N to cited charge count).
+        "service",
+        "services",
+    }
+)
+# D1(c)/E5: money–money safe connectors (optional articles). ``and`` is
+# list-only; ``per``/``then`` removed (E5). ``from``/``to`` need same-merchant
+# evidence for both amounts (E5). ``across`` stays for count-template prose.
+_PROSE_SAFE_CONNECTORS = frozenset(
+    {
+        "or",  # alternatives, not equality
+        "vs",  # comparison without claiming equal values
+        "versus",  # same as vs
+        "across",  # aggregate listing with a count (D1(d))
+        "from",  # price-change start (E5: same merchant)
+        "to",  # price-change end (E5: same merchant)
+    }
+)
+_PROSE_SAFE_ARTICLES = frozenset({"a", "an", "the"})
+_PROSE_FROM_TO_CONNECTORS = frozenset({"from", "to"})
+# D1(b): money–merchant list template.
+_PROSE_LIST_PREPS = frozenset({"at", "from", "for", "on", "with"})
+_PROSE_LIST_ITEM_SEP_RE = re.compile(
+    r"^\s*(?:,|;|,?\s+and)\s*$", re.IGNORECASE
+)
+# E2: optional leading label + optional trailing period around a list.
+_PROSE_LIST_LEADING_LABEL_RE = re.compile(
+    r"^[A-Za-z]+(?:\s+[A-Za-z]+)?\s*:\s*"
+)
+# Count nouns that bind N to distinct cited merchants (E4).
+_PROSE_MERCHANT_COUNT_NOUNS = frozenset({"merchant", "merchants"})
+# Count nouns that bind N to cited charge count (E4). Temporal nouns
+# (day/month/year/…) stay unbound so ``per 1 month`` remains valid.
+_PROSE_CHARGE_COUNT_NOUNS = frozenset(
+    {
+        "charge",
+        "charges",
+        "payment",
+        "payments",
+        "subscription",
+        "subscriptions",
+        "item",
+        "items",
+        "transaction",
+        "transactions",
+        "renewal",
+        "renewals",
+        "account",
+        "accounts",
+        "card",
+        "cards",
+        "service",
+        "services",
+    }
+)
+# Count-template verbs/preps that bind the money to the evidence sum (E4).
+_PROSE_COUNT_TOTAL_WORDS = frozenset(
+    {
+        "totalling",
+        "totaling",
+        "totals",
+        "total",
+        "across",
+    }
+)
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
+_LETTER_WORD_RE = re.compile(r"[A-Za-z]+")
+# C1: equality stems (≥4 letters) searched in the de-separated letter stream.
+# Short lexicon words (is/are/so/net/to) stay token-based only.
+_PROSE_EQ_LETTER_STEMS = frozenset(
+    {
+        "equal",
+        "equals",
+        "equaled",
+        "equalled",
+        "total",
+        "totals",
+        "totalled",
+        "totaled",
+        "totalling",
+        "totaling",
+        "give",
+        "gives",
+        "gave",
+        "given",
+        "giving",
+        "yield",
+        "yields",
+        "yielded",
+        "yielding",
+        "make",
+        "makes",
+        "made",
+        "come",
+        "comes",
+        "came",
+        "coming",
+        "amount",
+        "amounts",
+        "amounting",
+        "sums",
+        "leave",
+        "leaves",
+        "left",
+        "leaving",
+        "bring",
+        "brings",
+        "brought",
+        "result",
+        "results",
+        "work",
+        "works",
+        "worksout",
+        "sumto",
+        "addsup",
+        "addsupto",
+        "comesto",
+        "cameto",
+        "amountsto",
+        "amountingto",
+        "resultsin",
+        "equalto",
+        "isequalto",
+        "bringsto",
+        "broughtto",
+        "bringsitto",
+        "broughtitto",
+    }
+)
+# Longest-first for stable substring preference (not required for correctness).
+_PROSE_EQ_LETTER_STEMS_SORTED = tuple(
+    sorted(_PROSE_EQ_LETTER_STEMS, key=len, reverse=True)
+)
 # Subset-sum expansion for validated intermediate equation totals.
 _MAX_SUBSET_SUM_ADDENDS = 16
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
@@ -2170,9 +2451,11 @@ def _backstop_collect_blanked_spans(
     *,
     covered: Sequence[tuple[int, int]],
     allowed_ids: AbstractSet[str],
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[int, int]]:
-    """Spans blanked by the digit allowlist (money / exact ids / dates)."""
+    """Spans blanked by the digit allowlist (money / ids / dates / merchants)."""
     spans: list[tuple[int, int]] = list(covered)
+    spans.extend(merchant_spans)
     for aid in allowed_ids:
         if not aid:
             continue
@@ -2197,17 +2480,53 @@ def _backstop_collect_blanked_spans(
     return spans
 
 
+def _letter_word_between(text: str, start: int, end: int) -> bool:
+    """True when ``text[start:end]`` contains at least one letter-bearing word."""
+    if start >= end:
+        return False
+    return _LETTER_WORD_RE.search(text, start, end) is not None
+
+
+def _next_letter_word(text: str, start: int) -> str | None:
+    """Return the next letter-bearing word at/after ``start``, if any."""
+    match = _LETTER_WORD_RE.search(text, start)
+    if match is None:
+        return None
+    return match.group(0).casefold()
+
+
+def _followed_by_count_noun(text: str, end: int) -> bool:
+    """True when the next letter word after ``end`` is an A1 count noun."""
+    word = _next_letter_word(text, end)
+    return word is not None and word in _PROSE_COUNT_NOUNS
+
+
+def _run_inside_spans(
+    start: int, end: int, spans: Sequence[tuple[int, int]]
+) -> bool:
+    return any(span_start <= start and end <= span_end for span_start, span_end in spans)
+
+
 def _backstop_small_integer_allowed(
     original: str,
     start: int,
     end: int,
     *,
     blanked_spans: Sequence[tuple[int, int]],
+    money_spans: Sequence[tuple[int, int]] = (),
+    equation_spans: Sequence[tuple[int, int]] = (),
 ) -> bool:
     """Allow a 1–2 digit run with no leading zero (see module docstring).
 
     Neighbour checks use the **pre-blank** ``original`` text so a run next to
     a blanked money / date / id span (across whitespace) still refuses.
+
+    A1: when the field contains any money figure or equation span, a bare
+    1–2 digit integer outside those equation spans is admitted only when
+    immediately followed by an allowlisted count noun (not merely any
+    letter-bearing word). Digits inside a validated equation span are
+    already checked by the equation pass. Fields with neither money nor
+    equations keep the prior letter-word separation behaviour.
     """
     run = original[start:end]
     if not (1 <= len(run) <= 2):
@@ -2248,6 +2567,21 @@ def _backstop_small_integer_allowed(
             return False
         if _backstop_neighbor_is_currency(original, right, facing="right"):
             return False
+    has_money_or_equation = bool(money_spans) or bool(equation_spans)
+    if has_money_or_equation:
+        # Validated equation operands are not residual soft-equality leaks.
+        if _run_inside_spans(start, end, equation_spans):
+            return True
+        # A1: count noun required; a letter word alone is not enough.
+        return _followed_by_count_noun(original, end)
+    # No money/equation in the field: keep letter-word separation (legacy I3).
+    for span_start, span_end in (*money_spans, *equation_spans):
+        if end <= span_start:
+            if not _letter_word_between(original, end, span_start):
+                return False
+        elif start >= span_end:
+            if not _letter_word_between(original, span_end, start):
+                return False
     return True
 
 
@@ -2257,6 +2591,8 @@ def _assert_no_residual_digits(
     covered: Sequence[tuple[int, int]],
     allowed_ids: AbstractSet[str],
     label: str,
+    equation_spans: Sequence[tuple[int, int]] = (),
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> None:
     """Parser-independent digit allowlist backstop (see module docstring)."""
     nfkc = unicodedata.normalize("NFKC", text)
@@ -2264,7 +2600,10 @@ def _assert_no_residual_digits(
     if not any("0" <= ch <= "9" for ch in nfkc):
         return
     blanked = _backstop_collect_blanked_spans(
-        nfkc, covered=covered, allowed_ids=allowed_ids
+        nfkc,
+        covered=covered,
+        allowed_ids=allowed_ids,
+        merchant_spans=merchant_spans,
     )
     chars = list(nfkc)
     for start, end in blanked:
@@ -2277,6 +2616,8 @@ def _assert_no_residual_digits(
             match.start(),
             match.end(),
             blanked_spans=blanked,
+            money_spans=covered,
+            equation_spans=equation_spans,
         ):
             continue
         raise OnlyWhenFindingError(
@@ -2336,25 +2677,449 @@ def _backstop_id_keyword_before(text: str, start: int) -> bool:
     return j == 0 or not text[j - 1].isalnum()
 
 
+def _gap_is_clean_equality_symbol(gap: str) -> bool:
+    """True when ``gap`` is an equality symbol optionally wrapped in punct.
+
+    Used so ``%=``, ``.=``, ``*=``, and ``% =`` classify as equality (I1/P1)
+    rather than punctuation-only ``None``.
+    """
+    compact = "".join(
+        ch for ch in unicodedata.normalize("NFKC", gap) if not ch.isspace()
+    )
+    if not compact:
+        return False
+    i = 0
+    j = len(compact)
+    while i < j and compact[i] in _PROSE_EQ_WRAP_PUNCT:
+        i += 1
+    while j > i and compact[j - 1] in _PROSE_EQ_WRAP_PUNCT:
+        j -= 1
+    return compact[i:j] in _PROSE_EQ_SYMBOL_CORES
+
+
+def _prose_gap_letter_words(gap: str) -> list[str]:
+    """Letter-bearing words in a gap, casefolded."""
+    return [match.group(0).casefold() for match in _LETTER_WORD_RE.finditer(gap)]
+
+
+def _gap_is_safe_connector(words: Sequence[str]) -> bool:
+    """D1(c)/B2: entire gap is a safe connector plus optional articles only."""
+    if not words:
+        return False
+    content = [w for w in words if w not in _PROSE_SAFE_ARTICLES]
+    if not content:
+        return False
+    return " ".join(content) in _PROSE_SAFE_CONNECTORS
+
+
+def _prose_eq_token_lemma(token: str) -> str:
+    """Light lemmatisation for equality-lexicon token scans (B3)."""
+    t = token.casefold()
+    if t in _PROSE_EQ_LEMMA_TOKENS:
+        return t
+    # Prefer longer inflectional suffixes first.
+    for suffix, stem_min in (("lling", 3), ("ling", 3), ("ing", 3), ("ied", 3), ("ed", 3), ("es", 3), ("s", 3)):
+        if len(t) > stem_min + len(suffix) and t.endswith(suffix):
+            stem = t[: -len(suffix)]
+            if suffix == "lling":
+                # totalling → total
+                candidate = stem + "l"
+            elif suffix == "ling":
+                candidate = stem
+            elif suffix == "ied":
+                candidate = stem + "y"
+            else:
+                candidate = stem
+            if candidate in _PROSE_EQ_LEMMA_TOKENS:
+                return candidate
+            if stem in _PROSE_EQ_LEMMA_TOKENS:
+                return stem
+    return t
+
+
+def _gap_contains_equality_token(words: Sequence[str]) -> bool:
+    """B3: any gap token that is an equality-lexicon word (lemma-aware)."""
+    for word in words:
+        lemma = _prose_eq_token_lemma(word)
+        if word in _PROSE_EQ_LEMMA_TOKENS or lemma in _PROSE_EQ_LEMMA_TOKENS:
+            return True
+    return False
+
+
+def _gap_letter_stream(gap: str) -> str:
+    """C1: NFKC + casefold letter-only stream (drop spaces/punct/format)."""
+    nfkc = unicodedata.normalize("NFKC", gap).casefold()
+    out: list[str] = []
+    for ch in nfkc:
+        # Drop format/control (Cf includes ZWSP / soft hyphen after NFKC may remain).
+        if unicodedata.category(ch) in {"Cf", "Cc", "Mn"}:
+            continue
+        if ch.isalpha():
+            out.append(ch)
+    return "".join(out)
+
+
+def _gap_contains_equality_letter_stem(gap: str) -> bool:
+    """C1: de-separated letter stream contains an equality stem (≥4 letters).
+
+    No word-count limit. Same-sentence only (caller skips sentence boundaries).
+    Incidental substrings (``totally`` → ``total``) are intentional fail-closed.
+    """
+    stream = _gap_letter_stream(gap)
+    if len(stream) < 4:
+        return False
+    for stem in _PROSE_EQ_LETTER_STEMS_SORTED:
+        if stem in stream:
+            return True
+    return False
+
+
 def _prose_money_gap_role(gap: str) -> str | None:
-    """Classify a gap between amount tokens.
+    """Classify a gap between amount tokens (routing into equation / D1).
 
     Returns ``equality``, ``operator`` (addition), ``subtraction``,
-    ``unknown`` (letter-bearing non-operator), or ``None`` (empty /
-    punctuation-only).
+    ``unknown`` (letter-bearing non-operator / prose), or ``None``
+    (empty / punctuation-only). Lexicon / C1 hits route to equality
+    validation (D3); D1 is the safety boundary for unpaired gaps. Short
+    non-lexicon letter gaps are left ``unknown`` so D1 can allow list
+    templates / safe connectors without forcing a false equation.
     """
-    collapsed = " ".join(unicodedata.normalize("NFKC", gap).split()).casefold()
+    nfkc = unicodedata.normalize("NFKC", gap)
+    # Token collapse keeps symbols (``+``, ``=``); word collapse is letters only.
+    collapsed = " ".join(nfkc.split()).casefold()
+    words = _prose_gap_letter_words(nfkc)
+    word_collapsed = " ".join(words)
     if not collapsed:
         return None
-    if collapsed in _PROSE_EQ_GAP_PHRASES:
+    if collapsed in _PROSE_EQ_GAP_PHRASES or word_collapsed in _PROSE_EQ_GAP_PHRASES:
+        return "equality"
+    if _gap_contains_equality_token(words):
+        return "equality"
+    # C1: fragmented lexicon stems (D2: ignore sentence boundaries).
+    if _gap_contains_equality_letter_stem(nfkc):
+        return "equality"
+    if _gap_is_clean_equality_symbol(nfkc):
         return "equality"
     if collapsed in _PROSE_OP_GAP_TOKENS:
         return "operator"
-    if collapsed in _PROSE_SUB_GAP_TOKENS:
+    # Spaced minus is subtraction; tight ``-``/``−`` is id/date glue.
+    if collapsed in {"minus", "less"}:
         return "subtraction"
-    if any(ch.isalpha() for ch in collapsed):
+    if collapsed in {"-", "−"}:
+        if any(ch.isspace() for ch in nfkc):
+            return "subtraction"
+        return None
+    if words:
         return "unknown"
+    # Punctuation-only (or symbols without letters).
     return None
+
+
+def _normalize_merchant_key(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _evidence_amount_merchant_pairs(
+    finding: Finding,
+) -> list[tuple[str, Decimal, str]]:
+    """E1: (merchant_key, amount, currency) multiset from citations."""
+    pairs: list[tuple[str, Decimal, str]] = []
+    for cite in finding.evidence:
+        if not cite.merchant_alias:
+            continue
+        pairs.append(
+            (
+                _normalize_merchant_key(cite.merchant_alias),
+                cite.amount,
+                cite.currency,
+            )
+        )
+    return pairs
+
+
+def _collect_evidence_merchant_spans(
+    text: str, merchants: AbstractSet[str]
+) -> list[tuple[int, int]]:
+    """Evidence merchant-alias spans for E3 masking (NFKC / casefold)."""
+    spans: list[tuple[int, int]] = []
+    nfkc = unicodedata.normalize("NFKC", text)
+    folded = nfkc.casefold()
+    # Search longest aliases first so ``Shop 99`` wins over shorter fragments.
+    aliases = sorted(
+        (m for m in merchants if m),
+        key=lambda value: len(_normalize_merchant_key(value)),
+        reverse=True,
+    )
+    occupied = [False] * len(nfkc)
+    for alias in aliases:
+        alias_nfkc = unicodedata.normalize("NFKC", alias)
+        if not alias_nfkc:
+            continue
+        alias_fold = alias_nfkc.casefold()
+        # Rare casefold length changes cannot map indices; use exact surface.
+        if len(alias_fold) == len(alias_nfkc):
+            search_in, needle = folded, alias_fold
+        else:
+            search_in, needle = nfkc, alias_nfkc
+        start = 0
+        while True:
+            idx = search_in.find(needle, start)
+            if idx < 0:
+                break
+            end = idx + len(alias_nfkc)
+            if not any(occupied[idx:end]):
+                left_ok = idx == 0 or not nfkc[idx - 1].isalnum()
+                right_ok = end >= len(nfkc) or not nfkc[end].isalnum()
+                if left_ok and right_ok:
+                    spans.append((idx, end))
+                    for pos in range(idx, end):
+                        occupied[pos] = True
+            start = idx + 1
+    spans.sort()
+    return spans
+
+
+def _mask_text_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    chars = list(text)
+    for start, end in spans:
+        for index in range(max(0, start), min(end, len(chars))):
+            chars[index] = " "
+    return "".join(chars)
+
+
+def _strip_list_wrapper(text: str) -> str:
+    """E2: optional leading label and trailing period around a list body."""
+    nfkc = unicodedata.normalize("NFKC", text).strip()
+    if nfkc.endswith("."):
+        nfkc = nfkc[:-1].rstrip()
+    match = _PROSE_LIST_LEADING_LABEL_RE.match(nfkc)
+    if match is not None:
+        nfkc = nfkc[match.end() :]
+    return nfkc
+
+
+def _field_matches_money_merchant_list(
+    text: str,
+    *,
+    money_spans: Sequence[tuple[int, int]],
+    evidence_pairs: Sequence[tuple[str, Decimal, str]],
+    currency: str,
+) -> bool:
+    """D1(b)/E1/E2: money–merchant list with evidence (merchant, amount) binding."""
+    if len(money_spans) < 2:
+        return False
+    if not evidence_pairs:
+        return False
+    nfkc = _strip_list_wrapper(text)
+    try:
+        figures, covered = _extract_prose_money_figures(nfkc)
+    except OnlyWhenFindingError:
+        return False
+    if len(figures) < 2 or len(covered) != len(figures):
+        return False
+    # Field must be entirely the list template (no leftover money outside).
+    if len(figures) != len(money_spans):
+        return False
+    amounts = [amount for amount, _currency in figures]
+    remaining = list(evidence_pairs)
+    if nfkc[: covered[0][0]].strip():
+        return False
+    for index, (_start, end) in enumerate(covered):
+        is_last = index == len(covered) - 1
+        next_start = len(nfkc) if is_last else covered[index + 1][0]
+        after = nfkc[end:next_start]
+        words = _prose_gap_letter_words(after)
+        if len(words) < 2:
+            return False
+        prep = words[0]
+        if prep not in _PROSE_LIST_PREPS:
+            return False
+        prep_match = re.search(rf"(?i)\b{re.escape(prep)}\b", after)
+        if prep_match is None:
+            return False
+        rest = after[prep_match.end() :]
+        if is_last:
+            merchant_raw = rest.strip(" \t\r\n,;")
+            if not merchant_raw:
+                return False
+            merchant_key = _normalize_merchant_key(merchant_raw)
+        else:
+            sep_match = re.search(r"(?i)(?:,|;|,?\s+and)\s*$", rest)
+            if sep_match is None:
+                return False
+            merchant_raw = rest[: sep_match.start()].strip(" \t\r\n,;")
+            sep_raw = rest[sep_match.start() :]
+            if not merchant_raw:
+                return False
+            if _PROSE_LIST_ITEM_SEP_RE.match(sep_raw) is None:
+                return False
+            merchant_key = _normalize_merchant_key(merchant_raw)
+        amount = amounts[index]
+        matched_index = None
+        for pair_index, (pair_merchant, pair_amount, pair_currency) in enumerate(
+            remaining
+        ):
+            if (
+                pair_merchant == merchant_key
+                and pair_amount == amount
+                and pair_currency == currency
+            ):
+                matched_index = pair_index
+                break
+        if matched_index is None:
+            return False
+        remaining.pop(matched_index)
+    return True
+
+
+def _amounts_share_evidence_merchant(
+    finding: Finding, left: Decimal, right: Decimal
+) -> bool:
+    """E5: both amounts appear on citations for the same merchant alias."""
+    by_merchant: dict[str, set[Decimal]] = {}
+    for cite in finding.evidence:
+        if not cite.merchant_alias:
+            continue
+        key = _normalize_merchant_key(cite.merchant_alias)
+        by_merchant.setdefault(key, set()).add(cite.amount)
+    for amounts in by_merchant.values():
+        if left in amounts and right in amounts:
+            return True
+    return False
+
+
+def _expected_count_for_noun(finding: Finding, noun: str) -> int | None:
+    """E4: expected N for bound count nouns; None when the noun is unbound."""
+    if noun in _PROSE_MERCHANT_COUNT_NOUNS:
+        return len(
+            {
+                _normalize_merchant_key(cite.merchant_alias)
+                for cite in finding.evidence
+                if cite.merchant_alias
+            }
+        )
+    if noun in _PROSE_CHARGE_COUNT_NOUNS:
+        return len(finding.evidence)
+    return None
+
+
+def _assert_count_templates_bound(
+    text: str,
+    *,
+    label: str,
+    finding: Finding,
+    figures: Sequence[tuple[Decimal, str | None]],
+) -> None:
+    """E4: count N and totalling/across money must match evidence."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    evidence_sum = sum((cite.amount for cite in finding.evidence), Decimal("0.00"))
+    words = _prose_gap_letter_words(nfkc)
+    bind_sum = bool(figures) and any(
+        word in _PROSE_COUNT_TOTAL_WORDS for word in words
+    )
+    # Scan bare ints that are A1 counts for charge/merchant templates.
+    for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
+        body = match.group(0)
+        start, end = match.start(), match.end()
+        if any(ch in ".," for ch in body):
+            continue
+        if not (1 <= len(body) <= 2) or body[0] == "0":
+            continue
+        noun = _next_letter_word(nfkc, end)
+        if noun is None:
+            continue
+        expected = _expected_count_for_noun(finding, noun)
+        if expected is None:
+            continue
+        try:
+            count_n = int(body)
+        except ValueError:
+            raise OnlyWhenFindingError(
+                f"{label} contains an invalid count template"
+            ) from None
+        if count_n != expected:
+            raise OnlyWhenFindingError(
+                f"{label} contains a count that does not match the cited "
+                "evidence"
+            )
+        # Totalling/across/total language binds money to the evidence sum.
+        if bind_sum:
+            money_amounts = [amount for amount, _currency in figures]
+            if not any(amount == evidence_sum for amount in money_amounts):
+                raise OnlyWhenFindingError(
+                    f"{label} contains a count-template total that does not "
+                    "equal the sum of cited charges"
+                )
+
+
+def _assert_d1_adjacent_pairs_allowed(
+    text: str,
+    *,
+    label: str,
+    finding: Finding,
+    operands: Sequence[tuple[Decimal, int, int]],
+    equation_ranges: Sequence[tuple[int, int]],
+    money_spans: Sequence[tuple[int, int]],
+) -> None:
+    """D1: every adjacent numeric pair must be (a)/(b)/(c)/(d)-justified."""
+    if len(operands) < 2:
+        return
+    covered_pairs: set[int] = set()
+    for start_i, end_i in equation_ranges:
+        for index in range(start_i, end_i - 1):
+            covered_pairs.add(index)
+    evidence_pairs = _evidence_amount_merchant_pairs(finding)
+    list_ok = _field_matches_money_merchant_list(
+        text,
+        money_spans=money_spans,
+        evidence_pairs=evidence_pairs,
+        currency=finding.currency,
+    )
+    for index in range(len(operands) - 1):
+        if index in covered_pairs:
+            continue  # (a) validated equation/chain
+        gap = text[operands[index][2] : operands[index + 1][1]]
+        words = _prose_gap_letter_words(gap)
+        if _gap_is_safe_connector(words):
+            content = [w for w in words if w not in _PROSE_SAFE_ARTICLES]
+            connector = " ".join(content)
+            # E5: from/to only when both amounts share a merchant in evidence.
+            if connector in _PROSE_FROM_TO_CONNECTORS:
+                left_amt = operands[index][0]
+                right_amt = operands[index + 1][0]
+                if not _amounts_share_evidence_merchant(
+                    finding, left_amt, right_amt
+                ):
+                    raise OnlyWhenFindingError(
+                        f"{label} contains a from/to price change that is "
+                        "not backed by the same merchant in evidence"
+                    )
+            continue  # (c)
+        if list_ok:
+            continue  # (b)
+        raise OnlyWhenFindingError(
+            f"{label} contains adjacent numeric values that are not joined "
+            "by a validated equation, list template, or safe connector"
+        )
+
+
+def _assert_equality_symbols_consumed(
+    text: str,
+    *,
+    consumed_eq_spans: Sequence[tuple[int, int]],
+    label: str,
+) -> None:
+    """I1: every ``=`` / ``≈`` / ``=>`` / ``→`` / ``⇒`` must sit in a
+    validated equality gap.
+    """
+    for match in _PROSE_EQ_SYMBOL_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if any(cs <= start and end <= ce for cs, ce in consumed_eq_spans):
+            continue
+        raise OnlyWhenFindingError(
+            f"{label} contains an equality marker that is not part of a "
+            "validated displayed equation"
+        )
 
 
 def _trace_addend_amounts(finding: Finding) -> list[Decimal]:
@@ -2462,192 +3227,300 @@ def _assert_equation_left_right(
     )
 
 
-def _assert_amount_role_stream(
+def _span_overlaps(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(start < ex_end and end > ex_start for ex_start, ex_end in spans)
+
+
+def _collect_allowed_id_spans(
+    text: str, allowed_ids: AbstractSet[str]
+) -> list[tuple[int, int]]:
+    """Exact citation/row-id token spans (same rules as digit-allowlist blanking)."""
+    spans: list[tuple[int, int]] = []
+    for aid in allowed_ids:
+        if not aid:
+            continue
+        start = 0
+        while True:
+            idx = text.find(aid, start)
+            if idx < 0:
+                break
+            end = idx + len(aid)
+            left_ok = idx == 0 or not _backstop_id_token_char(text[idx - 1])
+            right_ok = end >= len(text) or not _backstop_id_token_char(text[end])
+            if left_ok and right_ok:
+                spans.append((idx, end))
+            start = idx + 1
+    spans.sort()
+    return spans
+
+
+def _bare_int_is_count_operand(text: str, start: int, end: int, body: str) -> bool:
+    """True when a bare integer is an A1 count (not an equation operand).
+
+    ``3 charges totalling €39.00``: the ``3`` is consumed as a count noun
+    phrase and must not form an equation gap with the following money.
+    """
+    if any(ch in ".," for ch in body):
+        return False
+    if not (1 <= len(body) <= 2) or body[0] == "0":
+        return False
+    return _followed_by_count_noun(text, end)
+
+
+def _collect_unified_equation_operands(
+    text: str,
+    *,
+    figures: Sequence[tuple[Decimal, str | None]],
+    covered: Sequence[tuple[int, int]],
+    allowed_id_spans: Sequence[tuple[int, int]] = (),
+    merchant_spans: Sequence[tuple[int, int]] = (),
+) -> list[tuple[Decimal, int, int]]:
+    """Build pre-blank operands: money tokens plus bare ints/decimals.
+
+    Calendar-date digit spans, exact cited row-id spans, and exact evidence
+    merchant-alias spans (E3) are excluded so ``2026-11-03`` /
+    ``Invoice 2026/11/0042`` / ``Shop 99`` are not treated as equation
+    operands. Bare 1–2 digit integers immediately followed by an allowlisted
+    count noun are also excluded (A1 counts are not equation operands).
+    Numbers inside money spans are not double-counted.
+    """
+    if len(figures) != len(covered):
+        raise OnlyWhenFindingError("inconsistent money token stream")
+    nfkc = unicodedata.normalize("NFKC", text)
+    date_spans = list(_prose_date_spans(nfkc))
+    operands: list[tuple[Decimal, int, int]] = []
+    for (amount, _currency), (start, end) in zip(figures, covered, strict=True):
+        operands.append((amount, start, end))
+    for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
+        start, end = match.start(), match.end()
+        if _span_overlaps(start, end, covered):
+            continue
+        if _span_overlaps(start, end, date_spans):
+            continue
+        if _span_overlaps(start, end, allowed_id_spans):
+            continue
+        if _span_overlaps(start, end, merchant_spans):
+            continue
+        if _prose_version_context(nfkc, start):
+            continue
+        body = match.group(0)
+        # A1 count phrases are not equation operands (B1).
+        if _bare_int_is_count_operand(nfkc, start, end, body):
+            continue
+        try:
+            amount = _parse_prose_money_number_body(body)
+        except OnlyWhenFindingError:
+            raise OnlyWhenFindingError(
+                "free prose contains an invalid equation operand"
+            ) from None
+        operands.append((amount, start, end))
+    operands.sort(key=lambda item: item[1])
+    # Drop nested overlaps (keep the earlier/wider span).
+    merged: list[tuple[Decimal, int, int]] = []
+    for amount, start, end in operands:
+        if merged and start < merged[-1][2] and end > merged[-1][1]:
+            continue
+        merged.append((amount, start, end))
+    return merged
+
+
+def _assert_unified_equation_stream(
     amounts: Sequence[Decimal],
     roles: Sequence[str | None],
     *,
     label: str,
     finding: Finding,
-) -> None:
-    """Validate a parallel amount/role stream (money tokens or bare digits)."""
+) -> tuple[list[tuple[int, int]], set[int]]:
+    """Validate a unified operand/role stream (money + bare digits).
+
+    Grammar for equality spans:
+    ``operand (op operand)* (= operand (op operand)*)+``
+    Every equality-separated side must evaluate to the same Decimal total
+    via addition. Subtraction / unknown verbal ops / incomplete parses refuse.
+
+    Returns ``(equation_ranges, consumed_equality_role_indices)`` where each
+    range is ``(start_operand_index, end_operand_index_exclusive)`` for a
+    fully validated equation (I1/I3).
+    """
+    empty: tuple[list[tuple[int, int]], set[int]] = ([], set())
     if len(amounts) < 2:
-        return
+        return empty
     if len(roles) != len(amounts) - 1:
         raise OnlyWhenFindingError(
-            f"{label} contains an inconsistent amount role stream"
+            f"{label} contains an inconsistent equation operand stream"
         )
+    if not any(
+        role in {"operator", "equality", "subtraction"} for role in roles
+    ):
+        return empty
+
     if any(role == "subtraction" for role in roles):
         raise OnlyWhenFindingError(
             f"{label} contains a displayed money equation with subtraction"
         )
-    if any(role == "unknown" for role in roles):
-        # Letter-bearing gaps that are not known add/eq markers refuse when
-        # the stream also carries arithmetic / equality (fail closed).
-        if any(role in {"operator", "equality"} for role in roles):
-            raise OnlyWhenFindingError(
-                f"{label} contains an unrecognized operator in a displayed "
-                "money equation"
-            )
-    if not any(role in {"operator", "equality"} for role in roles):
-        return
+    # Operators without any equality in the field refuse (fail closed).
+    if any(role == "operator" for role in roles) and not any(
+        role == "equality" for role in roles
+    ):
+        raise OnlyWhenFindingError(
+            f"{label} contains arithmetic money operators without a "
+            "consistent displayed equation"
+        )
+    if not any(role == "equality" for role in roles):
+        return empty
 
     trace_addends = _trace_addend_amounts(finding)
+    equation_ranges: list[tuple[int, int]] = []
+    consumed_eq_roles: set[int] = set()
     index = 0
     while index < len(amounts):
         if index >= len(roles):
             break
-        left = [amounts[index]]
+        if roles[index] not in {"operator", "equality"}:
+            index += 1
+            continue
+
+        side: list[Decimal] = [amounts[index]]
         cursor = index
-        saw_op = False
-        completed = False
+        sides: list[list[Decimal]] = []
+        eq_role_indices: list[int] = []
+        saw_equality = False
         while cursor < len(roles):
             role = roles[cursor]
-            if role in {"subtraction", "unknown"}:
+            if role == "subtraction":
                 raise OnlyWhenFindingError(
-                    f"{label} contains an invalid operator in a displayed "
-                    "money equation"
+                    f"{label} contains a displayed money equation with "
+                    "subtraction"
                 )
+            if role == "unknown":
+                if saw_equality or len(side) > 1:
+                    raise OnlyWhenFindingError(
+                        f"{label} contains an unrecognized operator in a "
+                        "displayed money equation"
+                    )
+                break
+            if role is None:
+                # I2: never silently break past a punct gap to another
+                # operand while an equation is open or has completed.
+                if saw_equality or len(side) > 1:
+                    raise OnlyWhenFindingError(
+                        f"{label} contains an unrecognized gap in a "
+                        "displayed money equation"
+                    )
+                break
             if role == "operator":
-                saw_op = True
-                left.append(amounts[cursor + 1])
+                side.append(amounts[cursor + 1])
                 cursor += 1
                 continue
             if role == "equality":
-                right = amounts[cursor + 1]
-                _assert_equation_left_right(
-                    left,
-                    right,
-                    label=label,
-                    trace_addends=trace_addends,
-                )
-                # Chained equality: every further ``= rightN`` must match.
-                while cursor + 1 < len(roles) and roles[cursor + 1] == "equality":
-                    nxt = amounts[cursor + 2]
-                    if nxt != right:
-                        raise OnlyWhenFindingError(
-                            f"{label} contains a displayed money equation "
-                            "chain that does not agree"
-                        )
-                    cursor += 1
-                index = cursor + 2
-                completed = True
-                break
-            if saw_op:
-                raise OnlyWhenFindingError(
-                    f"{label} contains arithmetic money operators without a "
-                    "consistent displayed equation"
-                )
-            # Non-arithmetic gap: this token is not starting an equation.
-            break
-        else:
-            if saw_op:
-                raise OnlyWhenFindingError(
-                    f"{label} contains arithmetic money operators without a "
-                    "consistent displayed equation"
-                )
+                sides.append(side)
+                side = [amounts[cursor + 1]]
+                eq_role_indices.append(cursor)
+                saw_equality = True
+                cursor += 1
+                continue
+            raise OnlyWhenFindingError(
+                f"{label} contains an incomplete displayed money equation"
+            )
+        if not saw_equality:
             index += 1
             continue
-        if completed:
-            continue
-        index += 1
+        sides.append(side)
+        if len(sides) < 2:
+            raise OnlyWhenFindingError(
+                f"{label} contains an incomplete displayed money equation"
+            )
+        totals = [sum(part, Decimal("0.00")) for part in sides]
+        expected = totals[0]
+        for total in totals[1:]:
+            if total != expected:
+                raise OnlyWhenFindingError(
+                    f"{label} contains a displayed money equation chain "
+                    "that does not agree"
+                )
+        _assert_equation_left_right(
+            sides[0],
+            expected,
+            label=label,
+            trace_addends=trace_addends,
+        )
+        end_index = index + sum(len(part) for part in sides)
+        equation_ranges.append((index, end_index))
+        consumed_eq_roles.update(eq_role_indices)
+        index = end_index
+    return equation_ranges, consumed_eq_roles
 
 
-def _assert_prose_equation_consistency(
+def _assert_unified_prose_equations(
     text: str,
     *,
     label: str,
     finding: Finding,
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
-) -> None:
-    """Refuse inconsistent money equations on the extracted token stream.
+    allowed_ids: AbstractSet[str] = frozenset(),
+    merchant_spans: Sequence[tuple[int, int]] = (),
+) -> list[tuple[int, int]]:
+    """Single pre-blank equation pass over money + bare numeric operands.
 
-    Works from validated money tokens and the gaps between them (currency
-    wrappers and word operators included). Operator / equality gaps must
-    form a consistent equation; chained equalities must all agree;
-    subtraction and unknown verbal operators refuse.
+    Returns validated equation character spans for the I3 digit allowlist.
+    Applies D1 adjacent-pair allowlist after equation validation.
     """
-    if len(figures) != len(covered):
-        raise OnlyWhenFindingError(
-            f"{label} contains an inconsistent money token stream"
+    nfkc = unicodedata.normalize("NFKC", text)
+    id_spans = _collect_allowed_id_spans(nfkc, allowed_ids)
+    operands = _collect_unified_equation_operands(
+        nfkc,
+        figures=figures,
+        covered=covered,
+        allowed_id_spans=id_spans,
+        merchant_spans=merchant_spans,
+    )
+    if len(operands) < 2:
+        # I1: a lone ``=`` with fewer than two operands still refuses.
+        _assert_equality_symbols_consumed(
+            nfkc, consumed_eq_spans=(), label=label
         )
-    nfkc = unicodedata.normalize("NFKC", text)
-    ordered = sorted(
-        zip(figures, covered, strict=True),
-        key=lambda item: item[1][0],
-    )
-    amounts = [fig[0] for fig, _span in ordered]
-    spans = [span for _fig, span in ordered]
-    if len(amounts) < 2:
-        return
-
+        return []
+    # E3: mask evidence merchant spans before lexicon / C1 routing so names
+    # like ``Total Foods`` do not false-hit equality stems.
+    masked = _mask_text_spans(nfkc, merchant_spans)
+    amounts = [amount for amount, _start, _end in operands]
     roles: list[str | None] = []
-    for index in range(len(amounts) - 1):
-        gap = nfkc[spans[index][1] : spans[index + 1][0]]
-        roles.append(_prose_money_gap_role(gap))
-
-    _assert_amount_role_stream(
+    gap_spans: list[tuple[int, int]] = []
+    for index in range(len(operands) - 1):
+        gap_start = operands[index][2]
+        gap_end = operands[index + 1][1]
+        gap_spans.append((gap_start, gap_end))
+        roles.append(_prose_money_gap_role(masked[gap_start:gap_end]))
+    equation_ranges, consumed_eq_roles = _assert_unified_equation_stream(
         amounts, roles, label=label, finding=finding
     )
-
-
-def _parse_bare_digit_body(body: str) -> Decimal:
-    """Parse a bare digit / decimal body from a residual equation scan."""
-    return _parse_prose_money_number_body(body)
-
-
-def _assert_bare_digit_equations(
-    text: str,
-    *,
-    covered: Sequence[tuple[int, int]],
-    allowed_ids: AbstractSet[str],
-    label: str,
-    finding: Finding,
-) -> None:
-    """Evaluate or refuse arithmetic equations on non-money digit runs.
-
-    After blanking validated money spans, cited ids, and calendar dates,
-    digit numbers joined by ``+``/``plus``/``and`` (or subtraction markers)
-    and an equality marker must form a consistent equation — closing the
-    ``12+12+12=39`` hole where small integers pass the digit allowlist with
-    no money tokens. Date hyphens (``2026-11-03``) are blanked first so they
-    are not mistaken for subtraction.
-    """
-    nfkc = unicodedata.normalize("NFKC", text)
-    blanked = _backstop_collect_blanked_spans(
-        nfkc, covered=covered, allowed_ids=allowed_ids
-    )
-    chars = list(nfkc)
-    for start, end in blanked:
-        _backstop_blank_span(chars, start, end)
-    residual = "".join(chars)
-    matches = list(_BARE_DIGIT_NUM_RE.finditer(residual))
-    if len(matches) < 2:
-        return
-    amounts: list[Decimal] = []
-    spans: list[tuple[int, int]] = []
-    for match in matches:
-        try:
-            amounts.append(_parse_bare_digit_body(match.group(0)))
-        except OnlyWhenFindingError:
+    # I1: every gap classified as equality must be consumed by a validated
+    # equation (lexicon/C1 routing into (a)).
+    for role_index, role in enumerate(roles):
+        if role != "equality":
+            continue
+        if role_index not in consumed_eq_roles:
             raise OnlyWhenFindingError(
-                f"{label} contains an invalid bare digit equation"
-            ) from None
-        spans.append((match.start(), match.end()))
-
-    roles: list[str | None] = []
-    for index in range(len(amounts) - 1):
-        gap = residual[spans[index][1] : spans[index + 1][0]]
-        roles.append(_prose_money_gap_role(gap))
-
-    if not any(
-        role in {"operator", "equality", "subtraction", "unknown"}
-        for role in roles
-    ):
-        return
-    _assert_amount_role_stream(
-        amounts, roles, label=label, finding=finding
+                f"{label} contains an equality marker that is not part of a "
+                "validated displayed equation"
+            )
+    consumed_eq_spans = [gap_spans[i] for i in sorted(consumed_eq_roles)]
+    _assert_equality_symbols_consumed(
+        nfkc, consumed_eq_spans=consumed_eq_spans, label=label
     )
+    _assert_d1_adjacent_pairs_allowed(
+        nfkc,
+        label=label,
+        finding=finding,
+        operands=operands,
+        equation_ranges=equation_ranges,
+        money_spans=covered,
+    )
+    equation_spans: list[tuple[int, int]] = []
+    for start_i, end_i in equation_ranges:
+        equation_spans.append((operands[start_i][1], operands[end_i - 1][2]))
+    return equation_spans
 
 
 def _assert_prose_money_figures(finding: Finding) -> None:
@@ -2709,25 +3582,36 @@ def _assert_prose_money_figures(finding: Finding) -> None:
         _assert_prose_amount_frequencies(
             figures, label=label, finding=finding
         )
-        _assert_prose_equation_consistency(
+        merchants = {
+            cite.merchant_alias
+            for cite in finding.evidence
+            if cite.merchant_alias
+        }
+        merchant_spans = _collect_evidence_merchant_spans(text, merchants)
+        # Unified equation pass BEFORE digit-allowlist blanking so mixed
+        # money/bare chains cannot skip an operand.
+        equation_spans = _assert_unified_prose_equations(
             text,
             label=label,
             finding=finding,
             figures=figures,
             covered=covered,
+            allowed_ids=allowed_ids,
+            merchant_spans=merchant_spans,
+        )
+        _assert_count_templates_bound(
+            text,
+            label=label,
+            finding=finding,
+            figures=figures,
         )
         _assert_no_residual_digits(
             text,
             covered=covered,
             allowed_ids=allowed_ids,
             label=label,
-        )
-        _assert_bare_digit_equations(
-            text,
-            covered=covered,
-            allowed_ids=allowed_ids,
-            label=label,
-            finding=finding,
+            equation_spans=equation_spans,
+            merchant_spans=merchant_spans,
         )
 
 
