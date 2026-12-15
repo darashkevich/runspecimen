@@ -3934,9 +3934,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             date="2026-11-02",
             source_relpath=self.source,
         )
+        # Operator gaps require a completable equation on the token stream.
         ok = self._solo(
             finding_id="finding-p2-suffix-plus",
-            title="12.00 EUR + 18.00 EUR",
+            title="12.00 EUR + 18.00 EUR = 30.00 EUR",
             amount=Decimal("30.00"),
             evidence=(self.cite, cite18),
             expression="12.00 + 18.00 = 30.00",
@@ -4031,21 +4032,25 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 title="Ok",
                 amount=Decimal("39.00"),
                 evidence=cites,
-                expression="12.00 + 12.00 + 12.00 = 39.00",
+                expression="12.00 + 18.00 = 39.00",
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        self.assertIn("equation", str(bad_sum.exception).lower())
+        msg_sum = str(bad_sum.exception).lower()
+        self.assertTrue(
+            "equation" in msg_sum or "sum" in msg_sum,
+            msg=str(bad_sum.exception),
+        )
 
-        # Sum is arithmetically true and every figure is cited, but the
-        # addend multiset disagrees with the calculation trace.
+        # Arithmetically true using a validated sub-sum token, but the left
+        # multiset is not a sub-multiset of the addend amounts.
         with self.assertRaises(OnlyWhenFindingError) as bad_trace:
             self._solo(
                 finding_id="finding-p2-eq-bad-trace",
                 title="Ok",
                 amount=Decimal("39.00"),
                 evidence=cites,
-                expression="9.00 + 9.00 + 9.00 + 12.00 = 39.00",
+                expression="12.00 + 27.00 = 39.00",
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
@@ -4061,6 +4066,205 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             steps=steps,
         )
         self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def _november_trace(self) -> tuple[
+        tuple[EvidenceCitation, ...], tuple[CalculationStep, ...]
+    ]:
+        cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="A",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="B",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="C",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        steps = (
+            CalculationStep(
+                op="addend",
+                label="a",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=("charge-1",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="b",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                row_ids=("charge-2",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="c",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                row_ids=("charge-3",),
+            ),
+            CalculationStep(
+                op="sum",
+                label="t",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=("charge-1", "charge-2", "charge-3"),
+            ),
+        )
+        return cites, steps
+
+    def test_p2_token_stream_wrapped_equations_refuse_false_totals(self) -> None:
+        """P2-1: currency-wrapped / word equations use the money token stream."""
+        cites, steps = self._november_trace()
+        false_eqs = (
+            "€12.00 + €12.00 + €12.00 = €39.00",
+            "12.00 EUR + 12.00 EUR + 12.00 EUR = 39.00 EUR",
+            "12.00 + 12.00 + 12.00 equals 39.00",
+            "12.00 plus 12.00 plus 12.00 = 39.00",
+        )
+        for text in false_eqs:
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-p2-wrap-eq",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "equation" in msg
+                        or "trace" in msg
+                        or "repeat" in msg
+                        or "support" in msg,
+                        msg=str(ctx.exception),
+                    )
+
+        for title in (
+            "€12.00 + €18.00 + €9.00 = €39.00",
+            "12.00 EUR + 18.00 EUR = 30.00 EUR",
+            "Total €39.00 across 3 charges",
+            "Charges on 2026-11-12 of €12.00",
+        ):
+            with self.subTest(ok=title):
+                ok = self._solo(
+                    finding_id="finding-p2-wrap-eq-ok",
+                    title=title,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_p2_id_keyword_colon_separator_refuses(self) -> None:
+        """P2-2: ``Invoice: 42`` / ``Order: 42`` / ``Ref:42`` refuse."""
+        for title in (
+            "Invoice: 42",
+            "Order: 42",
+            "Ref:42",
+            "Txn: 7",
+            "Reference - 42",
+            "№ 42",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2-id-colon",
+                        title=title,
+                    )
+                self.assertIn("residual digit", str(ctx.exception).lower())
+        ok = self._solo(
+            finding_id="finding-p2-id-colon-ok",
+            title="Summary: 1 merchant, €12.00",
+        )
+        self.assertEqual(ok.amount, Decimal("12.00"))
+
+    def test_p2_currency_wrapped_false_equation_seeded_fuzz(self) -> None:
+        """P2-1 fuzz seed 20261215: wrapped false equations never ACCEPT."""
+        import random
+
+        cites, steps = self._november_trace()
+        rng = random.Random(20261215)
+        wrappers = (
+            lambda a: f"€{a}",
+            lambda a: f"{a} EUR",
+            lambda a: f"EUR {a}",
+            lambda a: a,
+        )
+        ops = ("+", "plus", "and")
+        eqs = ("=", "equals", "is equal to", "totals", "sums to", "comes to")
+        spacings = (" ", "  ", "\u00a0")
+        cases: list[str] = []
+        seen: set[str] = set()
+        # Cartesian base (4×3×6=72) plus spacing jitter to ≥80 unique strings.
+        for wrap in wrappers:
+            for op in ops:
+                for eq in eqs:
+                    left = f" {op} ".join(wrap("12.00") for _ in range(3))
+                    text = f"{left} {eq} {wrap('39.00')}"
+                    if text not in seen:
+                        seen.add(text)
+                        cases.append(text)
+        while len(seen) < 80:
+            wrap = rng.choice(wrappers)
+            op = rng.choice(ops)
+            eq = rng.choice(eqs)
+            sp = rng.choice(spacings)
+            left = f"{sp}{op}{sp}".join(wrap("12.00") for _ in range(3))
+            text = f"{left}{sp}{eq}{sp}{wrap('39.00')}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        self.assertGreaterEqual(len(cases), 80)
+
+        accepts = 0
+        examples: list[str] = []
+        for text in cases:
+            try:
+                self._solo(
+                    finding_id="finding-p2-wrap-fuzz",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+            except OnlyWhenFindingError:
+                continue
+            accepts += 1
+            if len(examples) < 8:
+                examples.append(text)
+        self.assertEqual(
+            accepts,
+            0,
+            msg=f"ACCEPT count={accepts}; examples={examples!r}",
+        )
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

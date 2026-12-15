@@ -55,8 +55,29 @@ Then **any remaining digit** refuses, except a standalone integer of
 **1–2 digits with no leading zero** whose nearest non-space neighbours are
 not a digit, a currency symbol or ISO code, or one of ``. , · ' - /``, and
 that is not directly attached to letters. A ``:`` before the integer is
-fine (``Summary: 1 merchant``). Three-digit integers (``999``, ``12 + 987``)
-refuse. This backstop is a digit allowlist — not money-shape matching.
+fine (``Summary: 1 merchant``), but id keywords (``order``, ``invoice``,
+``inv``, ``ref``, ``reference``, ``receipt``, ``txn``, ``transaction``,
+``no``, ``nr``, ``number``, ``id``, ``№``) followed by any run of
+whitespace / punctuation (``:``, ``#``, ``.``, ``-``, ``_``, ``/``, ``№``,
+Zs/Pd/Po including NBSP) then a 1–2 digit run refuse. Three-digit
+integers (``999``, ``12 + 987``) refuse. This backstop is a digit
+allowlist — not money-shape matching.
+
+Displayed money equations (token stream)
+----------------------------------------
+After extraction, each prose field is checked on the **validated money
+token stream** (not a bare-number regex). Gaps between consecutive money
+tokens that are an operator (``+``, ``plus``, ``and``) or an equality
+marker (``=``, ``equals``, ``is equal to``, ``totals``, ``sums to``,
+``comes to``) must form a consistent equation: left amounts sum to the
+right amount, and the left multiset equals the calculation-trace
+``addend`` multiset or a non-empty sub-multiset of it. Operator gaps
+without a completable equation refuse (fail closed). Validated
+**sub-sums** of the addend multiset may appear as money figures (so
+``12.00 EUR + 18.00 EUR = 30.00 EUR`` is allowed when ``{12,18}`` is a
+sub-multiset of the addends). Separately, no validated amount may appear
+in one field more times than evidence citations, calculation-step
+amounts, and ``finding.amount`` together support.
 """
 
 from __future__ import annotations
@@ -955,17 +976,37 @@ _PROSE_DATE_RE = re.compile(
 _BACKSTOP_FORBIDDEN_ADJ = frozenset(".,·'-/")
 _BACKSTOP_DATE_FOLLOW_PUNCT = frozenset(".,;:!?)]")
 _BACKSTOP_DIGIT_RUN_RE = re.compile(r"[0-9]+")
-# Short uncited identifiers: 1–2 digit runs after these refuse.
-_BACKSTOP_ID_KEYWORD_RE = re.compile(
-    r"(?i)(?:\border|\binvoice|\bref|\bno\.?)\s*$"
+# Short uncited identifiers: keywords before a 1–2 digit run (seps skipped).
+_BACKSTOP_ID_KEYWORDS = frozenset(
+    {
+        "order",
+        "invoice",
+        "inv",
+        "ref",
+        "reference",
+        "receipt",
+        "txn",
+        "transaction",
+        "no",
+        "nr",
+        "number",
+        "id",
+    }
 )
-# Displayed prose equations: addends joined by ``+`` equal a result.
-_PROSE_EQUATION_RE = re.compile(
-    r"(?P<left>(?:[0-9]+(?:[.,][0-9]{1,2})?)"
-    r"(?:\s*\+\s*[0-9]+(?:[.,][0-9]{1,2})?)+)"
-    r"\s*=\s*"
-    r"(?P<right>[0-9]+(?:[.,][0-9]{1,2})?)"
+# Displayed money-equation markers between extracted money tokens.
+_PROSE_EQ_GAP_PHRASES = frozenset(
+    {
+        "=",
+        "equals",
+        "is equal to",
+        "totals",
+        "sums to",
+        "comes to",
+    }
 )
+_PROSE_OP_GAP_TOKENS = frozenset({"+", "plus", "and"})
+# Subset-sum expansion for validated intermediate equation totals.
+_MAX_SUBSET_SUM_ADDENDS = 16
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
 _PROSE_DATE_SEPS = frozenset(".-/")
 # Characters that, immediately after a date, mean the date did not end on a
@@ -2159,10 +2200,10 @@ def _backstop_small_integer_allowed(
         return False
     if end < len(original) and original[end].isalpha():
         return False
-    # Short uncited identifiers: ``#42``, ``INV_42``, ``Order 42``.
+    # Short uncited identifiers: ``#42``, ``INV_42``, ``Order: 42``.
     if start > 0 and original[start - 1] in "#_":
         return False
-    if _BACKSTOP_ID_KEYWORD_RE.search(original[:start]):
+    if _backstop_id_keyword_before(original, start):
         return False
     left = start - 1
     while left >= 0 and original[left].isspace():
@@ -2225,9 +2266,153 @@ def _assert_no_residual_digits(
         )
 
 
-def _parse_prose_equation_amount(token: str) -> Decimal:
-    """Parse one addend/result token from a displayed prose equation."""
-    return _parse_prose_money_number_body(token.strip())
+def _backstop_char_is_id_sep(ch: str) -> bool:
+    """Whitespace / punctuation allowed between an id keyword and digits."""
+    if ch.isspace():
+        return True
+    if ch in ":#.-_/№\u2116":
+        return True
+    return unicodedata.category(ch) in {"Zs", "Pd", "Po"}
+
+
+def _backstop_id_keyword_before(text: str, start: int) -> bool:
+    """True when an id keyword sits before ``start`` across keyword seps.
+
+    After NFKC, skip a run of whitespace and punctuation (``:``, ``#``,
+    ``.``, ``-``, ``_``, ``/``, ``№``, Zs/Pd/Po including NBSP), then match
+    a case-insensitive keyword from ``_BACKSTOP_ID_KEYWORDS`` or ``№``.
+    """
+    i = start
+    while i > 0 and _backstop_char_is_id_sep(text[i - 1]):
+        if text[i - 1] in {"№", "\u2116"}:
+            return True
+        i -= 1
+    if i <= 0:
+        return False
+    j = i
+    while j > 0 and text[j - 1].isalnum():
+        j -= 1
+    word = text[j:i].casefold()
+    if word not in _BACKSTOP_ID_KEYWORDS:
+        return False
+    return j == 0 or not text[j - 1].isalnum()
+
+
+def _prose_money_gap_role(gap: str) -> str | None:
+    """Classify the gap between two money tokens: equality / operator / None."""
+    collapsed = " ".join(unicodedata.normalize("NFKC", gap).split()).casefold()
+    if not collapsed:
+        return None
+    if collapsed in _PROSE_EQ_GAP_PHRASES:
+        return "equality"
+    if collapsed in _PROSE_OP_GAP_TOKENS:
+        return "operator"
+    return None
+
+
+def _trace_addend_amounts(finding: Finding) -> list[Decimal]:
+    return [
+        step.amount
+        for step in finding.calculation.steps
+        if step.op == "addend" and step.amount is not None
+    ]
+
+
+def _trace_subset_sums(addends: Sequence[Decimal]) -> set[Decimal]:
+    """Non-empty subset sums of ``addends`` (capped for safety)."""
+    if not addends:
+        return set()
+    if len(addends) > _MAX_SUBSET_SUM_ADDENDS:
+        total = sum(addends, Decimal("0.00"))
+        return {total} if total != 0 else set()
+    reachable: set[Decimal] = {Decimal("0.00")}
+    for amount in addends:
+        reachable |= {partial + amount for partial in reachable}
+    reachable.discard(Decimal("0.00"))
+    return reachable
+
+
+def _is_addend_submultiset(
+    left: Sequence[Decimal], trace_addends: Sequence[Decimal]
+) -> bool:
+    """True when ``left`` is a non-empty sub-multiset of ``trace_addends``."""
+    if not left:
+        return False
+    remaining = list(trace_addends)
+    for amount in left:
+        try:
+            remaining.remove(amount)
+        except ValueError:
+            return False
+    return True
+
+
+def _amount_support_budget(
+    finding: Finding,
+    amount: Decimal,
+    *,
+    subset_sums: AbstractSet[Decimal],
+) -> int:
+    """How many times ``amount`` may appear in one prose field."""
+    n = sum(1 for cite in finding.evidence if cite.amount == amount)
+    n += sum(
+        1
+        for step in finding.calculation.steps
+        if step.amount is not None and step.amount == amount
+    )
+    if finding.amount is not None and finding.amount == amount:
+        n += 1
+    # A validated sub-sum total may appear once even when not itself cited.
+    if amount in subset_sums:
+        n = max(n, 1)
+    return n
+
+
+def _assert_prose_amount_frequencies(
+    figures: Sequence[tuple[Decimal, str | None]],
+    *,
+    label: str,
+    finding: Finding,
+) -> None:
+    """Refuse when a validated amount is shown more often than support allows."""
+    subset_sums = _trace_subset_sums(_trace_addend_amounts(finding))
+    counts: dict[Decimal, int] = {}
+    for amount, _currency in figures:
+        counts[amount] = counts.get(amount, 0) + 1
+    for amount, count in counts.items():
+        budget = _amount_support_budget(
+            finding, amount, subset_sums=subset_sums
+        )
+        if count > budget:
+            raise OnlyWhenFindingError(
+                f"{label} repeats a money figure more times than cited "
+                "evidence and the calculation trace support"
+            )
+
+
+def _assert_equation_left_right(
+    left: Sequence[Decimal],
+    right: Decimal,
+    *,
+    label: str,
+    trace_addends: Sequence[Decimal],
+) -> None:
+    total = sum(left, Decimal("0.00"))
+    if total != right:
+        raise OnlyWhenFindingError(
+            f"{label} contains a displayed money equation that does not "
+            "sum correctly"
+        )
+    if not trace_addends:
+        return
+    if sorted(left) == sorted(trace_addends):
+        return
+    if _is_addend_submultiset(left, trace_addends):
+        return
+    raise OnlyWhenFindingError(
+        f"{label} contains a displayed money equation that does not "
+        "match the calculation trace"
+    )
 
 
 def _assert_prose_equation_consistency(
@@ -2235,40 +2420,82 @@ def _assert_prose_equation_consistency(
     *,
     label: str,
     finding: Finding,
+    figures: Sequence[tuple[Decimal, str | None]],
+    covered: Sequence[tuple[int, int]],
 ) -> None:
-    """Refuse displayed ``a + b + … = c`` prose that is arithmetically false.
+    """Refuse inconsistent money equations on the extracted token stream.
 
-    Addends must sum to the result. When the calculation trace has ``addend``
-    steps, the prose addend multiset must match those step amounts.
+    Works from validated money tokens and the gaps between them (currency
+    wrappers and word operators included). Operator / equality gaps must
+    form a consistent equation; otherwise refuse.
     """
+    if len(figures) != len(covered):
+        raise OnlyWhenFindingError(
+            f"{label} contains an inconsistent money token stream"
+        )
     nfkc = unicodedata.normalize("NFKC", text)
-    for match in _PROSE_EQUATION_RE.finditer(nfkc):
-        left = match.group("left")
-        right = match.group("right")
-        addend_tokens = re.split(r"\s*\+\s*", left.strip())
-        try:
-            addends = [_parse_prose_equation_amount(tok) for tok in addend_tokens]
-            result = _parse_prose_equation_amount(right)
-        except OnlyWhenFindingError:
-            raise OnlyWhenFindingError(
-                f"{label} contains an invalid displayed money equation"
-            ) from None
-        total = sum(addends, Decimal("0.00"))
-        if total != result:
-            raise OnlyWhenFindingError(
-                f"{label} contains a displayed money equation that does not "
-                "sum correctly"
-            )
-        trace_addends = [
-            step.amount
-            for step in finding.calculation.steps
-            if step.op == "addend" and step.amount is not None
-        ]
-        if trace_addends and sorted(addends) != sorted(trace_addends):
-            raise OnlyWhenFindingError(
-                f"{label} contains a displayed money equation that does not "
-                "match the calculation trace"
-            )
+    ordered = sorted(
+        zip(figures, covered, strict=True),
+        key=lambda item: item[1][0],
+    )
+    amounts = [fig[0] for fig, _span in ordered]
+    spans = [span for _fig, span in ordered]
+    if len(amounts) < 2:
+        return
+
+    roles: list[str | None] = []
+    for index in range(len(amounts) - 1):
+        gap = nfkc[spans[index][1] : spans[index + 1][0]]
+        roles.append(_prose_money_gap_role(gap))
+
+    if not any(role in {"operator", "equality"} for role in roles):
+        return
+
+    trace_addends = _trace_addend_amounts(finding)
+    index = 0
+    while index < len(amounts):
+        if index >= len(roles):
+            break
+        left = [amounts[index]]
+        cursor = index
+        saw_op = False
+        completed = False
+        while cursor < len(roles):
+            role = roles[cursor]
+            if role == "operator":
+                saw_op = True
+                left.append(amounts[cursor + 1])
+                cursor += 1
+                continue
+            if role == "equality":
+                right = amounts[cursor + 1]
+                _assert_equation_left_right(
+                    left,
+                    right,
+                    label=label,
+                    trace_addends=trace_addends,
+                )
+                index = cursor + 2
+                completed = True
+                break
+            if saw_op:
+                raise OnlyWhenFindingError(
+                    f"{label} contains arithmetic money operators without a "
+                    "consistent displayed equation"
+                )
+            # Non-arithmetic gap: this token is not starting an equation.
+            break
+        else:
+            if saw_op:
+                raise OnlyWhenFindingError(
+                    f"{label} contains arithmetic money operators without a "
+                    "consistent displayed equation"
+                )
+            index += 1
+            continue
+        if completed:
+            continue
+        index += 1
 
 
 def _assert_prose_money_figures(finding: Finding) -> None:
@@ -2292,6 +2519,11 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     allowed = {cite.amount for cite in finding.evidence}
     if finding.amount is not None:
         allowed.add(finding.amount)
+    for step in finding.calculation.steps:
+        if step.amount is not None:
+            allowed.add(step.amount)
+    # Documented: sub-sums of the addend multiset are validated equation totals.
+    allowed |= _trace_subset_sums(_trace_addend_amounts(finding))
     allowed_ids = {cite.row_id for cite in finding.evidence}
     fields: list[tuple[str, str]] = [
         ("title", finding.title),
@@ -2322,6 +2554,9 @@ def _assert_prose_money_figures(finding: Finding) -> None:
                     f"{label} contains a money figure that does not match "
                     "finding.amount or any cited evidence amount"
                 )
+        _assert_prose_amount_frequencies(
+            figures, label=label, finding=finding
+        )
         _assert_no_residual_digits(
             text,
             covered=covered,
@@ -2329,7 +2564,11 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             label=label,
         )
         _assert_prose_equation_consistency(
-            text, label=label, finding=finding
+            text,
+            label=label,
+            finding=finding,
+            figures=figures,
+            covered=covered,
         )
 
 
@@ -3300,7 +3539,8 @@ def build_november_total_finding(
         title="November charges total €39.00",
         summary=(
             "Observed November total from three cited statement rows "
-            "(€12.00 + €18.00 + €9.00). Observation only - not a savings claim."
+            "(€12.00 + €18.00 + €9.00 = €39.00). Observation only - not a "
+            "savings claim."
         ),
         currency="EUR",
         amount=HANDOFF_NOVEMBER_SUM_EUR,
