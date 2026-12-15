@@ -5097,6 +5097,40 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         )
                     self.assertIn("total", str(ctx.exception).lower())
 
+    def test_p2_total_label_colon_still_binds(self) -> None:
+        """P2: ``Total: €12`` colon after trigger must not break the window."""
+        cites, steps = self._november_trace()
+        refuse = (
+            "Total: €12.00",
+            "Total:€12.00",
+            "Sum: €12.00",
+            "Altogether: €12.00",
+            "Overall: €12.00",
+        )
+        for text in refuse:
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2-colon-refuse",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                self.assertIn("total", str(ctx.exception).lower())
+        ok = self._solo(
+            finding_id="finding-p2-colon-ok",
+            title="Total: €39.00",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+
     def test_p2_postfix_total_intent_binds_evidence(self) -> None:
         """P2: money then total-intent (``€12 in total``) binds to evidence sum."""
         cites, steps = self._november_trace()
@@ -5109,6 +5143,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12.00 in all",
             "€12.00 combined",
             "€12.00 all told",
+            "€12.00; in total",
+            "€12.00. in total",
+            "€12.00 (in total)",
+            "€12.00, in total",
         )
         for text in refuse:
             for field, kwargs in (

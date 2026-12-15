@@ -1328,8 +1328,13 @@ _PROSE_ISO_CODE_RE = re.compile(r"[A-Za-z]{3}")
 _PROSE_TOTAL_BIND_MAX_GAP_TOKENS = 12
 # Postfix money → total-intent uses a smaller window.
 _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS = 4
-# Clause / group boundaries that end a bind window.
+# Clause / group boundaries that end a *prefix* bind window.
+# A colon immediately after the trigger (``Total: €12``) is not a break —
+# see ``_prose_prefix_gap_has_clause_break``.
 _PROSE_CLAUSE_BREAK_CHARS = frozenset(".;:\n\r([")
+# Postfix money → total-intent only hard-breaks on newlines; light
+# punctuation / brackets (``; . ( )``) may bridge (``€12.00; in total``).
+_PROSE_POSTFIX_HARD_BREAK_CHARS = frozenset("\n\r")
 # Multi-word total-intent lemma families (token stream; whitespace-insensitive).
 _PROSE_COME_TO_LEMMAS = frozenset({"come", "came", "comes", "coming"})
 _PROSE_ADD_UP_LEMMAS = frozenset({"add", "adds", "added", "adding"})
@@ -3262,16 +3267,42 @@ def _count_gap_tokens_between(
     return sum(1 for _word, start, end in tokens if start >= left and end <= right)
 
 
-def _prose_clause_break_between(text: str, left: int, right: int) -> bool:
-    """True when a clause/group boundary sits in ``[left, right)``."""
+def _prose_gap_has_break_chars(
+    text: str, left: int, right: int, break_chars: AbstractSet[str]
+) -> bool:
+    """True when any ``break_chars`` code point sits in ``[left, right)``."""
     if left < 0:
         left = 0
     if right > len(text):
         right = len(text)
     for index in range(left, right):
-        if text[index] in _PROSE_CLAUSE_BREAK_CHARS:
+        if text[index] in break_chars:
             return True
     return False
+
+
+def _prose_prefix_gap_has_clause_break(text: str, left: int, right: int) -> bool:
+    """Prefix gap break check; ``label:`` colon right after the trigger is ok.
+
+    Skips leading whitespace and at most one ``:`` (with surrounding
+    whitespace) so ``Total: €12`` / ``Total:€12`` still bind, then applies
+    ``_PROSE_CLAUSE_BREAK_CHARS`` to the remainder (``(`` keeps November
+    ``total from … (€12…`` unbound).
+    """
+    if left < 0:
+        left = 0
+    if right > len(text):
+        right = len(text)
+    index = left
+    while index < right and text[index].isspace():
+        index += 1
+    if index < right and text[index] == ":":
+        index += 1
+        while index < right and text[index].isspace():
+            index += 1
+    return _prose_gap_has_break_chars(
+        text, index, right, _PROSE_CLAUSE_BREAK_CHARS
+    )
 
 
 def _prose_merchant_starts_in_gap(
@@ -3290,11 +3321,22 @@ def _prose_bind_window_ok(
     max_tokens: int,
     merchant_spans: Sequence[tuple[int, int]] = (),
     other_trigger_starts: Sequence[int] = (),
+    prefix: bool = True,
 ) -> bool:
-    """True when ``left..right`` stays in-clause under the token hard cap."""
+    """True when ``left..right`` stays in-window under the token hard cap.
+
+    Prefix windows use clause breaks (with ``label:`` colon exemption).
+    Postfix windows only hard-break on newlines so light punctuation /
+    brackets may bridge (``€12.00; in total``, ``€12.00 (in total)``).
+    """
     if right < left:
         return False
-    if _prose_clause_break_between(text, left, right):
+    if prefix:
+        if _prose_prefix_gap_has_clause_break(text, left, right):
+            return False
+    elif _prose_gap_has_break_chars(
+        text, left, right, _PROSE_POSTFIX_HARD_BREAK_CHARS
+    ):
         return False
     if _prose_merchant_starts_in_gap(merchant_spans, left, right):
         return False
@@ -3315,12 +3357,13 @@ def _count_template_claimed_totals(
     After merchant masking, letter-tokenise the field (whitespace-insensitive).
 
     - Prefix: a total-intent trigger with no left-hand money binds the first
-      following money figure in the same clause (stop at ``. ; :`` / newline /
-      ``(`` / ``[``, another trigger, or a merchant-row start), capped at
+      following money figure in the same clause (stop at ``. ;`` / newline /
+      ``(`` / ``[``, another trigger, or a merchant-row start; a colon
+      immediately after the trigger is allowed), capped at
       ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens.
-    - Postfix: a money figure followed in-clause by a total-intent trigger
-      within ``_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS`` tokens also binds
-      (``€12 in total``, ``€12.00 altogether``).
+    - Postfix: a money figure followed by a total-intent trigger within
+      ``_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS`` tokens also binds, bridging light
+      punctuation/brackets (``€12.00; in total``, ``€12.00 (in total)``).
     - ``across`` binds the last money figure before the word.
     """
     if not figures or len(figures) != len(covered):
@@ -3360,6 +3403,7 @@ def _count_template_claimed_totals(
                 max_tokens=_PROSE_TOTAL_BIND_MAX_GAP_TOKENS,
                 merchant_spans=merchant_spans,
                 other_trigger_starts=other_starts,
+                prefix=True,
             ):
                 break
             claimed.append(amount)
@@ -3378,6 +3422,7 @@ def _count_template_claimed_totals(
                 max_tokens=_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS,
                 merchant_spans=merchant_spans,
                 other_trigger_starts=other_starts,
+                prefix=False,
             ):
                 break
             claimed.append(amount)
