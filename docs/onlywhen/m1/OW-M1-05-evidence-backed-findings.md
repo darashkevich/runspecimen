@@ -157,17 +157,20 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   equation; (I2) an unclassifiable punctuation gap after an open/completed
   equation refuses when another numeric operand follows (never a silent
   break); (I3/A1) count-noun allowlist for residual bare ints beside money;
-  (I4/A3) equality lexicon + lemmas; (A2) a short same-sentence letter-only
-  gap (≤4 words) between two numeric operands is candidate equality unless
-  the gap is on the safe-connector allowlist (``and``, ``or``, ``vs``,
-  ``versus``, ``then``, ``per``, ``across``, ``from``, ``to``, or a gap that
-  starts with a count noun). Subtraction (spaced ``-`` / ``−``, ``minus``,
-  ``less``), unknown verbal operators, dangling operators, and incomplete
-  parses refuse. Validated **sub-sums** of the addend multiset may appear as
-  money figures. Operator listings without equality refuse. Separately, one
-  prose field must not show a validated money amount more times than
-  evidence citations, calculation-step amounts, and ``finding.amount``
-  together support.
+  (I4/A3) equality lexicon + lemmas; (A2/B2) a short same-sentence
+  letter-only gap (≤4 words) between two numeric operands is candidate
+  equality unless the **entire** gap exactly matches a safe-connector
+  (``and``, ``or``, ``vs``, ``versus``, ``then``, ``per``, ``across``,
+  ``from``, ``to``) — a leading count noun never makes a money–money gap
+  safe (B1); (B3) any equality-lexicon token in a gap (lemma-aware token
+  scan) forces equality validation. Bare 1–2 digit ints followed by a count
+  noun are A1 counts and are not equation operands (``3 charges totalling
+  €12.00``). Subtraction (spaced ``-`` / ``−``, ``minus``, ``less``), unknown
+  verbal operators, dangling operators, and incomplete parses refuse.
+  Validated **sub-sums** of the addend multiset may appear as money figures.
+  Operator listings without equality refuse. Separately, one prose field must
+  not show a validated money amount more times than evidence citations,
+  calculation-step amounts, and ``finding.amount`` together support.
 - **Intentional fail-closed residuals (pinned by tests):** short counts
   after id keywords refuse even when a cited money figure is also present
   (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).

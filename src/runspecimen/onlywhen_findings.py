@@ -1054,6 +1054,61 @@ _PROSE_EQ_GAP_PHRASES = frozenset(
         "so",
     }
 )
+# B3: individual equality-lexicon lemmas / surface forms for token scans.
+# Any gap token whose casefolded form or simple lemma hits this set is
+# equality, even when wrapped in other words (``charges totalling``).
+_PROSE_EQ_LEMMA_TOKENS = frozenset(
+    {
+        "equal",
+        "equals",
+        "equaled",
+        "equalled",
+        "is",
+        "are",
+        "make",
+        "makes",
+        "give",
+        "gives",
+        "gave",
+        "given",
+        "giving",
+        "yield",
+        "yields",
+        "yielded",
+        "yielding",
+        "come",
+        "comes",
+        "came",
+        "coming",
+        "add",
+        "adds",
+        "sum",
+        "sums",
+        "total",
+        "totals",
+        "totalled",
+        "totaled",
+        "totalling",
+        "totaling",
+        "result",
+        "results",
+        "amount",
+        "amounts",
+        "amounting",
+        "work",
+        "works",
+        "leave",
+        "leaves",
+        "left",
+        "leaving",
+        "bring",
+        "brings",
+        "brought",
+        "net",
+        "nets",
+        "so",
+    }
+)
 # Equality symbols that must be consumed by a validated equation (I1).
 _PROSE_EQ_SYMBOL_RE = re.compile(r"=>|⇒|→|≈|=")
 _PROSE_EQ_SYMBOL_CORES = frozenset({"=", "≈", "=>", "→", "⇒"})
@@ -2530,14 +2585,48 @@ def _gap_has_sentence_boundary(gap: str) -> bool:
 
 
 def _gap_is_safe_connector(words: Sequence[str]) -> bool:
-    """A2 allowlist: gaps that must not be forced into equality validation."""
+    """B2: entire gap must match a safe-connector pattern exactly.
+
+    The count-noun exemption is A1-only (bare int → count noun) and must
+    never make a gap between two numeric values safe.
+    """
     if not words:
         return False
-    # Count-phrase continuation: ``3 charges totalling €12.00``.
-    if words[0] in _PROSE_COUNT_NOUNS:
-        return True
-    collapsed = " ".join(words)
-    return collapsed in _PROSE_SAFE_CONNECTORS
+    return " ".join(words) in _PROSE_SAFE_CONNECTORS
+
+
+def _prose_eq_token_lemma(token: str) -> str:
+    """Light lemmatisation for equality-lexicon token scans (B3)."""
+    t = token.casefold()
+    if t in _PROSE_EQ_LEMMA_TOKENS:
+        return t
+    # Prefer longer inflectional suffixes first.
+    for suffix, stem_min in (("lling", 3), ("ling", 3), ("ing", 3), ("ied", 3), ("ed", 3), ("es", 3), ("s", 3)):
+        if len(t) > stem_min + len(suffix) and t.endswith(suffix):
+            stem = t[: -len(suffix)]
+            if suffix == "lling":
+                # totalling → total
+                candidate = stem + "l"
+            elif suffix == "ling":
+                candidate = stem
+            elif suffix == "ied":
+                candidate = stem + "y"
+            else:
+                candidate = stem
+            if candidate in _PROSE_EQ_LEMMA_TOKENS:
+                return candidate
+            if stem in _PROSE_EQ_LEMMA_TOKENS:
+                return stem
+    return t
+
+
+def _gap_contains_equality_token(words: Sequence[str]) -> bool:
+    """B3: any gap token that is an equality-lexicon word (lemma-aware)."""
+    for word in words:
+        lemma = _prose_eq_token_lemma(word)
+        if word in _PROSE_EQ_LEMMA_TOKENS or lemma in _PROSE_EQ_LEMMA_TOKENS:
+            return True
+    return False
 
 
 def _gap_is_soft_equality_candidate(gap: str, words: Sequence[str]) -> bool:
@@ -2562,9 +2651,10 @@ def _prose_money_gap_role(gap: str) -> str | None:
     ``unknown`` (letter-bearing non-operator / long safe prose), or
     ``None`` (empty / punctuation-only).
 
-    A2: a short letter-only gap (≤4 words, no sentence boundary) that is
-    not on the safe-connector allowlist is treated as equality so it must
-    Decimal-validate or refuse — never silently skip.
+    B3: any equality-lexicon token in the gap forces equality. A2: a short
+    letter-only gap (≤4 words, no sentence boundary) that is not an exact
+    safe-connector match is treated as equality so it must Decimal-validate
+    or refuse — never silently skip.
     """
     nfkc = unicodedata.normalize("NFKC", gap)
     # Token collapse keeps symbols (``+``, ``=``); word collapse is letters only.
@@ -2574,6 +2664,8 @@ def _prose_money_gap_role(gap: str) -> str | None:
     if not collapsed:
         return None
     if collapsed in _PROSE_EQ_GAP_PHRASES or word_collapsed in _PROSE_EQ_GAP_PHRASES:
+        return "equality"
+    if _gap_contains_equality_token(words):
         return "equality"
     if _gap_is_clean_equality_symbol(nfkc):
         return "equality"
@@ -2745,6 +2837,19 @@ def _collect_allowed_id_spans(
     return spans
 
 
+def _bare_int_is_count_operand(text: str, start: int, end: int, body: str) -> bool:
+    """True when a bare integer is an A1 count (not an equation operand).
+
+    ``3 charges totalling €12.00``: the ``3`` is consumed as a count noun
+    phrase and must not form an equation gap with the following money.
+    """
+    if any(ch in ".," for ch in body):
+        return False
+    if not (1 <= len(body) <= 2) or body[0] == "0":
+        return False
+    return _followed_by_count_noun(text, end)
+
+
 def _collect_unified_equation_operands(
     text: str,
     *,
@@ -2756,7 +2861,9 @@ def _collect_unified_equation_operands(
 
     Calendar-date digit spans and exact cited row-id spans are excluded so
     ``2026-11-03`` / ``Invoice 2026/11/0042`` are not treated as equation
-    operands. Numbers inside money spans are not double-counted.
+    operands. Bare 1–2 digit integers immediately followed by an allowlisted
+    count noun are also excluded (A1 counts are not equation operands).
+    Numbers inside money spans are not double-counted.
     """
     if len(figures) != len(covered):
         raise OnlyWhenFindingError("inconsistent money token stream")
@@ -2775,8 +2882,12 @@ def _collect_unified_equation_operands(
             continue
         if _prose_version_context(nfkc, start):
             continue
+        body = match.group(0)
+        # A1 count phrases are not equation operands (B1).
+        if _bare_int_is_count_operand(nfkc, start, end, body):
+            continue
         try:
-            amount = _parse_prose_money_number_body(match.group(0))
+            amount = _parse_prose_money_number_body(body)
         except OnlyWhenFindingError:
             raise OnlyWhenFindingError(
                 "free prose contains an invalid equation operand"

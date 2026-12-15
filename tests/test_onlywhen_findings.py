@@ -4465,6 +4465,53 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         msg=str(ctx.exception),
                     )
 
+    def test_b1_count_noun_prefix_cannot_smuggle_equality(self) -> None:
+        """B1/B3: count noun before a lexicon word never makes a money gap safe."""
+        cites, steps = self._november_trace()
+        for text in (
+            "€30.00 merchants equals €39.00",
+            "€30.00 charges totalling €39.00",
+            "€30.00 items equal €39.00",
+            "€30.00 payments gives €39.00",
+            "€30.00 day equals €39.00",
+            "€30.00 service gives €39.00",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-b1-count-smuggle",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "equation" in msg
+                        or "agree" in msg
+                        or "trace" in msg
+                        or "sum" in msg,
+                        msg=str(ctx.exception),
+                    )
+        # Count→money keep-accept: bare int is a count, not an equation operand.
+        ok = self._solo(
+            finding_id="finding-b1-count-ok",
+            title="3 charges totalling €12.00",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+
     def test_a1_count_noun_allowlist_and_soft_eq_outside_lexicon(self) -> None:
         """A1/A2/A3: soft equality outside exact lexicon must REFUSE."""
         cites, steps = self._november_trace()
@@ -4947,6 +4994,110 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             try:
                 self._solo(
                     finding_id="finding-a2-soft-fuzz",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+            except OnlyWhenFindingError:
+                continue
+            accepts += 1
+            if len(examples) < 8:
+                examples.append(text)
+        self.assertEqual(
+            accepts,
+            0,
+            msg=f"ACCEPT count={accepts}; examples={examples!r}",
+        )
+
+    def test_b3_wrapped_lexicon_token_seeded_fuzz(self) -> None:
+        """B3 fuzz: count-noun/other wrappers around lexicon words → 0 ACCEPT."""
+        import random
+
+        cites, steps = self._november_trace()
+        rng = random.Random(20261218)
+        lexicon_words = (
+            "equals",
+            "equal",
+            "gives",
+            "gave",
+            "totals",
+            "totalling",
+            "totaling",
+            "yields",
+            "yielded",
+            "amounts",
+            "amounting",
+            "leaves",
+            "left",
+            "net",
+            "so",
+            "makes",
+            "is",
+            "are",
+        )
+        wrappers = (
+            "merchants",
+            "charges",
+            "items",
+            "payments",
+            "day",
+            "service",
+            "quietly",
+            "somehow",
+            "clearly",
+            "observed",
+        )
+        lefts = (
+            ("€30.00", Decimal("30.00")),
+            ("€12.00", Decimal("12.00")),
+            ("30.00", Decimal("30.00")),
+        )
+        rights = (
+            ("€39.00", Decimal("39.00")),
+            ("39", Decimal("39.00")),
+            ("€18.00", Decimal("18.00")),
+            ("99", Decimal("99.00")),
+        )
+        cases: list[str] = []
+        seen: set[str] = set()
+        for lex in lexicon_words:
+            for wrap in wrappers:
+                for left, l_amt in lefts:
+                    for right, r_amt in rights:
+                        if l_amt == r_amt:
+                            continue
+                        for gap in (
+                            f"{wrap} {lex}",
+                            f"{lex} {wrap}",
+                            f"{wrap} {lex} {wrap}",
+                        ):
+                            text = f"{left} {gap} {right}"
+                            if text not in seen:
+                                seen.add(text)
+                                cases.append(text)
+        while len(cases) < 300:
+            left, l_amt = rng.choice(lefts)
+            right, r_amt = rng.choice(rights)
+            if l_amt == r_amt:
+                continue
+            lex = rng.choice(lexicon_words)
+            wrap = rng.choice(wrappers)
+            gap = rng.choice(
+                (f"{wrap} {lex}", f"{lex} {wrap}", f"{wrap} {lex} {wrap}")
+            )
+            text = f"{left} {gap} {right}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        accepts = 0
+        examples: list[str] = []
+        for text in cases:
+            try:
+                self._solo(
+                    finding_id="finding-b3-wrap-fuzz",
                     title=text,
                     amount=Decimal("39.00"),
                     evidence=cites,
