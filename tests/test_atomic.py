@@ -348,6 +348,28 @@ class TestAtomicWriteSymlinkEdgeCases(unittest.TestCase):
             self.assertIn("symlink", str(ctx.exception).lower())
 
 
+def _posix_dir_fd_open_supported() -> bool:
+    """True when opening a directory with O_RDONLY yields a usable dir fd.
+
+    Windows raises PermissionError on ``os.open(dir, O_RDONLY)``; POSIX keeps
+    the dir-fd atomic write path. Do not weaken the POSIX assertions.
+    """
+    if os.name == "nt":
+        return False
+    if not hasattr(os, "O_RDONLY"):
+        return False
+    try:
+        fd = os.open(".", os.O_RDONLY)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+@unittest.skipUnless(
+    _posix_dir_fd_open_supported(),
+    "POSIX directory fd open required for atomic_write_bytes_via_dir_fd tests",
+)
 class TestAtomicWriteBytesViaDirFd(unittest.TestCase):
     """P3: temp mode 0o600 under umask 0; tmp_prefix leaf validation."""
 

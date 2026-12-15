@@ -35,7 +35,7 @@ from runspecimen.onlywhen_csv import (
     DEFAULT_NOVEMBER_CHARGES_RELPATH,
     OnlyWhenCsvError,
     analyze_charges_csv_text,
-    load_csv_text_nofollow,
+    decode_csv_bytes,
 )
 from runspecimen.onlywhen_findings import (
     Finding,
@@ -47,7 +47,8 @@ from runspecimen.onlywhen_findings import (
     finding_prose_display_lines as _finding_prose_display_lines,
     serialize_finding,
 )
-from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helper; semantics unchanged
+from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
+    _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
     _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
 )
 from runspecimen.onlywhen_policy import (
@@ -495,6 +496,24 @@ class TypedBudgetPatch:
     contract_version: int
 
     def __post_init__(self) -> None:
+        # Same parser invariants as parse_typed_budget_patch: direct construction
+        # must not skip schema / contract / category gates.
+        object.__setattr__(
+            self,
+            "schema_version",
+            _require_schema_version(self.schema_version),
+        )
+        object.__setattr__(
+            self,
+            "category_id",
+            _require_str(self.category_id, "category_id"),
+        )
+        contract_version = _require_int(self.contract_version, "contract_version")
+        if contract_version != CURRENT_CONTRACT_VERSION:
+            raise OnlyWhenBudgetError(
+                f"contract_version must be {CURRENT_CONTRACT_VERSION}"
+            )
+        object.__setattr__(self, "contract_version", contract_version)
         currency = _require_str(self.currency, "currency").upper()
         if currency != HANDOFF_CURRENCY:
             raise OnlyWhenBudgetError(
@@ -528,6 +547,14 @@ class TypedBudgetPatch:
                 "planned_annual_total_eur_after",
             ),
         )
+        if (
+            self.limit_eur_before == self.limit_eur_after
+            and self.planned_annual_total_eur_before
+            == self.planned_annual_total_eur_after
+        ):
+            raise OnlyWhenBudgetError(
+                "typed budget patch must change at least one value"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -616,6 +643,11 @@ class ProposalCard:
             raise OnlyWhenBudgetError("target_sha256 must be a 64-char hex digest")
         if not isinstance(self.patch, TypedBudgetPatch):
             raise OnlyWhenBudgetError("patch must be a TypedBudgetPatch")
+        # Re-parse so replace()/direct construction cannot retain a patch that
+        # skipped schema / contract / category invariants.
+        object.__setattr__(
+            self, "patch", parse_typed_budget_patch(self.patch.to_dict())
+        )
         expires = _require_int(self.expires_at_unix, "expires_at_unix")
         if expires < 0:
             raise OnlyWhenBudgetError("expires_at_unix must be >= 0")
@@ -1235,6 +1267,24 @@ def _finding_content_digest(finding: Finding) -> str:
     )
 
 
+def _map_card_prose_finding_error(exc: BaseException) -> OnlyWhenBudgetError:
+    """Map Finding prose errors to amount-free card messages by class.
+
+    Do not echo inner Finding text (may contain arithmetic amounts). Allowlist
+    and length failures must not be labeled as forbidden-claim hits.
+    """
+    msg = str(exc).lower()
+    if "disallowed character" in msg:
+        return OnlyWhenBudgetError("card finding prose failed allowlist")
+    if "exceeds max length" in msg:
+        return OnlyWhenBudgetError("card finding prose exceeds max length")
+    if "forbidden claim" in msg:
+        return OnlyWhenBudgetError(
+            "card finding prose jointly contains forbidden claim language"
+        )
+    return OnlyWhenBudgetError("card finding prose failed findings validators")
+
+
 def _assert_card_rendered_claim_skeleton(
     lines: Sequence[tuple[str, str]],
 ) -> None:
@@ -1242,36 +1292,33 @@ def _assert_card_rendered_claim_skeleton(
 
     Per-finding gates already cover one Finding. Proposal cards concatenate
     multiple findings' display lines; banned claims must not form across
-    findings. Matches the per-finding joint surface for prose: contiguous
-    sliding windows **and** ordered pairs in **both concat directions**
-    (``_ordered_pairs_forbidden_hit``), so an intervening alphanumeric field
-    cannot bypass the gate (e.g. step label \"Verified\" + later title
-    \"savings\" with ``fb-x`` between them, or the reverse order).
+    findings. Coverage matches onlywhen_findings joint prose: full concat /
+    contiguous windows (near-linear via ``_contiguous_window_forbidden_hit``)
+    **and** ordered pairs in **both concat directions**, so an intervening
+    alphanumeric field cannot bypass the gate (e.g. step label \"Verified\" +
+    later title \"savings\" with ``fb-x`` between them, or the reverse order).
     """
     texts = [text for _field, text in lines]
-    n = len(texts)
-    claim_failure: OnlyWhenBudgetError | None = None
-    for start in range(n):
-        for end in range(start + 1, n + 1):
-            joined = "".join(texts[start:end])
-            try:
-                assert_user_visible_finding_text(
-                    joined, label="card.finding_prose"
-                )
-            except OnlyWhenFindingError:
-                # Do not echo Finding error text (may contain money figures).
-                claim_failure = _amount_free_findings_validator_error(
-                    "card finding prose jointly contains forbidden claim language"
-                )
-                break
-        if claim_failure is not None:
+    # Per-line allowlist / length / claim (amount-free mapped errors).
+    line_failure: OnlyWhenBudgetError | None = None
+    for text in texts:
+        try:
+            assert_user_visible_finding_text(text, label="card.finding_prose")
+        except OnlyWhenFindingError as exc:
+            line_failure = _map_card_prose_finding_error(exc)
             break
-    if claim_failure is not None:
-        raise claim_failure
-    # Same ordered-pair pass as onlywhen_findings (import; semantics unchanged).
+    if line_failure is not None:
+        raise line_failure
+    # Near-linear joint claim surface (replaces cubic window loop).
+    window_hit = _finding_contiguous_window_forbidden_hit(texts)
+    if window_hit is not None:
+        # window_hit is a claim token (not arithmetic); keep for diagnostics.
+        raise OnlyWhenBudgetError(
+            "card finding prose jointly contains forbidden claim language "
+            f"{window_hit!r}"
+        )
     pair_hit = _finding_ordered_pairs_forbidden_hit(texts)
     if pair_hit is not None:
-        # pair_hit is a claim token (not arithmetic); keep it for diagnostics.
         raise OnlyWhenBudgetError(
             "card finding prose jointly contains forbidden claim language "
             f"{pair_hit!r} (ordered pair across render sequence)"
@@ -1411,27 +1458,77 @@ def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, An
     return result
 
 
-def _operator_selected_evidence_sources(proposal: Proposal) -> frozenset[str]:
-    """Resolve sealed proposal ``evidence_hashes`` keys to loadable relpaths."""
+def _json_parse_int_refuse_signed_zero(token: str) -> int:
+    """``json.loads`` parse_int hook: refuse the JSON ``-0`` number token."""
+    if token == "-0":
+        raise OnlyWhenBudgetError("JSON number must not be signed zero")
+    return int(token)
+
+
+def _json_parse_float_refuse_signed_zero(token: str) -> float:
+    """``json.loads`` parse_float hook: refuse signed-zero float tokens."""
+    try:
+        value = Decimal(token)
+    except (InvalidOperation, ValueError) as exc:
+        raise OnlyWhenBudgetError(f"invalid JSON number token: {token!r}") from exc
+    if value == 0 and (token.startswith("-") or value.is_signed()):
+        raise OnlyWhenBudgetError("JSON number must not be signed zero")
+    return float(token)
+
+
+def _loads_budget_json(text: str) -> Any:
+    """Parse budget JSON; refuse duplicate keys and signed-zero number tokens."""
+    return json.loads(
+        text,
+        object_pairs_hook=_object_without_duplicate_keys,
+        parse_int=_json_parse_int_refuse_signed_zero,
+        parse_float=_json_parse_float_refuse_signed_zero,
+    )
+
+
+def _operator_selected_evidence_bindings(proposal: Proposal) -> dict[str, str]:
+    """Resolve sealed ``evidence_hashes`` to loadable relpath → digest map."""
     if not isinstance(proposal, Proposal):
         raise OnlyWhenBudgetError("proposal must be a Proposal")
     default_name = PurePosixPath(DEFAULT_NOVEMBER_CHARGES_RELPATH).name
-    sources: set[str] = set()
-    for key in proposal.evidence_hashes:
+    bindings: dict[str, str] = {}
+    for key, digest in proposal.evidence_hashes.items():
         if not isinstance(key, str) or not key:
             raise OnlyWhenBudgetError(
                 "evidence_hashes keys must be non-empty strings"
             )
+        if not isinstance(digest, str) or not digest:
+            raise OnlyWhenBudgetError(
+                f"evidence_hashes[{key!r}] must be a non-empty sha256 hex digest"
+            )
+        digest_l = digest.lower()
+        if len(digest_l) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest_l
+        ):
+            raise OnlyWhenBudgetError(
+                f"evidence_hashes[{key!r}] must be a 64-char hex digest"
+            )
         if "/" in key:
-            sources.add(_require_relpath(key, "evidence_hashes"))
+            source = _require_relpath(key, "evidence_hashes")
         elif key == default_name:
-            sources.add(DEFAULT_NOVEMBER_CHARGES_RELPATH)
+            source = DEFAULT_NOVEMBER_CHARGES_RELPATH
         else:
             raise OnlyWhenBudgetError(
                 f"evidence_hashes key {key!r} is not a resolvable "
                 "operator-selected evidence source"
             )
-    return frozenset(sources)
+        prior = bindings.get(source)
+        if prior is not None and prior != digest_l:
+            raise OnlyWhenBudgetError(
+                f"conflicting evidence_hashes digests for source {source!r}"
+            )
+        bindings[source] = digest_l
+    return bindings
+
+
+def _operator_selected_evidence_sources(proposal: Proposal) -> frozenset[str]:
+    """Resolve sealed proposal ``evidence_hashes`` keys to loadable relpaths."""
+    return frozenset(_operator_selected_evidence_bindings(proposal))
 
 
 def _assert_finding_sources_operator_selected(
@@ -1449,19 +1546,69 @@ def _assert_finding_sources_operator_selected(
                 )
 
 
+def _assert_evidence_bindings_match_workspace(
+    workspace: Path | str,
+    bindings: Mapping[str, str],
+    *,
+    byte_limit: int,
+) -> None:
+    """Nofollow-read each bound source and require sealed sha256 match."""
+    for source, expected in sorted(bindings.items()):
+        try:
+            raw = read_workspace_relpath_bytes(
+                workspace, source, byte_limit=byte_limit
+            )
+        except OnlyWhenSnapshotError as exc:
+            raise OnlyWhenBudgetError(
+                f"evidence source read refused for {source!r}: {exc}"
+            ) from exc
+        actual = _sha256_hex(raw)
+        if actual != expected.lower():
+            raise OnlyWhenBudgetError(
+                f"evidence source {source!r} does not match sealed evidence_hashes"
+            )
+
+
 def _load_evidence_index_for_sources(
     workspace: Path | str,
     sources: Collection[str],
     *,
     byte_limit: int,
+    evidence_bindings: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Load CSV evidence indexes for operator-selected sources only."""
+    """Load CSV evidence indexes for operator-selected sources only.
+
+    When ``evidence_bindings`` is provided, each source's raw bytes must match
+    the sealed sha256 before the CSV is parsed into an evidence index.
+    """
+    bindings = dict(evidence_bindings) if evidence_bindings is not None else None
+    if bindings is not None:
+        missing = set(sources) - set(bindings)
+        if missing:
+            raise OnlyWhenBudgetError(
+                "evidence_hashes missing sealed digest for source(s): "
+                f"{sorted(missing)!r}"
+            )
     merged: dict[str, Any] = {}
     for source in sorted(set(sources)):
         try:
-            text = load_csv_text_nofollow(
+            raw = read_workspace_relpath_bytes(
                 workspace, source, byte_limit=byte_limit
             )
+        except OnlyWhenSnapshotError as exc:
+            raise OnlyWhenBudgetError(
+                f"evidence source read refused for {source!r}: {exc}"
+            ) from exc
+        if bindings is not None:
+            expected = bindings[source].lower()
+            actual = _sha256_hex(raw)
+            if actual != expected:
+                raise OnlyWhenBudgetError(
+                    f"evidence source {source!r} does not match sealed "
+                    "evidence_hashes"
+                )
+        try:
+            text = decode_csv_bytes(raw)
         except OnlyWhenCsvError as exc:
             raise OnlyWhenBudgetError(
                 f"evidence source read refused for {source!r}: {exc}"
@@ -1486,6 +1633,7 @@ def _bind_card_findings(
     workspace: Path | str | None,
     byte_limit: int,
     allowed_sources: Collection[str],
+    evidence_bindings: Mapping[str, str] | None = None,
 ) -> None:
     """Require onlywhen_findings evidence binding for card findings."""
     if not findings:
@@ -1495,6 +1643,11 @@ def _bind_card_findings(
             "proposal card findings require operator-selected evidence sources"
         )
     _assert_finding_sources_operator_selected(findings, allowed_sources)
+    bindings = dict(evidence_bindings) if evidence_bindings is not None else None
+    if bindings is not None and set(bindings) != set(allowed_sources):
+        raise OnlyWhenBudgetError(
+            "evidence_bindings keys must match operator-selected evidence sources"
+        )
     index: Mapping[str, Any] | None = evidence_index
     if index is None:
         if workspace is None:
@@ -1503,7 +1656,15 @@ def _bind_card_findings(
                 "evidence_index or workspace for evidence binding"
             )
         index = _load_evidence_index_for_sources(
-            workspace, allowed_sources, byte_limit=byte_limit
+            workspace,
+            allowed_sources,
+            byte_limit=byte_limit,
+            evidence_bindings=bindings,
+        )
+    elif workspace is not None and bindings:
+        # Index supplied, but sealed digests still bind to on-disk bytes.
+        _assert_evidence_bindings_match_workspace(
+            workspace, bindings, byte_limit=byte_limit
         )
     # Raise outside the except body so sanitized bind failures do not retain
     # amount-bearing Finding errors on __cause__ / __context__ (P2-A).
@@ -1712,7 +1873,7 @@ def load_budget_document_nofollow(
     except UnicodeDecodeError as exc:
         raise OnlyWhenBudgetError("budget document is not valid UTF-8") from exc
     try:
-        payload = json.loads(text, object_pairs_hook=_object_without_duplicate_keys)
+        payload = _loads_budget_json(text)
     except json.JSONDecodeError as exc:
         raise OnlyWhenBudgetError(f"budget JSON parse failed: {exc}") from exc
     except OnlyWhenBudgetError:
@@ -1869,6 +2030,9 @@ def build_proposal_card(
         raise OnlyWhenBudgetError("proposal must be a Proposal or mapping")
 
     typed = patch if patch is not None else patch_from_proposal(parsed)
+    # Re-parse so a directly constructed TypedBudgetPatch cannot skip parser
+    # invariants (schema / contract / category / money) at the card boundary.
+    typed = parse_typed_budget_patch(typed.to_dict())
     assert_proposal_matches_patch(parsed, typed)
 
     method = _require_str(approval_method, "approval_method")
@@ -1912,12 +2076,14 @@ def build_proposal_card(
 
     if validated_findings:
         # P2-B: bind at build time so fabricated citations never enter the card.
+        evidence_bindings = _operator_selected_evidence_bindings(parsed)
         _bind_card_findings(
             validated_findings,
             evidence_index=evidence_index,
             workspace=workspace,
             byte_limit=byte_limit,
-            allowed_sources=_operator_selected_evidence_sources(parsed),
+            allowed_sources=frozenset(evidence_bindings),
+            evidence_bindings=evidence_bindings,
         )
 
     return ProposalCard(
@@ -2069,12 +2235,14 @@ def proposal_card_from_dict(
                 "for reconstruction binding"
             )
         _assert_card_evidence_digests(findings, raw.get("evidence"))
+        evidence_bindings = _operator_selected_evidence_bindings(sealed)
         _bind_card_findings(
             findings,
             evidence_index=evidence_index,
             workspace=workspace,
             byte_limit=byte_limit,
-            allowed_sources=_operator_selected_evidence_sources(sealed),
+            allowed_sources=frozenset(evidence_bindings),
+            evidence_bindings=evidence_bindings,
         )
     elif "evidence" in raw:
         evidence_raw = raw.get("evidence")
