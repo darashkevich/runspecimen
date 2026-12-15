@@ -120,7 +120,9 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   ``receipt``, ``txn``, ``transaction``, ``no``, ``nr``, ``number``, ``id``,
   ``№``) may be separated from a following 1–2 digit run by any run of
   whitespace / punctuation (``: # . - _ / №``, Zs/Pd/Po including NBSP);
-  those short runs refuse (``Invoice: 42``, ``Ref:42``).
+  those short runs refuse (``Invoice: 42``, ``Ref:42``). Plurals and
+  word-internal suffixes of keywords of length ≥ 3 also refuse
+  (``Invoices: 42``, ``Orders: 42``, ``myinvoice: 42``).
   Out of scope: ``999·00`` / ``999٫00`` (prose allowlist) and amounts as
   words.
 
@@ -131,12 +133,27 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   consistent equation on that token stream (currency wrappers included).
   Left amounts must sum to the right amount, and the left multiset must
   equal the calculation-trace ``addend`` multiset or a non-empty
-  sub-multiset of it. Validated **sub-sums** of the addend multiset may
-  appear as money figures (so ``12.00 EUR + 18.00 EUR = 30.00 EUR`` is
-  allowed when ``{12,18} ⊆ addends``). Operator gaps that cannot complete
-  an equation refuse. Separately, one prose field must not show a
-  validated amount more times than evidence citations, calculation-step
-  amounts, and ``finding.amount`` together support.
+  sub-multiset of it. Every equality link in a chain (``a + b = c = d``)
+  must agree. Subtraction markers (``-`` / ``−`` / ``minus`` / ``less``)
+  and other letter-bearing unknown operator words between money tokens
+  refuse. Validated **sub-sums** of the addend multiset may appear as
+  money figures (so ``12.00 EUR + 18.00 EUR = 30.00 EUR`` is allowed when
+  ``{12,18} ⊆ addends``). Operator gaps that cannot complete an equation
+  refuse. Separately, one prose field must not show a validated amount
+  more times than evidence citations, calculation-step amounts, and
+  ``finding.amount`` together support.
+- **Bare digit equations:** after blanking money / cited-id / date spans,
+  digit numbers joined by arithmetic operators and an equality marker
+  (``12+12+12=39``, ``12 plus 18 equals 31``) are evaluated under the same
+  rules (or refuse). This closes small-integer allowlist holes with no
+  money tokens.
+- **Intentional fail-closed residuals (pinned by tests):** short counts
+  after id keywords refuse even when a cited money figure is also present
+  (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).
+  Operator listings without an equality marker refuse
+  (``Charges €12.00 and €18.00 observed``, ``Includes €12.00 + €18.00 in
+  November``). These are accepted residuals of fail-closed design, not
+  open escapes.
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via
