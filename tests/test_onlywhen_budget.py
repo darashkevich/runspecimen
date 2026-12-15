@@ -41,6 +41,7 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     ActivityView,
     OnlyWhenBudgetError,
     OutcomeCheckSuccess,
+    ProposalCard,
     TypedBudgetPatch,
     activity_state_is_verified,
     activity_view_from_outcome_check_success,
@@ -61,6 +62,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     CalculationStep,
     CalculationTrace,
     LABEL_OBSERVATION,
+    OnlyWhenFindingError,
     finding_prose_display_lines,
     findings_from_fixture_pack,
     make_finding,
@@ -952,9 +954,10 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
 
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             proposal_card_from_dict(payload, proposal=proposal, workspace=ROOT)
+        # Amount-free wrapper may surface validators refusal before digest/bind.
         self.assertRegex(
             str(ctx.exception).lower(),
-            r"evidence|digest|binding|fabricat",
+            r"evidence|digest|binding|fabricat|failed findings validators",
         )
 
         # Even with matching fresh digests, binding must refuse unknown row.
@@ -1152,6 +1155,43 @@ class OnlyWhenBudgetP3RehearsalCardTests(unittest.TestCase):
 class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
     """Regression gates for confirmed PR #133 budget findings."""
 
+    _LEAK_AMOUNTS = ("12.00", "1.00", "999.00")
+
+    def _assert_amount_free_exception(self, exc: BaseException) -> None:
+        self.assertIsNone(exc.__cause__)
+        context_text = "" if exc.__context__ is None else str(exc.__context__)
+        formatted = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+        for amount in self._LEAK_AMOUNTS:
+            self.assertNotIn(amount, str(exc))
+            self.assertNotIn(amount, context_text)
+            self.assertNotIn(amount, formatted)
+
+    @staticmethod
+    def _arithmetic_mismatch_finding_dict() -> dict:
+        from runspecimen.onlywhen_findings import finding_from_dict as _ffd
+
+        base = findings_from_fixture_pack(ROOT)[0]
+        raw = serialize_finding(base)
+        raw["calculation"] = json.loads(json.dumps(raw["calculation"]))
+        for step in raw["calculation"]["steps"]:
+            if step.get("row_ids") == ["charge-1"] or step.get("amount") == "12.00":
+                step["amount"] = "1.00"
+                break
+        else:
+            raw["calculation"]["steps"][0]["amount"] = "1.00"
+        # Confirm the findings gate still emits amount-bearing text.
+        try:
+            _ffd(raw)
+        except OnlyWhenFindingError as probe:
+            probe_msg = str(probe)
+        else:
+            raise AssertionError("expected OnlyWhenFindingError from mismatch JSON")
+        if "1.00" not in probe_msg or "12.00" not in probe_msg:
+            raise AssertionError(f"expected amount-bearing probe, got {probe_msg!r}")
+        return raw
+
     def test_p2a_alt_charges_source_not_operator_selected(self) -> None:
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
@@ -1330,6 +1370,82 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 ws, "docs/onlywhen/fixtures/budget/budget-before.json"
             )
         self.assertIn("duplicate", str(ctx.exception).lower())
+
+    def test_p3_reconstruct_finding_from_dict_amount_free(self) -> None:
+        # proposal_card_from_dict wraps finding_from_dict (~1724).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(
+            proposal,
+            findings=findings_from_fixture_pack(ROOT),
+            workspace=ROOT,
+        )
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        payload["findings"] = [self._arithmetic_mismatch_finding_dict()]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, proposal=proposal, workspace=ROOT)
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_build_finding_from_dict_amount_free(self) -> None:
+        # build_proposal_card wraps finding_from_dict (~1576).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        leak = OnlyWhenFindingError(
+            "calculation addend amount for 'charge-1' must equal cited "
+            "evidence amount (got 1.00 != 12.00)"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.finding_from_dict
+        budget_mod.finding_from_dict = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "finding_from_dict", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding,), workspace=ROOT)
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_proposal_card_init_finding_from_dict_amount_free(self) -> None:
+        # ProposalCard.__post_init__ wraps finding_from_dict (~534).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        patch = handoff_subscriptions_limit_patch()
+        leak = OnlyWhenFindingError(
+            "calculation addend amount for 'charge-1' must equal cited "
+            "evidence amount (got 1.00 != 12.00); also 999.00"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.finding_from_dict
+        budget_mod.finding_from_dict = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "finding_from_dict", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            ProposalCard(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=proposal.proposal_id,
+                proposal_revision=proposal.revision,
+                target_path=proposal.target.path,
+                target_sha256=proposal.target.sha256,
+                patch=patch,
+                expires_at_unix=proposal.expires_at_unix,
+                approval_method=APPROVAL_METHOD_LOCAL_TTY,
+                operation=proposal.operation,
+                rehearsal_authoritative=False,
+                contract_version=proposal.contract_version,
+                findings=(finding,),
+            )
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):

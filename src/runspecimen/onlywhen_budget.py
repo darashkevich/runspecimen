@@ -518,6 +518,8 @@ class ProposalCard:
             raise OnlyWhenBudgetError("findings must be a tuple of Finding objects")
 
         rebuilt: list[Finding] = []
+        # Raise outside except so amount-bearing Finding errors are not chained.
+        rebuild_failure: OnlyWhenBudgetError | None = None
         for index, finding in enumerate(self.findings):
             if not isinstance(finding, Finding):
                 raise OnlyWhenBudgetError(
@@ -531,21 +533,28 @@ class ProposalCard:
                 rebuilt.append(finding_from_dict(payload))
                 # Derive T13 lines now so construction fails closed on gate bugs.
                 _finding_prose_display_lines(rebuilt[-1])
-            except OnlyWhenFindingError as exc:
-                raise OnlyWhenBudgetError(
-                    f"findings[{index}] failed findings validators: {exc}"
-                ) from exc
+            except OnlyWhenFindingError:
+                rebuild_failure = _amount_free_findings_validator_error(
+                    f"findings[{index}] failed findings validators"
+                )
+                break
+        if rebuild_failure is not None:
+            raise rebuild_failure
 
         # Cross-finding T13: joint skeleton over the card's rendered line
         # sequence (adjacent findings can otherwise form banned claims).
         card_lines: list[tuple[str, str]] = []
+        prose_failure: OnlyWhenBudgetError | None = None
         for finding in rebuilt:
             try:
                 card_lines.extend(_finding_prose_display_lines(finding))
-            except OnlyWhenFindingError as exc:
-                raise OnlyWhenBudgetError(
-                    f"finding prose display failed: {exc}"
-                ) from exc
+            except OnlyWhenFindingError:
+                prose_failure = _amount_free_findings_validator_error(
+                    "finding prose display failed"
+                )
+                break
+        if prose_failure is not None:
+            raise prose_failure
         _assert_card_rendered_claim_skeleton(card_lines)
 
         object.__setattr__(self, "proposal_id", proposal_id)
@@ -1073,6 +1082,16 @@ def _sanitize_evidence_bind_error(message: str) -> str:
     return text
 
 
+def _amount_free_findings_validator_error(label: str) -> OnlyWhenBudgetError:
+    """Budget wrapper for finding validators without echoing inner text.
+
+    ``OnlyWhenFindingError`` messages may include arithmetic amounts
+    (``got 12.00 != 1.00``). Callers must raise the returned error *outside*
+    the ``except`` body so ``__cause__`` / ``__context__`` stay ``None``.
+    """
+    return OnlyWhenBudgetError(label)
+
+
 def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """``object_pairs_hook`` that refuses duplicate JSON object keys."""
     result: dict[str, Any] = {}
@@ -1567,16 +1586,20 @@ def build_proposal_card(
         )
 
     validated_findings: list[Finding] = []
+    validate_failure: OnlyWhenBudgetError | None = None
     for finding in findings:
         if not isinstance(finding, Finding):
             raise OnlyWhenBudgetError("findings must be Finding objects")
         try:
             # Rebuild via findings gates so the card never holds raw prose.
             validated_findings.append(finding_from_dict(serialize_finding(finding)))
-        except OnlyWhenFindingError as exc:
-            raise OnlyWhenBudgetError(
-                f"finding text failed findings validators: {exc}"
-            ) from exc
+        except OnlyWhenFindingError:
+            validate_failure = _amount_free_findings_validator_error(
+                "finding text failed findings validators"
+            )
+            break
+    if validate_failure is not None:
+        raise validate_failure
 
     if validated_findings:
         # P2-B: bind at build time so fabricated citations never enter the card.
@@ -1716,15 +1739,19 @@ def proposal_card_from_dict(
     if not isinstance(findings_raw, list):
         raise OnlyWhenBudgetError("findings must be an array")
     findings: list[Finding] = []
+    findings_failure: OnlyWhenBudgetError | None = None
     for index, item in enumerate(findings_raw):
         if not isinstance(item, Mapping):
             raise OnlyWhenBudgetError(f"findings[{index}] must be an object")
         try:
             findings.append(finding_from_dict(item))
-        except OnlyWhenFindingError as exc:
-            raise OnlyWhenBudgetError(
-                f"findings[{index}] failed findings validators: {exc}"
-            ) from exc
+        except OnlyWhenFindingError:
+            findings_failure = _amount_free_findings_validator_error(
+                f"findings[{index}] failed findings validators"
+            )
+            break
+    if findings_failure is not None:
+        raise findings_failure
 
     if findings:
         if "evidence" not in raw:
