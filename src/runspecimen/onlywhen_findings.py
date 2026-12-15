@@ -89,14 +89,25 @@ not the safety boundary. **D1 (final):** a field with two or more numeric
 values (money, or a bare int not consumed as an A1 count) ACCEPTs only when
 every adjacent pair is joined by (a) a fully validated Decimal equation /
 chain, (b) a money–merchant list template (``<money> (at|from|for|on|with)
-<cited merchant>`` items separated by ``,`` / ``;`` / ``and`` / ``, and``),
-(c) a whole-gap safe connector (across / from / to / vs / versus / or /
-then / per, plus optional articles), or (d) the existing count templates
-(``<money> across N <count noun>`` / ``N <count noun> totalling <money>``,
-via A1 count exclusion). Anything else REFUSES. **D2:** a sentence boundary
-never makes a gap safe. **D3:** lexicon/C1 matching is routing only.
-Subtraction (spaced ``-`` / ``−``, ``minus``, ``less``), unknown verbal
-operators, dangling operators, and incomplete parses refuse.
+<cited merchant>`` items separated by ``,`` / ``;`` / ``and`` / ``, and``,
+with optional leading label and trailing ``.``), (c) a whole-gap safe
+connector (across / from / to / vs / versus / or, plus optional articles),
+or (d) the existing count templates (``<money> across N <count noun>`` /
+``N <count noun> totalling <money>``, via A1 count exclusion). Anything
+else REFUSES. **E1:** each list item binds an exact evidence
+``(merchant, amount, currency)`` pair (NFKC/casefold merchant; Decimal
+equal amount; same currency) — merchant-only membership is not enough.
+**E2:** optional leading label (one or two letter words + ``:``) and
+trailing ``.`` around the list. **E3:** exact evidence merchant-alias
+spans are masked before lexicon/C1 routing and residual-digit checks.
+**E4:** count-template ``N`` must equal distinct cited charges (or
+merchants for ``merchant(s)``); totalling/across/total money must equal
+the exact sum of cited charges. **E5:** ``per``/``then`` are not safe
+connectors; ``from``/``to`` require both amounts on the same merchant in
+evidence. **D2:** a sentence boundary never makes a gap safe. **D3:**
+lexicon/C1 matching is routing only. Subtraction (spaced ``-`` / ``−``,
+``minus``, ``less``), unknown verbal operators, dangling operators, and
+incomplete parses refuse.
 """
 
 from __future__ import annotations
@@ -1155,31 +1166,70 @@ _PROSE_COUNT_NOUNS = frozenset(
         "accounts",
         "card",
         "cards",
-        # Minimal pinned-test entry: ``Counts: 2 services, amount €12.00``.
+        # Allowlisted count noun (E4 binds N to cited charge count).
         "service",
         "services",
     }
 )
-# D1(c): whole-gap safe connectors (optional articles allowed). ``and`` is
-# NOT here — it is only a list-template separator under D1(b); lone
-# ``€12 and €18`` stays refuse via operator-without-equality.
+# D1(c)/E5: money–money safe connectors (optional articles). ``and`` is
+# list-only; ``per``/``then`` removed (E5). ``from``/``to`` need same-merchant
+# evidence for both amounts (E5). ``across`` stays for count-template prose.
 _PROSE_SAFE_CONNECTORS = frozenset(
     {
         "or",  # alternatives, not equality
         "vs",  # comparison without claiming equal values
         "versus",  # same as vs
-        "then",  # sequence / narrative, not equality
-        "per",  # rate phrasing (``€12.00 per 1 month``)
-        "across",  # aggregate listing (``€39.00 across 3 charges``)
-        "from",  # price-change / range start (``€12.00 from 9.00 to 12.00``)
-        "to",  # price-change / range end (paired with from)
+        "across",  # aggregate listing with a count (D1(d))
+        "from",  # price-change start (E5: same merchant)
+        "to",  # price-change end (E5: same merchant)
     }
 )
 _PROSE_SAFE_ARTICLES = frozenset({"a", "an", "the"})
+_PROSE_FROM_TO_CONNECTORS = frozenset({"from", "to"})
 # D1(b): money–merchant list template.
 _PROSE_LIST_PREPS = frozenset({"at", "from", "for", "on", "with"})
 _PROSE_LIST_ITEM_SEP_RE = re.compile(
     r"^\s*(?:,|;|,?\s+and)\s*$", re.IGNORECASE
+)
+# E2: optional leading label + optional trailing period around a list.
+_PROSE_LIST_LEADING_LABEL_RE = re.compile(
+    r"^[A-Za-z]+(?:\s+[A-Za-z]+)?\s*:\s*"
+)
+# Count nouns that bind N to distinct cited merchants (E4).
+_PROSE_MERCHANT_COUNT_NOUNS = frozenset({"merchant", "merchants"})
+# Count nouns that bind N to cited charge count (E4). Temporal nouns
+# (day/month/year/…) stay unbound so ``per 1 month`` remains valid.
+_PROSE_CHARGE_COUNT_NOUNS = frozenset(
+    {
+        "charge",
+        "charges",
+        "payment",
+        "payments",
+        "subscription",
+        "subscriptions",
+        "item",
+        "items",
+        "transaction",
+        "transactions",
+        "renewal",
+        "renewals",
+        "account",
+        "accounts",
+        "card",
+        "cards",
+        "service",
+        "services",
+    }
+)
+# Count-template verbs/preps that bind the money to the evidence sum (E4).
+_PROSE_COUNT_TOTAL_WORDS = frozenset(
+    {
+        "totalling",
+        "totaling",
+        "totals",
+        "total",
+        "across",
+    }
 )
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
@@ -2396,9 +2446,11 @@ def _backstop_collect_blanked_spans(
     *,
     covered: Sequence[tuple[int, int]],
     allowed_ids: AbstractSet[str],
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[int, int]]:
-    """Spans blanked by the digit allowlist (money / exact ids / dates)."""
+    """Spans blanked by the digit allowlist (money / ids / dates / merchants)."""
     spans: list[tuple[int, int]] = list(covered)
+    spans.extend(merchant_spans)
     for aid in allowed_ids:
         if not aid:
             continue
@@ -2535,6 +2587,7 @@ def _assert_no_residual_digits(
     allowed_ids: AbstractSet[str],
     label: str,
     equation_spans: Sequence[tuple[int, int]] = (),
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> None:
     """Parser-independent digit allowlist backstop (see module docstring)."""
     nfkc = unicodedata.normalize("NFKC", text)
@@ -2542,7 +2595,10 @@ def _assert_no_residual_digits(
     if not any("0" <= ch <= "9" for ch in nfkc):
         return
     blanked = _backstop_collect_blanked_spans(
-        nfkc, covered=covered, allowed_ids=allowed_ids
+        nfkc,
+        covered=covered,
+        allowed_ids=allowed_ids,
+        merchant_spans=merchant_spans,
     )
     chars = list(nfkc)
     for start, end in blanked:
@@ -2758,25 +2814,114 @@ def _normalize_merchant_key(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+def _evidence_amount_merchant_pairs(
+    finding: Finding,
+) -> list[tuple[str, Decimal, str]]:
+    """E1: (merchant_key, amount, currency) multiset from citations."""
+    pairs: list[tuple[str, Decimal, str]] = []
+    for cite in finding.evidence:
+        if not cite.merchant_alias:
+            continue
+        pairs.append(
+            (
+                _normalize_merchant_key(cite.merchant_alias),
+                cite.amount,
+                cite.currency,
+            )
+        )
+    return pairs
+
+
+def _collect_evidence_merchant_spans(
+    text: str, merchants: AbstractSet[str]
+) -> list[tuple[int, int]]:
+    """Evidence merchant-alias spans for E3 masking (NFKC / casefold)."""
+    spans: list[tuple[int, int]] = []
+    nfkc = unicodedata.normalize("NFKC", text)
+    folded = nfkc.casefold()
+    # Search longest aliases first so ``Shop 99`` wins over shorter fragments.
+    aliases = sorted(
+        (m for m in merchants if m),
+        key=lambda value: len(_normalize_merchant_key(value)),
+        reverse=True,
+    )
+    occupied = [False] * len(nfkc)
+    for alias in aliases:
+        alias_nfkc = unicodedata.normalize("NFKC", alias)
+        if not alias_nfkc:
+            continue
+        alias_fold = alias_nfkc.casefold()
+        # Rare casefold length changes cannot map indices; use exact surface.
+        if len(alias_fold) == len(alias_nfkc):
+            search_in, needle = folded, alias_fold
+        else:
+            search_in, needle = nfkc, alias_nfkc
+        start = 0
+        while True:
+            idx = search_in.find(needle, start)
+            if idx < 0:
+                break
+            end = idx + len(alias_nfkc)
+            if not any(occupied[idx:end]):
+                left_ok = idx == 0 or not nfkc[idx - 1].isalnum()
+                right_ok = end >= len(nfkc) or not nfkc[end].isalnum()
+                if left_ok and right_ok:
+                    spans.append((idx, end))
+                    for pos in range(idx, end):
+                        occupied[pos] = True
+            start = idx + 1
+    spans.sort()
+    return spans
+
+
+def _mask_text_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    chars = list(text)
+    for start, end in spans:
+        for index in range(max(0, start), min(end, len(chars))):
+            chars[index] = " "
+    return "".join(chars)
+
+
+def _strip_list_wrapper(text: str) -> str:
+    """E2: optional leading label and trailing period around a list body."""
+    nfkc = unicodedata.normalize("NFKC", text).strip()
+    if nfkc.endswith("."):
+        nfkc = nfkc[:-1].rstrip()
+    match = _PROSE_LIST_LEADING_LABEL_RE.match(nfkc)
+    if match is not None:
+        nfkc = nfkc[match.end() :]
+    return nfkc
+
+
 def _field_matches_money_merchant_list(
     text: str,
     *,
     money_spans: Sequence[tuple[int, int]],
-    merchants: AbstractSet[str],
+    evidence_pairs: Sequence[tuple[str, Decimal, str]],
+    currency: str,
 ) -> bool:
-    """D1(b): whole field is a money–merchant list with allowlisted separators."""
-    if len(money_spans) < 2 or not merchants:
+    """D1(b)/E1/E2: money–merchant list with evidence (merchant, amount) binding."""
+    if len(money_spans) < 2:
         return False
-    merchant_keys = {_normalize_merchant_key(m) for m in merchants if m}
-    if not merchant_keys:
+    if not evidence_pairs:
         return False
-    nfkc = unicodedata.normalize("NFKC", text)
-    # Leading junk before the first money figure refuses the template.
-    if nfkc[: money_spans[0][0]].strip():
+    nfkc = _strip_list_wrapper(text)
+    try:
+        figures, covered = _extract_prose_money_figures(nfkc)
+    except OnlyWhenFindingError:
         return False
-    for index, (start, end) in enumerate(money_spans):
-        is_last = index == len(money_spans) - 1
-        next_start = len(nfkc) if is_last else money_spans[index + 1][0]
+    if len(figures) < 2 or len(covered) != len(figures):
+        return False
+    # Field must be entirely the list template (no leftover money outside).
+    if len(figures) != len(money_spans):
+        return False
+    amounts = [amount for amount, _currency in figures]
+    remaining = list(evidence_pairs)
+    if nfkc[: covered[0][0]].strip():
+        return False
+    for index, (_start, end) in enumerate(covered):
+        is_last = index == len(covered) - 1
+        next_start = len(nfkc) if is_last else covered[index + 1][0]
         after = nfkc[end:next_start]
         words = _prose_gap_letter_words(after)
         if len(words) < 2:
@@ -2784,46 +2929,132 @@ def _field_matches_money_merchant_list(
         prep = words[0]
         if prep not in _PROSE_LIST_PREPS:
             return False
-        # Merchant is the letter words after the prep, before a list separator.
-        # Locate prep in ``after``, then split merchant vs separator.
         prep_match = re.search(rf"(?i)\b{re.escape(prep)}\b", after)
         if prep_match is None:
             return False
         rest = after[prep_match.end() :]
         if is_last:
             merchant_raw = rest.strip(" \t\r\n,;")
-            if not merchant_raw or re.search(r"\d", merchant_raw):
+            if not merchant_raw:
                 return False
-            if _normalize_merchant_key(merchant_raw) not in merchant_keys:
+            merchant_key = _normalize_merchant_key(merchant_raw)
+        else:
+            sep_match = re.search(r"(?i)(?:,|;|,?\s+and)\s*$", rest)
+            if sep_match is None:
                 return False
-            continue
-        # Non-last: merchant then list separator before next money.
-        # Split on the last separator-looking boundary.
-        sep_match = re.search(
-            r"(?i)(?:,|;|,?\s+and)\s*$", rest
-        )
-        if sep_match is None:
+            merchant_raw = rest[: sep_match.start()].strip(" \t\r\n,;")
+            sep_raw = rest[sep_match.start() :]
+            if not merchant_raw:
+                return False
+            if _PROSE_LIST_ITEM_SEP_RE.match(sep_raw) is None:
+                return False
+            merchant_key = _normalize_merchant_key(merchant_raw)
+        amount = amounts[index]
+        matched_index = None
+        for pair_index, (pair_merchant, pair_amount, pair_currency) in enumerate(
+            remaining
+        ):
+            if (
+                pair_merchant == merchant_key
+                and pair_amount == amount
+                and pair_currency == currency
+            ):
+                matched_index = pair_index
+                break
+        if matched_index is None:
             return False
-        merchant_raw = rest[: sep_match.start()].strip(" \t\r\n,;")
-        sep_raw = rest[sep_match.start() :]
-        if not merchant_raw or re.search(r"\d", merchant_raw):
-            return False
-        if _normalize_merchant_key(merchant_raw) not in merchant_keys:
-            return False
-        if _PROSE_LIST_ITEM_SEP_RE.match(sep_raw) is None:
-            return False
+        remaining.pop(matched_index)
     return True
+
+
+def _amounts_share_evidence_merchant(
+    finding: Finding, left: Decimal, right: Decimal
+) -> bool:
+    """E5: both amounts appear on citations for the same merchant alias."""
+    by_merchant: dict[str, set[Decimal]] = {}
+    for cite in finding.evidence:
+        if not cite.merchant_alias:
+            continue
+        key = _normalize_merchant_key(cite.merchant_alias)
+        by_merchant.setdefault(key, set()).add(cite.amount)
+    for amounts in by_merchant.values():
+        if left in amounts and right in amounts:
+            return True
+    return False
+
+
+def _expected_count_for_noun(finding: Finding, noun: str) -> int | None:
+    """E4: expected N for bound count nouns; None when the noun is unbound."""
+    if noun in _PROSE_MERCHANT_COUNT_NOUNS:
+        return len(
+            {
+                _normalize_merchant_key(cite.merchant_alias)
+                for cite in finding.evidence
+                if cite.merchant_alias
+            }
+        )
+    if noun in _PROSE_CHARGE_COUNT_NOUNS:
+        return len(finding.evidence)
+    return None
+
+
+def _assert_count_templates_bound(
+    text: str,
+    *,
+    label: str,
+    finding: Finding,
+    figures: Sequence[tuple[Decimal, str | None]],
+) -> None:
+    """E4: count N and totalling/across money must match evidence."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    evidence_sum = sum((cite.amount for cite in finding.evidence), Decimal("0.00"))
+    words = _prose_gap_letter_words(nfkc)
+    bind_sum = bool(figures) and any(
+        word in _PROSE_COUNT_TOTAL_WORDS for word in words
+    )
+    # Scan bare ints that are A1 counts for charge/merchant templates.
+    for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
+        body = match.group(0)
+        start, end = match.start(), match.end()
+        if any(ch in ".," for ch in body):
+            continue
+        if not (1 <= len(body) <= 2) or body[0] == "0":
+            continue
+        noun = _next_letter_word(nfkc, end)
+        if noun is None:
+            continue
+        expected = _expected_count_for_noun(finding, noun)
+        if expected is None:
+            continue
+        try:
+            count_n = int(body)
+        except ValueError:
+            raise OnlyWhenFindingError(
+                f"{label} contains an invalid count template"
+            ) from None
+        if count_n != expected:
+            raise OnlyWhenFindingError(
+                f"{label} contains a count that does not match the cited "
+                "evidence"
+            )
+        # Totalling/across/total language binds money to the evidence sum.
+        if bind_sum:
+            money_amounts = [amount for amount, _currency in figures]
+            if not any(amount == evidence_sum for amount in money_amounts):
+                raise OnlyWhenFindingError(
+                    f"{label} contains a count-template total that does not "
+                    "equal the sum of cited charges"
+                )
 
 
 def _assert_d1_adjacent_pairs_allowed(
     text: str,
     *,
     label: str,
+    finding: Finding,
     operands: Sequence[tuple[Decimal, int, int]],
-    roles: Sequence[str | None],
     equation_ranges: Sequence[tuple[int, int]],
     money_spans: Sequence[tuple[int, int]],
-    merchants: AbstractSet[str],
 ) -> None:
     """D1: every adjacent numeric pair must be (a)/(b)/(c)/(d)-justified."""
     if len(operands) < 2:
@@ -2832,8 +3063,12 @@ def _assert_d1_adjacent_pairs_allowed(
     for start_i, end_i in equation_ranges:
         for index in range(start_i, end_i - 1):
             covered_pairs.add(index)
+    evidence_pairs = _evidence_amount_merchant_pairs(finding)
     list_ok = _field_matches_money_merchant_list(
-        text, money_spans=money_spans, merchants=merchants
+        text,
+        money_spans=money_spans,
+        evidence_pairs=evidence_pairs,
+        currency=finding.currency,
     )
     for index in range(len(operands) - 1):
         if index in covered_pairs:
@@ -2841,12 +3076,22 @@ def _assert_d1_adjacent_pairs_allowed(
         gap = text[operands[index][2] : operands[index + 1][1]]
         words = _prose_gap_letter_words(gap)
         if _gap_is_safe_connector(words):
+            content = [w for w in words if w not in _PROSE_SAFE_ARTICLES]
+            connector = " ".join(content)
+            # E5: from/to only when both amounts share a merchant in evidence.
+            if connector in _PROSE_FROM_TO_CONNECTORS:
+                left_amt = operands[index][0]
+                right_amt = operands[index + 1][0]
+                if not _amounts_share_evidence_merchant(
+                    finding, left_amt, right_amt
+                ):
+                    raise OnlyWhenFindingError(
+                        f"{label} contains a from/to price change that is "
+                        "not backed by the same merchant in evidence"
+                    )
             continue  # (c)
         if list_ok:
             continue  # (b)
-        # (d) count templates are handled by excluding A1 counts from operands
-        # (leaving <2 values) or by (c) ``across`` between money and a count
-        # that somehow remained — refuse anything else.
         raise OnlyWhenFindingError(
             f"{label} contains adjacent numeric values that are not joined "
             "by a validated equation, list template, or safe connector"
@@ -3007,7 +3252,7 @@ def _collect_allowed_id_spans(
 def _bare_int_is_count_operand(text: str, start: int, end: int, body: str) -> bool:
     """True when a bare integer is an A1 count (not an equation operand).
 
-    ``3 charges totalling €12.00``: the ``3`` is consumed as a count noun
+    ``3 charges totalling €39.00``: the ``3`` is consumed as a count noun
     phrase and must not form an equation gap with the following money.
     """
     if any(ch in ".," for ch in body):
@@ -3023,11 +3268,13 @@ def _collect_unified_equation_operands(
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
     allowed_id_spans: Sequence[tuple[int, int]] = (),
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[Decimal, int, int]]:
     """Build pre-blank operands: money tokens plus bare ints/decimals.
 
-    Calendar-date digit spans and exact cited row-id spans are excluded so
-    ``2026-11-03`` / ``Invoice 2026/11/0042`` are not treated as equation
+    Calendar-date digit spans, exact cited row-id spans, and exact evidence
+    merchant-alias spans (E3) are excluded so ``2026-11-03`` /
+    ``Invoice 2026/11/0042`` / ``Shop 99`` are not treated as equation
     operands. Bare 1–2 digit integers immediately followed by an allowlisted
     count noun are also excluded (A1 counts are not equation operands).
     Numbers inside money spans are not double-counted.
@@ -3046,6 +3293,8 @@ def _collect_unified_equation_operands(
         if _span_overlaps(start, end, date_spans):
             continue
         if _span_overlaps(start, end, allowed_id_spans):
+            continue
+        if _span_overlaps(start, end, merchant_spans):
             continue
         if _prose_version_context(nfkc, start):
             continue
@@ -3205,6 +3454,7 @@ def _assert_unified_prose_equations(
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
     allowed_ids: AbstractSet[str] = frozenset(),
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[int, int]]:
     """Single pre-blank equation pass over money + bare numeric operands.
 
@@ -3218,6 +3468,7 @@ def _assert_unified_prose_equations(
         figures=figures,
         covered=covered,
         allowed_id_spans=id_spans,
+        merchant_spans=merchant_spans,
     )
     if len(operands) < 2:
         # I1: a lone ``=`` with fewer than two operands still refuses.
@@ -3225,6 +3476,9 @@ def _assert_unified_prose_equations(
             nfkc, consumed_eq_spans=(), label=label
         )
         return []
+    # E3: mask evidence merchant spans before lexicon / C1 routing so names
+    # like ``Total Foods`` do not false-hit equality stems.
+    masked = _mask_text_spans(nfkc, merchant_spans)
     amounts = [amount for amount, _start, _end in operands]
     roles: list[str | None] = []
     gap_spans: list[tuple[int, int]] = []
@@ -3232,7 +3486,7 @@ def _assert_unified_prose_equations(
         gap_start = operands[index][2]
         gap_end = operands[index + 1][1]
         gap_spans.append((gap_start, gap_end))
-        roles.append(_prose_money_gap_role(nfkc[gap_start:gap_end]))
+        roles.append(_prose_money_gap_role(masked[gap_start:gap_end]))
     equation_ranges, consumed_eq_roles = _assert_unified_equation_stream(
         amounts, roles, label=label, finding=finding
     )
@@ -3250,19 +3504,13 @@ def _assert_unified_prose_equations(
     _assert_equality_symbols_consumed(
         nfkc, consumed_eq_spans=consumed_eq_spans, label=label
     )
-    merchants = {
-        cite.merchant_alias
-        for cite in finding.evidence
-        if cite.merchant_alias
-    }
     _assert_d1_adjacent_pairs_allowed(
         nfkc,
         label=label,
+        finding=finding,
         operands=operands,
-        roles=roles,
         equation_ranges=equation_ranges,
         money_spans=covered,
-        merchants=merchants,
     )
     equation_spans: list[tuple[int, int]] = []
     for start_i, end_i in equation_ranges:
@@ -3329,6 +3577,12 @@ def _assert_prose_money_figures(finding: Finding) -> None:
         _assert_prose_amount_frequencies(
             figures, label=label, finding=finding
         )
+        merchants = {
+            cite.merchant_alias
+            for cite in finding.evidence
+            if cite.merchant_alias
+        }
+        merchant_spans = _collect_evidence_merchant_spans(text, merchants)
         # Unified equation pass BEFORE digit-allowlist blanking so mixed
         # money/bare chains cannot skip an operand.
         equation_spans = _assert_unified_prose_equations(
@@ -3338,6 +3592,13 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             figures=figures,
             covered=covered,
             allowed_ids=allowed_ids,
+            merchant_spans=merchant_spans,
+        )
+        _assert_count_templates_bound(
+            text,
+            label=label,
+            finding=finding,
+            figures=figures,
         )
         _assert_no_residual_digits(
             text,
@@ -3345,6 +3606,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             allowed_ids=allowed_ids,
             label=label,
             equation_spans=equation_spans,
+            merchant_spans=merchant_spans,
         )
 
 

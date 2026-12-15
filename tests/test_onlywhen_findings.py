@@ -3213,17 +3213,25 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for title in (
             "Paid EUR 12.00 on 2026-11-12.",
             "on 12.11.2026, €12.00 was charged",
-            "3 charges totalling €12.00",
+            "1 charge totalling €12.00",
             "Paid €12.00 ref23.10.25",
             "ref23.10.25.€12.00",
             "Summary: 1 merchant, €12.00",
-            "Counts: 2 services, amount €12.00",
         ):
             with self.subTest(title=title):
                 ok = self._solo(finding_id="finding-p2b-ok", title=title)
                 self.assertEqual(ok.amount, Decimal("12.00"))
                 figs = _money_figures_in_text(title)
                 self.assertEqual(figs, [(Decimal("12.00"), "EUR")])
+        # E4 report: ``Counts: 2 services, amount €12.00`` REFUSEs on the
+        # default solo fixture (1 cite) and on november (3 cites) — N=2
+        # matches neither. Do not loosen the count bind.
+        with self.assertRaises(OnlyWhenFindingError) as counts_ctx:
+            self._solo(
+                finding_id="finding-p2b-counts-mismatch",
+                title="Counts: 2 services, amount €12.00",
+            )
+        self.assertIn("count", str(counts_ctx.exception).lower())
 
         # Spec change: uncited invoice/order numbers refuse (cite the row id).
         for title in (
@@ -4305,7 +4313,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12+€18+€9=€39",
             "12 + 18 + 9 = 39",
             "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
-            "Summary: 1 merchant, €12.00",
+            "3 charges totalling €39.00",
         ):
             with self.subTest(ok=title):
                 ok = self._solo(
@@ -4318,6 +4326,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        solo_ok = self._solo(
+            finding_id="finding-p2-mixed-summary-solo",
+            title="Summary: 1 merchant, €12.00",
+        )
+        self.assertEqual(solo_ok.amount, Decimal("12.00"))
 
     def test_i1_unconsumed_equality_markers_refuse(self) -> None:
         """I1: every '=' / eq-symbol must be consumed by a validated equation."""
@@ -4393,9 +4406,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_i3_small_int_requires_letter_word_separation(self) -> None:
         """I3/A1: beside money, bare ints need an allowlisted count noun."""
         cites, steps = self._november_trace()
-        # Legitimate counts still accept.
+        # Legitimate counts still accept (E4: N matches evidence).
         for title in (
-            "Summary: 1 merchant, €12.00",
+            "3 merchants observed for €12.00",
             "3 charges observed for €12.00",
         ):
             with self.subTest(ok=title):
@@ -4409,6 +4422,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        solo_ok = self._solo(
+            finding_id="finding-i3-summary-solo",
+            title="Summary: 1 merchant, €12.00",
+        )
+        self.assertEqual(solo_ok.amount, Decimal("12.00"))
         # Punctuation / whitespace alone next to money must refuse.
         # A letter word that is not a count noun also refuses (A1).
         for text in (
@@ -4511,12 +4529,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         or "list" in msg,
                         msg=str(ctx.exception),
                     )
-        # D1 keep-accepts.
+        # D1 keep-accepts (E4: count N + totalling sum bound to evidence).
         for title in (
-            "Summary: 1 merchant, €12.00",
-            "3 charges totalling €12.00",
+            "3 charges totalling €39.00",
             "Total €39.00 across 3 charges",
-            "Counts: 2 services, amount €12.00",
             "(€12.00 + €18.00 + €9.00 = €39.00)",
             "€12+€18+€9=€39",
             "12 + 18 + 9 = 39",
@@ -4533,6 +4549,12 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        # Summary: 1 merchant keeps accepting on solo (1 merchant) evidence.
+        solo_ok = self._solo(
+            finding_id="finding-d1-summary-solo",
+            title="Summary: 1 merchant, €12.00",
+        )
+        self.assertEqual(solo_ok.amount, Decimal("12.00"))
 
     def test_c1_fragmented_lexicon_stems_refuse(self) -> None:
         """C1: de-separated letter-stream stem hits force equality (no word cap)."""
@@ -4572,10 +4594,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     )
         # Keep-accepts that must survive C1.
         for title in (
-            "3 charges totalling €12.00",
-            "Summary: 1 merchant, €12.00",
+            "3 charges totalling €39.00",
             "Total €39.00 across 3 charges",
-            "Counts: 2 services, amount €12.00",
             "(€12.00 + €18.00 + €9.00 = €39.00)",
             "€12+€18+€9=€39",
             "12 + 18 + 9 = 39",
@@ -4592,6 +4612,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        solo_ok = self._solo(
+            finding_id="finding-c1-summary-solo",
+            title="Summary: 1 merchant, €12.00",
+        )
+        self.assertEqual(solo_ok.amount, Decimal("12.00"))
 
     def test_b1_count_noun_prefix_cannot_smuggle_equality(self) -> None:
         """B1/B3: count noun before a lexicon word never makes a money gap safe."""
@@ -4631,7 +4656,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         # Count→money keep-accept: bare int is a count, not an equation operand.
         ok = self._solo(
             finding_id="finding-b1-count-ok",
-            title="3 charges totalling €12.00",
+            title="3 charges totalling €39.00",
             amount=Decimal("39.00"),
             evidence=cites,
             expression="12.00 + 18.00 + 9.00 = 39.00",
@@ -4684,12 +4709,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         or "sum" in msg,
                         msg=str(ctx.exception),
                     )
-        # A1 positive: allowlisted count nouns still accept.
+        # A1 positive: allowlisted count nouns still accept when N matches.
         for title in (
-            "Summary: 1 merchant, €12.00",
+            "3 merchants observed for €12.00",
             "3 charges observed for €12.00",
-            "2 payments near €12.00",
-            "1 subscription at €12.00",
+            "3 payments near €12.00",
+            "3 subscriptions at €12.00",
+            "1 month near €12.00",
         ):
             with self.subTest(ok=title):
                 ok = self._solo(
@@ -4702,14 +4728,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        solo_ok = self._solo(
+            finding_id="finding-a1-summary-solo",
+            title="Summary: 1 merchant, €12.00",
+        )
+        self.assertEqual(solo_ok.amount, Decimal("12.00"))
 
     def test_a2_safe_connector_allowlist_keeps_listings(self) -> None:
         """A2: safe connectors / count-phrase gaps keep accepting."""
         cites, steps = self._november_trace()
         for title in (
             "Total €39.00 across 3 charges",
-            "€12.00 from 9.00 to 12.00",
             "Rate €12.00 per 1 month",
+            "€12.00 vs €18.00",
         ):
             with self.subTest(ok=title):
                 ok = self._solo(
@@ -4722,11 +4753,80 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        # E5: from/to accepts only when both amounts share a merchant.
+        price_cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Northline Transit",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        price_steps = (
+            CalculationStep(
+                op="addend",
+                label="a",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                row_ids=("charge-1",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="b",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=("charge-2",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="c",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                row_ids=("charge-3",),
+            ),
+            CalculationStep(
+                op="sum",
+                label="t",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=("charge-1", "charge-2", "charge-3"),
+            ),
+        )
+        ok_from = self._solo(
+            finding_id="finding-a2-from-to",
+            title="€12.00 from 9.00 to 12.00",
+            amount=Decimal("39.00"),
+            evidence=price_cites,
+            expression="9.00 + 12.00 + 18.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=price_steps,
+        )
+        self.assertEqual(ok_from.amount, Decimal("39.00"))
         # Non-safe short letter gap must refuse when sides disagree (A2).
         for text in (
             "€12.00 becomes 18",
             "€12.00 roughly 18",
             "€12.00 becomes 99",
+            "€12.00 then €18.00",
+            "€12.00 per €18.00",
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
@@ -5536,9 +5636,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
 
         cites, steps = self._november_trace()
         rng = random.Random(20261217)
-        count_nouns = (
-            "merchant",
-            "merchants",
+        # E4: charge-like nouns need N=3; merchant nouns need N=3; temporal unbound.
+        charge_nouns = (
             "charge",
             "charges",
             "payment",
@@ -5549,10 +5648,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "items",
             "transaction",
             "transactions",
-            "month",
-            "months",
-            "year",
-            "years",
             "account",
             "accounts",
             "card",
@@ -5560,31 +5655,27 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "service",
             "services",
         )
-        connectors = ("across", "per", "from", "to", "vs", "versus", "then")
+        merchant_nouns = ("merchant", "merchants")
+        temporal_nouns = ("month", "months", "year", "years", "day", "days")
         cases: list[str] = []
-        for noun in count_nouns:
+        for noun in charge_nouns:
+            cases.append(f"3 {noun} observed for €12.00")
+        for noun in merchant_nouns:
+            cases.append(f"3 {noun} observed for €12.00")
+        for noun in temporal_nouns:
             cases.append(f"Summary: 1 {noun}, €12.00")
             cases.append(f"3 {noun} observed for €12.00")
-        for conn in connectors:
-            if conn == "across":
-                cases.append("Total €39.00 across 3 charges")
-            elif conn == "per":
-                cases.append("Rate €12.00 per 1 month")
-            elif conn == "from":
-                cases.append("€12.00 from 9.00 to 12.00")
-            elif conn == "vs":
-                cases.append("€12.00 vs €18.00")
-            elif conn == "versus":
-                cases.append("€12.00 versus €18.00")
-            elif conn == "then":
-                cases.append("€12.00 then €18.00")
-            else:
-                cases.append("€9.00 to 12.00")
-        # Jittered count-noun positives.
+        cases.append("Total €39.00 across 3 charges")
+        cases.append("Rate €12.00 per 1 month")
+        cases.append("€12.00 vs €18.00")
+        cases.append("€12.00 versus €18.00")
+        # Jittered count-noun positives with matching N.
         for _ in range(40):
+            noun = rng.choice(charge_nouns + merchant_nouns)
+            cases.append(f"3 {noun} near €12.00")
+            tnoun = rng.choice(temporal_nouns)
             n = rng.choice(("1", "2", "3"))
-            noun = rng.choice(count_nouns)
-            cases.append(f"{n} {noun} near €12.00")
+            cases.append(f"{n} {tnoun} near €12.00")
         # Keep-accept equation shapes mixed in.
         cases.extend(
             [
@@ -5592,6 +5683,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 "€12+€18+€9=€39",
                 "12 + 18 + 9 = 39",
                 "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
+                "3 charges totalling €39.00",
             ]
         )
         for text in cases:
@@ -5606,6 +5698,401 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def _cafe_pair_cites_and_steps(self) -> tuple[
+        tuple[EvidenceCitation, ...], tuple[CalculationStep, ...]
+    ]:
+        cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Northline Transit",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        _, steps = self._november_trace()
+        return cites, steps
+
+    def test_e1_money_merchant_list_requires_evidence_pairs(self) -> None:
+        """E1: each list item must bind exact (merchant, amount) from evidence."""
+        cites, steps = self._cafe_pair_cites_and_steps()
+        refuse = (
+            "€12.00 at Cafe Alba and €39.00 at Cafe Alba",
+            "€18.00 at Cafe Alba and €12.00 at Northline Transit",
+            "€9.00 at Cafe Alba, €12.00 at Northline Transit, and €18.00 at Streamlight Media",
+            "€30.00 at Cafe Alba and €9.00 at Streamlight Media",
+        )
+        for text in refuse:
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-e1-refuse",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "adjacent" in msg
+                        or "list" in msg
+                        or "connector" in msg
+                        or "equation" in msg,
+                        msg=str(ctx.exception),
+                    )
+        ok_text = "€12.00 at Cafe Alba and €18.00 at Northline Transit"
+        for field, kwargs in (
+            ("title", {"title": ok_text}),
+            ("summary", {"summary": ok_text}),
+            ("labels", {"labels": (ok_text,)}),
+        ):
+            with self.subTest(ok_field=field):
+                ok = self._solo(
+                    finding_id="finding-e1-ok",
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                    **kwargs,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_e2_list_leading_label_and_trailing_period(self) -> None:
+        """E2: optional leading label and trailing period around lists."""
+        cites, steps = self._cafe_pair_cites_and_steps()
+        text = "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit."
+        for field, kwargs in (
+            ("title", {"title": text}),
+            ("summary", {"summary": text}),
+            ("labels", {"labels": (text,)}),
+        ):
+            with self.subTest(field=field):
+                ok = self._solo(
+                    finding_id="finding-e2-label",
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                    **kwargs,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_e3_merchant_names_with_lexicon_words_or_digits(self) -> None:
+        """E3: mask evidence merchant spans before lexicon/digit checks."""
+        cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total Foods",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Shop 99",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        _, steps = self._november_trace()
+        text = "€12.00 at Total Foods and €18.00 at Shop 99"
+        for field, kwargs in (
+            ("title", {"title": text}),
+            ("summary", {"summary": text}),
+            ("labels", {"labels": (text,)}),
+        ):
+            with self.subTest(field=field):
+                ok = self._solo(
+                    finding_id="finding-e3-ok",
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                    **kwargs,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+        # Unmatched digit-bearing merchant still refuses.
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-e3-unmatched",
+                title="€12.00 at Fake 99 and €18.00 at Shop 99",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+
+    def test_e4_count_n_and_total_bind_to_evidence(self) -> None:
+        """E4: count N and totalling/across money must match evidence."""
+        cites, steps = self._november_trace()
+        for text in (
+            "99 charges totalling €12.00",
+            "€12.00 across 99 charges",
+            "3 charges totalling €12.00",
+            "Counts: 2 services, amount €12.00",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-e4-refuse",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    self.assertIn("count", str(ctx.exception).lower())
+        for text in (
+            "3 charges totalling €39.00",
+            "Total €39.00 across 3 charges",
+        ):
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-e4-ok",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+        # Report: Counts: 2 services also refuses on the solo (1-cite) fixture.
+        with self.assertRaises(OnlyWhenFindingError) as solo_ctx:
+            self._solo(
+                finding_id="finding-e4-counts-solo",
+                title="Counts: 2 services, amount €12.00",
+            )
+        self.assertIn("count", str(solo_ctx.exception).lower())
+
+    def test_e5_from_to_requires_same_merchant_amounts(self) -> None:
+        """E5: drop per/then; from/to only for same-merchant cited amounts."""
+        cites, steps = self._november_trace()
+        for text in (
+            "€12.00 from 9.00 to 12.00",
+            "€12.00 then €18.00",
+            "€12.00 per €18.00",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-e5-refuse",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+        for text in ("€12.00 vs €18.00", "€12.00 versus €18.00", "€12.00 or €18.00"):
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-e5-vs",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+        price_cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Northline Transit",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        price_steps = (
+            CalculationStep(
+                op="addend",
+                label="a",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                row_ids=("charge-1",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="b",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=("charge-2",),
+            ),
+            CalculationStep(
+                op="addend",
+                label="c",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                row_ids=("charge-3",),
+            ),
+            CalculationStep(
+                op="sum",
+                label="t",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=("charge-1", "charge-2", "charge-3"),
+            ),
+        )
+        ok = self._solo(
+            finding_id="finding-e5-from-to",
+            title="€12.00 from 9.00 to 12.00",
+            amount=Decimal("39.00"),
+            evidence=price_cites,
+            expression="9.00 + 12.00 + 18.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=price_steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_e1_cited_pair_permutation_fuzz(self) -> None:
+        """E1 fuzz: ACCEPT only exact cited (merchant, amount) pairings."""
+        import itertools
+        import random
+
+        cites, steps = self._cafe_pair_cites_and_steps()
+        pairs = (
+            (Decimal("12.00"), "€12.00", "Cafe Alba"),
+            (Decimal("18.00"), "€18.00", "Northline Transit"),
+            (Decimal("9.00"), "€9.00", "Streamlight Media"),
+        )
+        preps = ("at", "from", "for", "on", "with")
+        seps = (", ", "; ", " and ", ", and ")
+        rng = random.Random(20261222)
+        accept = 0
+        refuse = 0
+        false_accept = 0
+        # Exact pairings (permutations of cited pairs) must ACCEPT.
+        for n_items in (2, 3):
+            for combo in itertools.permutations(range(3), n_items):
+                items = []
+                for idx in combo:
+                    _amt, token, merchant = pairs[idx]
+                    items.append(f"{token} {rng.choice(preps)} {merchant}")
+                text = rng.choice(seps).join(items)
+                try:
+                    self._solo(
+                        finding_id="finding-e1-perm-ok",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                    accept += 1
+                except OnlyWhenFindingError:
+                    self.fail(f"exact pairing refused: {text!r}")
+        # Mismatched merchant/amount pairings must never ACCEPT.
+        for _ in range(80):
+            n_items = rng.randint(2, 3)
+            amt_idxs = rng.sample(list(range(3)), n_items)
+            merch_idxs = rng.sample(list(range(3)), n_items)
+            # Force at least one mismatch.
+            if amt_idxs == merch_idxs:
+                merch_idxs = list(reversed(merch_idxs))
+                if amt_idxs == merch_idxs and n_items == 2:
+                    continue
+            items = []
+            for ai, mi in zip(amt_idxs, merch_idxs, strict=True):
+                _amt, token, _m = pairs[ai]
+                _a2, _t2, merchant = pairs[mi]
+                items.append(f"{token} {rng.choice(preps)} {merchant}")
+            text = rng.choice(seps).join(items)
+            # Skip accidental exact pairings.
+            exact = all(
+                amt_idxs[i] == merch_idxs[i] for i in range(n_items)
+            )
+            if exact:
+                continue
+            try:
+                self._solo(
+                    finding_id="finding-e1-perm-bad",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                false_accept += 1
+            except OnlyWhenFindingError:
+                refuse += 1
+        self.assertGreater(accept, 0)
+        self.assertEqual(
+            false_accept,
+            0,
+            msg=f"false ACCEPT={false_accept}; refused={refuse}",
+        )
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
