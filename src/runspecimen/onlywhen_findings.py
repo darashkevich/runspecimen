@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import AbstractSet, Any, Mapping, Sequence
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.onlywhen_csv import (
@@ -909,10 +909,18 @@ _PROSE_NUM_CANDIDATE_RE = re.compile(
     r"|"
     r"[0-9]+"
 )
+# Year is exactly 2 or 4 digits; ``(?!\d)`` so a match cannot end inside a
+# longer digit run (``10.25.999`` must not swallow amount digits).
 _PROSE_DATE_RE = re.compile(
-    r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b"
-    r"|\b[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4}\b"
-    r"|\b[0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4}\b"
+    r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])"
+    r"|\b[0-9]{1,2}\.[0-9]{1,2}\.(?:[0-9]{4}|[0-9]{2})(?![0-9])"
+    r"|\b[0-9]{1,2}/[0-9]{1,2}/(?:[0-9]{4}|[0-9]{2})(?![0-9])"
+)
+# Residual money shapes that must not remain after accounting for extracted
+# figures and exact citation/row-id tokens (parser-independent backstop).
+_RESIDUAL_MONEY_SHAPE_RE = re.compile(
+    r"[0-9]+[.,][0-9]{1,2}(?![0-9])"
+    r"|[0-9]{3,}[.,][0-9]"
 )
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
 _PROSE_DATE_SEPS = frozenset(".-/")
@@ -940,9 +948,7 @@ def _map_prose_currency_marker(marker: str) -> str:
         upper = key.upper()
         if upper in KNOWN_ISO4217_CODES:
             return upper
-        raise OnlyWhenFindingError(
-            f"unrecognized prose currency marker {marker!r}"
-        )
+        raise OnlyWhenFindingError("unrecognized prose currency marker")
     return mapped
 
 
@@ -1155,9 +1161,15 @@ def _prose_match_numeric_date_at(text: str, start: int) -> int | None:
     if run_len >= 4:
         y4_raw = int(text[year_start : year_start + 4])
 
+    # Exactly 2- or 4-digit years (or those lengths plus a glued money tail).
+    # A pure 3-digit year run (``10.25.999``) is never a date.
+    if run_len == 3:
+        return None
+
     for ylen in (4, 2):
         if run_len < ylen:
             continue
+        overflow = run_len - ylen
         y_raw = int(text[year_start : year_start + ylen])
         y = _prose_expand_year(y_raw, ylen=ylen)
         end = year_start + ylen
@@ -1167,7 +1179,14 @@ def _prose_match_numeric_date_at(text: str, start: int) -> int | None:
         )
         if parsed is None:
             continue
+        # Calendar-valid years only (2-digit expand → 20xx).
+        if not (1900 <= y <= 2100):
+            continue
         if not _prose_date_glue_or_boundary(text, end):
+            continue
+        # Overflow must be empty or long enough to be a glued amount, not a
+        # stolen single digit from ``999``.
+        if overflow not in {0} and overflow < 3:
             continue
         score = 0
         money_rest = _prose_remainder_looks_like_money(text, end)
@@ -1178,7 +1197,7 @@ def _prose_match_numeric_date_at(text: str, start: int) -> int | None:
         if money_rest:
             score += 10
             # Prefer leaving a longer money-looking digit run (999 vs 9).
-            score += min(run_len - ylen, 6)
+            score += min(overflow, 6)
         elif end == n or text[end].isspace() or (
             not text[end].isdigit() and text[end] not in _PROSE_DATE_GLUE_CHARS
         ):
@@ -1208,16 +1227,43 @@ def _prose_match_numeric_date_at(text: str, start: int) -> int | None:
     return candidates[0][1]
 
 
+def _prose_regex_date_is_calendar_valid(matched: str) -> bool:
+    """True when a ``_PROSE_DATE_RE`` hit is a real calendar day."""
+    iso = re.fullmatch(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", matched)
+    if iso is not None:
+        return (
+            _prose_try_calendar_date(
+                int(iso.group(1)), int(iso.group(2)), int(iso.group(3))
+            )
+            is not None
+        )
+    dotted = re.fullmatch(
+        r"([0-9]{1,2})[./]([0-9]{1,2})[./]([0-9]{4}|[0-9]{2})", matched
+    )
+    if dotted is None:
+        return False
+    a = int(dotted.group(1))
+    b = int(dotted.group(2))
+    y_raw = dotted.group(3)
+    y = _prose_expand_year(int(y_raw), ylen=len(y_raw))
+    return (
+        _prose_try_calendar_date(y, b, a) is not None
+        or _prose_try_calendar_date(y, a, b) is not None
+    )
+
+
 def _prose_date_spans(text: str) -> list[tuple[int, int]]:
     """Date spans that must not contribute digits to money candidates.
 
     Structurally peels ISO ``YYYY-MM-DD`` and numeric ``D.M.Y`` / ``M.D.Y`` /
     ``D/M/Y`` / ``D-M-Y`` (2- or 4-digit years), including when a money-shaped
     tail is glued without a clean boundary. Bounded ``_PROSE_DATE_RE`` hits
-    are included as a baseline.
+    are included as a baseline only when calendar-valid.
     """
     spans: list[tuple[int, int]] = [
-        (m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)
+        (m.start(), m.end())
+        for m in _PROSE_DATE_RE.finditer(text)
+        if _prose_regex_date_is_calendar_valid(m.group(0))
     ]
 
     def _covered(start: int, end: int) -> bool:
@@ -1266,11 +1312,12 @@ def _prose_number_is_money_shaped(body: str) -> bool:
 
 
 def _prose_letter_code_is_marker(code: str) -> bool:
-    """True when a 3-letter token is a currency marker (known or unknown UPPER)."""
-    if code.upper() in KNOWN_ISO4217_CODES:
-        return True
-    # Unknown uppercase ISO-looking tokens must not degrade to bare money.
-    return len(code) == 3 and code.isalpha() and code.isupper()
+    """True when a 3-letter token is a real ISO 4217 currency marker.
+
+    Only codes in ``KNOWN_ISO4217_CODES`` count. Identifier fragments such as
+    ``INV`` must not be treated as currency (``ref INV-2026-0042: €12.00``).
+    """
+    return code.upper() in KNOWN_ISO4217_CODES
 
 
 def _prose_currency_at(text: str, index: int, *, facing: str) -> tuple[str, int, int] | None:
@@ -1607,13 +1654,19 @@ def _expand_prose_money_token(
         hit = _prose_currency_at(text, cursor, facing="right")
         if hit is not None:
             raw, _m_start, m_end = hit
+            after = _prose_skip_space_right(text, m_end)
+            digits_follow = after < len(text) and text[after].isdigit()
             if markers:
-                after = _prose_skip_space_right(text, m_end)
-                if after < len(text) and text[after].isdigit():
+                if digits_follow:
+                    # Next amount owns this marker (``€12.00 €999.00``).
                     break
                 raise OnlyWhenFindingError(
                     "free prose money figure mixes currency markers"
                 )
+            if digits_follow:
+                # Do not steal a following amount's marker
+                # (``order #A-12345 €12.00``).
+                break
             markers.append(raw)
             end = m_end
             growing = True
@@ -1640,16 +1693,25 @@ def _expand_prose_money_token(
 
 
 def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
-    """Extract ``(amount, currency_or_None)`` from free prose (fail closed).
+    """Extract ``(amount, currency_or_None)`` from free prose (fail closed)."""
+    figures, _covered = _extract_prose_money_figures(text)
+    return figures
+
+
+def _extract_prose_money_figures(
+    text: str,
+) -> tuple[list[tuple[Decimal, str | None]], list[tuple[int, int]]]:
+    """Extract money figures and their covered spans from free prose.
 
     Builds structural money tokens around ASCII number candidates: optional
     signs and currency markers on either side (any order). Any sign refuses.
 
     Scans the **NFKC-normalized** form of ``text`` (same surface as the prose
     allowlist) so compatibility hyphens cannot bypass sign detection.
+    Returns ``(figures, covered_spans)`` on the NFKC surface.
     """
     if not isinstance(text, str) or not text:
-        return []
+        return [], []
 
     text = unicodedata.normalize("NFKC", text)
 
@@ -1820,7 +1882,97 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
 
         out.append((_parse_prose_money_number_body(body), currency))
 
-    return out
+    return out, covered
+
+
+def _mask_exact_allowed_id_tokens(
+    text: str, allowed_ids: AbstractSet[str]
+) -> str:
+    """Blank tokens that exactly equal an allowed citation/row id."""
+    if not allowed_ids or not text:
+        return text
+    chars = list(text)
+    # Tokenize on runs of letters / digits / underscore / hyphen so ids such
+    # as ``charge-1`` match as a single token.
+    for match in re.finditer(r"[A-Za-z0-9_-]+", text):
+        token = match.group(0)
+        if token in allowed_ids:
+            for i in range(match.start(), match.end()):
+                chars[i] = " "
+    return "".join(chars)
+
+
+def _blank_intentional_non_money_shapes(text: str, chars: list[str]) -> None:
+    """Blank version / bare letter-hyphen id amounts that are not money.
+
+    These are intentional non-money shapes (``version 1.00``, ``charge-99.00``).
+    The residual backstop must not refuse them, while still catching amounts
+    that date/id peeling failed to surface.
+    """
+    for match in _PROSE_NUM_CANDIDATE_RE.finditer(text):
+        start, end = match.start(), match.end()
+        body = match.group(0)
+        if not _prose_number_is_money_shaped(body):
+            continue
+        if _prose_version_context(text, start):
+            for i in range(start, end):
+                chars[i] = " "
+            continue
+        if start <= 0 or text[start - 1] not in _PROSE_SIGN_CHARS:
+            continue
+        hy = start - 1
+        if unicodedata.normalize("NFKC", text[hy]) != "-":
+            continue
+        if hy <= 0 or not (text[hy - 1].isalnum() or text[hy - 1] == "_"):
+            continue
+        cur_hit = _prose_currency_at(text, hy, facing="left")
+        if cur_hit is not None and cur_hit[2] == hy:
+            continue
+        cursor = _prose_skip_space_right(text, end)
+        if cursor < len(text) and _prose_currency_at(
+            text, cursor, facing="right"
+        ) is not None:
+            # ``Refund-999.00 USD`` — real money; leave for residual/extraction.
+            continue
+        for i in range(start, end):
+            chars[i] = " "
+
+
+def _assert_no_residual_money_shapes(
+    text: str,
+    *,
+    covered: Sequence[tuple[int, int]],
+    allowed_ids: AbstractSet[str],
+    label: str,
+) -> None:
+    """Parser-independent backstop: refuse leftover money-shaped residue.
+
+    After extraction, blank the covered money spans, bounded calendar-valid
+    date regex hits (never glued amount tails), intentional non-money shapes
+    (version / bare id-hyphen amounts), and tokens that exactly equal allowed
+    citation/row ids. If the remainder still matches a money shape, refuse
+    fail-closed — independent of structural date peel choices.
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    chars = list(nfkc)
+    for start, end in covered:
+        for i in range(max(0, start), min(end, len(chars))):
+            chars[i] = " "
+    # Only ``_PROSE_DATE_RE`` (strict year length + ``(?!\d)``) — not the
+    # structural peeler — so a peel that swallowed amount digits cannot hide
+    # them from this backstop.
+    for match in _PROSE_DATE_RE.finditer(nfkc):
+        if not _prose_regex_date_is_calendar_valid(match.group(0)):
+            continue
+        for i in range(match.start(), match.end()):
+            chars[i] = " "
+    _blank_intentional_non_money_shapes(nfkc, chars)
+    residual = _mask_exact_allowed_id_tokens("".join(chars), allowed_ids)
+    if _RESIDUAL_MONEY_SHAPE_RE.search(residual) is not None:
+        raise OnlyWhenFindingError(
+            f"{label} contains a residual money figure that does not match "
+            "finding.amount or any cited evidence amount"
+        )
 
 
 def _assert_prose_money_figures(finding: Finding) -> None:
@@ -1830,6 +1982,9 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     findings (with or without a structured ``amount``). Hedging words are
     allowed; mismatched money figures refuse. When a currency marker is
     present in prose it must match ``finding.currency``.
+
+    After extraction, a parser-independent residual money-shape backstop
+    refuses leftover money-like residue even when the date/id parser skipped it.
     """
     if finding.certainty not in {
         CERTAINTY_OBSERVED,
@@ -1840,6 +1995,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     allowed = {cite.amount for cite in finding.evidence}
     if finding.amount is not None:
         allowed.add(finding.amount)
+    allowed_ids = {cite.row_id for cite in finding.evidence}
     fields: list[tuple[str, str]] = [
         ("title", finding.title),
         ("summary", finding.summary),
@@ -1850,7 +2006,8 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     for index, step in enumerate(finding.calculation.steps):
         fields.append((f"calculation.steps[{index}].label", step.label))
     for label, text in fields:
-        for figure, prose_currency in _money_figures_in_text(text):
+        figures, covered = _extract_prose_money_figures(text)
+        for figure, prose_currency in figures:
             if (
                 prose_currency is not None
                 and prose_currency != finding.currency
@@ -1864,6 +2021,12 @@ def _assert_prose_money_figures(finding: Finding) -> None:
                     f"{label} contains a money figure that does not match "
                     "finding.amount or any cited evidence amount"
                 )
+        _assert_no_residual_money_shapes(
+            text,
+            covered=covered,
+            allowed_ids=allowed_ids,
+            label=label,
+        )
 
 
 def _assert_finding_invariants(finding: Finding) -> None:

@@ -2761,12 +2761,20 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                 self.assertIn("currency", str(ctx.exception).lower())
 
     def test_p3_residual_unknown_codes_and_yen_symbols(self) -> None:
-        """P3-residual: unknown UPPER codes refuse; ¥/₹/₩ bind (not bare)."""
-        for text in ("XYZ 12.00", "BTC12.00", "AAA 12.00"):
-            with self.subTest(text=text):
-                with self.assertRaises(OnlyWhenFindingError) as ctx:
-                    _money_figures_in_text(text)
-                self.assertIn("unrecognized", str(ctx.exception).lower())
+        """P3-residual: unknown UPPER is not a marker; ¥/₹/₩ bind (not bare)."""
+        # Only real ISO codes are markers; XYZ/BTC/AAA extract as bare money.
+        self.assertEqual(
+            _money_figures_in_text("XYZ 12.00"),
+            [(Decimal("12.00"), None)],
+        )
+        self.assertEqual(
+            _money_figures_in_text("BTC12.00"),
+            [(Decimal("12.00"), None)],
+        )
+        self.assertEqual(
+            _money_figures_in_text("AAA 12.00"),
+            [(Decimal("12.00"), None)],
+        )
 
         self.assertEqual(
             _money_figures_in_text("¥12.00"),
@@ -3083,6 +3091,133 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         _assert_exc_amount_free(
                             self, ctx.exception, "999.00", "999,00"
                         )
+
+    def test_p2a_residual_backstop_and_letter_prefix_dates(self) -> None:
+        """P2-a: date boundary + residual backstop refuse hidden 999.00."""
+        for title in (
+            "ref23.10.25.999.00",
+            "id20.4.21.999.00",
+            "ref15/5/25/999.00",
+        ):
+            with self.subTest(title=title):
+                figs = _money_figures_in_text(title)
+                self.assertIn(Decimal("999.00"), {fig for fig, _ in figs})
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(finding_id="finding-p2a-prefix", title=title)
+                self.assertIn("money figure", str(ctx.exception).lower())
+                _assert_exc_amount_free(self, ctx.exception, "999.00")
+
+    def test_p2a_seeded_fuzz_no_accept_empty_when_999_present(self) -> None:
+        """P2-a: seeded fuzz (≥3000) never ACCEPTS empty against 12.00 with 999."""
+        import random
+
+        rng = random.Random(20261215)
+        dates = (
+            "23.10.25",
+            "23.10.2025",
+            "20.4.21",
+            "20.04.2021",
+            "15/5/25",
+            "15/05/2025",
+            "12.11.26",
+            "12.11.2026",
+            "12/11/26",
+            "12/11/2026",
+            "11/12/2026",
+            "2026-11-12",
+            "01.02.26",
+            "01.02.2026",
+            "5.6.25",
+            "5.6.2025",
+            "5/6/25",
+            "05-06-2025",
+            "2025-04-20",
+            "10.25.2024",
+        )
+        separators = ("", "\u00a0", "\u2009", ".", "-", "/", ",", ":", " ")
+        prefixes = ("ref", "id", "x", "ord", "inv", "n", "a", "z")
+        amounts = ("999.00", "999.0", "999,00", "999,0")
+        currency_affixes = (
+            ("", ""),
+            ("€", ""),
+            ("$", ""),
+            ("EUR ", ""),
+            ("", " EUR"),
+            ("", " USD"),
+            ("USD ", ""),
+            ("£", ""),
+        )
+        cases: list[str] = []
+        # Deterministic cartesian sample until well past 3000 unique strings.
+        seen: set[str] = set()
+        while len(seen) < 3200:
+            prefix = rng.choice(prefixes)
+            date = rng.choice(dates)
+            sep = rng.choice(separators)
+            amount = rng.choice(amounts)
+            cur_pre, cur_suf = rng.choice(currency_affixes)
+            # Letter prefix glued or spaced before the date.
+            glue = rng.choice(("", " ", "-", "_"))
+            text = f"{prefix}{glue}{date}{sep}{cur_pre}{amount}{cur_suf}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        self.assertGreaterEqual(len(cases), 3000)
+
+        accept_empty = 0
+        for text in cases:
+            try:
+                self._solo(finding_id="finding-p2a-fuzz", title=text)
+            except OnlyWhenFindingError:
+                continue
+            accept_empty += 1
+        self.assertEqual(
+            accept_empty,
+            0,
+            msg=f"ACCEPT_EMPTY count={accept_empty} of {len(cases)}",
+        )
+
+    def test_p2b_iso_only_markers_and_identifier_hyphens(self) -> None:
+        """P2-b: INV/order ids accept; Refund-999.00 USD still refused."""
+        for title in (
+            "Paid EUR 12.00 on 2026-11-12.",
+            "on 12.11.2026, €12.00 was charged",
+            "ref INV-2026-0042: €12.00",
+            "order #A-12345 €12.00",
+        ):
+            with self.subTest(title=title):
+                ok = self._solo(finding_id="finding-p2b-ok", title=title)
+                self.assertEqual(ok.amount, Decimal("12.00"))
+                figs = _money_figures_in_text(title)
+                self.assertEqual(figs, [(Decimal("12.00"), "EUR")])
+
+        # Identifier-hyphen money with following currency remains money.
+        figs = _money_figures_in_text("Refund-999.00 USD")
+        self.assertEqual(figs, [(Decimal("999.00"), "USD")])
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p2b-refund",
+                title="Refund-999.00 USD",
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "money figure" in msg or "currency" in msg,
+            msg=f"unexpected refusal: {ctx.exception}",
+        )
+        _assert_exc_amount_free(self, ctx.exception, "999.00")
+
+    def test_p3_unrecognized_marker_message_is_generic(self) -> None:
+        """P3: unrecognized-marker refusals must not echo the token."""
+        # Force the mapper path via a known symbol table miss that still
+        # reaches ``_map_prose_currency_marker`` only for real markers; the
+        # public message stays generic when raised.
+        from runspecimen.onlywhen_findings import _map_prose_currency_marker
+
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _map_prose_currency_marker("XYZ")
+        msg = str(ctx.exception)
+        self.assertIn("unrecognized prose currency marker", msg)
+        self.assertNotIn("XYZ", msg)
 
     def test_p3_parse_and_mixed_marker_messages_are_amount_free(self) -> None:
         """P3: ambiguous / invalid / mixed-marker refusals must not echo figures."""
