@@ -4908,6 +4908,874 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             )
         self.assertIn("inconsistent money token stream", str(ctx.exception))
 
+    def test_codex_p2_p3_ship_blockers_refuse(self) -> None:
+        """Codex review of 347c8c7: P2-1..P2-7 and P3-1..P3-3 must REFUSE."""
+        import dataclasses
+
+        cites, steps = self._cafe_pair_cites_and_steps()
+        sum_only = (
+            CalculationStep(
+                op="sum",
+                label="t",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=("charge-1", "charge-2", "charge-3"),
+            ),
+        )
+        # P2-1 / P2-2 / P2-3 / P3-1 with november/cafe evidence.
+        for text in (
+            "2 times €12.00 + €18.00 + €9.00 = €39.00",
+            "3 charges totalling €12.00 vs €39.00 last month",
+            "3 charges totalled €12.00",
+            "Große Straße, weiße Straße, Außenstelle: Cafe Alba 9999",
+            "12 + 18 + 9 = 39 +",
+            "=",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-codex-p2",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+        # P2-2 sum-only false equation.
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-codex-p2-2",
+                title="45 + 54 = 99",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="45 + 54 = 99",
+                result_amount=Decimal("39.00"),
+                steps=sum_only,
+            )
+        # P2-4 / P2-7 solo.
+        for text in (
+            "Invoice (42)",
+            "Order [42]",
+            "(Refund-12.00 EUR)-",
+            "Paid 2026-11-12 +€12.00",
+            "€12.00 =",
+        ):
+            with self.subTest(solo=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(finding_id="finding-codex-solo", title=text)
+        # P2-5 digit-only merchant must not blank Invoice #365.
+        cite365 = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="365",
+            date="2026-11-01",
+            source_relpath=self.source,
+        )
+        for text in ("Invoice #365", "Invoice #365 €12.00"):
+            with self.subTest(m365=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-codex-365",
+                        title=text,
+                        evidence=(cite365,),
+                    )
+        # P3-2: length / None before money extraction.
+        base = self._solo(finding_id="finding-codex-base")
+        with self.assertRaises(OnlyWhenFindingError) as long_ctx:
+            dataclasses.replace(base, summary=("x" * 16385) + " 999.00 EUR")
+        self.assertIn("max length", str(long_ctx.exception).lower())
+        with self.assertRaises(OnlyWhenFindingError) as none_ctx:
+            dataclasses.replace(base, summary=None)  # type: ignore[arg-type]
+        self.assertIn("non-empty string", str(none_ctx.exception).lower())
+        # P3-3: oversized figure must not leak through chained errors.
+        with self.assertRaises(OnlyWhenFindingError) as huge_ctx:
+            self._solo(
+                finding_id="finding-codex-huge",
+                title="Paid €123456789012345678901234567.89",
+            )
+        blob = str(huge_ctx.exception)
+        if huge_ctx.exception.__cause__ is not None:
+            blob += str(huge_ctx.exception.__cause__)
+        self.assertNotIn("123456789012345678901234567", blob)
+
+    def test_p2_dense_prose_near_cap_not_quadratic(self) -> None:
+        """P2: dense ~16 KiB inputs stay near-linear (version/date precompute)."""
+        import time
+
+        cites, steps = self._november_trace()
+        patterns = (
+            "12=12 ",
+            "v1.2.3 ",
+            "(42) ",
+            "#365 ",
+            "12.00 + ",
+        )
+        for pattern in patterns:
+            text = (pattern * 3000)[:16384]
+            self.assertLessEqual(len(text), 16384)
+            t0 = time.perf_counter()
+            with self.assertRaises(OnlyWhenFindingError):
+                self._solo(
+                    finding_id="finding-p2-dense-cpu",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+            elapsed = time.perf_counter() - t0
+            with self.subTest(pattern=pattern, elapsed=elapsed):
+                # Generous CI bound; af76030 took 1.5–3.7s on these shapes.
+                self.assertLess(
+                    elapsed,
+                    2.0,
+                    f"{pattern!r} scan too slow ({elapsed:.3f}s); "
+                    "per-token prefix rescans must be precomputed",
+                )
+
+    def test_p2_claimed_total_structural_binder_refuse_variants(self) -> None:
+        """P2: structural total binder catches WS/hedge/inflection variants."""
+        cites, steps = self._november_trace()
+        refuse = (
+            "Charges totalling €12.00",
+            "Totalling €12.00",
+            "Total €12.00",
+            "In total €12.00",
+            "Sum €12.00",
+            "Charges totaling €12.00",
+            "Charges totalled €12.00",
+            "Totals €12.00",
+            "Charges came to €12.00",
+            "Charges came  to €12.00",
+            "Charges comes to €12.00",
+            "Charges coming to €12.00",
+            "Charges come to €12.00",
+            "Charges came to only €12.00",
+            "Charges came to about €12.00",
+            "Charges came to roughly €12.00",
+            "Charges came to exactly €12.00",
+            "Charges came to just €12.00",
+            "Charges amounts to €12.00",
+            "Charges amounting to €12.00",
+            "Charges adds up to €12.00",
+            "Charges add up to €12.00",
+            "Charges added up to €12.00",
+            "Charges adding up to €12.00",
+            "Charges equals €12.00",
+            "Charges equal to €12.00",
+            "Charges works out to €12.00",
+            "Charges worked out to €12.00",
+            "Charges is a total of €12.00",
+            "Charges tally €12.00",
+            "Charges overall €12.00",
+            "Charges in all €12.00",
+        )
+        for text in refuse:
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-p2-struct-refuse",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    self.assertIn("total", str(ctx.exception).lower())
+
+    def test_p2_total_label_colon_still_binds(self) -> None:
+        """P2/P3: ``Total:`` / ``Total::`` / ``Total [€12]`` still bind."""
+        cites, steps = self._november_trace()
+        refuse = (
+            "Total: €12.00",
+            "Total:€12.00",
+            "Sum: €12.00",
+            "Altogether: €12.00",
+            "Overall: €12.00",
+            "Total:: €12.00",
+            "Total: : €12.00",
+            "Total [€12.00]",
+        )
+        for text in refuse:
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2-colon-refuse",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                self.assertIn("total", str(ctx.exception).lower())
+        ok = self._solo(
+            finding_id="finding-p2-colon-ok",
+            title="Total: €39.00",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_p2_postfix_soft_break_independent_short_fragments(self) -> None:
+        """P2: independent short-fragment postfix; multi-lemma never suppresses."""
+        cites, steps = self._november_trace()
+        accept = (
+            "Cafe Alba charged €12.00. Altogether this month looked ordinary.",
+            "Cafe Alba charged €12.00. Overall the receipts look fine.",
+            "Cafe Alba charged €12.00. Combined notes were archived.",
+            "Paid €12.00. In total we discussed the audit later.",
+            "Paid €12.00; overall the team agreed next steps.",
+            "Paid €12.00 (overall notes only, no sum claimed).",
+            "€12.00. Sum of unrelated commentary follows here.",
+            "Cafe Alba: €12.00",
+            "Charges: Cafe Alba €12.00",
+            "€39. In total!",
+        )
+        for text in accept:
+            with self.subTest(ok=text):
+                if text.startswith(("Cafe Alba:", "Charges:")):
+                    ok = self._solo(
+                        finding_id="finding-p2-soft-ok-solo",
+                        title=text,
+                    )
+                    self.assertEqual(ok.amount, Decimal("12.00"))
+                else:
+                    ok = self._solo(
+                        finding_id="finding-p2-soft-ok",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                    self.assertEqual(ok.amount, Decimal("39.00"))
+        refuse = (
+            "€12.00. in total",
+            "€12.00; in total",
+            "€12.00 (in total)",
+            "€12.00, in total",
+            "€12.00. Overall fine. In total.",
+            "€12.00. Notes only. In total.",
+            "€12.00. Sum later. Total.",
+            "€12.00 (overall notes; in total)",
+            "€12.00. in total!",
+            "€12.00. in total?",
+            '€12.00. in total"',
+            "€12.00 [in total]",
+            "€12.00 [total]",
+            "€12.00 (in total, roughly)",
+            "Total (€12.00)",
+            "Total ([€12.00])",
+            # Premodifier / determiner soft-break claims (fail closed).
+            "€12.00. grand total",
+            "€12.00. net total",
+            "€12.00. running total",
+            "€12.00. final total",
+            "€12.00. monthly total",
+            "€12.00. it's total",
+            "€12.00. its total",
+            # Short claim phrases: lemma need not be the final content word.
+            "€12.00. total spent",
+            "€12.00. total paid",
+            "€12.00. total charges",
+            "€12.00. sum owed",
+            "€12.00 (total cost)",
+            "€12.00. overall spend",
+            "€12.00. the total amount",
+            "€12.00. total for November",
+            # Hedge stuffing must not push past content-word caps.
+            "€12.00 roughly about nearly exactly just total",
+            "€12.00 (in total roughly about nearly)",
+            # Single-letter merchant A must not blank stopword ``a``.
+            "€12.00. a total",
+        )
+        for text in refuse:
+            with self.subTest(refuse=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-p2-soft-refuse",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+
+    def test_p2_postfix_premodifier_hedge_merchant_corpus(self) -> None:
+        """Table-driven corpus: premodifiers, hedge caps, merchant stopwords."""
+        cites, steps = self._november_trace()
+        rows = (
+            ("ACCEPT", "Cafe Alba charged €12.00. Overall the receipts look fine."),
+            ("ACCEPT", "Cafe Alba charged €12.00. The receipts look fine overall."),
+            ("ACCEPT", "Paid €12.00. In total we discussed the audit later."),
+            ("ACCEPT", "Paid €12.00 (overall notes only, no sum claimed)."),
+            ("ACCEPT", "Cafe Alba charged €12.00. Altogether this month looked ordinary."),
+            ("ACCEPT", "€12.00. Sum of unrelated commentary follows here."),
+            ("ACCEPT", "€39. In total!"),
+            ("ACCEPT", "Cafe Alba: €12.00"),
+            ("ACCEPT", "Charges: Cafe Alba €12.00"),
+            ("ACCEPT", "Total: €39.00"),
+            ("REFUSE", "Includes €12.00 + €18.00 in November"),
+            ("REFUSE", "€12.00. grand total"),
+            ("REFUSE", "€12.00. net total"),
+            ("REFUSE", "€12.00. running total"),
+            ("REFUSE", "€12.00. final total"),
+            ("REFUSE", "€12.00. monthly total"),
+            ("REFUSE", "€12.00. it's total"),
+            ("REFUSE", "€12.00. its total"),
+            ("REFUSE", "€12.00. total spent"),
+            ("REFUSE", "€12.00. total paid"),
+            ("REFUSE", "€12.00. total charges"),
+            ("REFUSE", "€12.00. sum owed"),
+            ("REFUSE", "€12.00 (total cost)"),
+            ("REFUSE", "€12.00. overall spend"),
+            ("REFUSE", "€12.00. the total amount"),
+            ("REFUSE", "€12.00. total for November"),
+            ("REFUSE", "€12.00 roughly about nearly exactly just total"),
+            ("REFUSE", "€12.00 (in total roughly about nearly)"),
+            ("REFUSE", "€12.00. a total"),
+            ("REFUSE", "€12.00. Overall fine. In total."),
+            ("REFUSE", "€12.00. in total"),
+            ("REFUSE", "Total: €12.00"),
+            ("REFUSE", "Charges totalling €12.00"),
+            ("REFUSE", "Charges came to €12.00"),
+            ("REFUSE", "€12.00 + €18.00 + €9.00 = €12.00"),
+        )
+        for expect, text in rows:
+            with self.subTest(expect=expect, text=text):
+                if text.startswith(("Cafe Alba:", "Charges: Cafe Alba")):
+                    if expect == "ACCEPT":
+                        ok = self._solo(
+                            finding_id="finding-corpus-solo",
+                            title=text,
+                        )
+                        self.assertEqual(ok.amount, Decimal("12.00"))
+                    else:
+                        with self.assertRaises(OnlyWhenFindingError):
+                            self._solo(
+                                finding_id="finding-corpus-solo-refuse",
+                                title=text,
+                            )
+                    continue
+                if expect == "ACCEPT":
+                    ok = self._solo(
+                        finding_id="finding-corpus-ok",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                    self.assertEqual(ok.amount, Decimal("39.00"))
+                else:
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-corpus-refuse",
+                            title=text,
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                        )
+        # E3: merchant alias ``Total Foods`` must not bind as total-intent.
+        foods = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total Foods",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Shop 99",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        ok = self._solo(
+            finding_id="finding-corpus-foods",
+            title="€12.00 at Total Foods and €18.00 at Shop 99",
+            amount=Decimal("39.00"),
+            evidence=foods,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+        # Stopword merchant alias ``a`` must not suppress ``a total``.
+        stop_cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="a",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="B",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="C",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-stopword-merchant",
+                title="€12.00. a total",
+                amount=Decimal("39.00"),
+                evidence=stop_cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        # Hard total-token bound: hedge stuffing fails closed (still binds).
+        hedge25 = "€12.00 " + ("roughly " * 25) + "total"
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-hedge25",
+                title=hedge25,
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        soft_hedge = ("€12.00. total " + ("roughly " * 24)).rstrip()
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-soft-hedge24",
+                title=soft_hedge,
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        # Multi-word ``Total Foods`` still masks the merchant name (E3) and
+        # leaves a lone ``total`` claim binding; solo charged line ACCEPTS.
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-foods-lone-total",
+                title="€12.00. total",
+                amount=Decimal("39.00"),
+                evidence=foods,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        solo_foods = self._solo(
+            finding_id="finding-corpus-foods-charged",
+            title="Total Foods charged €12.00",
+            amount=Decimal("12.00"),
+            evidence=(foods[0],),
+            expression="12.00 = 12.00",
+            result_amount=Decimal("12.00"),
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label="solo",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=("charge-1",),
+                ),
+            ),
+        )
+        self.assertEqual(solo_foods.amount, Decimal("12.00"))
+        # P3 intentional: true €39 total plus a later €12 merchant line is
+        # still refused by the adjacent/equation-chain gate. Narrow accept is
+        # not safe without loosening that gate generally.
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-p3-eq-chain",
+                title="€39 in total. Cafe Alba €12.00. Overall ok.",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+
+    def test_p1_total_lemma_merchant_alias_never_masks_lemma(self) -> None:
+        """P1: single-token total-intent merchant aliases must not blank lemmas."""
+        steps = self._november_trace()[1]
+        lemma_rows = (
+            ("Total", ("Total: €12.00", "€12.00. total", "€12.00. total spent")),
+            ("Sum", ("Sum: €12.00",)),
+            ("Overall", ("€12.00. overall spend",)),
+            ("Altogether", ("€12.00. altogether",)),
+            ("Combined", ("€12.00. combined",)),
+            ("Tally", ("€12.00. tally",)),
+            ("Aggregate", ("€12.00. aggregate",)),
+            ("Totalling", ("Charges totalling €12.00",)),
+        )
+        for alias, titles in lemma_rows:
+            cites = (
+                EvidenceCitation(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-01",
+                    source_relpath=self.source,
+                ),
+                EvidenceCitation(
+                    row_id="charge-2",
+                    amount=Decimal("18.00"),
+                    currency="EUR",
+                    merchant_alias="B",
+                    date="2026-11-02",
+                    source_relpath=self.source,
+                ),
+                EvidenceCitation(
+                    row_id="charge-3",
+                    amount=Decimal("9.00"),
+                    currency="EUR",
+                    merchant_alias="C",
+                    date="2026-11-03",
+                    source_relpath=self.source,
+                ),
+            )
+            for text in titles:
+                with self.subTest(alias=alias, text=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-lemma-merchant-refuse",
+                            title=text,
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                        )
+
+    def test_p3_solo_merchant_named_total_accepts_matching_cite(self) -> None:
+        """P3 coverage: genuine solo merchant ``Total`` + €12 cite can ACCEPT.
+
+        Inert lemma-alias masking must not block ordinary merchant mentions when
+        the single cited charge matches. Multi-cite 12+18+9=39 with a lone €12
+        figure remains the mismatch REFUSE control.
+        """
+        solo_cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Total",
+            date="2026-11-01",
+            source_relpath=self.source,
+        )
+        solo_step = CalculationStep(
+            op="sum",
+            label="solo",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            row_ids=("charge-1",),
+        )
+        accept = (
+            "Total charged €12.00",
+            "Paid €12.00 at Total",
+            "Total: €12.00",
+            "Observation at Total for November dining",
+        )
+        for text in accept:
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-solo-total-ok",
+                    title=text,
+                    amount=Decimal("12.00"),
+                    evidence=(solo_cite,),
+                    expression="12.00 = 12.00",
+                    result_amount=Decimal("12.00"),
+                    steps=(solo_step,),
+                )
+                self.assertEqual(ok.amount, Decimal("12.00"))
+        # Multi-cite mismatch: €12 prose vs evidence sum 39.
+        multi_cites, multi_steps = self._november_trace()
+        # First cite merchant is ``A`` in november_trace; rebuild with ``Total``.
+        multi_cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            multi_cites[1],
+            multi_cites[2],
+        )
+        refuse_mismatch = (
+            "Total charged €12.00",
+            "Paid €12.00 at Total",
+            "Total: €12.00",
+        )
+        for text in refuse_mismatch:
+            with self.subTest(refuse=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-solo-total-mismatch",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=multi_cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=multi_steps,
+                    )
+
+    def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
+        """Adversarial matrix: terminators × hedges × multi-lemma sentences."""
+        cites, steps = self._november_trace()
+        terminators = ("!", "?", '"', "]", ")", ",", "…", "'")
+        hedges = ("roughly", "approximately", "about")
+        # Short fragment + terminator must refuse.
+        for term in terminators:
+            for phrase in ("in total", "total", "altogether"):
+                text = f"€12.00. {phrase}{term}"
+                with self.subTest(refuse_term=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-adv-term",
+                            title=text,
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                        )
+        # Hedge after lemma inside a soft-break fragment must refuse.
+        for hedge in hedges:
+            text = f"€12.00 (in total, {hedge})"
+            with self.subTest(refuse_hedge=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-adv-hedge",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+        # Multi-lemma: early non-binding lemma must not suppress a later bind.
+        for text in (
+            "€12.00. Overall fine. In total.",
+            "€12.00. Altogether later. Total.",
+            "€12.00. Combined notes. Altogether.",
+        ):
+            with self.subTest(refuse_multi=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-adv-multi",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+        # Longer ordinary sentences still accept.
+        for text in (
+            "Cafe Alba charged €12.00. Overall the receipts look fine.",
+            "Paid €12.00 (overall notes only, no sum claimed).",
+        ):
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-adv-ok",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_p2_postfix_total_intent_binds_evidence(self) -> None:
+        """P2: money then total-intent (``€12 in total``) binds to evidence sum."""
+        cites, steps = self._november_trace()
+        refuse = (
+            "€12 in total",
+            "€12 total",
+            "12.00 EUR in total",
+            "€12.00 altogether",
+            "€12.00 overall",
+            "€12.00 in all",
+            "€12.00 combined",
+            "€12.00 all told",
+            "€12.00; in total",
+            "€12.00. in total",
+            "€12.00 (in total)",
+            "€12.00, in total",
+        )
+        for text in refuse:
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-p2-postfix-refuse",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    self.assertIn("total", str(ctx.exception).lower())
+        ok = self._solo(
+            finding_id="finding-p2-postfix-ok",
+            title="€39 in total",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+        # Single-row charged line stays accepted (no total-intent after money).
+        solo = self._solo(
+            finding_id="finding-p2-postfix-solo",
+            title="Cafe Alba charged €12.00",
+        )
+        self.assertEqual(solo.amount, Decimal("12.00"))
+
+    def test_p3_total_bind_window_extends_past_four_hedges(self) -> None:
+        """P3: clause-bounded window (cap 12) catches 5+ hedge tokens."""
+        cites, steps = self._november_trace()
+        refuse = (
+            "Charges came to only about roughly exactly just €12.00",
+            "Charges came to only about roughly exactly just nearly €12.00",
+            "Charges came to only about roughly exactly just nearly effectively €12.00",
+        )
+        for text in refuse:
+            with self.subTest(text=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p3-hedge-window",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                self.assertIn("total", str(ctx.exception).lower())
+
+    def test_p2_claimed_total_structural_binder_keep_accepts(self) -> None:
+        """P2: structural binder keep-accepts + non-money ordinary prose."""
+        cites, steps = self._november_trace()
+        for text in (
+            "3 charges totalling €39",
+            "Total €39 across 3 charges",
+            "€12+€18+€9=€39",
+            "Charges came to €39",
+            "Charges came to about €39",
+            "€39 in total",
+        ):
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-p2-struct-ok",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+        # Ordinary prose: total-intent lemmas without a money figure.
+        for text in (
+            "Came to my attention regarding Cafe Alba",
+            "The word equals appears here",
+        ):
+            with self.subTest(ordinary=text):
+                ok = self._solo(finding_id="finding-p2-struct-ordinary", title=text)
+                self.assertEqual(ok.amount, Decimal("12.00"))
+        # E3 merchant mask still wins over total*.
+        foods = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total Foods",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Shop 99",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        ok = self._solo(
+            finding_id="finding-p2-struct-foods",
+            title="€12.00 at Total Foods and €18.00 at Shop 99",
+            amount=Decimal("39.00"),
+            evidence=foods,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+
     def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
         """P3: documented fail-closed residuals stay refused."""
         for title in (
