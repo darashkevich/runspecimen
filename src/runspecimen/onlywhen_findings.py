@@ -345,6 +345,7 @@ class EvidenceCitation:
             raise OnlyWhenFindingError("source_relpath must be a non-empty string")
         if normalized != self.source_relpath:
             object.__setattr__(self, "source_relpath", normalized)
+        # Length / emptiness before date or currency parsing (cheap fail-closed).
         for label, value in (
             ("row_id", self.row_id),
             ("merchant_alias", self.merchant_alias),
@@ -359,6 +360,12 @@ class EvidenceCitation:
                 raise OnlyWhenFindingError(
                     f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
                 )
+        if not isinstance(self.currency, str) or not self.currency:
+            raise OnlyWhenFindingError("evidence.currency must be a non-empty string")
+        if len(self.currency) > _MAX_STRING_CHARS:
+            raise OnlyWhenFindingError(
+                f"evidence.currency exceeds max length {_MAX_STRING_CHARS} characters"
+            )
         _require_citation_date(self.date, "evidence.date")
         currency_v = _require_currency_code(self.currency, "evidence.currency")
         if currency_v != self.currency:
@@ -948,6 +955,17 @@ _PROSE_DATE_RE = re.compile(
 _BACKSTOP_FORBIDDEN_ADJ = frozenset(".,·'-/")
 _BACKSTOP_DATE_FOLLOW_PUNCT = frozenset(".,;:!?)]")
 _BACKSTOP_DIGIT_RUN_RE = re.compile(r"[0-9]+")
+# Short uncited identifiers: 1–2 digit runs after these refuse.
+_BACKSTOP_ID_KEYWORD_RE = re.compile(
+    r"(?i)(?:\border|\binvoice|\bref|\bno\.?)\s*$"
+)
+# Displayed prose equations: addends joined by ``+`` equal a result.
+_PROSE_EQUATION_RE = re.compile(
+    r"(?P<left>(?:[0-9]+(?:[.,][0-9]{1,2})?)"
+    r"(?:\s*\+\s*[0-9]+(?:[.,][0-9]{1,2})?)+)"
+    r"\s*=\s*"
+    r"(?P<right>[0-9]+(?:[.,][0-9]{1,2})?)"
+)
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
 _PROSE_DATE_SEPS = frozenset(".-/")
 # Characters that, immediately after a date, mean the date did not end on a
@@ -1317,6 +1335,23 @@ def _prose_immediately_after_date(
     return any(ex_end == pos for _ex_start, ex_end in date_spans)
 
 
+def _prose_digits_begin_calendar_date(text: str, pos: int) -> bool:
+    """True when a validated calendar date begins at ``pos``."""
+    if pos < 0 or pos >= len(text) or not text[pos].isdigit():
+        return False
+    end = _prose_match_iso_date_at(text, pos)
+    if end is None:
+        end = _prose_match_numeric_date_at(text, pos)
+    if end is None:
+        # Bounded regex forms (digit lookaround, calendar-valid only).
+        for match in _PROSE_DATE_RE.finditer(text, pos):
+            if match.start() != pos:
+                break
+            return _prose_regex_date_is_calendar_valid(match.group(0))
+        return False
+    return True
+
+
 def _prose_version_context(text: str, start: int) -> bool:
     return _PROSE_VERSION_PREFIX_RE.search(text[:start]) is not None
 
@@ -1447,7 +1482,11 @@ def _prose_infix_plus_right(text: str, plus_idx: int) -> bool:
 
 
 def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
-    """True when ``+`` at ``plus_idx`` follows a prior amount (arithmetic)."""
+    """True when ``+`` at ``plus_idx`` follows a prior amount (arithmetic).
+
+    Includes suffix-currency forms such as ``12.00 EUR + 18.00 EUR`` where the
+    character immediately before ``+`` is a letter of the ISO code, not a digit.
+    """
     if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
         return False
     prev = plus_idx - 1
@@ -1455,7 +1494,20 @@ def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
         text[prev] == " " or ord(text[prev]) in {0x00A0, 0x2009, 0x202F}
     ):
         prev -= 1
-    return prev >= 0 and text[prev].isdigit()
+    if prev < 0:
+        return False
+    if text[prev].isdigit():
+        return True
+    # Suffix currency marker ending at ``prev`` after an amount.
+    hit = _prose_currency_at(text, prev + 1, facing="left")
+    if hit is None or hit[2] != prev + 1:
+        return False
+    before = hit[1] - 1
+    while before >= 0 and (
+        text[before] == " " or ord(text[before]) in {0x00A0, 0x2009, 0x202F}
+    ):
+        before -= 1
+    return before >= 0 and text[before].isdigit()
 
 
 def _prose_paren_encloses_only_token(
@@ -1682,6 +1734,10 @@ def _expand_prose_money_token(
             raw, _m_start, m_end = hit
             after = _prose_skip_space_right(text, m_end)
             digits_follow = after < len(text) and text[after].isdigit()
+            # A calendar date after the marker is not a following amount
+            # (``12.00 USD 2026-11-12`` keeps USD on 12.00).
+            if digits_follow and _prose_digits_begin_calendar_date(text, after):
+                digits_follow = False
             if markers:
                 if digits_follow:
                     # Next amount owns this marker (``€12.00 €999.00``).
@@ -1794,6 +1850,24 @@ def _extract_prose_money_figures(
 
         after_date = _date_boundary_before_number(num_start)
 
+        # Leading decimal fraction ``.12`` / ``,50`` → ``0.12`` / ``0,50``.
+        # Never treat ``.12`` as integer ``12``.
+        leading_fraction = False
+        if (
+            not after_date
+            and num_start > 0
+            and text[num_start - 1] in ".,"
+            and (num_start < 2 or not text[num_start - 2].isdigit())
+            and body.isdigit()
+        ):
+            if not (1 <= len(body) <= 2):
+                raise OnlyWhenFindingError(
+                    "free prose contains an invalid money figure"
+                )
+            leading_fraction = True
+            body = f"0{text[num_start - 1]}{body}"
+            num_start = num_start - 1
+
         # Identifier-glued hyphen before the number (charge-99.00): not money.
         # Exceptions:
         # - hyphen after a currency marker (EUR-12.00) is a sign
@@ -1801,7 +1875,12 @@ def _extract_prose_money_figures(
         #   (Refund-999.00 USD) is money
         # - hyphen / digit immediately after a date boundary is not id-glue
         #   (``2026-11-01-999.00``, ``2026-11-12999.00``)
-        if num_start > 0 and text[num_start - 1] in _PROSE_SIGN_CHARS:
+        # Leading-fraction numbers start at ``.`` / ``,`` — not a sign hyphen.
+        if (
+            not leading_fraction
+            and num_start > 0
+            and text[num_start - 1] in _PROSE_SIGN_CHARS
+        ):
             hy = num_start - 1
             if unicodedata.normalize("NFKC", text[hy]) == "-" and hy > 0 and (
                 text[hy - 1].isalnum() or text[hy - 1] == "_"
@@ -1814,8 +1893,10 @@ def _extract_prose_money_figures(
         token_start, token_end, signed, markers = _expand_prose_money_token(
             text, num_start, num_end
         )
+        if leading_fraction:
+            token_start = min(token_start, num_start)
 
-        money_shaped = _prose_number_is_money_shaped(body)
+        money_shaped = _prose_number_is_money_shaped(body) or leading_fraction
         if not markers and not money_shaped:
             # Plain integers count only when currency-adjacent.
             continue
@@ -1827,10 +1908,9 @@ def _extract_prose_money_figures(
 
         # Word-glued letter-hyphen-amount with a following currency marker
         # (``Refund-999.00 USD``) is unsigned money: the hyphen is identifier
-        # glue, not a sign. Spaced ``Credit -12.00 EUR`` stays signed via the
-        # neighborhood walk (space breaks id-glue). Date-boundary hyphens
-        # (``2026-11-01-999.00``) are separators, not money signs.
-        if signed and (markers or after_date):
+        # glue, not a sign. Only the *prefix* hyphen is cleared — a trailing
+        # sign (``Refund-12.00 EUR-``) stays signed.
+        if signed and (markers or after_date) and not leading_fraction:
             hy = num_start - 1
             if (
                 num_start > 0
@@ -1842,9 +1922,32 @@ def _extract_prose_money_figures(
                 cur_hit = _prose_currency_at(text, hy, facing="left")
                 if cur_hit is None or cur_hit[2] != hy:
                     if markers or after_date:
-                        signed = False
                         if token_start <= hy < num_start:
                             token_start = num_start
+                        # Keep signed when any sign remains at/after the number.
+                        signed = any(
+                            text[i] in _PROSE_SIGN_CHARS
+                            for i in range(num_start, token_end)
+                        )
+                        if not signed:
+                            j = token_end
+                            while j < len(text):
+                                ch = text[j]
+                                if _prose_is_letter_or_number(ch):
+                                    break
+                                if ch in _PROSE_SIGN_CHARS:
+                                    if _prose_is_arrow_dash(
+                                        text, j, facing="right"
+                                    ):
+                                        j += 1
+                                        continue
+                                    if _prose_infix_plus_right(text, j):
+                                        break
+                                    signed = True
+                                    break
+                                if ch == ")":
+                                    break
+                                j += 1
 
         # Signed money-shaped / currency-adjacent tokens refuse before glue
         # skips (``-12.00`` is signed money, not an identifier).
@@ -1861,7 +1964,7 @@ def _extract_prose_money_figures(
         # spans: never silently drop a money-shaped (or currency-marked) figure
         # unless it is date-boundary glue or letter-hyphen id-shape without a
         # following currency (``charge-99.00``).
-        if not markers:
+        if not markers and not leading_fraction:
             left_alnum_glue = (
                 not after_date
                 and num_start > 0
@@ -1996,35 +2099,94 @@ def _backstop_neighbor_is_currency(text: str, index: int, *, facing: str) -> boo
     return hit is not None and hit[1] == index
 
 
-def _backstop_small_integer_allowed(text: str, start: int, end: int) -> bool:
-    """Allow a 1–2 digit run with no leading zero (see module docstring)."""
-    run = text[start:end]
+def _backstop_pos_in_spans(
+    pos: int, spans: Sequence[tuple[int, int]]
+) -> bool:
+    return any(start <= pos < end for start, end in spans)
+
+
+def _backstop_collect_blanked_spans(
+    text: str,
+    *,
+    covered: Sequence[tuple[int, int]],
+    allowed_ids: AbstractSet[str],
+) -> list[tuple[int, int]]:
+    """Spans blanked by the digit allowlist (money / exact ids / dates)."""
+    spans: list[tuple[int, int]] = list(covered)
+    for aid in allowed_ids:
+        if not aid:
+            continue
+        start = 0
+        while True:
+            idx = text.find(aid, start)
+            if idx < 0:
+                break
+            end = idx + len(aid)
+            left_ok = idx == 0 or not _backstop_id_token_char(text[idx - 1])
+            right_ok = end >= len(text) or not _backstop_id_token_char(text[end])
+            if left_ok and right_ok:
+                spans.append((idx, end))
+            start = idx + 1
+    for match in _PROSE_DATE_RE.finditer(text):
+        if not _prose_regex_date_is_calendar_valid(match.group(0)):
+            continue
+        if not _backstop_date_has_clean_follow(text, match.end()):
+            continue
+        spans.append((match.start(), match.end()))
+    spans.sort()
+    return spans
+
+
+def _backstop_small_integer_allowed(
+    original: str,
+    start: int,
+    end: int,
+    *,
+    blanked_spans: Sequence[tuple[int, int]],
+) -> bool:
+    """Allow a 1–2 digit run with no leading zero (see module docstring).
+
+    Neighbour checks use the **pre-blank** ``original`` text so a run next to
+    a blanked money / date / id span (across whitespace) still refuses.
+    """
+    run = original[start:end]
     if not (1 <= len(run) <= 2):
         return False
     if run[0] == "0":
         return False
     # Not directly attached to letters (no intervening whitespace).
-    if start > 0 and text[start - 1].isalpha():
+    if start > 0 and original[start - 1].isalpha():
         return False
-    if end < len(text) and text[end].isalpha():
+    if end < len(original) and original[end].isalpha():
+        return False
+    # Short uncited identifiers: ``#42``, ``INV_42``, ``Order 42``.
+    if start > 0 and original[start - 1] in "#_":
+        return False
+    if _BACKSTOP_ID_KEYWORD_RE.search(original[:start]):
         return False
     left = start - 1
-    while left >= 0 and text[left].isspace():
+    while left >= 0 and original[left].isspace():
         left -= 1
     if left >= 0:
-        ch = text[left]
+        if _backstop_pos_in_spans(left, blanked_spans):
+            return False
+        ch = original[left]
         if ch.isdigit() or ch in _BACKSTOP_FORBIDDEN_ADJ:
             return False
-        if _backstop_neighbor_is_currency(text, left, facing="left"):
+        if ch in "#_":
+            return False
+        if _backstop_neighbor_is_currency(original, left, facing="left"):
             return False
     right = end
-    while right < len(text) and text[right].isspace():
+    while right < len(original) and original[right].isspace():
         right += 1
-    if right < len(text):
-        ch = text[right]
+    if right < len(original):
+        if _backstop_pos_in_spans(right, blanked_spans):
+            return False
+        ch = original[right]
         if ch.isdigit() or ch in _BACKSTOP_FORBIDDEN_ADJ:
             return False
-        if _backstop_neighbor_is_currency(text, right, facing="right"):
+        if _backstop_neighbor_is_currency(original, right, facing="right"):
             return False
     return True
 
@@ -2041,21 +2203,72 @@ def _assert_no_residual_digits(
     # Fast path: digitless prose cannot fail the allowlist.
     if not any("0" <= ch <= "9" for ch in nfkc):
         return
+    blanked = _backstop_collect_blanked_spans(
+        nfkc, covered=covered, allowed_ids=allowed_ids
+    )
     chars = list(nfkc)
-    for start, end in covered:
+    for start, end in blanked:
         _backstop_blank_span(chars, start, end)
-    _backstop_blank_exact_allowed_ids(nfkc, chars, allowed_ids)
-    _backstop_blank_calendar_dates(nfkc, chars)
     residual = "".join(chars)
     for match in _BACKSTOP_DIGIT_RUN_RE.finditer(residual):
+        # Match indices align with ``nfkc`` (blanking replaces with spaces).
         if _backstop_small_integer_allowed(
-            residual, match.start(), match.end()
+            nfkc,
+            match.start(),
+            match.end(),
+            blanked_spans=blanked,
         ):
             continue
         raise OnlyWhenFindingError(
             f"{label} contains a residual digit that does not match "
             "finding.amount or any cited evidence amount"
         )
+
+
+def _parse_prose_equation_amount(token: str) -> Decimal:
+    """Parse one addend/result token from a displayed prose equation."""
+    return _parse_prose_money_number_body(token.strip())
+
+
+def _assert_prose_equation_consistency(
+    text: str,
+    *,
+    label: str,
+    finding: Finding,
+) -> None:
+    """Refuse displayed ``a + b + … = c`` prose that is arithmetically false.
+
+    Addends must sum to the result. When the calculation trace has ``addend``
+    steps, the prose addend multiset must match those step amounts.
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    for match in _PROSE_EQUATION_RE.finditer(nfkc):
+        left = match.group("left")
+        right = match.group("right")
+        addend_tokens = re.split(r"\s*\+\s*", left.strip())
+        try:
+            addends = [_parse_prose_equation_amount(tok) for tok in addend_tokens]
+            result = _parse_prose_equation_amount(right)
+        except OnlyWhenFindingError:
+            raise OnlyWhenFindingError(
+                f"{label} contains an invalid displayed money equation"
+            ) from None
+        total = sum(addends, Decimal("0.00"))
+        if total != result:
+            raise OnlyWhenFindingError(
+                f"{label} contains a displayed money equation that does not "
+                "sum correctly"
+            )
+        trace_addends = [
+            step.amount
+            for step in finding.calculation.steps
+            if step.op == "addend" and step.amount is not None
+        ]
+        if trace_addends and sorted(addends) != sorted(trace_addends):
+            raise OnlyWhenFindingError(
+                f"{label} contains a displayed money equation that does not "
+                "match the calculation trace"
+            )
 
 
 def _assert_prose_money_figures(finding: Finding) -> None:
@@ -2067,11 +2280,8 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     present in prose it must match ``finding.currency``.
 
     After extraction, a parser-independent **digit allowlist** backstop
-    blanks only extracted money figures, exact cited/row id tokens, and
-    validated calendar dates (strict trailing boundary); there is **no**
-    letter-led / ``#``-led identifier blanking. Any remaining digit refuses
-    except a standalone 1–2 digit integer with no leading zero (see module
-    docstring).
+    refuses any remaining digit that is not an allowed small integer or
+    blanked identifier / date / cited id (see module docstring).
     """
     if finding.certainty not in {
         CERTAINTY_OBSERVED,
@@ -2117,6 +2327,9 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             covered=covered,
             allowed_ids=allowed_ids,
             label=label,
+        )
+        _assert_prose_equation_consistency(
+            text, label=label, finding=finding
         )
 
 
@@ -2662,6 +2875,7 @@ def finding_to_json(finding: Finding, *, indent: int | None = 2) -> str:
 
 # Canonical T13 / OW-M1-05 prose display order for renderers and dashboards.
 # Labels and step labels expand as ordered entries under their group keys.
+# Kept for OW-M1-06 proposal-card call sites (display is derived, never stored).
 FINDING_PROSE_DISPLAY_ORDER: tuple[str, ...] = (
     "finding_id",
     "title",
