@@ -5396,6 +5396,102 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
+        # Multi-word ``Total Foods`` still masks the merchant name (E3) and
+        # leaves a lone ``total`` claim binding; solo charged line ACCEPTS.
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-foods-lone-total",
+                title="€12.00. total",
+                amount=Decimal("39.00"),
+                evidence=foods,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        solo_foods = self._solo(
+            finding_id="finding-corpus-foods-charged",
+            title="Total Foods charged €12.00",
+            amount=Decimal("12.00"),
+            evidence=(foods[0],),
+            expression="12.00 = 12.00",
+            result_amount=Decimal("12.00"),
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label="solo",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=("charge-1",),
+                ),
+            ),
+        )
+        self.assertEqual(solo_foods.amount, Decimal("12.00"))
+        # P3 intentional: true €39 total plus a later €12 merchant line is
+        # still refused by the adjacent/equation-chain gate. Narrow accept is
+        # not safe without loosening that gate generally.
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-p3-eq-chain",
+                title="€39 in total. Cafe Alba €12.00. Overall ok.",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+
+    def test_p1_total_lemma_merchant_alias_never_masks_lemma(self) -> None:
+        """P1: single-token total-intent merchant aliases must not blank lemmas."""
+        steps = self._november_trace()[1]
+        lemma_rows = (
+            ("Total", ("Total: €12.00", "€12.00. total", "€12.00. total spent")),
+            ("Sum", ("Sum: €12.00",)),
+            ("Overall", ("€12.00. overall spend",)),
+            ("Altogether", ("€12.00. altogether",)),
+            ("Combined", ("€12.00. combined",)),
+            ("Tally", ("€12.00. tally",)),
+            ("Aggregate", ("€12.00. aggregate",)),
+            ("Totalling", ("Charges totalling €12.00",)),
+        )
+        for alias, titles in lemma_rows:
+            cites = (
+                EvidenceCitation(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-01",
+                    source_relpath=self.source,
+                ),
+                EvidenceCitation(
+                    row_id="charge-2",
+                    amount=Decimal("18.00"),
+                    currency="EUR",
+                    merchant_alias="B",
+                    date="2026-11-02",
+                    source_relpath=self.source,
+                ),
+                EvidenceCitation(
+                    row_id="charge-3",
+                    amount=Decimal("9.00"),
+                    currency="EUR",
+                    merchant_alias="C",
+                    date="2026-11-03",
+                    source_relpath=self.source,
+                ),
+            )
+            for text in titles:
+                with self.subTest(alias=alias, text=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-lemma-merchant-refuse",
+                            title=text,
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                        )
 
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""

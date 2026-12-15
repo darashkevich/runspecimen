@@ -3102,18 +3102,50 @@ def _casefold_to_nfkc_index_map(nfkc: str) -> list[int]:
     return mapping
 
 
+def _merchant_token_is_inert_part(word: str) -> bool:
+    """True when one alias token is stopword / 1-char / total-intent lemma.
+
+    Glue tokens from multi-word total lemmas (``to`` / ``up`` / ``out`` /
+    ``in`` / ``all`` / ``told``) count as inert parts so aliases like
+    ``in all`` stay inert while ``Total Foods`` does not.
+    """
+    if len(word) < 2:
+        return True
+    if word in _MERCHANT_MATCH_STOPWORDS:
+        return True
+    if _prose_is_total_star(word) or _prose_is_equal_star(word):
+        return True
+    if _prose_is_amount_star(word):
+        return True
+    if word in _PROSE_SUM_FAMILY or word in _PROSE_SINGLE_TOTAL_LEMMAS:
+        return True
+    if word in _PROSE_COME_TO_LEMMAS or word in _PROSE_ADD_UP_LEMMAS:
+        return True
+    if word in _PROSE_WORK_OUT_LEMMAS:
+        return True
+    return word in {"to", "up", "out", "in", "all", "told"}
+
+
 def _merchant_alias_is_gap_inert(alias: str) -> bool:
     """True when *alias* must never mask or suppress postfix binds.
 
-    One-character and stopword aliases (``a`` / ``the`` / ``it``) are inert so
-    merchants ``{"a","B","C"}`` cannot blank the determiner in ``a total``.
+    Inert when every letter token is a stopword, a one-character token, or a
+    total-intent lemma (``Total`` / ``Sum`` / ``Totalling`` / ``overall`` / …).
+    Multi-word aliases with ordinary content (``Total Foods``) stay active so
+    E3 still masks the merchant name without blanking a lone ``total`` claim.
     """
     alias_nfkc = unicodedata.normalize("NFKC", alias)
     if not alias_nfkc:
         return True
     if len(alias_nfkc) < 2:
         return True
-    return alias_nfkc.casefold() in _MERCHANT_MATCH_STOPWORDS
+    folded = alias_nfkc.casefold()
+    if folded in _MERCHANT_MATCH_STOPWORDS:
+        return True
+    tokens = _prose_letter_tokens(alias_nfkc)
+    if not tokens:
+        return True
+    return all(_merchant_token_is_inert_part(word) for word, _s, _e in tokens)
 
 
 def _collect_evidence_merchant_spans(
@@ -3121,8 +3153,10 @@ def _collect_evidence_merchant_spans(
 ) -> list[tuple[int, int]]:
     """Evidence merchant-alias spans for E3 masking (NFKC / casefold).
 
-    One-character and stopword aliases are skipped entirely (never mask, never
-    count as an intervening merchant for gap suppression).
+    Stopword, one-character, and total-intent-lemma aliases are skipped
+    entirely (never mask, never count as an intervening merchant). Single-token
+    total lemmas must not blank the claim surface (``Total: €12`` with merchant
+    ``Total``).
     """
     spans: list[tuple[int, int]] = []
     nfkc = unicodedata.normalize("NFKC", text)
@@ -3159,6 +3193,19 @@ def _collect_evidence_merchant_spans(
                     orig_end >= len(nfkc) or not nfkc[orig_end].isalnum()
                 )
                 if left_ok and right_ok:
+                    # Belt: never blank a span that is only a single total-intent
+                    # lemma token (alias may have slipped past inert checks).
+                    span_words = [
+                        word
+                        for word, start, end in _prose_letter_tokens(
+                            nfkc[orig_start:orig_end]
+                        )
+                    ]
+                    if len(span_words) == 1 and _merchant_token_is_inert_part(
+                        span_words[0]
+                    ):
+                        start = idx + 1
+                        continue
                     spans.append((orig_start, orig_end))
                     for pos in range(orig_start, orig_end):
                         occupied[pos] = True
@@ -3168,9 +3215,20 @@ def _collect_evidence_merchant_spans(
 
 
 def _mask_text_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    """Blank merchant spans; never erase a lone total-intent lemma token."""
     chars = list(text)
     for start, end in spans:
-        for index in range(max(0, start), min(end, len(chars))):
+        lo = max(0, start)
+        hi = min(end, len(chars))
+        if lo >= hi:
+            continue
+        span_words = [
+            word
+            for word, _s, _e in _prose_letter_tokens("".join(chars[lo:hi]))
+        ]
+        if len(span_words) == 1 and _merchant_token_is_inert_part(span_words[0]):
+            continue
+        for index in range(lo, hi):
             chars[index] = " "
     return "".join(chars)
 
