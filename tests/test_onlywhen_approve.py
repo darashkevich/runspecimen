@@ -718,6 +718,113 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         live = load_budget_document_nofollow(self.ws, DEFAULT_LIVE_BUDGET_RELPATH)
         after = load_budget_document_nofollow(self.ws, DEFAULT_BUDGET_AFTER_RELPATH)
         self.assertTrue(budget_documents_financially_equal(live, after))
+        # Audit identity: promote events record seal *file bytes* digest.
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        true_seal_bytes = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+        started, completed = _find_promote_events_for_auth(
+            state_dir,
+            binding=binding,
+            contract=load_contract(self.ws / DEFAULT_CONTRACT_RELPATH),
+            approval_event_hash=str(latest_approval_event(state_dir).event_hash),
+            verified_seal_bytes_sha256=true_seal_bytes,
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        self.assertEqual(
+            str(started.body.get("proposal_seal_sha256")).lower(),
+            true_seal_bytes,
+        )
+
+    def _install_seal_swap_restore_race(self, mod):
+        """After approval source_hash check, swap seal to forged then restore.
+
+        Forged seal parses identically (assert still passes) but has a different
+        bytes digest — the authorize-time TOCTOU the lease re-assert closes.
+        """
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        original = seal_path.read_bytes()
+        # Same JSON object, different serialization → different bytes digest.
+        forged_doc = json.loads(original.decode("utf-8"))
+        forged = (json.dumps(forged_doc, indent=4, sort_keys=False) + "\n").encode(
+            "utf-8"
+        )
+        self.assertNotEqual(original, forged)
+        self.assertEqual(
+            json.loads(original.decode("utf-8")),
+            json.loads(forged.decode("utf-8")),
+        )
+        true_digest = _sha256_file(seal_path)
+        forged_digest = __import__("hashlib").sha256(forged).hexdigest()
+        self.assertNotEqual(true_digest, forged_digest)
+
+        real_require = mod._require_valid_approval
+        real_read = mod._read_approval_bound_proposal_seal
+        state = {"swapped_for_authorize": False, "restored": False}
+
+        def require_then_swap(workspace, contract, *, now_unix):
+            out = real_require(workspace, contract, now_unix=now_unix)
+            # Only arm the authorize-time window (first call); lease recheck
+            # must see the restored original.
+            if not state["swapped_for_authorize"]:
+                seal_path.write_bytes(forged)
+                state["swapped_for_authorize"] = True
+            return out
+
+        def read_and_maybe_restore(workspace):
+            out = real_read(workspace)
+            if state["swapped_for_authorize"] and not state["restored"]:
+                seal_path.write_bytes(original)
+                state["restored"] = True
+            return out
+
+        return require_then_swap, read_and_maybe_restore, state, true_digest, forged_digest
+
+    def test_run_refuses_seal_swap_restore_toctou(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        import runspecimen.onlywhen_approve as mod
+
+        require_then_swap, read_and_restore, state, true_digest, forged_digest = (
+            self._install_seal_swap_restore_race(mod)
+        )
+        with patch.object(mod, "_require_valid_approval", side_effect=require_then_swap):
+            with patch.object(
+                mod, "_read_approval_bound_proposal_seal", side_effect=read_and_restore
+            ):
+                with self.assertRaises(OnlyWhenApproveError) as ctx:
+                    run_budget_patch_after_approval(
+                        self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                    )
+        self.assertTrue(state["swapped_for_authorize"])
+        self.assertTrue(state["restored"])
+        self.assertIn("seal", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        # True seal restored on disk; forged digest must not be durable.
+        self.assertEqual(_sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH), true_digest)
+        self.assertNotEqual(true_digest, forged_digest)
+
+    def test_resume_refuses_seal_swap_restore_toctou(self) -> None:
+        proposal, binding = self._prepare_approve_run_only()
+        import runspecimen.onlywhen_approve as mod
+
+        require_then_swap, read_and_restore, state, true_digest, forged_digest = (
+            self._install_seal_swap_restore_race(mod)
+        )
+        with patch.object(mod, "_require_valid_approval", side_effect=require_then_swap):
+            with patch.object(
+                mod, "_read_approval_bound_proposal_seal", side_effect=read_and_restore
+            ):
+                with self.assertRaises(OnlyWhenApproveError) as ctx:
+                    promote_authorized_budget_patch(
+                        self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                    )
+        self.assertTrue(state["swapped_for_authorize"])
+        self.assertTrue(state["restored"])
+        self.assertIn("seal", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        self.assertEqual(_sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH), true_digest)
+        self.assertNotEqual(true_digest, forged_digest)
 
 
 class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
@@ -1151,11 +1258,13 @@ class OnlyWhenApproveLegacyPromoteMatchTests(_OnlyWhenApproveWorkspace):
                 "contract_hash": binding.contract_hash,
             },
         )
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         started, completed = _find_promote_events_for_auth(
             state_dir,
             binding=binding,
             contract=contract,
             approval_event_hash=str(approval_rec.event_hash),
+            verified_seal_bytes_sha256=seal_bytes_sha256,
         )
         self.assertIsNone(started)
         self.assertIsNone(completed)
@@ -1175,11 +1284,13 @@ class OnlyWhenApproveLegacyPromoteMatchTests(_OnlyWhenApproveWorkspace):
             PROMOTE_LEGACY_EVENT,
             {"run_id": DEFAULT_RUN_ID},
         )
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         started, completed = _find_promote_events_for_auth(
             state_dir,
             binding=binding,
             contract=contract,
             approval_event_hash=str(approval_rec.event_hash),
+            verified_seal_bytes_sha256=seal_bytes_sha256,
         )
         self.assertIsNotNone(started)
         self.assertIsNotNone(completed)
