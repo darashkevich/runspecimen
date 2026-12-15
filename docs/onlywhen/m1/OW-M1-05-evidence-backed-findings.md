@@ -116,8 +116,27 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   ``. , · ' - /``, and that is not directly attached to letters. A ``:``
   before the integer is fine (``Summary: 1 merchant, €12.00``).
   Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``) refuse.
+  Id keywords (``order``, ``invoice``, ``inv``, ``ref``, ``reference``,
+  ``receipt``, ``txn``, ``transaction``, ``no``, ``nr``, ``number``, ``id``,
+  ``№``) may be separated from a following 1–2 digit run by any run of
+  whitespace / punctuation (``: # . - _ / №``, Zs/Pd/Po including NBSP);
+  those short runs refuse (``Invoice: 42``, ``Ref:42``).
   Out of scope: ``999·00`` / ``999٫00`` (prose allowlist) and amounts as
   words.
+
+- **Displayed money equations (token stream):** after extraction, gaps
+  between consecutive validated money tokens that are an operator
+  (``+`` / ``plus`` / ``and``) or equality marker (``=`` / ``equals`` /
+  ``is equal to`` / ``totals`` / ``sums to`` / ``comes to``) must form a
+  consistent equation on that token stream (currency wrappers included).
+  Left amounts must sum to the right amount, and the left multiset must
+  equal the calculation-trace ``addend`` multiset or a non-empty
+  sub-multiset of it. Validated **sub-sums** of the addend multiset may
+  appear as money figures (so ``12.00 EUR + 18.00 EUR = 30.00 EUR`` is
+  allowed when ``{12,18} ⊆ addends``). Operator gaps that cannot complete
+  an equation refuse. Separately, one prose field must not show a
+  validated amount more times than evidence citations, calculation-step
+  amounts, and ``finding.amount`` together support.
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via
