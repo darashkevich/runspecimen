@@ -20,9 +20,14 @@ dir fsync). Every promote path re-checks ``approval_is_valid`` (TTL / chain).
 Run and resume re-bind the caller proposal to an **approval-bound** seal:
 prepare writes ``onlywhen/bindings/proposal-seal.v1.json`` under contract
 source roots (``operation``, ``target`` path+sha256, money digest) so TTY
-approval's ``source_hash`` covers it. Run/resume recompute the seal from
-the proposal and compare to that disk digest — not merely the caller
-``BudgetApproveBinding`` (``dataclasses.replace`` cannot forge past it).
+approval's ``source_hash`` covers it. Authorize reads those seal bytes
+exactly once and derives both the field assert and the audit
+``proposal_seal_sha256`` (bytes digest) from that read. Under the promote
+lease, after revalidating approval/``source_hash``, the seal is reloaded
+and re-asserted against the proposal and the authorize-time bytes digest;
+``promote_started`` / ``promote_completed`` and applied-bind record the
+lease-verified bytes digest (closes swap-restore TOCTOU).
+``dataclasses.replace`` on the binding cannot forge past the disk seal.
 Amount-free refusals; raise outside ``except``. Promote is **at most once**
 per authorization with the hash-chained event log as the trust anchor
 (same model as approvals): under the lease, after validation, append a
@@ -1000,9 +1005,16 @@ def _validate_applied_bytes(
 
 
 def _applied_bind_payload(
-    applied_bytes: bytes, binding: BudgetApproveBinding
+    applied_bytes: bytes,
+    binding: BudgetApproveBinding,
+    *,
+    verified_seal_bytes_sha256: str,
 ) -> dict[str, Any]:
-    """Canonical bind record: applied digest + proposal/contract/before digests."""
+    """Canonical bind record: applied digest + proposal/contract/before digests.
+
+    ``proposal_seal_sha256`` is the digest of the seal *file bytes* verified
+    for this authorization (not a caller-supplied binding claim alone).
+    """
     return {
         "schema_kind": "onlywhen.budget_applied_bind",
         "schema_version": 1,
@@ -1011,7 +1023,7 @@ def _applied_bind_payload(
         "proposal_id": binding.proposal_id,
         "proposal_revision": binding.proposal_revision,
         "live_input_sha256": binding.live_input_sha256.lower(),
-        "proposal_seal_sha256": binding.proposal_seal_sha256.lower(),
+        "proposal_seal_sha256": verified_seal_bytes_sha256.lower(),
     }
 
 
@@ -1021,9 +1033,14 @@ def _bind_or_verify_applied_digest(
     *,
     workspace: Path,
     binding: BudgetApproveBinding,
+    verified_seal_bytes_sha256: str,
 ) -> str:
     """Bind applied digest under the applied dirfd, or verify an existing bind."""
-    expected = _applied_bind_payload(applied_bytes, binding)
+    expected = _applied_bind_payload(
+        applied_bytes,
+        binding,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
     digest = expected["applied_sha256"]
     digest_label = workspace.joinpath(*_APPLIED_DIR_PARTS, _APPLIED_DIGEST_LEAF)
     try:
@@ -1104,8 +1121,13 @@ def _promote_auth_body(
     approval_event_hash: str,
     before_digest: str,
     after_digest: str,
+    verified_seal_bytes_sha256: str,
 ) -> dict[str, Any]:
-    """Fields that bind a promote event to one authorization."""
+    """Fields that bind a promote event to one authorization.
+
+    ``proposal_seal_sha256`` is the digest of seal file bytes verified under
+    the promote lease (audit identity), not a forgeable binding claim alone.
+    """
     return {
         "campaign_id": contract.campaign_id,
         "run_id": contract.run_id,
@@ -1113,7 +1135,7 @@ def _promote_auth_body(
         "proposal_id": binding.proposal_id,
         "proposal_revision": binding.proposal_revision,
         "contract_hash": binding.contract_hash.lower(),
-        "proposal_seal_sha256": binding.proposal_seal_sha256.lower(),
+        "proposal_seal_sha256": verified_seal_bytes_sha256.lower(),
         "before_digest": before_digest.lower(),
         "after_digest": after_digest.lower(),
     }
@@ -1125,6 +1147,7 @@ def _promote_body_matches_auth(
     binding: BudgetApproveBinding,
     contract: Contract,
     approval_event_hash: str,
+    verified_seal_bytes_sha256: str,
 ) -> bool:
     return (
         body.get("campaign_id") == contract.campaign_id
@@ -1135,7 +1158,7 @@ def _promote_body_matches_auth(
         and str(body.get("contract_hash", "")).lower()
         == binding.contract_hash.lower()
         and str(body.get("proposal_seal_sha256", "")).lower()
-        == binding.proposal_seal_sha256.lower()
+        == verified_seal_bytes_sha256.lower()
     )
 
 
@@ -1170,6 +1193,7 @@ def _find_promote_events_for_auth(
     binding: BudgetApproveBinding,
     contract: Contract,
     approval_event_hash: str,
+    verified_seal_bytes_sha256: str,
 ) -> tuple[Any | None, Any | None]:
     """Return (promote_started, promote_completed) for this authorization.
 
@@ -1192,6 +1216,7 @@ def _find_promote_events_for_auth(
                     binding=binding,
                     contract=contract,
                     approval_event_hash=approval_event_hash,
+                    verified_seal_bytes_sha256=verified_seal_bytes_sha256,
                 ):
                     # Legacy single-shot event counts as both started and completed.
                     return rec, rec
@@ -1206,6 +1231,7 @@ def _find_promote_events_for_auth(
             binding=binding,
             contract=contract,
             approval_event_hash=approval_event_hash,
+            verified_seal_bytes_sha256=verified_seal_bytes_sha256,
         ):
             continue
         if rec.type == PROMOTE_STARTED_EVENT and started is None:
@@ -1358,13 +1384,42 @@ def _recover_or_refuse_started_promote(
     )
 
 
+def _reassert_seal_under_promote_lease(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    proposal: Proposal,
+    *,
+    expected_seal_bytes_sha256: str,
+) -> str:
+    """Reload seal under lease; re-assert; return verified bytes digest.
+
+    Closes the authorize-time TOCTOU window: a swap-restore between
+    ``source_hash`` validation and the authorize seal read cannot survive
+    into applied-bind / promote events.
+    """
+    _raw, seal_doc, lease_seal_bytes_sha256 = _read_approval_bound_proposal_seal(
+        workspace
+    )
+    _assert_proposal_matches_approval_bound_seal(
+        proposal, binding, seal_doc=seal_doc
+    )
+    if lease_seal_bytes_sha256 != expected_seal_bytes_sha256.lower():
+        raise OnlyWhenApproveError(
+            "proposal seal changed under promote lease "
+            "(authorize-time digest mismatch); refuse promote"
+        )
+    return lease_seal_bytes_sha256
+
+
 def _promote_under_lease(
     workspace: Path,
     binding: BudgetApproveBinding,
     contract: Contract,
+    proposal: Proposal,
     *,
     now_unix: int,
     byte_limit: int,
+    expected_seal_bytes_sha256: str,
 ) -> str:
     """Validate, consume via ``promote_started``, mutate, then ``promote_completed``.
 
@@ -1372,7 +1427,9 @@ def _promote_under_lease(
     derived only and never authorize. On failure before ``promote_started``,
     live remains at the authorized before-state. When ``promote_completed``
     already exists and live matches the recorded after-state digest, return
-    that digest as an idempotent success acknowledgement.
+    that digest as an idempotent success acknowledgement. Seal file bytes are
+    reloaded under the lease after approval revalidation; promote events record
+    that lease-verified bytes digest.
     """
     try:
         with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
@@ -1381,6 +1438,13 @@ def _promote_under_lease(
             )
             # Re-check approval TTL / chain under the promote lease.
             _require_valid_approval(workspace, contract, now_unix=now_unix)
+            # Immediately re-read seal under the same lease critical section.
+            verified_seal_bytes_sha256 = _reassert_seal_under_promote_lease(
+                workspace,
+                binding,
+                proposal,
+                expected_seal_bytes_sha256=expected_seal_bytes_sha256,
+            )
             approval_rec = latest_approval_event(state_dir)
             if approval_rec is None:
                 raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
@@ -1391,6 +1455,7 @@ def _promote_under_lease(
                 binding=binding,
                 contract=contract,
                 approval_event_hash=approval_event_hash,
+                verified_seal_bytes_sha256=verified_seal_bytes_sha256,
             )
             # Receipt presence/absence never authorizes (ignore orphan receipts).
 
@@ -1477,11 +1542,14 @@ def _promote_under_lease(
                 create=False,
                 label="onlywhen-bind-applied-digest",
             ) as (applied_fd, _applied_path):
+                # Bind/verify records lease-verified seal bytes digest; an
+                # existing applied-bind with a different seal digest refuses.
                 bound_digest = _bind_or_verify_applied_digest(
                     applied_fd,
                     applied_bytes,
                     workspace=workspace,
                     binding=binding,
+                    verified_seal_bytes_sha256=verified_seal_bytes_sha256,
                 )
 
             after_digest = _sha256_hex(applied_bytes)
@@ -1491,6 +1559,7 @@ def _promote_under_lease(
                 approval_event_hash=approval_event_hash,
                 before_digest=binding.live_input_sha256.lower(),
                 after_digest=after_digest,
+                verified_seal_bytes_sha256=verified_seal_bytes_sha256,
             )
 
             # Consume BEFORE mutate: durable chained promote_started (fsync'd).
@@ -1883,8 +1952,14 @@ def proposal_seal_sha256(proposal: Proposal) -> str:
     return sha256_bytes(canonical_json_bytes(proposal_seal_document(proposal)))
 
 
-def _load_approval_bound_proposal_seal(workspace: Path) -> dict[str, Any]:
-    """Load the pinned seal covered by approval ``source_hash``."""
+def _read_approval_bound_proposal_seal(
+    workspace: Path,
+) -> tuple[bytes, dict[str, Any], str]:
+    """Read seal bytes once; return ``(raw, doc, sha256(raw))``.
+
+    Assert and audit digests must both derive from this single read so a
+    swap-restore between parse and record cannot diverge.
+    """
     try:
         raw = read_workspace_relpath_bytes(
             workspace,
@@ -1895,6 +1970,7 @@ def _load_approval_bound_proposal_seal(workspace: Path) -> dict[str, Any]:
         raise OnlyWhenApproveError(
             f"approval-bound proposal seal unreadable: {exc}"
         ) from exc
+    bytes_digest = _sha256_hex(raw)
     load_failure: OnlyWhenApproveError | None = None
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -1917,7 +1993,7 @@ def _load_approval_bound_proposal_seal(workspace: Path) -> dict[str, Any]:
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_version mismatch"
         )
-    return doc
+    return raw, doc, bytes_digest
 
 
 def _assert_proposal_matches_approval_bound_seal(
@@ -1925,14 +2001,15 @@ def _assert_proposal_matches_approval_bound_seal(
     binding: BudgetApproveBinding,
     *,
     seal_doc: Mapping[str, Any],
-) -> None:
+) -> str:
     """Compare caller proposal to the approval-bound seal (amount-free).
 
-    The seal document on disk (under contract source roots, covered by
-    approval ``source_hash``) is authoritative — not the caller-supplied
-    ``BudgetApproveBinding`` fields alone. ``dataclasses.replace`` on the
-    binding cannot bypass this check. Failures never echo money literals and
-    never set ``__cause__`` / ``__context__``.
+    The seal document derived from the single read of seal *bytes* (under
+    contract source roots, covered by approval ``source_hash``) is
+    authoritative — not the caller-supplied ``BudgetApproveBinding`` fields
+    alone. Returns the embedded canonical ``proposal_seal_sha256`` field from
+    ``seal_doc`` after checks. Failures never echo money literals and never
+    set ``__cause__`` / ``__context__``.
     """
     if binding.proposal_id != parsed.proposal_id:
         raise OnlyWhenApproveError("binding proposal_id mismatch")
@@ -1993,6 +2070,7 @@ def _assert_proposal_matches_approval_bound_seal(
             "binding proposal seal does not match approval-bound seal; "
             "refuse forged binding"
         )
+    return disk_digest
 
 
 def _authorize_binding_context(
@@ -2001,8 +2079,12 @@ def _authorize_binding_context(
     proposal: Proposal | Mapping[str, Any],
     *,
     now_unix: int,
-) -> tuple[Path, Contract, Path, Proposal, int]:
-    """Shared auth gate for run and promote-only resume (no new approval)."""
+) -> tuple[Path, Contract, Path, Proposal, int, str]:
+    """Shared auth gate for run and promote-only resume (no new approval).
+
+    Returns ``verified_seal_bytes_sha256`` — digest of the seal file bytes
+    read exactly once for this authorization (assert + audit identity).
+    """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
     clock = _require_unix_clock(now_unix)
@@ -2032,11 +2114,14 @@ def _authorize_binding_context(
         )
     # Approval binds contract_hash + source_hash; seal lives under source roots.
     _require_valid_approval(ws, contract, now_unix=clock)
-    seal_doc = _load_approval_bound_proposal_seal(ws)
+    # Single read: assert + recorded audit digest both come from these bytes.
+    _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
+        _read_approval_bound_proposal_seal(ws)
+    )
     _assert_proposal_matches_approval_bound_seal(
         parsed, binding, seal_doc=seal_doc
     )
-    return ws, contract, contract_path, parsed, clock
+    return ws, contract, contract_path, parsed, clock, verified_seal_bytes_sha256
 
 
 def _ensure_contract_postflight(
@@ -2130,7 +2215,14 @@ def run_budget_patch_after_approval(
     replaced only after postflight and under-lease validation of the exact
     applied bytes (no re-read path).
     """
-    ws, contract, contract_path, parsed, clock = _authorize_binding_context(
+    (
+        ws,
+        contract,
+        contract_path,
+        parsed,
+        clock,
+        verified_seal_bytes_sha256,
+    ) = _authorize_binding_context(
         workspace, binding, proposal, now_unix=now_unix
     )
 
@@ -2154,7 +2246,13 @@ def run_budget_patch_after_approval(
 
     # Promote: dirfd read → validate → bind → write exact validated bytes.
     _promote_under_lease(
-        ws, binding, contract, now_unix=clock, byte_limit=byte_limit
+        ws,
+        binding,
+        contract,
+        parsed,
+        now_unix=clock,
+        byte_limit=byte_limit,
+        expected_seal_bytes_sha256=verified_seal_bytes_sha256,
     )
 
     return _finalize_promoted_result(
@@ -2186,7 +2284,14 @@ def promote_authorized_budget_patch(
     match the bound digest, and the live file still equals the authorized
     before digest when a fresh promote is still required.
     """
-    ws, contract, contract_path, parsed, clock = _authorize_binding_context(
+    (
+        ws,
+        contract,
+        contract_path,
+        parsed,
+        clock,
+        verified_seal_bytes_sha256,
+    ) = _authorize_binding_context(
         workspace, binding, proposal, now_unix=now_unix
     )
 
@@ -2204,7 +2309,13 @@ def promote_authorized_budget_patch(
 
     # Under lease: TTL + consume-once event-log gate + validate + write.
     _promote_under_lease(
-        ws, binding, contract, now_unix=clock, byte_limit=byte_limit
+        ws,
+        binding,
+        contract,
+        parsed,
+        now_unix=clock,
+        byte_limit=byte_limit,
+        expected_seal_bytes_sha256=verified_seal_bytes_sha256,
     )
 
     return _finalize_promoted_result(
