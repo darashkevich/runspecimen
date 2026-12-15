@@ -4190,6 +4190,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Txn: 7",
             "Reference - 42",
             "№ 42",
+            "Invoices: 42",
+            "Orders: 42",
+            "myinvoice: 42",
         ):
             with self.subTest(title=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -4204,8 +4207,103 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         )
         self.assertEqual(ok.amount, Decimal("12.00"))
 
+    def test_p2_chained_equality_must_agree(self) -> None:
+        """P2-A: every ``=`` link in a chain must agree."""
+        cites, steps = self._november_trace()
+        for title in (
+            "12.00 + 18.00 = 30.00 = 39.00",
+            "12.00 + 18.00 + 9.00 = 39.00 = 30.00",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2a-chain",
+                        title=title,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                self.assertIn("equation", str(ctx.exception).lower())
+        ok = self._solo(
+            finding_id="finding-p2a-chain-ok",
+            title="12.00 + 18.00 + 9.00 = 39.00 = €39.00",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_p2_subtraction_in_equation_refuses(self) -> None:
+        """P2-B: subtraction markers in equations refuse (fail closed)."""
+        cites, steps = self._november_trace()
+        for title in (
+            "12.00 minus 9.00 equals 9.00",
+            "EUR 12.00 minus EUR 9.00 equals EUR 9.00",
+            "12.00 - 9.00 = 9.00",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2b-sub",
+                        title=title,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "subtraction" in msg or "signed" in msg,
+                    msg=str(ctx.exception),
+                )
+
+    def test_p2_bare_integer_equations_refuse(self) -> None:
+        """P2-C: bare small-int equations refuse when inconsistent."""
+        cites, steps = self._november_trace()
+        for title in (
+            "12+12+12=39",
+            "12 + 18 = 31",
+            "12 plus 18 equals 31",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2c-bare",
+                        title=title,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "equation" in msg or "sum" in msg or "trace" in msg,
+                    msg=str(ctx.exception),
+                )
+
+    def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
+        """P3: documented fail-closed residuals stay refused."""
+        for title in (
+            "Merchant id: 1 for €12.00",
+            "There is no 12 here but €12.00",
+            "Charges €12.00 and €18.00 observed",
+            "Includes €12.00 + €18.00 in November",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-p3-fail-closed",
+                        title=title,
+                    )
+
     def test_p2_currency_wrapped_false_equation_seeded_fuzz(self) -> None:
-        """P2-1 fuzz seed 20261215: wrapped false equations never ACCEPT."""
+        """P2-1 fuzz: wrapped/chained/sub/bare false equations never ACCEPT."""
         import random
 
         cites, steps = self._november_trace()
@@ -4240,7 +4338,49 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             if text not in seen:
                 seen.add(text)
                 cases.append(text)
-        self.assertGreaterEqual(len(cases), 80)
+        # Chained equality, subtraction, and bare-int false equations.
+        extras = [
+            "12.00 + 18.00 = 30.00 = 39.00",
+            "12.00 + 18.00 + 9.00 = 39.00 = 30.00",
+            "€12.00 + €18.00 = €30.00 = €39.00",
+            "12.00 minus 9.00 equals 9.00",
+            "EUR 12.00 minus EUR 9.00 equals EUR 9.00",
+            "12.00 - 9.00 = 9.00",
+            "12+12+12=39",
+            "12 + 18 = 31",
+            "12 plus 18 equals 31",
+            "12 + 12 + 12 equals 39",
+            "12 and 12 and 12 totals 39",
+        ]
+        for text in extras:
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        # Bounded extra samples (avoid an unbounded unique-set loop).
+        for i in range(60):
+            kind = ("chain", "sub", "bare")[i % 3]
+            if kind == "chain":
+                wrap = wrappers[i % len(wrappers)]
+                mid = ("30.00", "27.00", "21.00")[i % 3]
+                text = (
+                    f"{wrap('12.00')} + {wrap('18.00')} = {wrap(mid)} "
+                    f"= {wrap('39.00')}"
+                )
+            elif kind == "sub":
+                op = ("minus", "-", "−", "less")[i % 4]
+                eq = ("=", "equals")[i % 2]
+                sp = spacings[i % len(spacings)]
+                right = ("9.00", "3.00", "12.00")[i % 3]
+                text = f"12.00{sp}{op}{sp}9.00{sp}{eq}{sp}{right}"
+            else:
+                op = ("+", "plus", "and")[i % 3]
+                eq = ("=", "equals", "totals")[i % 3]
+                total = ("39", "31", "40", "36")[i % 4]
+                text = f"12 {op} 12 {op} 12 {eq} {total}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        self.assertGreaterEqual(len(cases), 100)
 
         accepts = 0
         examples: list[str] = []
