@@ -2067,8 +2067,11 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     present in prose it must match ``finding.currency``.
 
     After extraction, a parser-independent **digit allowlist** backstop
-    refuses any remaining digit that is not an allowed small integer or
-    blanked identifier / date / cited id (see module docstring).
+    blanks only extracted money figures, exact cited/row id tokens, and
+    validated calendar dates (strict trailing boundary); there is **no**
+    letter-led / ``#``-led identifier blanking. Any remaining digit refuses
+    except a standalone 1–2 digit integer with no leading zero (see module
+    docstring).
     """
     if finding.certainty not in {
         CERTAINTY_OBSERVED,
