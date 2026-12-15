@@ -1447,6 +1447,110 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.assertIn("failed findings validators", str(ctx.exception).lower())
         self._assert_amount_free_exception(ctx.exception)
 
+    def test_p3_card_prose_display_lines_amount_free(self) -> None:
+        # ProposalCard.finding_prose_display_lines wraps prose helper (~588).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        card = build_proposal_card(
+            proposal, findings=(finding,), workspace=ROOT
+        )
+        leak = OnlyWhenFindingError(
+            "prose money mismatch (got 1.00 != 12.00); also 999.00"
+        )
+
+        def _boom(_finding):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod._finding_prose_display_lines
+        budget_mod._finding_prose_display_lines = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "_finding_prose_display_lines", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            card.finding_prose_display_lines()
+        self.assertIn("prose display failed", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_open_finding_from_dict_amount_free(self) -> None:
+        # open_proposal_card wraps finding_from_dict (~1818).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        card = build_proposal_card(
+            proposal, findings=(finding,), workspace=ROOT
+        )
+        leak = OnlyWhenFindingError(
+            "calculation addend amount for 'charge-1' must equal cited "
+            "evidence amount (got 1.00 != 12.00); also 999.00"
+        )
+        calls = {"n": 0}
+        real = budget_mod.finding_from_dict
+
+        def _boom(raw):  # noqa: ANN001
+            calls["n"] += 1
+            # First call is during build (already done); open calls again.
+            raise leak
+
+        budget_mod.finding_from_dict = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "finding_from_dict", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=1)
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertGreaterEqual(calls["n"], 1)
+
+    def test_p3_open_prose_derivation_amount_free(self) -> None:
+        # open_proposal_card wraps _finding_prose_display_lines (~1826).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        card = build_proposal_card(
+            proposal, findings=(finding,), workspace=ROOT
+        )
+        leak = OnlyWhenFindingError(
+            "prose derivation money (got 1.00 != 12.00); also 999.00"
+        )
+        real = budget_mod._finding_prose_display_lines
+        # open_proposal_card calls prose after finding_from_dict succeeds.
+        # Patch only after card is built.
+
+        def _boom(_finding):  # noqa: ANN001
+            raise leak
+
+        budget_mod._finding_prose_display_lines = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "_finding_prose_display_lines", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=1)
+        self.assertIn("prose derivation failed", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_joint_claim_skeleton_amount_free(self) -> None:
+        # _assert_card_rendered_claim_skeleton wraps assert_user_visible (~958).
+        leak = OnlyWhenFindingError(
+            "forbidden claim with money got 1.00 != 12.00 and 999.00"
+        )
+
+        def _boom(*_a, **_k):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.assert_user_visible_finding_text
+        budget_mod.assert_user_visible_finding_text = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "assert_user_visible_finding_text", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Verified"), ("summary", "savings"))
+            )
+        self.assertIn("forbidden claim", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:

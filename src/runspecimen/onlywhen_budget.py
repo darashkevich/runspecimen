@@ -582,13 +582,17 @@ class ProposalCard:
     def finding_prose_display_lines(self) -> tuple[tuple[str, str], ...]:
         """T13 display lines derived from attached Findings (never stored)."""
         lines: list[tuple[str, str]] = []
+        prose_failure: OnlyWhenBudgetError | None = None
         for finding in self.findings:
             try:
                 lines.extend(_finding_prose_display_lines(finding))
-            except OnlyWhenFindingError as exc:
-                raise OnlyWhenBudgetError(
-                    f"finding prose display failed: {exc}"
-                ) from exc
+            except OnlyWhenFindingError:
+                prose_failure = _amount_free_findings_validator_error(
+                    "finding prose display failed"
+                )
+                break
+        if prose_failure is not None:
+            raise prose_failure
         _assert_card_rendered_claim_skeleton(lines)
         return tuple(lines)
 
@@ -948,6 +952,7 @@ def _assert_card_rendered_claim_skeleton(
     """
     texts = [text for _field, text in lines]
     n = len(texts)
+    claim_failure: OnlyWhenBudgetError | None = None
     for start in range(n):
         for end in range(start + 1, n + 1):
             joined = "".join(texts[start:end])
@@ -955,14 +960,20 @@ def _assert_card_rendered_claim_skeleton(
                 assert_user_visible_finding_text(
                     joined, label="card.finding_prose"
                 )
-            except OnlyWhenFindingError as exc:
-                raise OnlyWhenBudgetError(
-                    "card finding prose jointly contains forbidden claim "
-                    f"language: {exc}"
-                ) from exc
+            except OnlyWhenFindingError:
+                # Do not echo Finding error text (may contain money figures).
+                claim_failure = _amount_free_findings_validator_error(
+                    "card finding prose jointly contains forbidden claim language"
+                )
+                break
+        if claim_failure is not None:
+            break
+    if claim_failure is not None:
+        raise claim_failure
     # Same ordered-pair pass as onlywhen_findings (import; semantics unchanged).
     pair_hit = _finding_ordered_pairs_forbidden_hit(texts)
     if pair_hit is not None:
+        # pair_hit is a claim token (not arithmetic); keep it for diagnostics.
         raise OnlyWhenBudgetError(
             "card finding prose jointly contains forbidden claim language "
             f"{pair_hit!r} (ordered pair across render sequence)"
@@ -1811,22 +1822,30 @@ def open_proposal_card(
     # Defence in depth: dataclasses.replace cannot inject finding_prose, but
     # re-run findings round-trip + T13 derive/compare on open.
     rebuilt: list[Finding] = []
+    open_rebuild_failure: OnlyWhenBudgetError | None = None
     for index, finding in enumerate(card.findings):
         try:
             payload = serialize_finding(finding)
             rebuilt.append(finding_from_dict(payload))
-        except OnlyWhenFindingError as exc:
-            raise OnlyWhenBudgetError(
-                f"open finding[{index}] failed findings validators: {exc}"
-            ) from exc
+        except OnlyWhenFindingError:
+            open_rebuild_failure = _amount_free_findings_validator_error(
+                f"open finding[{index}] failed findings validators"
+            )
+            break
+    if open_rebuild_failure is not None:
+        raise open_rebuild_failure
     derived = ()
+    open_prose_failure: OnlyWhenBudgetError | None = None
     for finding in rebuilt:
         try:
             derived = derived + _finding_prose_display_lines(finding)
-        except OnlyWhenFindingError as exc:
-            raise OnlyWhenBudgetError(
-                f"open finding prose derivation failed: {exc}"
-            ) from exc
+        except OnlyWhenFindingError:
+            open_prose_failure = _amount_free_findings_validator_error(
+                "open finding prose derivation failed"
+            )
+            break
+    if open_prose_failure is not None:
+        raise open_prose_failure
     expected = card.finding_prose_display_lines()
     if derived != expected:
         raise OnlyWhenBudgetError(
