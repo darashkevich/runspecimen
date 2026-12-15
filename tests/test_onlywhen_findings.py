@@ -5041,10 +5041,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     "per-token prefix rescans must be precomputed",
                 )
 
-    def test_p2_claimed_total_without_count_binds_evidence(self) -> None:
-        """P2-3: totalling/EQ-gap synonyms bind without a preceding count."""
+    def test_p2_claimed_total_structural_binder_refuse_variants(self) -> None:
+        """P2: structural total binder catches WS/hedge/inflection variants."""
         cites, steps = self._november_trace()
-        for text in (
+        refuse = (
             "Charges totalling €12.00",
             "Totalling €12.00",
             "Total €12.00",
@@ -5054,13 +5054,31 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Charges totalled €12.00",
             "Totals €12.00",
             "Charges came to €12.00",
+            "Charges came  to €12.00",
             "Charges comes to €12.00",
+            "Charges coming to €12.00",
+            "Charges come to €12.00",
+            "Charges came to only €12.00",
+            "Charges came to about €12.00",
+            "Charges came to roughly €12.00",
+            "Charges came to exactly €12.00",
+            "Charges came to just €12.00",
             "Charges amounts to €12.00",
+            "Charges amounting to €12.00",
             "Charges adds up to €12.00",
+            "Charges add up to €12.00",
+            "Charges added up to €12.00",
+            "Charges adding up to €12.00",
             "Charges equals €12.00",
+            "Charges equal to €12.00",
             "Charges works out to €12.00",
+            "Charges worked out to €12.00",
             "Charges is a total of €12.00",
-        ):
+            "Charges tally €12.00",
+            "Charges overall €12.00",
+            "Charges in all €12.00",
+        )
+        for text in refuse:
             for field, kwargs in (
                 ("title", {"title": text}),
                 ("summary", {"summary": text}),
@@ -5069,7 +5087,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 with self.subTest(field=field, text=text):
                     with self.assertRaises(OnlyWhenFindingError) as ctx:
                         self._solo(
-                            finding_id="finding-p2-3-nocount",
+                            finding_id="finding-p2-struct-refuse",
                             amount=Decimal("39.00"),
                             evidence=cites,
                             expression="12.00 + 18.00 + 9.00 = 39.00",
@@ -5078,16 +5096,20 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             **kwargs,
                         )
                     self.assertIn("total", str(ctx.exception).lower())
-        # Keep-accepts: count+total, total+across, bare equation, came to.
+
+    def test_p2_claimed_total_structural_binder_keep_accepts(self) -> None:
+        """P2: structural binder keep-accepts + non-money ordinary prose."""
+        cites, steps = self._november_trace()
         for text in (
             "3 charges totalling €39",
             "Total €39 across 3 charges",
             "€12+€18+€9=€39",
             "Charges came to €39",
+            "Charges came to about €39",
         ):
             with self.subTest(ok=text):
                 ok = self._solo(
-                    finding_id="finding-p2-3-nocount-ok",
+                    finding_id="finding-p2-struct-ok",
                     title=text,
                     amount=Decimal("39.00"),
                     evidence=cites,
@@ -5096,6 +5118,51 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        # Ordinary prose: total-intent lemmas without a money figure.
+        for text in (
+            "Came to my attention regarding Cafe Alba",
+            "The word equals appears here",
+        ):
+            with self.subTest(ordinary=text):
+                ok = self._solo(finding_id="finding-p2-struct-ordinary", title=text)
+                self.assertEqual(ok.amount, Decimal("12.00"))
+        # E3 merchant mask still wins over total*.
+        foods = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total Foods",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Shop 99",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        ok = self._solo(
+            finding_id="finding-p2-struct-foods",
+            title="€12.00 at Total Foods and €18.00 at Shop 99",
+            amount=Decimal("39.00"),
+            evidence=foods,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(ok.amount, Decimal("39.00"))
 
     def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
         """P3: documented fail-closed residuals stay refused."""

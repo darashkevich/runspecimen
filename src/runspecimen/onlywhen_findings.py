@@ -1233,22 +1233,6 @@ _PROSE_CHARGE_COUNT_NOUNS = frozenset(
         "services",
     }
 )
-# Verbs/preps that bind a claimed total figure to the evidence sum (E4/P2-3).
-# Include past-tense inflections (totalled/totaled) and ``sum``/``sums``.
-# ``in total`` is covered by the bare ``total`` token after ``in``.
-_PROSE_COUNT_TOTAL_WORDS = frozenset(
-    {
-        "totalling",
-        "totaling",
-        "totalled",
-        "totaled",
-        "totals",
-        "total",
-        "across",
-        "sum",
-        "sums",
-    }
-)
 # Trailing/leading dangling arithmetic markers (P3-1).
 _PROSE_DANGLING_OP_RE = re.compile(
     r"(?:^|(?<=\s))(?:\+|plus|minus|less)(?:\s*$|\s+)|"
@@ -1340,24 +1324,32 @@ _PROSE_VERSION_TOKEN_RE = re.compile(
     r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*"
 )
 _PROSE_ISO_CODE_RE = re.compile(r"[A-Za-z]{3}")
-# RHS total/equality phrases that bind a following money figure when there is
-# no left-hand money operand (``Charges came to €12``). Ambiguous bare
-# ``is`` / ``are`` / ``so`` / ``=`` stay out; ``is a total of`` binds via
-# ``total``. ``across`` binds the preceding figure separately.
-_PROSE_RHS_TOTAL_PHRASES_SORTED = tuple(
-    sorted(
-        (
-            {
-                phrase
-                for phrase in _PROSE_EQ_GAP_PHRASES
-                if phrase not in {"=", "is", "are", "so"}
-            }
-            | (_PROSE_COUNT_TOTAL_WORDS - {"across"})
-        ),
-        key=len,
-        reverse=True,
-    )
+# Structural RHS-total binder: up to this many letter tokens may sit between
+# a total-intent trigger and the bound money figure (hedges, ``a total of``).
+_PROSE_TOTAL_BIND_MAX_GAP_TOKENS = 4
+# Multi-word total-intent lemma families (token stream; whitespace-insensitive).
+_PROSE_COME_TO_LEMMAS = frozenset({"come", "came", "comes", "coming"})
+_PROSE_ADD_UP_LEMMAS = frozenset({"add", "adds", "added", "adding"})
+_PROSE_WORK_OUT_LEMMAS = frozenset({"work", "works", "worked", "working"})
+_PROSE_SUM_FAMILY = frozenset({"sum", "sums", "summed", "summing"})
+_PROSE_SINGLE_TOTAL_LEMMAS = frozenset(
+    {
+        "tally",
+        "tallies",
+        "tallied",
+        "tallying",
+        "aggregate",
+        "aggregates",
+        "aggregated",
+        "aggregating",
+        "overall",
+        "altogether",
+    }
 )
+# Cap separator scan when looking for an immediate following letter word
+# (count nouns). Unbounded ``re.search`` over ``text[start:]`` is quadratic
+# on dense digit fields such as ``12=12 ``.
+_PROSE_NEXT_WORD_SEP_CAP = 32
 
 
 def _ascii_digit_str(value: str) -> bool:
@@ -2606,11 +2598,29 @@ def _letter_word_between(text: str, start: int, end: int) -> bool:
 
 
 def _next_letter_word(text: str, start: int) -> str | None:
-    """Return the next letter-bearing word at/after ``start``, if any."""
-    match = _LETTER_WORD_RE.search(text, start)
-    if match is None:
+    """Return the next letter word after only light separators from ``start``.
+
+    Digits before any letter mean the integer is not immediately followed by a
+    word (``12=12``). Separator scans are capped so dense digit fields stay
+    near-linear.
+    """
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch.isalpha():
+            break
+        if ch.isdigit():
+            return None
+        if i - start >= _PROSE_NEXT_WORD_SEP_CAP:
+            return None
+        i += 1
+    else:
         return None
-    return match.group(0).casefold()
+    j = i + 1
+    while j < n and text[j].isalpha():
+        j += 1
+    return text[i:j].casefold()
 
 
 def _followed_by_count_noun(text: str, end: int) -> bool:
@@ -3139,51 +3149,105 @@ def _expected_count_for_noun(finding: Finding, noun: str) -> int | None:
     return None
 
 
-# Letter words allowed between a total/sum lemma and its bound money figure
-# (``total of €39``, ``sum is €39``). Narrative gaps (``total from …``) do not
-# bind; merchant names are masked before the scan (E3).
-_PROSE_TOTAL_BIND_GAP_WORDS = frozenset(
-    {"of", "is", "are", "was", "were", "to", "at"}
-)
+def _prose_letter_tokens(text: str) -> list[tuple[str, int, int]]:
+    """Casefolded letter tokens with NFKC spans (whitespace-insensitive)."""
+    return [
+        (match.group(0).casefold(), match.start(), match.end())
+        for match in _LETTER_WORD_RE.finditer(text)
+    ]
 
 
-def _prose_total_bind_gap_ok(text: str, word_end: int, money_start: int) -> bool:
-    """True when the gap may join a total/sum lemma to its money figure."""
-    if money_start < word_end:
-        return False
-    gap = text[word_end:money_start]
-    words = [match.group(0).casefold() for match in _LETTER_WORD_RE.finditer(gap)]
-    return all(word in _PROSE_TOTAL_BIND_GAP_WORDS for word in words)
+def _prose_is_total_star(word: str) -> bool:
+    return word.startswith("total")
 
 
-def _iter_rhs_total_phrase_spans(scan: str) -> list[tuple[int, int]]:
-    """Longest-first, non-overlapping spans of RHS total/equality phrases."""
-    folded = scan.casefold()
-    occupied = [False] * len(folded)
-    hits: list[tuple[int, int]] = []
-    for phrase in _PROSE_RHS_TOTAL_PHRASES_SORTED:
-        needle = phrase.casefold()
-        if not needle:
+def _prose_is_equal_star(word: str) -> bool:
+    return word.startswith("equal")
+
+
+def _prose_is_amount_star(word: str) -> bool:
+    return word.startswith("amount")
+
+
+def _iter_total_intent_triggers(
+    tokens: Sequence[tuple[str, int, int]],
+) -> list[tuple[int, int]]:
+    """Structural total-intent triggers as ``(start, end)`` document spans.
+
+    Families: ``total*``, ``sum*``, come/came/comes/coming to, amount* to,
+    add/adds/added/adding up to, ``equal*`` (optional ``to``), work* out to,
+    tally / aggregate / overall / altogether, ``in all``. Tokenisation already
+    whitespace-normalises (``came  to`` ≡ ``came to``).
+    """
+    triggers: list[tuple[int, int]] = []
+    index = 0
+    n = len(tokens)
+    while index < n:
+        word, start, end = tokens[index]
+        # Multi-word patterns (longest first).
+        if (
+            word in _PROSE_ADD_UP_LEMMAS
+            and index + 2 < n
+            and tokens[index + 1][0] == "up"
+            and tokens[index + 2][0] == "to"
+        ):
+            triggers.append((start, tokens[index + 2][2]))
+            index += 3
             continue
-        start = 0
-        while True:
-            idx = folded.find(needle, start)
-            if idx < 0:
-                break
-            end = idx + len(needle)
-            left_ok = idx == 0 or not folded[idx - 1].isalpha()
-            right_ok = end >= len(folded) or not folded[end].isalpha()
-            if (
-                left_ok
-                and right_ok
-                and not any(occupied[idx:end])
-            ):
-                hits.append((idx, end))
-                for pos in range(idx, end):
-                    occupied[pos] = True
-            start = idx + 1
-    hits.sort(key=lambda item: item[0])
-    return hits
+        if (
+            word in _PROSE_WORK_OUT_LEMMAS
+            and index + 2 < n
+            and tokens[index + 1][0] == "out"
+            and tokens[index + 2][0] == "to"
+        ):
+            triggers.append((start, tokens[index + 2][2]))
+            index += 3
+            continue
+        if (
+            word in _PROSE_COME_TO_LEMMAS
+            and index + 1 < n
+            and tokens[index + 1][0] == "to"
+        ):
+            triggers.append((start, tokens[index + 1][2]))
+            index += 2
+            continue
+        if (
+            _prose_is_amount_star(word)
+            and index + 1 < n
+            and tokens[index + 1][0] == "to"
+        ):
+            triggers.append((start, tokens[index + 1][2]))
+            index += 2
+            continue
+        if word == "in" and index + 1 < n and tokens[index + 1][0] == "all":
+            triggers.append((start, tokens[index + 1][2]))
+            index += 2
+            continue
+        if _prose_is_equal_star(word):
+            if index + 1 < n and tokens[index + 1][0] == "to":
+                triggers.append((start, tokens[index + 1][2]))
+                index += 2
+            else:
+                triggers.append((start, end))
+                index += 1
+            continue
+        if (
+            _prose_is_total_star(word)
+            or word in _PROSE_SUM_FAMILY
+            or word in _PROSE_SINGLE_TOTAL_LEMMAS
+        ):
+            triggers.append((start, end))
+            index += 1
+            continue
+        index += 1
+    return triggers
+
+
+def _count_gap_tokens_between(
+    tokens: Sequence[tuple[str, int, int]], left: int, right: int
+) -> int:
+    """Count letter tokens whose spans lie entirely in ``[left, right)``."""
+    return sum(1 for _word, start, end in tokens if start >= left and end <= right)
 
 
 def _count_template_claimed_totals(
@@ -3193,43 +3257,46 @@ def _count_template_claimed_totals(
     covered: Sequence[tuple[int, int]],
     merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> list[Decimal]:
-    """P2-3: money figures claimed as totals via totalling/EQ-gap language.
+    """Claimed totals via structural total-intent triggers (not exact phrases).
 
-    ``totalling`` / ``came to`` / ``equals`` / ``sum`` / … bind the first money
-    figure after the phrase when there is no left-hand money operand and the
-    gap has no unbound letter words. ``across`` binds the last money figure
-    before the word. A later ``vs €39`` must not satisfy a ``totalling €12``
-    claim. Binding does not require a preceding count noun. Evidence merchant
-    spans are masked so names like ``Total Foods`` do not false-hit.
+    After merchant masking, letter-tokenise the field (whitespace-insensitive).
+    Each total-intent trigger with no left-hand money operand binds the first
+    money figure within ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens
+    after the trigger (hedges and ``a total of`` allowed). ``across`` binds
+    the last money figure before the word. Mismatch vs evidence sum refuses
+    upstream.
     """
     if not figures or len(figures) != len(covered):
         return []
     # E3: mask merchants before lemma scan (same surface as equation routing).
     scan = _mask_text_spans(text, merchant_spans) if merchant_spans else text
+    tokens = _prose_letter_tokens(scan)
     claimed: list[Decimal] = []
     # ``across``: last money before the word (may have money on either side).
-    for match in _LETTER_WORD_RE.finditer(scan):
-        if match.group(0).casefold() != "across":
+    for word, ws, _we in tokens:
+        if word != "across":
             continue
-        ws = match.start()
         before: Decimal | None = None
         for (amount, _currency), (_start, end) in zip(figures, covered):
             if end <= ws:
                 before = amount
         if before is not None:
             claimed.append(before)
-    # RHS total synonyms without a left-hand money operand.
-    for ps, pe in _iter_rhs_total_phrase_spans(scan):
-        if any(end <= ps for (_amount, _currency), (_start, end) in zip(
-            figures, covered
-        )):
+    # RHS total-intent without a left-hand money operand.
+    for ps, pe in _iter_total_intent_triggers(tokens):
+        if any(
+            end <= ps
+            for (_amount, _currency), (_start, end) in zip(figures, covered)
+        ):
             continue
         for (amount, _currency), (start, _end) in zip(figures, covered):
-            if start >= pe:
-                if not _prose_total_bind_gap_ok(scan, pe, start):
-                    break
-                claimed.append(amount)
+            if start < pe:
+                continue
+            gap = _count_gap_tokens_between(tokens, pe, start)
+            if gap > _PROSE_TOTAL_BIND_MAX_GAP_TOKENS:
                 break
+            claimed.append(amount)
+            break
     return claimed
 
 
@@ -3244,9 +3311,9 @@ def _assert_count_templates_bound(
 ) -> None:
     """E4/P2-3: count N and claimed totals must match evidence.
 
-    Totalling / came to / amounts to / equals / sum / across (and similar
-    EQ-gap phrases) bind their money figure to the evidence sum whether or
-    not a count noun precedes them, when there is no left-hand money operand.
+    Structural total-intent triggers (``total*``, ``came to``, ``add up to``,
+    ``equal*``, …) bind a following money figure inside a short token window
+    to the evidence sum, with or without a preceding count noun.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     evidence_sum = sum((cite.amount for cite in finding.evidence), Decimal("0.00"))
