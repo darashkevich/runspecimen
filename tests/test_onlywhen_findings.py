@@ -5493,6 +5493,79 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                         )
 
+    def test_p3_solo_merchant_named_total_accepts_matching_cite(self) -> None:
+        """P3 coverage: genuine solo merchant ``Total`` + €12 cite can ACCEPT.
+
+        Inert lemma-alias masking must not block ordinary merchant mentions when
+        the single cited charge matches. Multi-cite 12+18+9=39 with a lone €12
+        figure remains the mismatch REFUSE control.
+        """
+        solo_cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Total",
+            date="2026-11-01",
+            source_relpath=self.source,
+        )
+        solo_step = CalculationStep(
+            op="sum",
+            label="solo",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            row_ids=("charge-1",),
+        )
+        accept = (
+            "Total charged €12.00",
+            "Paid €12.00 at Total",
+            "Total: €12.00",
+            "Observation at Total for November dining",
+        )
+        for text in accept:
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-solo-total-ok",
+                    title=text,
+                    amount=Decimal("12.00"),
+                    evidence=(solo_cite,),
+                    expression="12.00 = 12.00",
+                    result_amount=Decimal("12.00"),
+                    steps=(solo_step,),
+                )
+                self.assertEqual(ok.amount, Decimal("12.00"))
+        # Multi-cite mismatch: €12 prose vs evidence sum 39.
+        multi_cites, multi_steps = self._november_trace()
+        # First cite merchant is ``A`` in november_trace; rebuild with ``Total``.
+        multi_cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            multi_cites[1],
+            multi_cites[2],
+        )
+        refuse_mismatch = (
+            "Total charged €12.00",
+            "Paid €12.00 at Total",
+            "Total: €12.00",
+        )
+        for text in refuse_mismatch:
+            with self.subTest(refuse=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-solo-total-mismatch",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=multi_cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=multi_steps,
+                    )
+
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""
         cites, steps = self._november_trace()
