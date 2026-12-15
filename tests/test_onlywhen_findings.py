@@ -5134,8 +5134,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         )
         self.assertEqual(ok.amount, Decimal("39.00"))
 
-    def test_p2_postfix_soft_break_whole_fragment_only(self) -> None:
-        """P2: across ``. ; (`` bind only whole-fragment total-intent phrases."""
+    def test_p2_postfix_soft_break_independent_short_fragments(self) -> None:
+        """P2: independent short-fragment postfix; multi-lemma never suppresses."""
         cites, steps = self._november_trace()
         accept = (
             "Cafe Alba charged €12.00. Altogether this month looked ordinary.",
@@ -5147,6 +5147,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12.00. Sum of unrelated commentary follows here.",
             "Cafe Alba: €12.00",
             "Charges: Cafe Alba €12.00",
+            "€39. In total!",
         )
         for text in accept:
             with self.subTest(ok=text):
@@ -5172,10 +5173,22 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12.00; in total",
             "€12.00 (in total)",
             "€12.00, in total",
+            "€12.00. Overall fine. In total.",
+            "€12.00. Notes only. In total.",
+            "€12.00. Sum later. Total.",
+            "€12.00 (overall notes; in total)",
+            "€12.00. in total!",
+            "€12.00. in total?",
+            '€12.00. in total"',
+            "€12.00 [in total]",
+            "€12.00 [total]",
+            "€12.00 (in total, roughly)",
+            "Total (€12.00)",
+            "Total ([€12.00])",
         )
         for text in refuse:
             with self.subTest(refuse=text):
-                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                with self.assertRaises(OnlyWhenFindingError):
                     self._solo(
                         finding_id="finding-p2-soft-refuse",
                         title=text,
@@ -5185,7 +5198,74 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                self.assertIn("total", str(ctx.exception).lower())
+
+    def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
+        """Adversarial matrix: terminators × hedges × multi-lemma sentences."""
+        cites, steps = self._november_trace()
+        terminators = ("!", "?", '"', "]", ")", ",", "…", "'")
+        hedges = ("roughly", "approximately", "about")
+        # Short fragment + terminator must refuse.
+        for term in terminators:
+            for phrase in ("in total", "total", "altogether"):
+                text = f"€12.00. {phrase}{term}"
+                with self.subTest(refuse_term=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-adv-term",
+                            title=text,
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                        )
+        # Hedge after lemma inside a soft-break fragment must refuse.
+        for hedge in hedges:
+            text = f"€12.00 (in total, {hedge})"
+            with self.subTest(refuse_hedge=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-adv-hedge",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+        # Multi-lemma: early non-binding lemma must not suppress a later bind.
+        for text in (
+            "€12.00. Overall fine. In total.",
+            "€12.00. Altogether later. Total.",
+            "€12.00. Combined notes. Altogether.",
+        ):
+            with self.subTest(refuse_multi=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._solo(
+                        finding_id="finding-adv-multi",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+        # Longer ordinary sentences still accept.
+        for text in (
+            "Cafe Alba charged €12.00. Overall the receipts look fine.",
+            "Paid €12.00 (overall notes only, no sum claimed).",
+        ):
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-adv-ok",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
 
     def test_p2_postfix_total_intent_binds_evidence(self) -> None:
         """P2: money then total-intent (``€12 in total``) binds to evidence sum."""

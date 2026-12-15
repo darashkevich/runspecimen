@@ -1332,14 +1332,46 @@ _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS = 4
 # Runs of ``:`` / whitespace and an opening ``[`` / ``(`` right after the
 # trigger are not breaks — see ``_prose_prefix_gap_has_clause_break``.
 _PROSE_CLAUSE_BREAK_CHARS = frozenset(".;:\n\r([")
-# Postfix money → total-intent only hard-breaks on newlines; light
-# punctuation / brackets (``; . ( )``) may bridge (``€12.00; in total``).
+# Postfix money → total-intent only hard-breaks on newlines.
 _PROSE_POSTFIX_HARD_BREAK_CHARS = frozenset("\n\r")
-# Soft breaks that require the total-intent phrase to be the whole following
-# fragment (not the head of a longer sentence).
+# Soft breaks: lemma is evaluated as a short fragment after these.
 _PROSE_POSTFIX_SOFT_BREAK_CHARS = frozenset(".;([")
-# Optional filler after a whole-fragment postfix trigger (``in total that is``).
-_PROSE_POSTFIX_TRIVIAL_FILLER = ("that", "is")
+# Hedge / filler tokens allowed in a short postfix fragment with the lemma.
+_PROSE_POSTFIX_HEDGE_FILLER = frozenset(
+    {
+        "roughly",
+        "approximately",
+        "about",
+        "nearly",
+        "exactly",
+        "just",
+        "only",
+        "that",
+        "is",
+        "the",
+        "so",
+        "all",
+        "in",
+        "a",
+        "an",
+        "of",
+        "as",
+        "to",
+        "up",
+        "out",
+        "told",
+        "well",
+        "some",
+        "any",
+        "no",
+        "not",
+        "effectively",
+        "essentially",
+        "around",
+        "almost",
+        "precisely",
+    }
+)
 # Multi-word total-intent lemma families (token stream; whitespace-insensitive).
 _PROSE_COME_TO_LEMMAS = frozenset({"come", "came", "comes", "coming"})
 _PROSE_ADD_UP_LEMMAS = frozenset({"add", "adds", "added", "adding"})
@@ -3317,47 +3349,67 @@ def _prose_merchant_starts_in_gap(
     return any(left <= start < right for start, _end in merchant_spans)
 
 
-def _prose_postfix_crossed_soft_break(text: str, left: int, right: int) -> bool:
-    """True when the money→trigger gap crosses ``.`` / ``;`` / ``(`` / ``[``."""
-    return _prose_gap_has_break_chars(
-        text, left, right, _PROSE_POSTFIX_SOFT_BREAK_CHARS
-    )
+def _prose_postfix_last_soft_break(
+    text: str, left: int, right: int
+) -> int | None:
+    """Index of the last soft-break char in ``[left, right)``, if any."""
+    found: int | None = None
+    if left < 0:
+        left = 0
+    if right > len(text):
+        right = len(text)
+    for index in range(left, right):
+        if text[index] in _PROSE_POSTFIX_SOFT_BREAK_CHARS:
+            found = index
+    return found
 
 
-def _prose_postfix_trigger_is_whole_fragment(
+def _prose_char_is_fragment_body(ch: str) -> bool:
+    """True for chars allowed inside a short postfix fragment body."""
+    if ch.isalnum() or ch.isspace():
+        return True
+    # Apostrophe / hyphen (including common Unicode dashes).
+    return ch in "'’ʼ`-‐‑‒–—"
+
+
+def _prose_postfix_fragment_end(text: str, trigger_end: int) -> int:
+    """Fragment end: first non-body char after the lemma, or end of text.
+
+    Terminators are any non-alphanumeric / non-space / non-apostrophe-hyphen
+    character (``! ? ] ) \" ,`` and the rest).
+    """
+    index = trigger_end
+    n = len(text)
+    while index < n and _prose_char_is_fragment_body(text[index]):
+        index += 1
+    return index
+
+
+def _prose_postfix_fragment_is_short_bind(
     text: str,
     tokens: Sequence[tuple[str, int, int]],
+    *,
+    frag_start: int,
+    frag_end: int,
+    trigger_start: int,
     trigger_end: int,
 ) -> bool:
-    """True when total-intent is the whole following fragment after a soft break.
-
-    Allows end of text, another clause-break char, a closing ``)``, or the
-    trivial filler ``that is`` before those ends. A trigger that heads a
-    longer sentence (``Altogether this month…``) does not bind.
-    """
-    after = [
+    """True when the fragment is only the lemma plus hedge/filler (cap 4)."""
+    frag_tokens = [
         (word, start, end)
         for word, start, end in tokens
-        if start >= trigger_end
+        if start >= frag_start and end <= frag_end
     ]
-    filler_end = trigger_end
-    if (
-        len(after) >= len(_PROSE_POSTFIX_TRIVIAL_FILLER)
-        and tuple(word for word, _s, _e in after[: len(_PROSE_POSTFIX_TRIVIAL_FILLER)])
-        == _PROSE_POSTFIX_TRIVIAL_FILLER
-    ):
-        filler_end = after[len(_PROSE_POSTFIX_TRIVIAL_FILLER) - 1][2]
-        after = after[len(_PROSE_POSTFIX_TRIVIAL_FILLER) :]
-    if after:
+    if len(frag_tokens) > _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS:
         return False
-    index = filler_end
-    while index < len(text) and text[index].isspace():
-        index += 1
-    if index >= len(text):
-        return True
-    if text[index] in ".;:\n\r)":
-        return True
-    return False
+    if not frag_tokens:
+        return False
+    for word, start, end in frag_tokens:
+        if start < trigger_end and end > trigger_start:
+            continue  # lemma / multi-word trigger token
+        if word not in _PROSE_POSTFIX_HEDGE_FILLER:
+            return False
+    return True
 
 
 def _prose_bind_window_ok(
@@ -3369,28 +3421,76 @@ def _prose_bind_window_ok(
     max_tokens: int,
     merchant_spans: Sequence[tuple[int, int]] = (),
     other_trigger_starts: Sequence[int] = (),
-    prefix: bool = True,
 ) -> bool:
-    """True when ``left..right`` stays in-window under the token hard cap.
-
-    Prefix windows use clause breaks (with ``:`` / ``[`` / ``(`` opener
-    exemption). Postfix windows only hard-break on newlines so light
-    punctuation / brackets may bridge (``€12.00; in total``).
-    """
+    """True when a *prefix* ``left..right`` gap stays in-clause under the cap."""
     if right < left:
         return False
-    if prefix:
-        if _prose_prefix_gap_has_clause_break(text, left, right):
-            return False
-    elif _prose_gap_has_break_chars(
-        text, left, right, _PROSE_POSTFIX_HARD_BREAK_CHARS
-    ):
+    if _prose_prefix_gap_has_clause_break(text, left, right):
         return False
     if _prose_merchant_starts_in_gap(merchant_spans, left, right):
         return False
     if any(left <= start < right for start in other_trigger_starts):
         return False
     return _count_gap_tokens_between(tokens, left, right) <= max_tokens
+
+
+def _prose_postfix_bind_amount_for_trigger(
+    text: str,
+    tokens: Sequence[tuple[str, int, int]],
+    *,
+    trigger_start: int,
+    trigger_end: int,
+    figures: Sequence[tuple[Decimal, str | None]],
+    covered: Sequence[tuple[int, int]],
+    merchant_spans: Sequence[tuple[int, int]],
+) -> Decimal | None:
+    """Independent postfix bind for one total-intent trigger, or ``None``.
+
+    Never short-circuits other triggers. Soft-break lemmas bind only when the
+    following fragment is short (lemma + hedges, terminator = any non-body
+    char). Same-clause lemmas bind within the postfix token cap.
+    """
+    preceding: list[tuple[Decimal, int, int]] = []
+    for (amount, _currency), (start, end) in zip(figures, covered):
+        if end <= trigger_start:
+            preceding.append((amount, start, end))
+    if not preceding:
+        return None
+    amount, _m_start, m_end = preceding[-1]
+    if _prose_gap_has_break_chars(
+        text, m_end, trigger_start, _PROSE_POSTFIX_HARD_BREAK_CHARS
+    ):
+        return None
+    if _prose_merchant_starts_in_gap(merchant_spans, m_end, trigger_start):
+        return None
+    soft_at = _prose_postfix_last_soft_break(text, m_end, trigger_start)
+    if soft_at is None:
+        # Same clause: light gap under the postfix token cap.
+        gap = _count_gap_tokens_between(tokens, m_end, trigger_start)
+        if gap > _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS:
+            return None
+        return amount
+    frag_start = soft_at + 1
+    frag_end = _prose_postfix_fragment_end(text, trigger_end)
+    if trigger_end > frag_end:
+        return None
+    # Money inside the fragment replaces the preceding figure.
+    inner: list[tuple[Decimal, int, int]] = []
+    for (inner_amount, _currency), (start, end) in zip(figures, covered):
+        if start >= frag_start and end <= frag_end:
+            inner.append((inner_amount, start, end))
+    if inner:
+        return inner[-1][0]
+    if not _prose_postfix_fragment_is_short_bind(
+        text,
+        tokens,
+        frag_start=frag_start,
+        frag_end=frag_end,
+        trigger_start=trigger_start,
+        trigger_end=trigger_end,
+    ):
+        return None
+    return amount
 
 
 def _count_template_claimed_totals(
@@ -3409,10 +3509,10 @@ def _count_template_claimed_totals(
       a later ``(`` / ``[``, another trigger, or a merchant-row start; runs of
       ``:`` / whitespace and one opening ``[`` / ``(`` after the trigger are
       allowed), capped at ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens.
-    - Postfix: a money figure followed by a total-intent trigger within
-      ``_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS`` tokens also binds. Across ``.`` /
-      ``;`` / ``(``, the trigger must be the whole following fragment (not the
-      head of a longer sentence).
+    - Postfix: every total-intent trigger is evaluated independently (a
+      non-binding lemma never suppresses a later one). Soft-break lemmas bind
+      the nearest preceding money when the fragment is short (lemma + hedges
+      only; any non-body char terminates; money inside the fragment wins).
     - ``across`` binds the last money figure before the word.
     """
     if not figures or len(figures) != len(covered):
@@ -3452,36 +3552,23 @@ def _count_template_claimed_totals(
                 max_tokens=_PROSE_TOTAL_BIND_MAX_GAP_TOKENS,
                 merchant_spans=merchant_spans,
                 other_trigger_starts=other_starts,
-                prefix=True,
             ):
                 break
             claimed.append(amount)
             break
-    # Postfix: money → total-intent (``€12 in total`` / ``€12 altogether``).
-    for (amount, _currency), (_m_start, m_end) in zip(figures, covered):
-        for ts, te in triggers:
-            if ts < m_end:
-                continue
-            other_starts = [start for start in trigger_starts if start != ts]
-            if not _prose_bind_window_ok(
-                scan,
-                tokens=tokens,
-                left=m_end,
-                right=ts,
-                max_tokens=_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS,
-                merchant_spans=merchant_spans,
-                other_trigger_starts=other_starts,
-                prefix=False,
-            ):
-                break
-            # Across . ; ( the phrase must be the whole following fragment.
-            if _prose_postfix_crossed_soft_break(scan, m_end, ts):
-                if not _prose_postfix_trigger_is_whole_fragment(
-                    scan, tokens, te
-                ):
-                    break
-            claimed.append(amount)
-            break
+    # Postfix: every lemma independently (no short-circuit / suppression).
+    for ts, te in triggers:
+        bound = _prose_postfix_bind_amount_for_trigger(
+            scan,
+            tokens,
+            trigger_start=ts,
+            trigger_end=te,
+            figures=figures,
+            covered=covered,
+            merchant_spans=merchant_spans,
+        )
+        if bound is not None:
+            claimed.append(bound)
     return claimed
 
 
