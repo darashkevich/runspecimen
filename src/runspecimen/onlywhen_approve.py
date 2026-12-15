@@ -1458,9 +1458,10 @@ def _promote_under_lease(
     derived only and never authorize. On failure before ``promote_started``,
     live remains at the authorized before-state. When ``promote_completed``
     already exists and live matches the recorded after-state digest, return
-    that digest as an idempotent success acknowledgement. Seal file bytes are
-    reloaded under the lease after approval revalidation; promote events record
-    that lease-verified bytes digest.
+    that digest as an idempotent success acknowledgement. Under the lease,
+    revalidates approval via ``approval_is_valid`` (TTL / chain) and the
+    prepare-recorded local-TTY ``confirm_channel`` pin, then reloads seal file
+    bytes; promote events record that lease-verified bytes digest.
     """
     try:
         with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
@@ -2154,8 +2155,11 @@ def _authorize_binding_context(
 ) -> tuple[Path, Contract, Path, Proposal, int, str]:
     """Shared auth gate for run and promote-only resume (no new approval).
 
-    Returns ``verified_seal_bytes_sha256`` — digest of the seal file bytes
-    read exactly once for this authorization (assert + audit identity).
+    Requires a chained, non-expired approval whose ``confirm_channel`` matches
+    the prepare-recorded local TTY method (engine ``approval_is_valid`` plus
+    ``_assert_approval_matches_prepare_channel``). Returns
+    ``verified_seal_bytes_sha256`` — digest of the seal file bytes read exactly
+    once for this authorization (assert + audit identity).
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
@@ -2289,9 +2293,10 @@ def run_budget_patch_after_approval(
     """Run ``preflight`` → ``run`` → ``postflight``, then promote under lease.
 
     Never calls ``approve``. Never types ``APPROVE``. Planted ``approval.json``
-    without a matching chained event cannot launch. Live ``budget.json`` is
-    replaced only after postflight and under-lease validation of the exact
-    applied bytes (no re-read path).
+    without a matching chained event cannot launch. Settled approval must also
+    pass the local-TTY ``confirm_channel`` pin (``remote_human_confirm``
+    cannot authorize). Live ``budget.json`` is replaced only after postflight
+    and under-lease validation of the exact applied bytes (no re-read path).
     """
     (
         ws,
@@ -2354,7 +2359,9 @@ def promote_authorized_budget_patch(
     """Promote-only resume after ``run`` reached ``completed`` / ``postflighted``.
 
     Needs no new approval document, but the existing approval must still pass
-    ``approval_is_valid`` (TTL / chain). Consume-once is event-log gated: refuses
+    ``approval_is_valid`` (TTL / chain) and the local-TTY ``confirm_channel``
+    pin (``_assert_approval_matches_prepare_channel`` under lease via
+    ``_require_valid_approval``). Consume-once is event-log gated: refuses
     when a chained ``promote_completed`` already exists and live diverges from
     the recorded after-state (including after a live-file revert). When live
     already matches that after-state digest, resume is an idempotent success.
@@ -2385,7 +2392,7 @@ def promote_authorized_budget_patch(
     # Honor or run contract postflight before promote.
     _ensure_contract_postflight(ws, contract, contract_path)
 
-    # Under lease: TTL + consume-once event-log gate + validate + write.
+    # Under lease: TTL/chain + local-TTY channel + consume-once + validate + write.
     _promote_under_lease(
         ws,
         binding,
