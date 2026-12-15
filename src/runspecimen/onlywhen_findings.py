@@ -64,34 +64,26 @@ word-internal suffixes of those keywords (``Invoices: 42``,
 ``12 + 987``) refuse. This backstop is a digit allowlist — not
 money-shape matching.
 
-Displayed money equations (token stream)
-----------------------------------------
-After extraction, each prose field is checked on the **validated money
-token stream** (not a bare-number regex). Gaps between consecutive money
-tokens that are an operator (``+``, ``plus``, ``and``) or an equality
-marker (``=``, ``equals``, ``is equal to``, ``totals``, ``sums to``,
-``comes to``) must form a consistent equation: left amounts sum to the
-right amount, and the left multiset equals the calculation-trace
-``addend`` multiset or a non-empty sub-multiset of it. Every equality
-link in a chain (``a + b = c = d``) must agree on the same total.
-Subtraction markers (``-``, ``−``, ``minus``, ``less``) and other
-letter-bearing unknown operator words between money tokens refuse.
-Operator gaps without a completable equation refuse (fail closed).
-Validated **sub-sums** of the addend multiset may appear as money
-figures (so ``12.00 EUR + 18.00 EUR = 30.00 EUR`` is allowed when
-``{12,18}`` is a sub-multiset of the addends). Separately, no validated
-amount may appear in one field more times than evidence citations,
-calculation-step amounts, and ``finding.amount`` together support.
-
-Bare digit equations (no money tokens)
---------------------------------------
-After blanking validated money spans, any remaining digit numbers joined
-by arithmetic operators and an equality marker (``12+12+12=39``,
-``12 plus 18 equals 31``) are evaluated against the same sum / addend
-rules, or refuse. Intentional fail-closed residuals include id-keyword
-hits on short counts (``Merchant id: 1 for €12.00``, ``There is no 12
-here but €12.00``) and operator listings without equality
-(``Charges €12.00 and €18.00 observed``).
+Displayed money / bare-digit equations (unified pre-blank stream)
+-----------------------------------------------------------------
+Before digit-allowlist blanking, each prose field is checked on a
+**unified operand stream** of every numeric operand on the NFKC surface:
+validated money tokens (any wrap) and bare integers/decimals outside
+money and calendar-date spans. Gaps that are operators (``+``, ``plus``,
+``and``) or equality markers (``=``, ``equals``, ``is equal to``,
+``totals``, ``sums to``, ``comes to``, ``is``, ``makes``) must form a
+complete equation ``operand (op operand)* (= operand (op operand)*)+``.
+Every equality-separated side must evaluate (exact Decimal addition) to
+the same value; the leftmost addend multiset must equal the calculation
+trace addends or a non-empty sub-multiset. Mixed money/bare chains are
+checked jointly. Subtraction (``-``, ``−``, ``minus``, ``less``), unknown
+verbal operators, dangling operators, and incomplete parses refuse.
+Operator gaps without equality refuse. Validated **sub-sums** of the
+addend multiset may appear as money figures. Separately, no validated
+money amount may appear in one field more times than evidence,
+calculation steps, and ``finding.amount`` together support. Intentional
+fail-closed residuals include id-keyword short counts and operator
+listings without equality.
 """
 
 from __future__ import annotations
@@ -1016,6 +1008,8 @@ _PROSE_EQ_GAP_PHRASES = frozenset(
         "totals",
         "sums to",
         "comes to",
+        "is",
+        "makes",
     }
 )
 _PROSE_OP_GAP_TOKENS = frozenset({"+", "plus", "and"})
@@ -2349,8 +2343,13 @@ def _prose_money_gap_role(gap: str) -> str | None:
         return "equality"
     if collapsed in _PROSE_OP_GAP_TOKENS:
         return "operator"
-    if collapsed in _PROSE_SUB_GAP_TOKENS:
+    # Spaced minus is subtraction; tight ``-``/``−`` is id/date glue.
+    if collapsed in {"minus", "less"}:
         return "subtraction"
+    if collapsed in {"-", "−"}:
+        if any(ch.isspace() for ch in unicodedata.normalize("NFKC", gap)):
+            return "subtraction"
+        return None
     if any(ch.isalpha() for ch in collapsed):
         return "unknown"
     return None
@@ -2461,33 +2460,92 @@ def _assert_equation_left_right(
     )
 
 
-def _assert_amount_role_stream(
+def _span_overlaps(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(start < ex_end and end > ex_start for ex_start, ex_end in spans)
+
+
+def _collect_unified_equation_operands(
+    text: str,
+    *,
+    figures: Sequence[tuple[Decimal, str | None]],
+    covered: Sequence[tuple[int, int]],
+) -> list[tuple[Decimal, int, int]]:
+    """Build pre-blank operands: money tokens plus bare ints/decimals.
+
+    Calendar-date digit spans are excluded so ``2026-11-03`` is not treated
+    as subtraction between operands. Numbers inside money spans are not
+    double-counted.
+    """
+    if len(figures) != len(covered):
+        raise OnlyWhenFindingError("inconsistent money token stream")
+    nfkc = unicodedata.normalize("NFKC", text)
+    date_spans = list(_prose_date_spans(nfkc))
+    operands: list[tuple[Decimal, int, int]] = []
+    for (amount, _currency), (start, end) in zip(figures, covered, strict=True):
+        operands.append((amount, start, end))
+    for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
+        start, end = match.start(), match.end()
+        if _span_overlaps(start, end, covered):
+            continue
+        if _span_overlaps(start, end, date_spans):
+            continue
+        if _prose_version_context(nfkc, start):
+            continue
+        try:
+            amount = _parse_prose_money_number_body(match.group(0))
+        except OnlyWhenFindingError:
+            raise OnlyWhenFindingError(
+                "free prose contains an invalid equation operand"
+            ) from None
+        operands.append((amount, start, end))
+    operands.sort(key=lambda item: item[1])
+    # Drop nested overlaps (keep the earlier/wider span).
+    merged: list[tuple[Decimal, int, int]] = []
+    for amount, start, end in operands:
+        if merged and start < merged[-1][2] and end > merged[-1][1]:
+            continue
+        merged.append((amount, start, end))
+    return merged
+
+
+def _assert_unified_equation_stream(
     amounts: Sequence[Decimal],
     roles: Sequence[str | None],
     *,
     label: str,
     finding: Finding,
 ) -> None:
-    """Validate a parallel amount/role stream (money tokens or bare digits)."""
+    """Validate a unified operand/role stream (money + bare digits).
+
+    Grammar for equality spans:
+    ``operand (op operand)* (= operand (op operand)*)+``
+    Every equality-separated side must evaluate to the same Decimal total
+    via addition. Subtraction / unknown verbal ops / incomplete parses refuse.
+    """
     if len(amounts) < 2:
         return
     if len(roles) != len(amounts) - 1:
         raise OnlyWhenFindingError(
-            f"{label} contains an inconsistent amount role stream"
+            f"{label} contains an inconsistent equation operand stream"
         )
+    if not any(
+        role in {"operator", "equality", "subtraction"} for role in roles
+    ):
+        return
+
     if any(role == "subtraction" for role in roles):
         raise OnlyWhenFindingError(
             f"{label} contains a displayed money equation with subtraction"
         )
-    if any(role == "unknown" for role in roles):
-        # Letter-bearing gaps that are not known add/eq markers refuse when
-        # the stream also carries arithmetic / equality (fail closed).
-        if any(role in {"operator", "equality"} for role in roles):
-            raise OnlyWhenFindingError(
-                f"{label} contains an unrecognized operator in a displayed "
-                "money equation"
-            )
-    if not any(role in {"operator", "equality"} for role in roles):
+    # Operators without any equality in the field refuse (fail closed).
+    if any(role == "operator" for role in roles) and not any(
+        role == "equality" for role in roles
+    ):
+        raise OnlyWhenFindingError(
+            f"{label} contains arithmetic money operators without a "
+            "consistent displayed equation"
+        )
+    if not any(role == "equality" for role in roles):
         return
 
     trace_addends = _trace_addend_amounts(finding)
@@ -2495,63 +2553,71 @@ def _assert_amount_role_stream(
     while index < len(amounts):
         if index >= len(roles):
             break
-        left = [amounts[index]]
+        if roles[index] not in {"operator", "equality"}:
+            index += 1
+            continue
+
+        side: list[Decimal] = [amounts[index]]
         cursor = index
-        saw_op = False
-        completed = False
+        sides: list[list[Decimal]] = []
+        saw_equality = False
         while cursor < len(roles):
             role = roles[cursor]
-            if role in {"subtraction", "unknown"}:
+            if role == "subtraction":
                 raise OnlyWhenFindingError(
-                    f"{label} contains an invalid operator in a displayed "
-                    "money equation"
+                    f"{label} contains a displayed money equation with "
+                    "subtraction"
                 )
+            if role == "unknown":
+                if saw_equality or len(side) > 1:
+                    raise OnlyWhenFindingError(
+                        f"{label} contains an unrecognized operator in a "
+                        "displayed money equation"
+                    )
+                break
+            if role is None:
+                if saw_equality or len(side) > 1:
+                    break
+                break
             if role == "operator":
-                saw_op = True
-                left.append(amounts[cursor + 1])
+                side.append(amounts[cursor + 1])
                 cursor += 1
                 continue
             if role == "equality":
-                right = amounts[cursor + 1]
-                _assert_equation_left_right(
-                    left,
-                    right,
-                    label=label,
-                    trace_addends=trace_addends,
-                )
-                # Chained equality: every further ``= rightN`` must match.
-                while cursor + 1 < len(roles) and roles[cursor + 1] == "equality":
-                    nxt = amounts[cursor + 2]
-                    if nxt != right:
-                        raise OnlyWhenFindingError(
-                            f"{label} contains a displayed money equation "
-                            "chain that does not agree"
-                        )
-                    cursor += 1
-                index = cursor + 2
-                completed = True
-                break
-            if saw_op:
-                raise OnlyWhenFindingError(
-                    f"{label} contains arithmetic money operators without a "
-                    "consistent displayed equation"
-                )
-            # Non-arithmetic gap: this token is not starting an equation.
-            break
-        else:
-            if saw_op:
-                raise OnlyWhenFindingError(
-                    f"{label} contains arithmetic money operators without a "
-                    "consistent displayed equation"
-                )
+                sides.append(side)
+                side = [amounts[cursor + 1]]
+                saw_equality = True
+                cursor += 1
+                continue
+            raise OnlyWhenFindingError(
+                f"{label} contains an incomplete displayed money equation"
+            )
+        if not saw_equality:
             index += 1
             continue
-        if completed:
-            continue
-        index += 1
+        sides.append(side)
+        if len(sides) < 2:
+            raise OnlyWhenFindingError(
+                f"{label} contains an incomplete displayed money equation"
+            )
+        totals = [sum(part, Decimal("0.00")) for part in sides]
+        expected = totals[0]
+        for total in totals[1:]:
+            if total != expected:
+                raise OnlyWhenFindingError(
+                    f"{label} contains a displayed money equation chain "
+                    "that does not agree"
+                )
+        _assert_equation_left_right(
+            sides[0],
+            expected,
+            label=label,
+            trace_addends=trace_addends,
+        )
+        index += sum(len(part) for part in sides)
 
 
-def _assert_prose_equation_consistency(
+def _assert_unified_prose_equations(
     text: str,
     *,
     label: str,
@@ -2559,92 +2625,19 @@ def _assert_prose_equation_consistency(
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
 ) -> None:
-    """Refuse inconsistent money equations on the extracted token stream.
-
-    Works from validated money tokens and the gaps between them (currency
-    wrappers and word operators included). Operator / equality gaps must
-    form a consistent equation; chained equalities must all agree;
-    subtraction and unknown verbal operators refuse.
-    """
-    if len(figures) != len(covered):
-        raise OnlyWhenFindingError(
-            f"{label} contains an inconsistent money token stream"
-        )
+    """Single pre-blank equation pass over money + bare numeric operands."""
     nfkc = unicodedata.normalize("NFKC", text)
-    ordered = sorted(
-        zip(figures, covered, strict=True),
-        key=lambda item: item[1][0],
+    operands = _collect_unified_equation_operands(
+        nfkc, figures=figures, covered=covered
     )
-    amounts = [fig[0] for fig, _span in ordered]
-    spans = [span for _fig, span in ordered]
-    if len(amounts) < 2:
+    if len(operands) < 2:
         return
-
+    amounts = [amount for amount, _start, _end in operands]
     roles: list[str | None] = []
-    for index in range(len(amounts) - 1):
-        gap = nfkc[spans[index][1] : spans[index + 1][0]]
+    for index in range(len(operands) - 1):
+        gap = nfkc[operands[index][2] : operands[index + 1][1]]
         roles.append(_prose_money_gap_role(gap))
-
-    _assert_amount_role_stream(
-        amounts, roles, label=label, finding=finding
-    )
-
-
-def _parse_bare_digit_body(body: str) -> Decimal:
-    """Parse a bare digit / decimal body from a residual equation scan."""
-    return _parse_prose_money_number_body(body)
-
-
-def _assert_bare_digit_equations(
-    text: str,
-    *,
-    covered: Sequence[tuple[int, int]],
-    allowed_ids: AbstractSet[str],
-    label: str,
-    finding: Finding,
-) -> None:
-    """Evaluate or refuse arithmetic equations on non-money digit runs.
-
-    After blanking validated money spans, cited ids, and calendar dates,
-    digit numbers joined by ``+``/``plus``/``and`` (or subtraction markers)
-    and an equality marker must form a consistent equation — closing the
-    ``12+12+12=39`` hole where small integers pass the digit allowlist with
-    no money tokens. Date hyphens (``2026-11-03``) are blanked first so they
-    are not mistaken for subtraction.
-    """
-    nfkc = unicodedata.normalize("NFKC", text)
-    blanked = _backstop_collect_blanked_spans(
-        nfkc, covered=covered, allowed_ids=allowed_ids
-    )
-    chars = list(nfkc)
-    for start, end in blanked:
-        _backstop_blank_span(chars, start, end)
-    residual = "".join(chars)
-    matches = list(_BARE_DIGIT_NUM_RE.finditer(residual))
-    if len(matches) < 2:
-        return
-    amounts: list[Decimal] = []
-    spans: list[tuple[int, int]] = []
-    for match in matches:
-        try:
-            amounts.append(_parse_bare_digit_body(match.group(0)))
-        except OnlyWhenFindingError:
-            raise OnlyWhenFindingError(
-                f"{label} contains an invalid bare digit equation"
-            ) from None
-        spans.append((match.start(), match.end()))
-
-    roles: list[str | None] = []
-    for index in range(len(amounts) - 1):
-        gap = residual[spans[index][1] : spans[index + 1][0]]
-        roles.append(_prose_money_gap_role(gap))
-
-    if not any(
-        role in {"operator", "equality", "subtraction", "unknown"}
-        for role in roles
-    ):
-        return
-    _assert_amount_role_stream(
+    _assert_unified_equation_stream(
         amounts, roles, label=label, finding=finding
     )
 
@@ -2708,7 +2701,9 @@ def _assert_prose_money_figures(finding: Finding) -> None:
         _assert_prose_amount_frequencies(
             figures, label=label, finding=finding
         )
-        _assert_prose_equation_consistency(
+        # Unified equation pass BEFORE digit-allowlist blanking so mixed
+        # money/bare chains cannot skip an operand.
+        _assert_unified_prose_equations(
             text,
             label=label,
             finding=finding,
@@ -2720,13 +2715,6 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             covered=covered,
             allowed_ids=allowed_ids,
             label=label,
-        )
-        _assert_bare_digit_equations(
-            text,
-            covered=covered,
-            allowed_ids=allowed_ids,
-            label=label,
-            finding=finding,
         )
 
 

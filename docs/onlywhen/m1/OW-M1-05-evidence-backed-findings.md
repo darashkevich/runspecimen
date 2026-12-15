@@ -126,27 +126,23 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   Out of scope: ``999·00`` / ``999٫00`` (prose allowlist) and amounts as
   words.
 
-- **Displayed money equations (token stream):** after extraction, gaps
-  between consecutive validated money tokens that are an operator
-  (``+`` / ``plus`` / ``and``) or equality marker (``=`` / ``equals`` /
-  ``is equal to`` / ``totals`` / ``sums to`` / ``comes to``) must form a
-  consistent equation on that token stream (currency wrappers included).
-  Left amounts must sum to the right amount, and the left multiset must
-  equal the calculation-trace ``addend`` multiset or a non-empty
-  sub-multiset of it. Every equality link in a chain (``a + b = c = d``)
-  must agree. Subtraction markers (``-`` / ``−`` / ``minus`` / ``less``)
-  and other letter-bearing unknown operator words between money tokens
-  refuse. Validated **sub-sums** of the addend multiset may appear as
-  money figures (so ``12.00 EUR + 18.00 EUR = 30.00 EUR`` is allowed when
-  ``{12,18} ⊆ addends``). Operator gaps that cannot complete an equation
-  refuse. Separately, one prose field must not show a validated amount
-  more times than evidence citations, calculation-step amounts, and
-  ``finding.amount`` together support.
-- **Bare digit equations:** after blanking money / cited-id / date spans,
-  digit numbers joined by arithmetic operators and an equality marker
-  (``12+12+12=39``, ``12 plus 18 equals 31``) are evaluated under the same
-  rules (or refuse). This closes small-integer allowlist holes with no
-  money tokens.
+- **Unified equations (pre-blank):** before digit-allowlist blanking, a
+  single pass builds an operand stream of every numeric operand — validated
+  money tokens (any wrap) and bare integers/decimals outside money and
+  calendar-date spans. Gaps that are operators (``+`` / ``plus`` / ``and``)
+  or equality markers (``=`` / ``equals`` / ``is equal to`` / ``totals`` /
+  ``sums to`` / ``comes to`` / ``is`` / ``makes``) must parse as
+  ``operand (op operand)* (= operand (op operand)*)+``. Every
+  equality-separated side must evaluate (exact Decimal addition) to the
+  same value; the leftmost addend multiset must equal the calculation-trace
+  ``addend`` multiset or a non-empty sub-multiset. Mixed money/bare chains
+  (``12.00 + 18.00 = 30.00 = 39``) are checked jointly. Subtraction
+  (``-`` / ``−`` / ``minus`` / ``less``), unknown verbal operators, dangling
+  operators, and incomplete parses refuse. Validated **sub-sums** of the
+  addend multiset may appear as money figures. Operator listings without
+  equality refuse. Separately, one prose field must not show a validated
+  money amount more times than evidence citations, calculation-step
+  amounts, and ``finding.amount`` together support.
 - **Intentional fail-closed residuals (pinned by tests):** short counts
   after id keywords refuse even when a cited money figure is also present
   (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).

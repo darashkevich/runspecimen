@@ -3305,7 +3305,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     self._solo(finding_id="finding-p2-hole", title=title)
                 msg = str(ctx.exception).lower()
                 self.assertTrue(
-                    "residual digit" in msg or "money figure" in msg,
+                    "residual digit" in msg
+                    or "money figure" in msg
+                    or "equation" in msg
+                    or "operator" in msg,
                     msg=f"unexpected refusal: {ctx.exception}",
                 )
 
@@ -4237,6 +4240,54 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         )
         self.assertEqual(ok.amount, Decimal("39.00"))
 
+    def test_p2_mixed_domain_equation_chains_refuse(self) -> None:
+        """P2: mixed money/bare equality chains refuse on the unified stream."""
+        cites, steps = self._november_trace()
+        false_chains = (
+            "12.00 + 18.00 = 30.00 = 39",
+            "12.00 + 18.00 = 30.00 equals 39",
+            "€12.00 + €18.00 + €9.00 = €39.00 = 30",
+            "12 + 18 = 30 = 39.00",
+            "12.00 + 18.00 = 30 equals 39.00",
+            "€12.00 + €18.00 = €30.00 = 39",
+        )
+        for text in false_chains:
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-p2-mixed-chain",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    self.assertIn("equation", str(ctx.exception).lower())
+        for title in (
+            "€12.00 + €18.00 + €9.00 = €39.00",
+            "(€12.00 + €18.00 + €9.00 = €39.00)",
+            "€12+€18+€9=€39",
+            "12 + 18 + 9 = 39",
+            "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
+        ):
+            with self.subTest(ok=title):
+                ok = self._solo(
+                    finding_id="finding-p2-mixed-ok",
+                    title=title,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
     def test_p2_subtraction_in_equation_refuses(self) -> None:
         """P2-B: subtraction markers in equations refuse (fail closed)."""
         cites, steps = self._november_trace()
@@ -4338,11 +4389,15 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             if text not in seen:
                 seen.add(text)
                 cases.append(text)
-        # Chained equality, subtraction, and bare-int false equations.
+        # Chained equality, subtraction, bare-int, and mixed-domain chains.
         extras = [
             "12.00 + 18.00 = 30.00 = 39.00",
             "12.00 + 18.00 + 9.00 = 39.00 = 30.00",
             "€12.00 + €18.00 = €30.00 = €39.00",
+            "12.00 + 18.00 = 30.00 = 39",
+            "12.00 + 18.00 = 30.00 equals 39",
+            "€12.00 + €18.00 + €9.00 = €39.00 = 30",
+            "12 + 18 = 30 = 39.00",
             "12.00 minus 9.00 equals 9.00",
             "EUR 12.00 minus EUR 9.00 equals EUR 9.00",
             "12.00 - 9.00 = 9.00",
@@ -4357,8 +4412,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 seen.add(text)
                 cases.append(text)
         # Bounded extra samples (avoid an unbounded unique-set loop).
-        for i in range(60):
-            kind = ("chain", "sub", "bare")[i % 3]
+        for i in range(80):
+            kind = ("chain", "sub", "bare", "mixed")[i % 4]
             if kind == "chain":
                 wrap = wrappers[i % len(wrappers)]
                 mid = ("30.00", "27.00", "21.00")[i % 3]
@@ -4372,11 +4427,22 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 sp = spacings[i % len(spacings)]
                 right = ("9.00", "3.00", "12.00")[i % 3]
                 text = f"12.00{sp}{op}{sp}9.00{sp}{eq}{sp}{right}"
-            else:
+            elif kind == "bare":
                 op = ("+", "plus", "and")[i % 3]
                 eq = ("=", "equals", "totals")[i % 3]
                 total = ("39", "31", "40", "36")[i % 4]
                 text = f"12 {op} 12 {op} 12 {eq} {total}"
+            else:
+                wrap = wrappers[i % len(wrappers)]
+                eq = ("=", "equals", "is", "makes")[i % 4]
+                # Mixed money/bare: true mid-link, false trailing bare/money.
+                if i % 2 == 0:
+                    text = (
+                        f"{wrap('12.00')} + {wrap('18.00')} = "
+                        f"{wrap('30.00')} {eq} 39"
+                    )
+                else:
+                    text = f"12 + 18 = 30 {eq} {wrap('39.00')}"
             if text not in seen:
                 seen.add(text)
                 cases.append(text)
