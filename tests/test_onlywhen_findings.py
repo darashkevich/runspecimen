@@ -2157,15 +2157,11 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         self.assertIsNone(ok.amount)
 
     def test_p3c_dates_versions_ids_are_not_money(self) -> None:
-        """P3-C: dates, version-like, and row-id tokens are not money figures."""
+        """P3-C: dates are not money; version/id shapes extract empty then digit-gate."""
         for finding_id, title, summary in (
             ("finding-p3c-dot-date", "Ok", "dated 12.11.2024"),
             ("finding-p3c-slash-date", "Ok", "dated 12/11/2024"),
             ("finding-p3c-iso-date", "Ok", "dated 2024-11-12"),
-            ("finding-p3c-schema", "schema 1.00", "Observation"),
-            ("finding-p3c-version", "version 2.00", "Observation"),
-            ("finding-p3c-v", "v 1.00", "Observation"),
-            ("finding-p3c-charge-id", "charge-99.00", "Observation"),
         ):
             ok = self._amountless_note(
                 finding_id=finding_id,
@@ -2173,6 +2169,18 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 summary=summary,
             )
             self.assertIsNone(ok.amount)
+
+        # Parser still excludes version / letter-hyphen id glue as money figures,
+        # but the digit-allowlist backstop refuses residual digits (not cited ids).
+        for text in ("schema 1.00", "version 2.00", "v 1.00", "charge-99.00"):
+            with self.subTest(text=text):
+                self.assertEqual(_money_figures_in_text(text), [])
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._amountless_note(
+                        finding_id="finding-p3c-digit-gate",
+                        title=text,
+                    )
+                self.assertIn("residual digit", str(ctx.exception).lower())
 
     def test_p3d_amount_bearing_and_estimate_prose_money(self) -> None:
         """P3-D: amount-bearing + estimate prose must match amount or cites."""
@@ -2336,13 +2344,15 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             )
         self.assertIn("signed", str(paren_ctx.exception).lower())
 
-        # P3-C identifier glue still excluded (not treated as signed money).
-        ok = self._amountless_note(
-            finding_id="finding-signed-id-ok",
-            title="charge-99.00",
-            summary="Observation",
-        )
-        self.assertIsNone(ok.amount)
+        # Identifier glue is not signed money, but residual digits still refuse.
+        self.assertEqual(_money_figures_in_text("charge-99.00"), [])
+        with self.assertRaises(OnlyWhenFindingError) as id_ctx:
+            self._amountless_note(
+                finding_id="finding-signed-id-ok",
+                title="charge-99.00",
+                summary="Observation",
+            )
+        self.assertIn("residual digit", str(id_ctx.exception).lower())
 
     def test_p3_1_prose_currency_must_match_finding_currency(self) -> None:
         """P3-1: prose currency marker must match finding.currency."""
@@ -2848,12 +2858,14 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                     )
                 self.assertIn("signed", str(ctx.exception).lower())
 
-        # Bare word-glued id without currency marker remains non-money.
-        ok = self._amountless_eur_title(
-            finding_id="finding-charge-id-ok",
-            title="charge-99.00",
-        )
-        self.assertIsNone(ok.amount)
+        # Bare word-glued id is not extracted as money; digit allowlist refuses.
+        self.assertEqual(_money_figures_in_text("charge-99.00"), [])
+        with self.assertRaises(OnlyWhenFindingError) as id_ctx:
+            self._amountless_eur_title(
+                finding_id="finding-charge-id-ok",
+                title="charge-99.00",
+            )
+        self.assertIn("residual digit", str(id_ctx.exception).lower())
 
     def test_p2_separator_sign_punctuation_property(self) -> None:
         """Every ASCII punct p × sign s: s+p+marker and marker+p+s refuse."""
@@ -2970,6 +2982,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             _money_figures_in_text("Credit -12.00 EUR")
         self.assertIn("signed", str(signed_ctx.exception).lower())
         _assert_exc_amount_free(self, signed_ctx.exception, "12.00")
+        # Digit allowlist still refuses uncited ``charge-99.00`` residual digits.
+        with self.assertRaises(OnlyWhenFindingError) as dig_ctx:
+            self._solo(
+                finding_id="finding-p22-charge-digits",
+                title="charge-99.00",
+            )
+        self.assertIn("residual digit", str(dig_ctx.exception).lower())
 
     def test_p2_3_sentence_terminator_after_money_shaped_number(self) -> None:
         """P2-3: trailing ``.`` after ``999.00`` is a sentence end, not an id tail."""
@@ -3184,6 +3203,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "on 12.11.2026, €12.00 was charged",
             "ref INV-2026-0042: €12.00",
             "order #A-12345 €12.00",
+            "Invoice 2026/11/0042 total €12.00",
+            "3 charges totalling €12.00",
+            "Paid €12.00 ref23.10.25",
+            "ref23.10.25.€12.00",
         ):
             with self.subTest(title=title):
                 ok = self._solo(finding_id="finding-p2b-ok", title=title)
@@ -3205,6 +3228,141 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             msg=f"unexpected refusal: {ctx.exception}",
         )
         _assert_exc_amount_free(self, ctx.exception, "999.00")
+
+    def test_p2_digit_allowlist_spaced_and_split_999_shapes(self) -> None:
+        """P2: spaced / split / NBSP 999 forms refuse via digit allowlist."""
+        for title in (
+            "Paid €12.00 also 999 . 00",
+            "999. 00",
+            "9 9 9 . 0 0",
+            "total 999,- EUR",
+            "999.-",
+            "999\u00a000",
+            "999\u200900",
+            "total 999. 0",
+        ):
+            with self.subTest(title=title):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(finding_id="finding-p2-digit-shape", title=title)
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "residual digit" in msg or "money figure" in msg,
+                    msg=f"unexpected refusal: {ctx.exception}",
+                )
+
+    def test_p2_digit_allowlist_seeded_fuzz_independent_generator(self) -> None:
+        """P2: independent fuzz (≥5000, seed 0x52E42026) never ACCEPTS with 999."""
+        import random
+
+        rng = random.Random(0x52E42026)
+        dates = (
+            "23.10.25",
+            "23.10.2025",
+            "20.4.21",
+            "20.04.2021",
+            "15/5/25",
+            "15/05/2025",
+            "12.11.26",
+            "12.11.2026",
+            "12/11/26",
+            "12/11/2026",
+            "11/12/2026",
+            "2026-11-12",
+            "05-06-2025",
+            "10.25.2024",
+            "01.02.26",
+            "5.6.25",
+        )
+        prefixes = (
+            "ref",
+            "id",
+            "x",
+            "inv",
+            "n",
+            "ord",
+            "a",
+            "z",
+            "doc",
+            "row",
+        )
+        seps = ("", ".", "/", "-", " ", ",", ":", "\u00a0", "\u2009")
+        # Independent obfuscations of 999 that previously slipped shape matching.
+        nine_forms = (
+            "999.00",
+            "999,00",
+            "999. 00",
+            "999 . 00",
+            "9 9 9 . 0 0",
+            "999\u00a000",
+            "999\u200900",
+            "999,-",
+            "999.-",
+            "999. 0",
+            "999 , 00",
+            "9\u00a09\u00a09.00",
+            "999\u00a0.00",
+            "999:\u00a000",
+            "9 99.00",
+            "99 9.00",
+            "999 .0",
+            "999.0 0",
+        )
+        heads = (
+            "",
+            "Paid €12.00 also ",
+            "total ",
+            "note ",
+            "also ",
+            "sum ",
+            "and ",
+        )
+        tails = ("", " EUR", " end", " ok", " x", " #")
+        cases: list[str] = []
+        seen: set[str] = set()
+        # Deterministic unique corpus: cartesian sample with nonce salt.
+        while len(seen) < 5200:
+            nine = rng.choice(nine_forms)
+            mode = rng.randint(0, 4)
+            if mode == 0:
+                text = f"{rng.choice(heads)}{nine}{rng.choice(tails)}"
+            elif mode == 1:
+                text = (
+                    f"{rng.choice(prefixes)}{rng.choice(dates)}"
+                    f"{rng.choice(seps)}{nine}"
+                )
+            elif mode == 2:
+                text = (
+                    f"{rng.choice(prefixes)} {rng.choice(dates)} "
+                    f"{nine}{rng.choice(tails)}"
+                )
+            elif mode == 3:
+                text = f"Paid €12.00 {rng.choice(prefixes)}{rng.choice(dates)}{rng.choice(seps)}{nine}"
+            else:
+                # Salt ensures we always reach ≥5000 unique strings.
+                text = f"{rng.choice(heads)}{nine}{rng.choice(tails)} #{rng.randrange(10_000)}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        self.assertGreaterEqual(len(cases), 5000)
+
+        accept_empty = 0
+        escapes: list[str] = []
+        for text in cases:
+            try:
+                self._solo(finding_id="finding-p2-digit-fuzz", title=text)
+            except OnlyWhenFindingError:
+                continue
+            accept_empty += 1
+            if len(escapes) < 8:
+                escapes.append(text)
+        self.assertEqual(
+            accept_empty,
+            0,
+            msg=(
+                f"ACCEPT_EMPTY count={accept_empty} of {len(cases)}; "
+                f"examples={escapes!r}"
+            ),
+        )
 
     def test_p3_unrecognized_marker_message_is_generic(self) -> None:
         """P3: unrecognized-marker refusals must not echo the token."""

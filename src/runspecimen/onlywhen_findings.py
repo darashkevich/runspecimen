@@ -32,6 +32,23 @@ intentionally refused. Digits-for-letters obfuscation is a documented
 non-goal. Evidence-derived citation strings (merchant names, dates, row
 ids) are exempt from the allowlist because they are bound to source rows
 and are not free prose.
+
+Parser-independent digit allowlist (prose money backstop)
+---------------------------------------------------------
+After structural money extraction, free prose is checked again on the NFKC
+surface: blank (a) spans of extracted and amount-validated money figures,
+(b) tokens that exactly equal allowed citation/row ids, and (c) validated
+calendar dates matched with digit boundaries ``(?<!\\d)...(?!\\d)`` (so
+letter-glued ``ref23.10.25`` is blanked as a date). Any **remaining digit**
+refuses the finding, except a standalone integer of at most three digits
+that is not preceded or followed (ignoring whitespace) by another digit, a
+currency symbol or ISO code, or one of ``. , · - : '``. Uncited letter-led
+``#`` / hyphen identifiers (``INV-2026-0042``, ``#A-12345``) may keep their
+digits only when no currency marker or decimal separator sits inside the
+token or directly after it; slash-/hyphen-separated numeric references with
+three or more segments (``2026/11/0042``) are blanked the same way when they
+are not calendar dates. This backstop does not pattern-match money shapes —
+it is a digit allowlist over residual text.
 """
 
 from __future__ import annotations
@@ -909,19 +926,34 @@ _PROSE_NUM_CANDIDATE_RE = re.compile(
     r"|"
     r"[0-9]+"
 )
-# Year is exactly 2 or 4 digits; ``(?!\d)`` so a match cannot end inside a
-# longer digit run (``10.25.999`` must not swallow amount digits).
+# Year is exactly 2 or 4 digits; digit boundaries so a match cannot end inside
+# a longer digit run (``10.25.999``) and letter-glued dates (``ref23.10.25``)
+# still match (``\b`` fails between letters and digits).
 _PROSE_DATE_RE = re.compile(
-    r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])"
-    r"|\b[0-9]{1,2}\.[0-9]{1,2}\.(?:[0-9]{4}|[0-9]{2})(?![0-9])"
-    r"|\b[0-9]{1,2}/[0-9]{1,2}/(?:[0-9]{4}|[0-9]{2})(?![0-9])"
+    r"(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])"
+    r"|(?<![0-9])[0-9]{1,2}\.[0-9]{1,2}\.(?:[0-9]{4}|[0-9]{2})(?![0-9])"
+    r"|(?<![0-9])[0-9]{1,2}/[0-9]{1,2}/(?:[0-9]{4}|[0-9]{2})(?![0-9])"
+    r"|(?<![0-9])[0-9]{1,2}-[0-9]{1,2}-(?:[0-9]{4}|[0-9]{2})(?![0-9])"
 )
-# Residual money shapes that must not remain after accounting for extracted
-# figures and exact citation/row-id tokens (parser-independent backstop).
-_RESIDUAL_MONEY_SHAPE_RE = re.compile(
-    r"[0-9]+[.,][0-9]{1,2}(?![0-9])"
-    r"|[0-9]{3,}[.,][0-9]"
+# Digit-allowlist backstop: letter-led / ``#``-led identifier tokens that may
+# contain digits (``INV-2026-0042``, ``#A-12345``) when no currency marker or
+# decimal separator sits inside or directly after the token.
+# Anchored with a required ``#`` / ``-`` / ``/`` so long letter runs cannot
+# trigger catastrophic backtracking.
+_BACKSTOP_IDENTIFIER_RE = re.compile(
+    r"#[A-Za-z][A-Za-z0-9/-]*[0-9][A-Za-z0-9/-]*"
+    r"|(?<![A-Za-z0-9])[A-Za-z]+-[A-Za-z0-9/-]*[0-9][A-Za-z0-9/-]*"
+    r"|(?<![A-Za-z0-9])[A-Za-z]+/[A-Za-z0-9/-]*[0-9][A-Za-z0-9/-]*"
 )
+# Invoice / reference style: three or more slash- or hyphen-separated digit
+# groups without decimal separators (``2026/11/0042``). Two-segment forms
+# such as ``999-00`` are intentionally not blanked (digit allowlist refuses).
+_BACKSTOP_NUMERIC_REF_RE = re.compile(
+    r"(?<![0-9])[0-9]+(?:[/-][0-9]+){2,}(?![0-9])"
+)
+# Neighbors that disqualify the small-integer digit-allowlist exception.
+_BACKSTOP_FORBIDDEN_ADJ = frozenset(".,·-:'")
+_BACKSTOP_DIGIT_RUN_RE = re.compile(r"[0-9]+")
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
 _PROSE_DATE_SEPS = frozenset(".-/")
 # Characters that, immediately after a date, mean the date did not end on a
@@ -1238,7 +1270,7 @@ def _prose_regex_date_is_calendar_valid(matched: str) -> bool:
             is not None
         )
     dotted = re.fullmatch(
-        r"([0-9]{1,2})[./]([0-9]{1,2})[./]([0-9]{4}|[0-9]{2})", matched
+        r"([0-9]{1,2})[./-]([0-9]{1,2})[./-]([0-9]{4}|[0-9]{2})", matched
     )
     if dotted is None:
         return False
@@ -1885,92 +1917,188 @@ def _extract_prose_money_figures(
     return out, covered
 
 
-def _mask_exact_allowed_id_tokens(
-    text: str, allowed_ids: AbstractSet[str]
-) -> str:
+def _backstop_blank_span(chars: list[str], start: int, end: int) -> None:
+    for i in range(max(0, start), min(end, len(chars))):
+        chars[i] = " "
+
+
+def _backstop_blank_exact_allowed_ids(
+    text: str, chars: list[str], allowed_ids: AbstractSet[str]
+) -> None:
     """Blank tokens that exactly equal an allowed citation/row id."""
-    if not allowed_ids or not text:
-        return text
-    chars = list(text)
-    # Tokenize on runs of letters / digits / underscore / hyphen so ids such
-    # as ``charge-1`` match as a single token.
+    if not allowed_ids:
+        return
     for match in re.finditer(r"[A-Za-z0-9_-]+", text):
-        token = match.group(0)
-        if token in allowed_ids:
-            for i in range(match.start(), match.end()):
-                chars[i] = " "
-    return "".join(chars)
+        if match.group(0) in allowed_ids:
+            _backstop_blank_span(chars, match.start(), match.end())
 
 
-def _blank_intentional_non_money_shapes(text: str, chars: list[str]) -> None:
-    """Blank version / bare letter-hyphen id amounts that are not money.
+def _backstop_token_has_currency_or_decimal(
+    text: str, start: int, end: int
+) -> bool:
+    """True when a currency marker or decimal separator is in/after the token."""
+    token = text[start:end]
+    if any(ch in token for ch in ".,"):
+        return True
+    if any(ch in _PROSE_CURRENCY_SYMBOLS for ch in token):
+        return True
+    for prefix in _PROSE_PREFIXED_DOLLARS:
+        if prefix != "$" and prefix.upper() in token.upper():
+            return True
+    if end < len(text):
+        nxt = text[end]
+        if nxt in ".," or nxt in _PROSE_CURRENCY_SYMBOLS:
+            return True
+        hit = _prose_currency_at(text, end, facing="right")
+        if hit is not None and hit[1] == end:
+            return True
+    return False
 
-    These are intentional non-money shapes (``version 1.00``, ``charge-99.00``).
-    The residual backstop must not refuse them, while still catching amounts
-    that date/id peeling failed to surface.
+
+def _backstop_blank_identifiers(text: str, chars: list[str]) -> None:
+    """Blank letter-led / ``#``-led identifiers that may carry digits."""
+    for match in _BACKSTOP_IDENTIFIER_RE.finditer(text):
+        if _backstop_token_has_currency_or_decimal(
+            text, match.start(), match.end()
+        ):
+            continue
+        _backstop_blank_span(chars, match.start(), match.end())
+
+
+def _backstop_peel_leading_calendar_date(chunk: str) -> int | None:
+    """Return length of a leading calendar date in ``chunk``, else ``None``.
+
+    Used so glued tails such as ``2026-11-12999`` blank only ``2026-11-12``
+    and leave ``999`` for the digit allowlist (never blank the whole path).
     """
-    for match in _PROSE_NUM_CANDIDATE_RE.finditer(text):
-        start, end = match.start(), match.end()
-        body = match.group(0)
-        if not _prose_number_is_money_shaped(body):
+    iso = re.match(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", chunk)
+    if iso is not None:
+        y, mo, d = int(iso.group(1)), int(iso.group(2)), int(iso.group(3))
+        if _prose_try_calendar_date(y, mo, d) is not None:
+            return iso.end()
+    for sep in "./-":
+        m = re.match(
+            rf"([0-9]{{1,2}}){re.escape(sep)}([0-9]{{1,2}}){re.escape(sep)}"
+            rf"([0-9]{{4}}|[0-9]{{2}})",
+            chunk,
+        )
+        if m is None:
             continue
-        if _prose_version_context(text, start):
-            for i in range(start, end):
-                chars[i] = " "
-            continue
-        if start <= 0 or text[start - 1] not in _PROSE_SIGN_CHARS:
-            continue
-        hy = start - 1
-        if unicodedata.normalize("NFKC", text[hy]) != "-":
-            continue
-        if hy <= 0 or not (text[hy - 1].isalnum() or text[hy - 1] == "_"):
-            continue
-        cur_hit = _prose_currency_at(text, hy, facing="left")
-        if cur_hit is not None and cur_hit[2] == hy:
-            continue
-        cursor = _prose_skip_space_right(text, end)
-        if cursor < len(text) and _prose_currency_at(
-            text, cursor, facing="right"
-        ) is not None:
-            # ``Refund-999.00 USD`` — real money; leave for residual/extraction.
-            continue
-        for i in range(start, end):
-            chars[i] = " "
+        a, b = int(m.group(1)), int(m.group(2))
+        y_raw = m.group(3)
+        y = _prose_expand_year(int(y_raw), ylen=len(y_raw))
+        if (
+            _prose_try_calendar_date(y, b, a) is not None
+            or _prose_try_calendar_date(y, a, b) is not None
+        ):
+            return m.end()
+    return None
 
 
-def _assert_no_residual_money_shapes(
+def _backstop_blank_numeric_refs(text: str, chars: list[str]) -> None:
+    """Blank invoice-style numeric refs; peel glued date+amount paths."""
+    for match in _BACKSTOP_NUMERIC_REF_RE.finditer(text):
+        chunk = match.group(0)
+        if any(ch in chunk for ch in ".,"):
+            continue
+        peeled = _backstop_peel_leading_calendar_date(chunk)
+        if peeled is not None:
+            # Blank only the date prefix; leftover digits must face the allowlist.
+            _backstop_blank_span(chars, match.start(), match.start() + peeled)
+            continue
+        if _prose_regex_date_is_calendar_valid(chunk):
+            _backstop_blank_span(chars, match.start(), match.end())
+            continue
+        # Invoice / reference (``2026/11/0042``): blank when not money-adjacent.
+        if _backstop_token_has_currency_or_decimal(
+            text, match.start(), match.end()
+        ):
+            continue
+        end = match.end()
+        if end < len(text) and text[end] in _BACKSTOP_FORBIDDEN_ADJ:
+            continue
+        _backstop_blank_span(chars, match.start(), match.end())
+
+
+def _backstop_blank_calendar_dates(text: str, chars: list[str]) -> None:
+    """Blank validated calendar dates with digit boundaries (not ``\\b``)."""
+    for match in _PROSE_DATE_RE.finditer(text):
+        if not _prose_regex_date_is_calendar_valid(match.group(0)):
+            continue
+        _backstop_blank_span(chars, match.start(), match.end())
+
+
+def _backstop_neighbor_is_currency(text: str, index: int, *, facing: str) -> bool:
+    """True when a currency symbol or ISO code touches ``index`` outward."""
+    if facing == "left":
+        if index < 0:
+            return False
+        if text[index] in _PROSE_CURRENCY_SYMBOLS:
+            return True
+        hit = _prose_currency_at(text, index + 1, facing="left")
+        return hit is not None and hit[2] == index + 1
+    if index >= len(text):
+        return False
+    if text[index] in _PROSE_CURRENCY_SYMBOLS:
+        return True
+    hit = _prose_currency_at(text, index, facing="right")
+    return hit is not None and hit[1] == index
+
+
+def _backstop_small_integer_allowed(text: str, start: int, end: int) -> bool:
+    """Allow a ≤3-digit run with no money-adjacent neighbor (see module doc)."""
+    if end - start > 3:
+        return False
+    left = start - 1
+    while left >= 0 and text[left].isspace():
+        left -= 1
+    if left >= 0:
+        ch = text[left]
+        if ch.isdigit() or ch in _BACKSTOP_FORBIDDEN_ADJ:
+            return False
+        if _backstop_neighbor_is_currency(text, left, facing="left"):
+            return False
+    right = end
+    while right < len(text) and text[right].isspace():
+        right += 1
+    if right < len(text):
+        ch = text[right]
+        if ch.isdigit() or ch in _BACKSTOP_FORBIDDEN_ADJ:
+            return False
+        if _backstop_neighbor_is_currency(text, right, facing="right"):
+            return False
+    return True
+
+
+def _assert_no_residual_digits(
     text: str,
     *,
     covered: Sequence[tuple[int, int]],
     allowed_ids: AbstractSet[str],
     label: str,
 ) -> None:
-    """Parser-independent backstop: refuse leftover money-shaped residue.
-
-    After extraction, blank the covered money spans, bounded calendar-valid
-    date regex hits (never glued amount tails), intentional non-money shapes
-    (version / bare id-hyphen amounts), and tokens that exactly equal allowed
-    citation/row ids. If the remainder still matches a money shape, refuse
-    fail-closed — independent of structural date peel choices.
-    """
+    """Parser-independent digit allowlist backstop (see module docstring)."""
     nfkc = unicodedata.normalize("NFKC", text)
+    # Fast path: digitless prose cannot fail the allowlist.
+    if not any("0" <= ch <= "9" for ch in nfkc):
+        return
     chars = list(nfkc)
     for start, end in covered:
-        for i in range(max(0, start), min(end, len(chars))):
-            chars[i] = " "
-    # Only ``_PROSE_DATE_RE`` (strict year length + ``(?!\d)``) — not the
-    # structural peeler — so a peel that swallowed amount digits cannot hide
-    # them from this backstop.
-    for match in _PROSE_DATE_RE.finditer(nfkc):
-        if not _prose_regex_date_is_calendar_valid(match.group(0)):
+        _backstop_blank_span(chars, start, end)
+    _backstop_blank_exact_allowed_ids(nfkc, chars, allowed_ids)
+    _backstop_blank_calendar_dates(nfkc, chars)
+    # Identifiers / numeric refs blanked on the post-date surface so a date
+    # substring is not also treated as an id; scan original for match spans.
+    _backstop_blank_identifiers(nfkc, chars)
+    _backstop_blank_numeric_refs(nfkc, chars)
+    residual = "".join(chars)
+    for match in _BACKSTOP_DIGIT_RUN_RE.finditer(residual):
+        if _backstop_small_integer_allowed(
+            residual, match.start(), match.end()
+        ):
             continue
-        for i in range(match.start(), match.end()):
-            chars[i] = " "
-    _blank_intentional_non_money_shapes(nfkc, chars)
-    residual = _mask_exact_allowed_id_tokens("".join(chars), allowed_ids)
-    if _RESIDUAL_MONEY_SHAPE_RE.search(residual) is not None:
         raise OnlyWhenFindingError(
-            f"{label} contains a residual money figure that does not match "
+            f"{label} contains a residual digit that does not match "
             "finding.amount or any cited evidence amount"
         )
 
@@ -1983,8 +2111,9 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     allowed; mismatched money figures refuse. When a currency marker is
     present in prose it must match ``finding.currency``.
 
-    After extraction, a parser-independent residual money-shape backstop
-    refuses leftover money-like residue even when the date/id parser skipped it.
+    After extraction, a parser-independent **digit allowlist** backstop
+    refuses any remaining digit that is not an allowed small integer or
+    blanked identifier / date / cited id (see module docstring).
     """
     if finding.certainty not in {
         CERTAINTY_OBSERVED,
@@ -2006,6 +2135,10 @@ def _assert_prose_money_figures(finding: Finding) -> None:
     for index, step in enumerate(finding.calculation.steps):
         fields.append((f"calculation.steps[{index}].label", step.label))
     for label, text in fields:
+        # Digitless prose cannot carry money figures or residual digits.
+        nfkc_probe = unicodedata.normalize("NFKC", text)
+        if not any("0" <= ch <= "9" for ch in nfkc_probe):
+            continue
         figures, covered = _extract_prose_money_figures(text)
         for figure, prose_currency in figures:
             if (
@@ -2021,7 +2154,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
                     f"{label} contains a money figure that does not match "
                     "finding.amount or any cited evidence amount"
                 )
-        _assert_no_residual_money_shapes(
+        _assert_no_residual_digits(
             text,
             covered=covered,
             allowed_ids=allowed_ids,
