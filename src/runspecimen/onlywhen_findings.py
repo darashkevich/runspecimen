@@ -215,9 +215,10 @@ _MAX_STEPS = 256
 _MAX_LABELS = 32
 _MAX_ROW_IDS_PER_STEP = 256
 _MAX_GENERIC_LIST = 256
-# Joint skeleton / ordered-pair work is O(n^2). Cap collected strings and
-# total characters so worst-case findings stay bounded after row_ids are
-# excluded from the walk (row_ids are bound separately).
+# Joint skeleton work is near-linear (full concat + banned-skeleton
+# straddles). Cap collected strings and total characters so worst-case
+# findings stay bounded after row_ids are excluded from the walk
+# (row_ids are bound separately).
 _MAX_PAYLOAD_SKELETON_STRINGS = 512
 _MAX_JOINT_SKELETON_CHARS = 64 * 1024
 _CURRENCY_MINOR_QUANTUM = Decimal("0.01")
@@ -913,12 +914,11 @@ _PROSE_DATE_RE = re.compile(
     r"|\b[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4}\b"
     r"|\b[0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4}\b"
 )
-# ISO date prefix without requiring a trailing word boundary — used to peel
-# glued tails (``2026-11-12999.00`` → date ``2026-11-12`` + money ``999.00``).
-_PROSE_ISO_DATE_PREFIX_RE = re.compile(r"(?<![0-9])([0-9]{4}-[0-9]{2}-[0-9]{2})")
+# Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
+_PROSE_DATE_SEPS = frozenset(".-/")
 # Characters that, immediately after a date, mean the date did not end on a
 # strict boundary and a following money figure may be glued.
-_PROSE_DATE_GLUE_CHARS = frozenset(".-")
+_PROSE_DATE_GLUE_CHARS = frozenset(".-/,")
 _PROSE_VERSION_PREFIX_RE = re.compile(
     r"(?i)(?:\bschema|\bversion|\bver|\bv)\s*$"
 )
@@ -955,7 +955,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
     normalized = re.sub(r" +", " ", normalized)
     if not normalized:
         raise OnlyWhenFindingError(
-            f"free prose contains invalid money figure {original!r}"
+            "free prose contains an invalid money figure"
         )
 
     last_dot = normalized.rfind(".")
@@ -969,9 +969,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             frac = normalized[last_dot + 1 :]
             left = normalized[:last_dot]
             if not (_ascii_digit_str(frac) and len(frac) == 2):
-                raise OnlyWhenFindingError(
-                    f"ambiguous money figure {original!r}"
-                )
+                raise OnlyWhenFindingError("ambiguous money figure")
             int_part = left.replace(",", "").replace(" ", "")
             frac_part = frac
         else:
@@ -979,9 +977,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             frac = normalized[last_comma + 1 :]
             left = normalized[:last_comma]
             if not (_ascii_digit_str(frac) and len(frac) == 2):
-                raise OnlyWhenFindingError(
-                    f"ambiguous money figure {original!r}"
-                )
+                raise OnlyWhenFindingError("ambiguous money figure")
             int_part = left.replace(".", "").replace(" ", "")
             frac_part = frac
     elif last_comma >= 0:
@@ -993,9 +989,7 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             frac_part = frac if len(frac) == 2 else frac + "0"
         else:
             # e.g. 1,234 with no clear decimal → refuse (do not take suffix)
-            raise OnlyWhenFindingError(
-                f"ambiguous money figure {original!r}"
-            )
+            raise OnlyWhenFindingError("ambiguous money figure")
     elif last_dot >= 0:
         frac = normalized[last_dot + 1 :]
         left = normalized[:last_dot]
@@ -1005,24 +999,20 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
             frac_part = frac if len(frac) == 2 else frac + "0"
         else:
             # e.g. 1.234 (thousands vs decimals) → refuse
-            raise OnlyWhenFindingError(
-                f"ambiguous money figure {original!r}"
-            )
+            raise OnlyWhenFindingError("ambiguous money figure")
     else:
         int_part = normalized.replace(" ", "")
         frac_part = "00"
 
     if not _ascii_digit_str(int_part):
-        raise OnlyWhenFindingError(
-            f"ambiguous money figure {original!r}"
-        )
+        raise OnlyWhenFindingError("ambiguous money figure")
     try:
         return _require_money_amount(
             Decimal(f"{int_part}.{frac_part}"), "prose amount"
         )
     except OnlyWhenFindingError as exc:
         raise OnlyWhenFindingError(
-            f"free prose contains invalid money figure {original!r}"
+            "free prose contains an invalid money figure"
         ) from exc
 
 
@@ -1035,13 +1025,196 @@ def _prose_range_excluded(
     return False
 
 
+def _prose_expand_year(year: int, *, ylen: int) -> int:
+    """Map a parsed year component to a full Gregorian year."""
+    if ylen == 2:
+        return 2000 + year
+    return year
+
+
+def _prose_try_calendar_date(year: int, month: int, day: int) -> calendar_date | None:
+    try:
+        return calendar_date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _prose_remainder_looks_like_money(text: str, pos: int) -> bool:
+    """True when ``text[pos:]`` is glue + money or a money-shaped tail."""
+    if pos >= len(text):
+        return False
+    cursor = pos
+    if text[cursor] in _PROSE_DATE_GLUE_CHARS or text[cursor] == " ":
+        cursor += 1
+        while cursor < len(text) and text[cursor] == " ":
+            cursor += 1
+    if cursor >= len(text):
+        return False
+    if _prose_currency_at(text, cursor, facing="right") is not None:
+        return True
+    match = _PROSE_NUM_CANDIDATE_RE.match(text, cursor)
+    if match is None:
+        return False
+    body = match.group(0)
+    return _prose_number_is_money_shaped(body) or bool(
+        _prose_currency_at(text, match.end(), facing="right")
+    )
+
+
+def _prose_date_glue_or_boundary(text: str, end: int) -> bool:
+    """True when a date ending at ``end`` is bounded or glued to a tail."""
+    if end >= len(text):
+        return True
+    nxt = text[end]
+    if nxt.isspace():
+        return True
+    if nxt.isdigit() or nxt in _PROSE_DATE_GLUE_CHARS:
+        return True
+    if _prose_currency_at(text, end, facing="right") is not None:
+        return True
+    # Letter / other punctuation: treat as a normal word boundary only when
+    # the date regex would also accept it (non-digit non-glue).
+    if not nxt.isalnum() and nxt != "_":
+        return True
+    return False
+
+
+def _prose_match_iso_date_at(text: str, start: int) -> int | None:
+    """Exclusive end of ``YYYY-MM-DD`` at ``start``, or None."""
+    if start > 0 and text[start - 1].isdigit():
+        return None
+    if start + 10 > len(text):
+        return None
+    chunk = text[start : start + 10]
+    if not _ISO_CALENDAR_DATE_RE.fullmatch(chunk):
+        return None
+    try:
+        calendar_date.fromisoformat(chunk)
+    except ValueError:
+        return None
+    end = start + 10
+    if not _prose_date_glue_or_boundary(text, end):
+        return None
+    return end
+
+
+def _prose_match_numeric_date_at(text: str, start: int) -> int | None:
+    """Exclusive end of D.M.Y / M.D.Y / D/M/Y / D-M-Y at ``start``, or None.
+
+    Same separator throughout. Year may be 2 or 4 digits. When extra digits
+    follow the year, prefer the peel whose remainder looks like money
+    (``12.11.2026999.00`` → date through ``2026``, ``12.11.26999.00`` →
+    through ``26``).
+    """
+    if start > 0 and text[start - 1].isdigit():
+        return None
+    n = len(text)
+    if start >= n or not text[start].isdigit():
+        return None
+
+    def _read_digits(pos: int, min_len: int, max_len: int) -> tuple[str, int] | None:
+        j = pos
+        while j < n and text[j].isdigit() and (j - pos) < max_len:
+            j += 1
+        length = j - pos
+        if length < min_len:
+            return None
+        return text[pos:j], j
+
+    first = _read_digits(start, 1, 2)
+    if first is None:
+        return None
+    a_str, pos = first
+    if pos >= n or text[pos] not in _PROSE_DATE_SEPS:
+        return None
+    sep = text[pos]
+    pos += 1
+    second = _read_digits(pos, 1, 2)
+    if second is None:
+        return None
+    b_str, pos = second
+    if pos >= n or text[pos] != sep:
+        return None
+    pos += 1
+    if pos >= n or not text[pos].isdigit():
+        return None
+
+    # Maximal digit run for the year (may include glued amount digits).
+    year_start = pos
+    year_run_end = pos
+    while year_run_end < n and text[year_run_end].isdigit():
+        year_run_end += 1
+    run_len = year_run_end - year_start
+    if run_len < 2:
+        return None
+
+    a = int(a_str)
+    b = int(b_str)
+    candidates: list[tuple[int, int]] = []  # (score, end)
+    y4_raw: int | None = None
+    if run_len >= 4:
+        y4_raw = int(text[year_start : year_start + 4])
+
+    for ylen in (4, 2):
+        if run_len < ylen:
+            continue
+        y_raw = int(text[year_start : year_start + ylen])
+        y = _prose_expand_year(y_raw, ylen=ylen)
+        end = year_start + ylen
+        # DMY and MDY (slash forms often MDY; dots often DMY).
+        parsed = _prose_try_calendar_date(y, b, a) or _prose_try_calendar_date(
+            y, a, b
+        )
+        if parsed is None:
+            continue
+        if not _prose_date_glue_or_boundary(text, end):
+            continue
+        score = 0
+        money_rest = _prose_remainder_looks_like_money(text, end)
+        if 2000 <= y <= 2099:
+            score += 3
+        elif 1900 <= y <= 2100:
+            score += 1
+        if money_rest:
+            score += 10
+            # Prefer leaving a longer money-looking digit run (999 vs 9).
+            score += min(run_len - ylen, 6)
+        elif end == n or text[end].isspace() or (
+            not text[end].isdigit() and text[end] not in _PROSE_DATE_GLUE_CHARS
+        ):
+            score += 4
+        else:
+            # Glued but remainder not money-shaped — still peel (fail closed
+            # scanning happens on the tail).
+            score += 1
+        # Prefer a plausible 4-digit century peel when both lengths work
+        # (``12.11.2026999.00`` → year 2026, not 20).
+        if ylen == 4 and 2000 <= y <= 2099 and money_rest:
+            score += 8
+        # Prefer 2-digit year only when a 4-digit take is an implausible year
+        # (``12.11.26999.00`` → year 26, not 2699).
+        if (
+            ylen == 2
+            and run_len > 4
+            and y4_raw is not None
+            and not (2000 <= y4_raw <= 2099)
+        ):
+            score += 8
+        candidates.append((score, end))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    return candidates[0][1]
+
+
 def _prose_date_spans(text: str) -> list[tuple[int, int]]:
     """Date spans that must not contribute digits to money candidates.
 
-    Includes bounded ``_PROSE_DATE_RE`` hits and glued ISO ``YYYY-MM-DD``
-    prefixes that are real calendar dates followed immediately by a digit,
-    ``.``, ``-``, or a currency marker (so the date ends at a strict
-    boundary and the remainder can be scanned as money).
+    Structurally peels ISO ``YYYY-MM-DD`` and numeric ``D.M.Y`` / ``M.D.Y`` /
+    ``D/M/Y`` / ``D-M-Y`` (2- or 4-digit years), including when a money-shaped
+    tail is glued without a clean boundary. Bounded ``_PROSE_DATE_RE`` hits
+    are included as a baseline.
     """
     spans: list[tuple[int, int]] = [
         (m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)
@@ -1050,25 +1223,17 @@ def _prose_date_spans(text: str) -> list[tuple[int, int]]:
     def _covered(start: int, end: int) -> bool:
         return _prose_range_excluded(start, end, spans)
 
-    for match in _PROSE_ISO_DATE_PREFIX_RE.finditer(text):
-        start, end = match.start(), match.end()
-        if _covered(start, end):
+    i = 0
+    n = len(text)
+    while i < n:
+        end = _prose_match_iso_date_at(text, i)
+        if end is None:
+            end = _prose_match_numeric_date_at(text, i)
+        if end is not None and not _covered(i, end):
+            spans.append((i, end))
+            i = end
             continue
-        try:
-            calendar_date.fromisoformat(match.group(1))
-        except ValueError:
-            continue
-        if end >= len(text):
-            spans.append((start, end))
-            continue
-        nxt = text[end]
-        glued = (
-            nxt.isdigit()
-            or nxt in _PROSE_DATE_GLUE_CHARS
-            or _prose_currency_at(text, end, facing="right") is not None
-        )
-        if glued:
-            spans.append((start, end))
+        i += 1
     spans.sort()
     return spans
 
@@ -1414,8 +1579,7 @@ def _expand_prose_money_token(
             # candidate to the left.
             if markers:
                 raise OnlyWhenFindingError(
-                    "free prose money figure mixes currency markers "
-                    f"in {text[m_start:end]!r}"
+                    "free prose money figure mixes currency markers"
                 )
             markers.append(raw)
             start = m_start
@@ -1448,8 +1612,7 @@ def _expand_prose_money_token(
                 if after < len(text) and text[after].isdigit():
                     break
                 raise OnlyWhenFindingError(
-                    "free prose money figure mixes currency markers "
-                    f"in {text[start:m_end]!r}"
+                    "free prose money figure mixes currency markers"
                 )
             markers.append(raw)
             end = m_end
@@ -1606,42 +1769,41 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
                 "amounts must be non-negative"
             )
 
-        # If expansion found no currency and the number is glued to letters
-        # on the left (other than via a currency marker), skip — e.g. ``v1.00``
-        # already handled by version context; ``id99.00`` style.
-        # Date-boundary glue (digit/``.``/``-`` after a date) is not an id tail.
+        # Identifier / id-continuation skips are fail-closed for money-shaped
+        # spans: never silently drop a money-shaped (or currency-marked) figure
+        # unless it is date-boundary glue or letter-hyphen id-shape without a
+        # following currency (``charge-99.00``).
         if not markers:
-            if (
+            left_alnum_glue = (
                 not after_date
                 and num_start > 0
                 and (
                     text[num_start - 1].isalnum() or text[num_start - 1] == "_"
                 )
-            ):
-                continue
-            if num_end < len(text) and (
+            )
+            right_alnum_glue = num_end < len(text) and (
                 text[num_end].isalnum() or text[num_end] == "_"
-            ):
-                continue
-            # Bare lookbehind for ``.`` id tails (``file.99.00``); trailing
-            # ``-`` is a sign handled above. Dot glued to a date
-            # (``2026-11-12.999.00``) is a date boundary, not an id tail.
-            if (
+            )
+            leading_dot_id = (
                 not after_date
                 and num_start > 0
                 and text[num_start - 1] == "."
-            ):
-                continue
-            # Trailing ``.`` is an id continuation only when another digit
-            # follows (``file.99.00``). A sentence terminator after a
-            # money-shaped number (``999.00.``) must still count as money.
-            if (
+            )
+            # Trailing ``.`` + digit is an id continuation (``file.99.00`` /
+            # ``12.11.2026…`` before peel). Sentence-final ``999.00.`` is not.
+            trailing_dot_id = (
                 num_end < len(text)
                 and text[num_end] == "."
                 and num_end + 1 < len(text)
                 and text[num_end + 1].isdigit()
-            ):
-                continue
+            )
+            if left_alnum_glue or right_alnum_glue or leading_dot_id or trailing_dot_id:
+                if money_shaped:
+                    # Money-shaped id-continuation cannot be dropped: emit
+                    # (caller validates) rather than ACCEPT with empty figures.
+                    pass
+                else:
+                    continue
 
         if _already_covered(token_start, token_end):
             continue
@@ -1652,8 +1814,7 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             codes = {_map_prose_currency_marker(m) for m in markers}
             if len(codes) != 1:
                 raise OnlyWhenFindingError(
-                    "free prose money figure mixes currency markers "
-                    f"in {text[token_start:token_end]!r}"
+                    "free prose money figure mixes currency markers"
                 )
             currency = next(iter(codes))
 

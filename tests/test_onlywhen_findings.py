@@ -3024,6 +3024,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             ("finding-p25-slash", "2026-11-12/999.00", [(Decimal("999.00"), None)]),
             ("finding-p25-comma", "2026-11-12,999.00", [(Decimal("999.00"), None)]),
             ("finding-p25-euro", "2026-11-12€999", [(Decimal("999.00"), "EUR")]),
+            ("finding-p25-dmy-glued", "12.11.2026999.00", [(Decimal("999.00"), None)]),
+            ("finding-p25-dmy-yy", "12.11.26999.00", [(Decimal("999.00"), None)]),
         ):
             with self.subTest(title=title):
                 self.assertEqual(_money_figures_in_text(title), expected)
@@ -3031,6 +3033,73 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     self._solo(finding_id=finding_id, title=title)
                 self.assertIn("money figure", str(glue_ctx.exception).lower())
                 _assert_exc_amount_free(self, glue_ctx.exception, "999.00")
+
+        # Sentence-final / matching-cite dates stay accepted.
+        self._solo(finding_id="finding-p25-date-eos", title="on 2026-11-12.")
+        self._solo(
+            finding_id="finding-p25-paid-on-date",
+            title="Paid EUR 12.00 on 2026-11-12.",
+        )
+
+    def test_p2_5_date_separator_amount_property(self) -> None:
+        """P2-5: every date × separator × amount either surfaces 999.00 or refuses."""
+        dates = (
+            "2026-11-12",  # ISO
+            "12.11.2026",  # D.M.Y 4-digit year
+            "12.11.26",  # D.M.Y 2-digit year
+            "12/11/2026",  # D/M/Y
+            "12/11/26",
+            "12-11-2026",  # D-M-Y
+            "11/12/2026",  # M/D/Y
+        )
+        separators = ("", ".", "-", "/", ",", "€", " ")
+        amount_tails = ("999.00", "999,00")
+        for date in dates:
+            for sep in separators:
+                for amount in amount_tails:
+                    text = f"{date}{sep}{amount}"
+                    with self.subTest(text=text):
+                        try:
+                            figs = _money_figures_in_text(text)
+                        except OnlyWhenFindingError as exc:
+                            # Fail-closed refuse is fine; must stay amount-free.
+                            _assert_exc_amount_free(
+                                self, exc, "999.00", "999,00", "12.00"
+                            )
+                            continue
+                        amounts = {fig for fig, _ccy in figs}
+                        self.assertIn(
+                            Decimal("999.00"),
+                            amounts,
+                            msg=f"{text!r} figs={figs!r}",
+                        )
+                        with self.assertRaises(OnlyWhenFindingError) as ctx:
+                            self._solo(
+                                finding_id="finding-p25-prop",
+                                title=text,
+                            )
+                        # Never ACCEPT with empty figures against a 12.00 finding.
+                        self.assertIn("money figure", str(ctx.exception).lower())
+                        _assert_exc_amount_free(
+                            self, ctx.exception, "999.00", "999,00"
+                        )
+
+    def test_p3_parse_and_mixed_marker_messages_are_amount_free(self) -> None:
+        """P3: ambiguous / invalid / mixed-marker refusals must not echo figures."""
+        with self.assertRaises(OnlyWhenFindingError) as amb_ctx:
+            self._solo(finding_id="finding-p3-amb", title="Total EUR 1,234")
+        self.assertIn("ambiguous", str(amb_ctx.exception).lower())
+        _assert_exc_amount_free(self, amb_ctx.exception, "1,234", "1234", "1.234")
+
+        with self.assertRaises(OnlyWhenFindingError) as mix_ctx:
+            _money_figures_in_text("€12.00$")
+        self.assertIn("mixes currency", str(mix_ctx.exception).lower())
+        _assert_exc_amount_free(self, mix_ctx.exception, "12.00", "€12.00$")
+
+        with self.assertRaises(OnlyWhenFindingError) as mix2_ctx:
+            _money_figures_in_text("EUR12.00USD")
+        self.assertIn("mixes currency", str(mix2_ctx.exception).lower())
+        _assert_exc_amount_free(self, mix2_ctx.exception, "12.00", "EUR12.00USD")
 
     def test_p2_6_note_step_amount_must_be_allowed_or_none(self) -> None:
         """P2-6: note carrying 999.00 cannot bypass arithmetic binding."""
