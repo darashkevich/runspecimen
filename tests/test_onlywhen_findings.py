@@ -36,6 +36,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     CERTAINTY_ESTIMATE,
     CERTAINTY_OBSERVED,
     CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+    FINDING_KIND_MERCHANT_OBSERVATION,
     FINDING_KIND_MONTHLY_TOTAL,
     FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
     LABEL_UNCERTAIN_MERCHANT_MATCH,
@@ -46,6 +47,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     Finding,
     OnlyWhenFindingError,
     _PROSE_SIGN_CHARS,
+    _assert_uncertain_kind_certainty_labels,
     _money_figures_in_text,
     assert_evidence_bound,
     build_november_total_finding,
@@ -2815,6 +2817,390 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                     with self.subTest(body=body):
                         with self.assertRaises(OnlyWhenFindingError):
                             _money_figures_in_text(body)
+
+
+class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
+    """P2/P3 closures for OW-M1-05 findings on PR #130 (m1-05-findings-4920)."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.charges = _november_charges()
+        self.row = self.charges.rows[0]
+        self.cite = EvidenceCitation(
+            row_id=self.row.row_id,
+            amount=self.row.amount,
+            currency=self.row.currency,
+            merchant_alias=self.row.merchant_alias,
+            date=self.row.date,
+            source_relpath=self.source,
+        )
+
+    def _solo(
+        self,
+        *,
+        finding_id: str,
+        title: str = "Ok",
+        summary: str = "Observation",
+        amount: Decimal = Decimal("12.00"),
+        evidence: tuple[EvidenceCitation, ...] | None = None,
+        steps: tuple[CalculationStep, ...] | None = None,
+        expression: str | None = None,
+        labels: tuple[str, ...] = ("observation",),
+        kind: str = FINDING_KIND_MONTHLY_TOTAL,
+        certainty: str = CERTAINTY_OBSERVED,
+        currency: str = "EUR",
+        result_amount: Decimal | None = Decimal("12.00"),
+    ) -> Finding:
+        cites = evidence if evidence is not None else (self.cite,)
+        rid = cites[0].row_id
+        calc_steps = steps if steps is not None else (
+            CalculationStep(
+                op="sum",
+                label="solo",
+                amount=amount,
+                currency=currency,
+                row_ids=(rid,),
+            ),
+        )
+        expr = expression if expression is not None else f"{amount} = {amount}"
+        return make_finding(
+            finding_id=finding_id,
+            kind=kind,
+            certainty=certainty,
+            title=title,
+            summary=summary,
+            currency=currency,
+            amount=amount,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=expr,
+                result_amount=result_amount,
+                result_currency=currency,
+                steps=calc_steps,
+            ),
+            labels=labels,
+        )
+
+    def test_p2_1_second_currency_figure_must_be_validated(self) -> None:
+        """P2-1: ``Charges €12.00 €999.00`` must see 999.00 and refuse vs 12 cite."""
+        figs = _money_figures_in_text("Charges €12.00 €999.00")
+        self.assertEqual(
+            figs,
+            [(Decimal("12.00"), "EUR"), (Decimal("999.00"), "EUR")],
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p21-dual-euro",
+                title="Charges €12.00 €999.00",
+            )
+        self.assertIn("999.00", str(ctx.exception))
+
+    def test_p2_2_letter_hyphen_amount_with_following_currency(self) -> None:
+        """P2-2: ``Refund-999.00 USD`` is money; ``charge-99.00`` still is not."""
+        figs = _money_figures_in_text("Refund-999.00 USD")
+        self.assertEqual(figs, [(Decimal("999.00"), "USD")])
+        self.assertEqual(_money_figures_in_text("charge-99.00"), [])
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p22-refund-hyphen",
+                title="Refund-999.00 EUR",
+            )
+        self.assertIn("999.00", str(ctx.exception))
+        # Spaced signed form remains refused as signed money.
+        with self.assertRaises(OnlyWhenFindingError) as signed_ctx:
+            _money_figures_in_text("Credit -12.00 EUR")
+        self.assertIn("signed", str(signed_ctx.exception).lower())
+
+    def test_p2_3_sentence_terminator_after_money_shaped_number(self) -> None:
+        """P2-3: trailing ``.`` after ``999.00`` is a sentence end, not an id tail."""
+        figs = _money_figures_in_text("The total was 999.00.")
+        self.assertEqual(figs, [(Decimal("999.00"), None)])
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p23-sentence-dot",
+                title="The total was 999.00.",
+            )
+        self.assertIn("999.00", str(ctx.exception))
+
+    def test_p2_4_single_decimal_never_truncated(self) -> None:
+        """P2-4: ``Paid €12.5`` is 12.50 (or refuse), never silently 12.00."""
+        figs = _money_figures_in_text("Paid €12.5")
+        self.assertEqual(figs, [(Decimal("12.50"), "EUR")])
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p24-single-decimal",
+                title="Paid €12.5",
+            )
+        self.assertIn("12.50", str(ctx.exception))
+        ok = self._solo(
+            finding_id="finding-p24-ok",
+            title="Paid €12.5",
+            amount=Decimal("12.50"),
+            evidence=(
+                EvidenceCitation(
+                    row_id="charge-125",
+                    amount=Decimal("12.50"),
+                    currency="EUR",
+                    merchant_alias="M",
+                    date="2026-11-01",
+                    source_relpath=self.source,
+                ),
+            ),
+            result_amount=Decimal("12.50"),
+        )
+        self.assertEqual(ok.amount, Decimal("12.50"))
+
+    def test_p2_5_whitespace_grouping_must_not_cross_date(self) -> None:
+        """P2-5: ``2026-11-12 999.00 USD`` extracts 999.00, not a date bridge."""
+        figs = _money_figures_in_text("2026-11-12 999.00 USD")
+        self.assertEqual(figs, [(Decimal("999.00"), "USD")])
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p25-date-amount",
+                title="2026-11-12 999.00 EUR",
+            )
+        self.assertIn("999.00", str(ctx.exception))
+
+    def test_p2_6_note_step_amount_must_be_allowed_or_none(self) -> None:
+        """P2-6: note carrying 999.00 cannot bypass arithmetic binding."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p26-note-smuggle",
+                steps=(
+                    CalculationStep(
+                        op="addend",
+                        label="a",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=(self.cite.row_id,),
+                    ),
+                    CalculationStep(
+                        op="sum",
+                        label="t",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=(self.cite.row_id,),
+                    ),
+                    CalculationStep(
+                        op="note",
+                        label="smuggle",
+                        amount=Decimal("999.00"),
+                        currency="EUR",
+                        row_ids=(self.cite.row_id,),
+                    ),
+                ),
+            )
+        self.assertIn("note amount", str(ctx.exception).lower())
+        ok = self._solo(
+            finding_id="finding-p26-note-ok",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label="solo",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(self.cite.row_id,),
+                ),
+                CalculationStep(
+                    op="note",
+                    label="echo cite",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(self.cite.row_id,),
+                ),
+            ),
+        )
+        self.assertEqual(ok.amount, Decimal("12.00"))
+
+    def test_p2_7_calendar_dates_and_consistent_year_month(self) -> None:
+        """P2-7: refuse 2026-11-31 and mixed 2025/2026 November totals."""
+        with self.assertRaises(OnlyWhenFindingError) as day_ctx:
+            EvidenceCitation(
+                row_id="bad-day",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="M",
+                date="2026-11-31",
+                source_relpath=self.source,
+            )
+        self.assertIn("calendar", str(day_ctx.exception).lower())
+
+        mixed = (
+            ChargeRow(
+                "c1", "2025-11-01", "A", "cat", Decimal("12.00"), "EUR", "syn", "12.00"
+            ),
+            ChargeRow(
+                "c2", "2026-11-02", "B", "cat", Decimal("18.00"), "EUR", "syn", "18.00"
+            ),
+            ChargeRow(
+                "c3", "2026-11-03", "C", "cat", Decimal("9.00"), "EUR", "syn", "9.00"
+            ),
+        )
+        fake = ChargesAnalysis(
+            schema_version=CURRENT_CSV_SCHEMA_VERSION,
+            rows=mixed,
+            total=CurrencyTotal(
+                currency="EUR",
+                amount=Decimal("39.00"),
+                confident=True,
+                warnings=(),
+            ),
+            warnings=(),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as mix_ctx:
+            build_november_total_finding(fake, source_relpath=self.source)
+        self.assertIn("2026-11", str(mix_ctx.exception))
+
+    def test_p2_8_joint_skeleton_excludes_row_ids_and_is_fast(self) -> None:
+        """P2-8: 32x32 note row_ids must stay fast (row_ids excluded + caps)."""
+        import time
+
+        n = 32
+        ids = tuple(f"r{i:03d}" for i in range(n))
+        cites = tuple(
+            EvidenceCitation(
+                row_id=rid,
+                amount=Decimal("1.00"),
+                currency="EUR",
+                merchant_alias="M",
+                date="2026-11-01",
+                source_relpath=self.source,
+            )
+            for rid in ids
+        )
+        steps = tuple(
+            CalculationStep(
+                op="note",
+                label=f"note-{i}",
+                amount=None,
+                currency=None,
+                row_ids=ids,
+            )
+            for i in range(n)
+        )
+        t0 = time.perf_counter()
+        finding = make_finding(
+            finding_id="finding-p28-skeleton-bound",
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=CERTAINTY_OBSERVED,
+            title="Ok",
+            summary="Observation",
+            currency="EUR",
+            amount=None,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression="notes only",
+                result_amount=None,
+                result_currency="EUR",
+                steps=steps,
+            ),
+            labels=("observation",),
+        )
+        elapsed = time.perf_counter() - t0
+        serialize_finding(finding)
+        # Pre-fix was ~7s; generous bound after excluding row_ids.
+        self.assertLess(elapsed, 2.0, f"32x32 construct took {elapsed:.3f}s")
+
+    def test_p3_ghost_note_row_ids_refused_without_bind(self) -> None:
+        """P3: note row_ids must be ⊆ evidence ids on construct and deserialize."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._solo(
+                finding_id="finding-p3-ghost-note",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label="solo",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=(self.cite.row_id,),
+                    ),
+                    CalculationStep(
+                        op="note",
+                        label="ghost",
+                        amount=None,
+                        currency=None,
+                        row_ids=("ghost-row",),
+                    ),
+                ),
+            )
+        self.assertIn("ghost-row", str(ctx.exception))
+
+        raw = serialize_finding(
+            self._solo(finding_id="finding-p3-ghost-deser-base")
+        )
+        raw["calculation"]["steps"].append(
+            {
+                "op": "note",
+                "label": "ghost",
+                "amount": None,
+                "currency": None,
+                "row_ids": ["ghost-row"],
+            }
+        )
+        with self.assertRaises(OnlyWhenFindingError) as deser_ctx:
+            finding_from_dict(raw)
+        self.assertIn("ghost-row", str(deser_ctx.exception))
+
+    def test_p3_uncertain_label_requires_kind_and_certainty(self) -> None:
+        """P3: uncertain_merchant_match label alone is refused."""
+        with self.assertRaises(OnlyWhenFindingError):
+            _assert_uncertain_kind_certainty_labels(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                labels=(LABEL_UNCERTAIN_MERCHANT_MATCH,),
+            )
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-p3-umm-label-only",
+                labels=(LABEL_UNCERTAIN_MERCHANT_MATCH, "observation"),
+            )
+
+    def test_p3_zero_amount_always_quantized(self) -> None:
+        """P3: Decimal('0') normalizes to Decimal('0.00') via __setattr__."""
+        cite = EvidenceCitation(
+            row_id="zero-row",
+            amount=Decimal("0"),
+            currency="EUR",
+            merchant_alias="M",
+            date="2026-11-01",
+            source_relpath=self.source,
+        )
+        self.assertEqual(cite.amount, Decimal("0.00"))
+        self.assertEqual(cite.amount.as_tuple().exponent, -2)
+
+    def test_p3_non_str_labels_refused_before_str(self) -> None:
+        """P3: labels [null] must refuse, not become ('None',)."""
+        raw = serialize_finding(self._solo(finding_id="finding-p3-label-null"))
+        raw["labels"] = [None]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(raw)
+        self.assertIn("label", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenFindingError):
+            make_finding(
+                finding_id="finding-p3-label-int",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
+                summary="Observation",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(self.cite,),
+                calculation=CalculationTrace(
+                    expression="12.00 = 12.00",
+                    result_amount=Decimal("12.00"),
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label="solo",
+                            amount=Decimal("12.00"),
+                            currency="EUR",
+                            row_ids=(self.cite.row_id,),
+                        ),
+                    ),
+                ),
+                labels=(123,),  # type: ignore[arg-type]
+            )
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

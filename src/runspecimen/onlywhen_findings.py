@@ -40,6 +40,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -214,9 +215,17 @@ _MAX_STEPS = 256
 _MAX_LABELS = 32
 _MAX_ROW_IDS_PER_STEP = 256
 _MAX_GENERIC_LIST = 256
+# Joint skeleton / ordered-pair work is O(n^2). Cap collected strings and
+# total characters so worst-case findings stay bounded after row_ids are
+# excluded from the walk (row_ids are bound separately).
+_MAX_PAYLOAD_SKELETON_STRINGS = 512
+_MAX_JOINT_SKELETON_CHARS = 64 * 1024
 _CURRENCY_MINOR_QUANTUM = Decimal("0.01")
 _HANDOFF_NOVEMBER_MONTH = 11
+_HANDOFF_NOVEMBER_YEAR = 2026
 _HANDOFF_NOVEMBER_CURRENCY = "EUR"
+# ISO calendar dates (YYYY-MM-DD) on citations; other date shapes stay opaque.
+_ISO_CALENDAR_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 # ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
 _ISO4217_CODE_RE = re.compile(r"^[A-Z]{3}$")
@@ -268,6 +277,9 @@ _EVIDENCE_SKELETON_EXEMPT_KEYS = frozenset(
         "amount",
     }
 )
+# Calculation ``row_ids`` are bound to evidence separately; including them in
+# the joint skeleton makes NxN note steps quadratic/cubic and DoS-prone.
+_SKELETON_EXEMPT_PARENT_KEYS = frozenset({"row_ids"})
 
 # Strict finding_id pattern (lowercase path-safe id, length-capped).
 _FINDING_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -321,12 +333,14 @@ class EvidenceCitation:
                 raise OnlyWhenFindingError(
                     f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
                 )
+        _require_citation_date(self.date, "evidence.date")
         currency_v = _require_currency_code(self.currency, "evidence.currency")
         if currency_v != self.currency:
             object.__setattr__(self, "currency", currency_v)
-        amount_v = _require_money_amount(self.amount, "evidence.amount")
-        if amount_v != self.amount:
-            object.__setattr__(self, "amount", amount_v)
+        # Always assign: Decimal("0") == Decimal("0.00") but must normalize.
+        object.__setattr__(
+            self, "amount", _require_money_amount(self.amount, "evidence.amount")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -370,9 +384,11 @@ class CalculationStep:
                     f"{_MAX_STRING_CHARS} characters"
                 )
         if self.amount is not None:
-            amount_v = _require_money_amount(self.amount, "calculation.step.amount")
-            if amount_v != self.amount:
-                object.__setattr__(self, "amount", amount_v)
+            object.__setattr__(
+                self,
+                "amount",
+                _require_money_amount(self.amount, "calculation.step.amount"),
+            )
         _assert_prose_text(self.label, "calculation.step.label")
         if self.currency is not None:
             currency_v = _require_currency_code(
@@ -406,11 +422,13 @@ class CalculationTrace:
         if len(self.steps) > _MAX_STEPS:
             raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
         if self.result_amount is not None:
-            result_v = _require_money_amount(
-                self.result_amount, "calculation.result_amount"
+            object.__setattr__(
+                self,
+                "result_amount",
+                _require_money_amount(
+                    self.result_amount, "calculation.result_amount"
+                ),
             )
-            if result_v != self.result_amount:
-                object.__setattr__(self, "result_amount", result_v)
         _assert_prose_text(self.expression, "calculation.expression")
         currency_v = _require_currency_code(
             self.result_currency, "calculation.result_currency"
@@ -487,9 +505,9 @@ class Finding:
         if currency_v != self.currency:
             object.__setattr__(self, "currency", currency_v)
         if self.amount is not None:
-            amount_v = _require_money_amount(self.amount, "amount")
-            if amount_v != self.amount:
-                object.__setattr__(self, "amount", amount_v)
+            object.__setattr__(
+                self, "amount", _require_money_amount(self.amount, "amount")
+            )
         _assert_finding_invariants(self)
 
     def to_dict(self) -> dict[str, Any]:
@@ -589,22 +607,28 @@ def _assert_uncertain_kind_certainty_labels(
     certainty: str,
     labels: Sequence[str],
 ) -> None:
-    """Factory consistency: uncertain kind/certainty/label must agree."""
+    """Factory consistency: uncertain kind/certainty/label must agree.
+
+    Bidirectional: any one of kind, certainty, or the uncertain label
+    requires the other two to match.
+    """
+    has_label = LABEL_UNCERTAIN_MERCHANT_MATCH in labels
     uncertain = (
         kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH
         or certainty == CERTAINTY_UNCERTAIN_MERCHANT_MATCH
+        or has_label
     )
     if not uncertain:
         return
     if kind != FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
         raise OnlyWhenFindingError(
-            "uncertain_merchant_match certainty requires matching kind"
+            "uncertain_merchant_match label/certainty requires matching kind"
         )
     if certainty != CERTAINTY_UNCERTAIN_MERCHANT_MATCH:
         raise OnlyWhenFindingError(
             "uncertain_merchant_match findings require matching certainty"
         )
-    if LABEL_UNCERTAIN_MERCHANT_MATCH not in labels:
+    if not has_label:
         raise OnlyWhenFindingError(
             "uncertain_merchant_match findings require "
             f"{LABEL_UNCERTAIN_MERCHANT_MATCH!r} in labels"
@@ -679,10 +703,41 @@ def _assert_finding_arithmetic_invariant(
 
     addend_steps = [s for s in calculation.steps if s.op == _CALC_OP_ADDEND]
     sum_steps = [s for s in calculation.steps if s.op == _CALC_OP_SUM]
+    note_steps = [s for s in calculation.steps if s.op == _CALC_OP_NOTE]
     evidence_by_id = {
         cite.row_id: (cite, amounts[i]) for i, cite in enumerate(evidence)
     }
+    cited_row_id_set = {cite.row_id for cite in evidence}
     cited_sum = sum(amounts, Decimal("0.00"))
+
+    # Every step row_id (including notes) must be empty or ⊆ evidence ids.
+    # Enforced on construct / replace / serialize / deserialize, not only bind.
+    for index, step in enumerate(calculation.steps):
+        for rid in step.row_ids:
+            if rid not in cited_row_id_set:
+                raise OnlyWhenFindingError(
+                    f"calculation.steps[{index}] cites row_id {rid!r} "
+                    "not present in evidence"
+                )
+
+    # Note-step amounts must be None or an allowed cited / result / finding
+    # amount (cannot smuggle an unbound figure past arithmetic binding).
+    allowed_note_amounts = set(amounts)
+    if finding.amount is not None:
+        allowed_note_amounts.add(finding.amount)
+    if calculation.result_amount is not None:
+        allowed_note_amounts.add(calculation.result_amount)
+    for index, step in enumerate(calculation.steps):
+        if step.op != _CALC_OP_NOTE:
+            continue
+        if step.amount is None:
+            continue
+        if step.amount not in allowed_note_amounts:
+            raise OnlyWhenFindingError(
+                f"calculation.steps[{index}] note amount must be None or "
+                "equal finding.amount, result_amount, or a cited evidence "
+                f"amount (got {_decimal_str(step.amount)})"
+            )
 
     addend_sum = Decimal("0.00")
     if addend_steps:
@@ -843,10 +898,13 @@ _PROSE_CURRENCY_SYMBOLS: frozenset[str] = frozenset(
 # Longest-first letter-glued dollar prefixes (ASCII letters + ``$``).
 _PROSE_PREFIXED_DOLLARS: tuple[str, ...] = ("US$", "CA$", "HK$", "NZ$", "A$", "$")
 # ASCII digits only — do not use ``\d`` (would match Arabic-Indic etc.).
+# One or two fractional digits are candidates (``12.5`` / ``12.50``); bare
+# integers remain last. Grouped forms still require a trailing ``[.,][0-9]{2}``
+# when a decimal is present (thousands grouping + cents).
 _PROSE_NUM_CANDIDATE_RE = re.compile(
     r"[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+(?:[.,][0-9]{2})?"
     r"|"
-    r"[0-9]+[.,][0-9]{2}"
+    r"[0-9]+[.,][0-9]{1,2}"
     r"|"
     r"[0-9]+"
 )
@@ -923,9 +981,10 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
     elif last_comma >= 0:
         frac = normalized[last_comma + 1 :]
         left = normalized[:last_comma]
-        if _ascii_digit_str(frac) and len(frac) == 2:
+        if _ascii_digit_str(frac) and len(frac) in {1, 2}:
+            # ``12,5`` / ``12,50`` — pad single tenths; never truncate.
             int_part = left.replace(".", "").replace(" ", "")
-            frac_part = frac
+            frac_part = frac if len(frac) == 2 else frac + "0"
         else:
             # e.g. 1,234 with no clear decimal → refuse (do not take suffix)
             raise OnlyWhenFindingError(
@@ -934,9 +993,10 @@ def _parse_prose_money_number_body(body: str) -> Decimal:
     elif last_dot >= 0:
         frac = normalized[last_dot + 1 :]
         left = normalized[:last_dot]
-        if _ascii_digit_str(frac) and len(frac) == 2:
+        if _ascii_digit_str(frac) and len(frac) in {1, 2}:
+            # ``12.5`` / ``12.50`` — pad single tenths; never truncate.
             int_part = left.replace(",", "").replace(" ", "")
-            frac_part = frac
+            frac_part = frac if len(frac) == 2 else frac + "0"
         else:
             # e.g. 1.234 (thousands vs decimals) → refuse
             raise OnlyWhenFindingError(
@@ -974,9 +1034,9 @@ def _prose_version_context(text: str, start: int) -> bool:
 
 
 def _prose_number_is_money_shaped(body: str) -> bool:
-    """True when ``body`` is two-decimal or grouped (bare money forms)."""
+    """True when ``body`` is one/two-decimal or grouped (bare money forms)."""
     if re.fullmatch(
-        r"[0-9]+[.,][0-9]{2}"
+        r"[0-9]+[.,][0-9]{1,2}"
         r"|[0-9]{1,3}(?:[" + _PROSE_GROUP_CLASS + r"][0-9]{3})+(?:[.,][0-9]{2})?",
         body,
     ):
@@ -1298,6 +1358,14 @@ def _expand_prose_money_token(
             raw, m_start, m_end = hit
             if m_end != probe:
                 break
+            # Second marker on the same number → mixed / refuse (do not
+            # silently drop). A separate preceding amount is a different
+            # candidate to the left.
+            if markers:
+                raise OnlyWhenFindingError(
+                    "free prose money figure mixes currency markers "
+                    f"in {text[m_start:end]!r}"
+                )
             markers.append(raw)
             start = m_start
             growing = True
@@ -1305,6 +1373,9 @@ def _expand_prose_money_token(
         break
 
     # Grow right: spaces, then minus-type sign or currency (not bare ')' yet).
+    # Do not cross a second currency marker into another amount
+    # (``€12.00 €999.00`` → two tokens). A trailing second marker with no
+    # following digits (``€12.00$``) refuses as mixed.
     growing = True
     while growing:
         growing = False
@@ -1321,6 +1392,14 @@ def _expand_prose_money_token(
         hit = _prose_currency_at(text, cursor, facing="right")
         if hit is not None:
             raw, _m_start, m_end = hit
+            if markers:
+                after = _prose_skip_space_right(text, m_end)
+                if after < len(text) and text[after].isdigit():
+                    break
+                raise OnlyWhenFindingError(
+                    "free prose money figure mixes currency markers "
+                    f"in {text[start:m_end]!r}"
+                )
             markers.append(raw)
             end = m_end
             growing = True
@@ -1360,7 +1439,18 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
 
     text = unicodedata.normalize("NFKC", text)
 
+    # Mask date spans before number scanning so whitespace thousands-grouping
+    # cannot bridge a date into a following amount (``2026-11-12 999.00``).
+    # Indices stay aligned with ``text`` (same-length space replacement).
     excluded = [(m.start(), m.end()) for m in _PROSE_DATE_RE.finditer(text)]
+    scan_text = text
+    if excluded:
+        chars = list(text)
+        for ex_start, ex_end in excluded:
+            for i in range(ex_start, ex_end):
+                chars[i] = " "
+        scan_text = "".join(chars)
+
     covered: list[tuple[int, int]] = []
     out: list[tuple[Decimal, str | None]] = []
 
@@ -1370,17 +1460,27 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
                 return True
         return False
 
-    for match in _PROSE_NUM_CANDIDATE_RE.finditer(text):
+    def _currency_follows_number(num_end: int) -> bool:
+        """True when a currency marker follows the number (spaces allowed)."""
+        cursor = _prose_skip_space_right(text, num_end)
+        if cursor >= len(text):
+            return False
+        return _prose_currency_at(text, cursor, facing="right") is not None
+
+    for match in _PROSE_NUM_CANDIDATE_RE.finditer(scan_text):
         num_start, num_end = match.start(), match.end()
         body = match.group(0)
+        # Date spans are masked to spaces; skip any residual overlap.
         if _prose_range_excluded(num_start, num_end, excluded):
             continue
         if _prose_version_context(text, num_start):
             continue
 
         # Identifier-glued hyphen before the number (charge-99.00): not money.
-        # Exception: hyphen after a currency marker (EUR-12.00) is a sign —
-        # leave that to token expansion.
+        # Exceptions:
+        # - hyphen after a currency marker (EUR-12.00) is a sign
+        # - letter-hyphen-amount with a currency marker *after* the number
+        #   (Refund-999.00 USD) is money
         if num_start > 0 and text[num_start - 1] in _PROSE_SIGN_CHARS:
             hy = num_start - 1
             if unicodedata.normalize("NFKC", text[hy]) == "-" and hy > 0 and (
@@ -1388,7 +1488,8 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             ):
                 cur_hit = _prose_currency_at(text, hy, facing="left")
                 if cur_hit is None or cur_hit[2] != hy:
-                    continue
+                    if not _currency_follows_number(num_end):
+                        continue
 
         token_start, token_end, signed, markers = _expand_prose_money_token(
             text, num_start, num_end
@@ -1403,6 +1504,27 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
         if markers or money_shaped:
             if _prose_neighborhood_is_signed(text, token_start, token_end):
                 signed = True
+
+        # Word-glued letter-hyphen-amount with a following currency marker
+        # (``Refund-999.00 USD``) is unsigned money: the hyphen is identifier
+        # glue, not a sign. Spaced ``Credit -12.00 EUR`` stays signed via the
+        # neighborhood walk (space breaks id-glue).
+        if signed and markers:
+            hy = num_start - 1
+            if (
+                num_start > 0
+                and text[hy] in _PROSE_SIGN_CHARS
+                and unicodedata.normalize("NFKC", text[hy]) == "-"
+                and hy > 0
+                and (text[hy - 1].isalnum() or text[hy - 1] == "_")
+            ):
+                cur_hit = _prose_currency_at(text, hy, facing="left")
+                if cur_hit is None or cur_hit[2] != hy:
+                    # Id-glue hyphen: clear the expansion/neighborhood sign.
+                    signed = False
+                    # Token should not include the glued hyphen as a sign.
+                    if token_start <= hy < num_start:
+                        token_start = num_start
 
         # Signed money-shaped / currency-adjacent tokens refuse before glue
         # skips (``-12.00`` is signed money, not an identifier).
@@ -1433,7 +1555,15 @@ def _money_figures_in_text(text: str) -> list[tuple[Decimal, str | None]]:
             # ``-`` is a sign handled above.
             if num_start > 0 and text[num_start - 1] == ".":
                 continue
-            if num_end < len(text) and text[num_end] == ".":
+            # Trailing ``.`` is an id continuation only when another digit
+            # follows (``file.99.00``). A sentence terminator after a
+            # money-shaped number (``999.00.``) must still count as money.
+            if (
+                num_end < len(text)
+                and text[num_end] == "."
+                and num_end + 1 < len(text)
+                and text[num_end + 1].isdigit()
+            ):
                 continue
 
         if _already_covered(token_start, token_end):
@@ -1547,17 +1677,41 @@ def _assert_finding_invariants(finding: Finding) -> None:
     _assert_finding_prose_gates(finding)
 
 
+def _parse_iso_calendar_date(value: str) -> calendar_date | None:
+    """Parse a real ``YYYY-MM-DD`` calendar date; None if not that shape."""
+    if not isinstance(value, str) or not _ISO_CALENDAR_DATE_RE.fullmatch(value):
+        return None
+    try:
+        return calendar_date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _require_citation_date(value: str, label: str) -> str:
+    """Opaque non-empty date, or a real calendar day when ISO-shaped."""
+    if _ISO_CALENDAR_DATE_RE.fullmatch(value):
+        parsed = _parse_iso_calendar_date(value)
+        if parsed is None:
+            raise OnlyWhenFindingError(
+                f"{label} is not a real calendar date: {value!r}"
+            )
+    return value
+
+
+def _date_year_month(date: str) -> tuple[int, int] | None:
+    """Parse ``(year, month)`` from a real ISO calendar date; else None."""
+    parsed = _parse_iso_calendar_date(date)
+    if parsed is None:
+        return None
+    return parsed.year, parsed.month
+
+
 def _date_month_number(date: str) -> int | None:
-    """Parse YYYY-MM-DD (or YYYY-MM-…) month; None if not parseable."""
-    if not isinstance(date, str):
+    """Parse month from a real ISO ``YYYY-MM-DD`` date; None if not parseable."""
+    ym = _date_year_month(date)
+    if ym is None:
         return None
-    parts = date.split("-")
-    if len(parts) < 2 or not parts[1].isdigit():
-        return None
-    month = int(parts[1])
-    if month < 1 or month > 12:
-        return None
-    return month
+    return ym[1]
 
 
 def _assert_string_length(value: Any, label: str) -> None:
@@ -1869,17 +2023,33 @@ def _iter_non_evidence_payload_strings(
     Used for per-string skeleton checks and for the generic cross-field
     concatenation (no separator), so finding_id / kind / certainty / currencies
     / labels / expression / title / summary / step labels / any future field
-    cannot be omitted from the joint check.
+    cannot be omitted from the joint check. Calculation ``row_ids`` are
+    excluded (bound separately) so NxN id lists cannot DoS the joint scan.
     """
     if not isinstance(payload, Mapping):
         raise OnlyWhenFindingError("finding payload must be an object")
     collected: list[str] = []
+    total_chars = 0
 
     def _walk(obj: Any, *, under_evidence_item: bool, parent_key: str | None) -> None:
+        nonlocal total_chars
         if isinstance(obj, str):
             if under_evidence_item and parent_key in _EVIDENCE_SKELETON_EXEMPT_KEYS:
                 return
+            if parent_key in _SKELETON_EXEMPT_PARENT_KEYS:
+                return
             collected.append(obj)
+            total_chars += len(obj)
+            if len(collected) > _MAX_PAYLOAD_SKELETON_STRINGS:
+                raise OnlyWhenFindingError(
+                    "finding payload exceeds max skeleton string count "
+                    f"{_MAX_PAYLOAD_SKELETON_STRINGS}"
+                )
+            if total_chars > _MAX_JOINT_SKELETON_CHARS:
+                raise OnlyWhenFindingError(
+                    "finding payload exceeds max joint skeleton character "
+                    f"budget {_MAX_JOINT_SKELETON_CHARS}"
+                )
             return
         if isinstance(obj, Mapping):
             for key, value in obj.items():
@@ -2187,7 +2357,12 @@ def make_finding(
         raise OnlyWhenFindingError("labels must be a sequence of strings")
     if len(labels) > _MAX_LABELS:
         raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
-    label_vals = tuple(_assert_clean_user_text(str(x), "label") for x in labels)
+    label_vals_list: list[str] = []
+    for x in labels:
+        if not isinstance(x, str):
+            raise OnlyWhenFindingError("label must be a string")
+        label_vals_list.append(_assert_clean_user_text(x, "label"))
+    label_vals = tuple(label_vals_list)
 
     # Uncertain merchant matches must be visibly labeled (auto-label, then
     # re-check the 32-label cap so auto-label cannot push 32 → 33).
@@ -2272,18 +2447,31 @@ def build_november_total_finding(
 
     # Cite the first three EUR November rows in order (fixture pack: 12, 18, 9).
     rows = tuple(charges.rows[:3])
+    year_months: list[tuple[int, int]] = []
     for row in rows:
         if row.currency.upper() != _HANDOFF_NOVEMBER_CURRENCY:
             raise OnlyWhenFindingError(
                 f"november finding cited row {row.row_id!r} currency must be "
                 f"{_HANDOFF_NOVEMBER_CURRENCY}, got {row.currency!r}"
             )
-        month = _date_month_number(row.date)
-        if month != _HANDOFF_NOVEMBER_MONTH:
+        ym = _date_year_month(row.date)
+        if ym is None:
+            raise OnlyWhenFindingError(
+                f"november finding cited row {row.row_id!r} date must be a "
+                f"real calendar YYYY-MM-DD, got {row.date!r}"
+            )
+        year, month = ym
+        if month != _HANDOFF_NOVEMBER_MONTH or year != _HANDOFF_NOVEMBER_YEAR:
             raise OnlyWhenFindingError(
                 f"november finding cited row {row.row_id!r} date must be in "
-                f"month {_HANDOFF_NOVEMBER_MONTH:02d}, got {row.date!r}"
+                f"{_HANDOFF_NOVEMBER_YEAR}-{_HANDOFF_NOVEMBER_MONTH:02d}, "
+                f"got {row.date!r}"
             )
+        year_months.append(ym)
+    if len(set(year_months)) != 1:
+        raise OnlyWhenFindingError(
+            "november finding cited rows must share one calendar year-month"
+        )
     amounts = tuple(_quantize_money(r.amount) for r in rows)
     if amounts != HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR:
         raise OnlyWhenFindingError(
@@ -2606,5 +2794,5 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
         amount=_require_optional_decimal(obj.get("amount"), "amount"),
         evidence=evidence,
         calculation=calc,
-        labels=tuple(str(x) for x in raw_labels),
+        labels=tuple(_require_str(x, "label") for x in raw_labels),
     )
