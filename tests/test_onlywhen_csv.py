@@ -229,6 +229,29 @@ class OnlyWhenCsvWarningHookTests(unittest.TestCase):
         )
         self.assertEqual(warn_duplicate_charge_rows(distinct), ())
 
+    def test_p3_oversize_integer_amount_refused_amount_free(self) -> None:
+        # On 38740ee: a 27-digit integer hit Decimal precision in duplicate
+        # detection and OnlyWhenCsvError echoed Decimal('111...').
+        from runspecimen import onlywhen_csv as csv_mod
+
+        huge = "1" * 27
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            f"2026-11-03,Cafe Alba,dining,{huge},EUR,synthetic\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        err = str(ctx.exception)
+        self.assertRegex(err.lower(), r"max digits|cannot be quantized")
+        self.assertNotIn(huge, err)
+        self.assertNotIn("Decimal(", err)
+        with self.assertRaises(OnlyWhenCsvError) as ctx_dup:
+            csv_mod._amount_duplicate_key(Decimal(huge))
+        dup_err = str(ctx_dup.exception)
+        self.assertIn("cannot be quantized", dup_err.lower())
+        self.assertNotIn(huge, dup_err)
+        self.assertNotIn("Decimal(", dup_err)
+
     def test_locale_warning_hook(self) -> None:
         text = (
             "date,merchant_alias,category,amount_eur,currency,note\n"
