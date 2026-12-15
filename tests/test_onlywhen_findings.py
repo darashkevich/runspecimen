@@ -430,12 +430,21 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
     ) -> None:
         """P3b: early deserialize pairs use canonical prose order, not dict keys.
 
-        Split title='verified' + expression='savings = 12.00' with a benign
-        summary gap. Dict key order puts calculation before title so a
-        payload-walk pair check would miss; canonical order must still refuse.
-        make_finding must still refuse the same split.
+        Split title='verified' + step label='savings' with a benign summary
+        gap and a valid equation expression (avoid lone ``savings =`` which
+        the equality-marker gate refuses before the joint check). Dict key
+        order puts calculation before title so a payload-walk pair check
+        would miss; canonical order must still refuse. make_finding must
+        still refuse the same split.
         """
         cite, calc, _source = _solo_cite_and_calc()
+        savings_step = CalculationStep(
+            op=calc.steps[0].op,
+            label="savings",
+            amount=calc.steps[0].amount,
+            currency=calc.steps[0].currency,
+            row_ids=calc.steps[0].row_ids,
+        )
         with self.assertRaises(OnlyWhenFindingError) as make_ctx:
             make_finding(
                 finding_id="finding-shuffled-pairs",
@@ -447,17 +456,17 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 amount=Decimal("12.00"),
                 evidence=(cite,),
                 calculation=CalculationTrace(
-                    expression="savings = 12.00",
+                    expression="12.00 = 12.00",
                     result_amount=Decimal("12.00"),
                     result_currency="EUR",
-                    steps=calc.steps,
+                    steps=(savings_step,),
                 ),
             )
         self.assertIn("jointly", str(make_ctx.exception).lower())
         self.assertIn("verified saving", str(make_ctx.exception).casefold())
 
         base = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
-        # Insert keys so calculation (expression) appears before title in walk.
+        # Insert keys so calculation (step label) appears before title in walk.
         shuffled: dict[str, object] = {}
         for key in (
             "schema_kind",
@@ -478,12 +487,14 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         shuffled["title"] = "verified"
         shuffled["summary"] = "Observation only"
         shuffled["labels"] = []
+        base_steps = list(base["calculation"]["steps"])
+        base_steps[0] = {**base_steps[0], "label": "savings"}
         shuffled["calculation"] = {
             **base["calculation"],
-            "expression": "savings = 12.00",
+            "expression": "12.00 = 12.00",
             "result_amount": "12.00",
             "result_currency": "EUR",
-            "steps": base["calculation"]["steps"],
+            "steps": base_steps,
         }
         # Confirm dict iteration sees calculation before title.
         keys = list(shuffled.keys())
