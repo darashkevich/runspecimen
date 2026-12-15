@@ -44,6 +44,7 @@ _PROMOTE_BODY_REQUIRED_KEYS = frozenset(
         "proposal_id",
         "proposal_revision",
         "contract_hash",
+        "proposal_seal_sha256",
         "before_digest",
         "after_digest",
     }
@@ -191,6 +192,9 @@ def _validate_bound_promote_body(
         raise CertificateError(f"{label} proposal_revision must be an integer")
     if proposal_revision < 1:
         raise CertificateError(f"{label} proposal_revision must be >= 1")
+    proposal_seal = _require_sha256_hex_field(
+        body.get("proposal_seal_sha256"), "proposal_seal_sha256"
+    )
     _require_sha256_hex_field(body.get("before_digest"), "before_digest")
     _require_sha256_hex_field(body.get("after_digest"), "after_digest")
     return {
@@ -200,6 +204,7 @@ def _validate_bound_promote_body(
         "proposal_id": proposal_id,
         "proposal_revision": proposal_revision,
         "contract_hash": contract_hash,
+        "proposal_seal_sha256": proposal_seal,
         "before_digest": str(body["before_digest"]).lower(),
         "after_digest": str(body["after_digest"]).lower(),
     }
@@ -225,10 +230,11 @@ def _verify_bound_promote_trail(
     ``promote_completed``.
 
     Each promote event must bind run_id, approval event hash, proposal id /
-    revision, contract digest, and before/after digests. ``promote_completed``
-    must reference its ``promote_started`` (same bindings + hash-chain link).
-    Refuse duplicates, reorders, legacy ``onlywhen_budget_promoted``, foreign
-    bindings, and any other event type.
+    revision, contract digest, approval-bound ``proposal_seal_sha256``, and
+    before/after digests. ``promote_completed`` must reference its
+    ``promote_started`` (same bindings + hash-chain link). Refuse duplicates,
+    reorders, legacy ``onlywhen_budget_promoted``, foreign bindings, and any
+    other event type.
     """
     if not trail:
         if require:

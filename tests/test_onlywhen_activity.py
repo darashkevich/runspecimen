@@ -436,6 +436,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             "proposal_id": binding.proposal_id,
             "proposal_revision": binding.proposal_revision,
             "contract_hash": binding.contract_hash.lower(),
+            "proposal_seal_sha256": binding.proposal_seal_sha256.lower(),
             "before_digest": binding.live_input_sha256.lower(),
             "after_digest": after_digest,
         }
@@ -467,6 +468,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             "proposal_id": binding.proposal_id,
             "proposal_revision": binding.proposal_revision,
             "contract_hash": binding.contract_hash.lower(),
+            "proposal_seal_sha256": binding.proposal_seal_sha256.lower(),
             "before_digest": binding.live_input_sha256.lower(),
             "after_digest": _sha256_file(self.live_path),
         }
