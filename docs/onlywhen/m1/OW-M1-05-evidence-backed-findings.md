@@ -113,30 +113,86 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   Then **any remaining digit** refuses, except a standalone integer of
   **1–2 digits with no leading zero** whose nearest non-space neighbours
   are not a digit, a currency symbol or ISO code, or one of
-  ``. , · ' - /``, and that is not directly attached to letters. A ``:``
-  before the integer is fine (``Summary: 1 merchant, €12.00``).
-  Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``) refuse.
+  ``. , · ' - /``, that is not directly attached to letters, and that is
+  separated from every money token and every validated equation span by at
+  least one letter-bearing word (never by punctuation or whitespace alone).
+  When the field contains any money figure or equation span, a residual
+  bare 1–2 digit integer (outside validated equation spans) is admitted
+  **only** when immediately followed by an allowlisted count noun
+  (``merchant``, ``charge``, ``payment``, ``subscription``, ``item``,
+  ``transaction``, ``renewal``, ``day``, ``week``, ``month``, ``year``,
+  ``time``, ``account``, ``card``, plus pinned ``service``/``services``);
+  a letter word alone is not enough (``€30.00 leaves 39`` refuses).
+  ``Summary: 1 merchant, €12.00`` and counts like ``3 charges`` still
+  accept. Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``)
+  refuse.
   Id keywords (``order``, ``invoice``, ``inv``, ``ref``, ``reference``,
   ``receipt``, ``txn``, ``transaction``, ``no``, ``nr``, ``number``, ``id``,
   ``№``) may be separated from a following 1–2 digit run by any run of
   whitespace / punctuation (``: # . - _ / №``, Zs/Pd/Po including NBSP);
-  those short runs refuse (``Invoice: 42``, ``Ref:42``).
+  those short runs refuse (``Invoice: 42``, ``Ref:42``). Plurals and
+  word-internal suffixes of keywords of length ≥ 3 also refuse
+  (``Invoices: 42``, ``Orders: 42``, ``myinvoice: 42``).
   Out of scope: ``999·00`` / ``999٫00`` (prose allowlist) and amounts as
   words.
 
-- **Displayed money equations (token stream):** after extraction, gaps
-  between consecutive validated money tokens that are an operator
-  (``+`` / ``plus`` / ``and``) or equality marker (``=`` / ``equals`` /
-  ``is equal to`` / ``totals`` / ``sums to`` / ``comes to``) must form a
-  consistent equation on that token stream (currency wrappers included).
-  Left amounts must sum to the right amount, and the left multiset must
-  equal the calculation-trace ``addend`` multiset or a non-empty
-  sub-multiset of it. Validated **sub-sums** of the addend multiset may
-  appear as money figures (so ``12.00 EUR + 18.00 EUR = 30.00 EUR`` is
-  allowed when ``{12,18} ⊆ addends``). Operator gaps that cannot complete
-  an equation refuse. Separately, one prose field must not show a
-  validated amount more times than evidence citations, calculation-step
-  amounts, and ``finding.amount`` together support.
+- **Unified equations (pre-blank):** before digit-allowlist blanking, a
+  single pass builds an operand stream of every numeric operand — validated
+  money tokens (any wrap) and bare integers/decimals outside money and
+  calendar-date spans. Gaps that are operators (``+`` / ``plus`` / ``and``)
+  or equality markers (``=`` / ``≈`` / ``=>`` / ``→`` / ``⇒``, plus
+  ``equals``, ``equal to``, ``is equal to``, ``is``, ``are``, ``makes``,
+  ``gives``, ``yields``, ``comes to``, ``adds up to``, ``sums to``,
+  ``totals``, ``totalling`` / ``totaling``, ``results in``, ``amounts to``,
+  ``works out to``, plus lemma/inflection defence forms such as ``gave``,
+  ``leaves``, ``net``, ``so``, ``equal``, ``total``, ``yielded``,
+  ``amounting to``, ``come to`` / ``came to``, ``brings it to``; punct-wrapped
+  ``=`` such as ``%=`` / ``.=`` / ``*=`` counts as equality) must parse as
+  ``operand (op operand)* (= operand (op operand)*)+``. Every
+  equality-separated side must evaluate (exact Decimal addition) to the
+  same value; the leftmost addend multiset must equal the calculation-trace
+  ``addend`` multiset or a non-empty sub-multiset. Mixed money/bare chains
+  (``12.00 + 18.00 = 30.00 = 39``) are checked jointly. Invariants:
+  (I1) every ``=`` / eq-symbol in the field must be consumed by a validated
+  equation; (I2) an unclassifiable punctuation gap after an open/completed
+  equation refuses when another numeric operand follows (never a silent
+  break); (I3/A1) count-noun allowlist for residual bare ints beside money;
+  Lexicon phrases / lemma tokens / C1 letter-stream stems (≥4 letters;
+  fragmented ``eq uals`` / ``eq-uals``; incidental ``totally``→``total``
+  fail-closed) **route into equation validation only** (D3) — they are not
+  the safety boundary. **D1 (final):** a field with two or more numeric
+  values (money, or a bare int not an A1 count) ACCEPTs only when every
+  adjacent pair is joined by (a) a fully validated Decimal equation/chain,
+  (b) a money–merchant list template (``<money> (at|from|for|on|with)
+  <cited merchant>``; items separated by ``,`` / ``;`` / ``and`` / ``, and``;
+  optional leading label of **one or two letter words** + ``:`` and optional
+  trailing ``.``; each item binds an evidence ``(merchant, amount, currency)``
+  pair), (c) a whole-gap safe connector (``across`` / ``from`` / ``to`` /
+  ``vs`` / ``versus`` / ``or``, plus optional articles; ``from``/``to`` need
+  both amounts on the same merchant), or (d) count templates (``<money>
+  across N <count noun>`` / ``N <count noun> totalling <money>``, via A1
+  count exclusion; ``N`` and totalling/across money bind to evidence).
+  Anything else REFUSES. **D2:** a sentence boundary never makes a gap safe.
+  Bare 1–2 digit ints followed by a count noun are A1 counts and are not
+  equation operands. Subtraction (spaced ``-`` / ``−``, ``minus``,
+  ``less``), unknown verbal operators, dangling operators, and incomplete
+  parses refuse. Validated **sub-sums** of the addend multiset may appear
+  as money figures. Operator listings without equality refuse. Separately,
+  one prose field must not show a validated money amount more times than
+  evidence citations, calculation-step amounts, and ``finding.amount``
+  together support.
+- **Intentional fail-closed residuals (pinned by tests):** short counts
+  after id keywords refuse even when a cited money figure is also present
+  (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).
+  Operator listings without an equality marker refuse
+  (``Charges €12.00 and €18.00 observed``, ``Includes €12.00 + €18.00 in
+  November``). Money–merchant **list labels** are limited to one or two
+  letter words with no digits before ``:`` — a digit-bearing or longer
+  label could smuggle a figure, so
+  ``3 charges: €12.00 at Cafe Alba and €18.00 at Northline Transit`` and
+  ``Full payment summary: €12.00 at Cafe Alba and €18.00 at Northline Transit``
+  refuse even when the list body would otherwise accept under E1/E2.
+  These are accepted residuals of fail-closed design, not open escapes.
 
 Bare ``ChargeRow`` index values are refused because they cannot bind
 source. Fabricated row ids or mismatched fields fail closed via

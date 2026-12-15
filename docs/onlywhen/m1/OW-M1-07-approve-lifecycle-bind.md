@@ -16,9 +16,11 @@ after a human-created approval. Promote-only resume is
 `promote_authorized_budget_patch` (no new approval; idempotent).
 
 Production approve still requires an interactive TTY and the exact phrase
-`APPROVE`. No web / API / non-interactive approve path. Agents never type
-`APPROVE` and never pass `--human-invoked`. Tests use the documented
-`tests.helpers.approve` seam only.
+`APPROVE` (threat-model **T1**). No web / API / non-interactive approve path.
+Agents never type `APPROVE` and never pass `--human-invoked`. Tests use the
+documented `tests.helpers.approve` seam only. Settled approvals must keep
+`confirm_channel=local_tty_approve` matching prepare; `remote_human_confirm`
+is refused on run and promote even when the engine would accept it (**T8**).
 
 Live Outcome Check sealing is OW-M1-08 (`onlywhen_activity`). Does not weaken
 protected-mode coverage refusals or the read-only dashboard.
@@ -27,9 +29,11 @@ protected-mode coverage refusals or the read-only dashboard.
 
 | Check | Expected |
 |---|---|
-| Production approve path | Still requires interactive TTY + `APPROVE` |
+| Production approve path | Still requires interactive TTY + `APPROVE` (**T1**) |
+| Confirm channel pin | Run/promote require `confirm_channel=local_tty_approve` matching prepare; `remote_human_confirm` / missing / unknown refused (**T8**) |
 | Dashboard | Remains read-only in regression |
-| Planted approval | Without matching chained event cannot launch |
+| Planted approval | Without matching chained event cannot launch (**T8**) |
+| At-most-once promote | Event-log consume before mutate; resume idempotent (**T14**) |
 | Test plan | States agents must not type `APPROVE` |
 
 ## Human step (display only — does not settle)
@@ -91,10 +95,11 @@ Pinned writers (no caller-chosen destinations):
 - Runs (or honors) contract **postflight** (`json_equals` /
   `source_unchanged`) **before** any live replace.
 - Re-checks engine ``approval_is_valid`` (TTL + chained event) on every
-  promote path; expired/stale approval refuses with live intact (human must
-  re-approve).
-- **At-most-once promote** with the hash-chained event log as the trust
-  anchor (same model as approvals), under workspace lease:
+  promote path and pins ``confirm_channel`` to prepare-recorded local TTY
+  (**T1** / **T8**); expired/stale or remote-channel approval refuses with
+  live intact (human must re-approve on a real TTY).
+- **At-most-once promote** (**T14**) with the hash-chained event log as the
+  trust anchor (same model as approvals), under workspace lease:
   1. dirfd `O_NOFOLLOW` + fstat read of applied bytes once; validate
      financial after-state + bind to proposal/contract/before digests;
   2. durably append chained `promote_started` (fsync'd) bound to `run_id`,

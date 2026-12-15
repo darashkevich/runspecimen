@@ -371,6 +371,36 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         )
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
+    def test_verify_orphan_promote_completed_is_outcome_unknown(self) -> None:
+        # P3-2: orphan promote_completed must never seal verified (parity
+        # with derive_budget_activity_state).
+        proposal, binding = self._prepare_approve_and_promote()
+
+        class _FakeRec:
+            def __init__(self, event_hash: str, body: dict) -> None:
+                self.event_hash = event_hash
+                self.body = body
+
+        completed = _FakeRec(
+            "c" * 64,
+            {
+                "after_digest": _sha256_file(self.live_path),
+                "before_digest": "b" * 64,
+            },
+        )
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            return_value=(None, completed),
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
     def test_promote_started_without_completed_is_outcome_unknown(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
 
