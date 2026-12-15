@@ -5193,6 +5193,15 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12.00. monthly total",
             "€12.00. it's total",
             "€12.00. its total",
+            # Short claim phrases: lemma need not be the final content word.
+            "€12.00. total spent",
+            "€12.00. total paid",
+            "€12.00. total charges",
+            "€12.00. sum owed",
+            "€12.00 (total cost)",
+            "€12.00. overall spend",
+            "€12.00. the total amount",
+            "€12.00. total for November",
             # Hedge stuffing must not push past content-word caps.
             "€12.00 roughly about nearly exactly just total",
             "€12.00 (in total roughly about nearly)",
@@ -5217,9 +5226,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         cites, steps = self._november_trace()
         rows = (
             ("ACCEPT", "Cafe Alba charged €12.00. Overall the receipts look fine."),
+            ("ACCEPT", "Cafe Alba charged €12.00. The receipts look fine overall."),
             ("ACCEPT", "Paid €12.00. In total we discussed the audit later."),
             ("ACCEPT", "Paid €12.00 (overall notes only, no sum claimed)."),
             ("ACCEPT", "Cafe Alba charged €12.00. Altogether this month looked ordinary."),
+            ("ACCEPT", "€12.00. Sum of unrelated commentary follows here."),
             ("ACCEPT", "€39. In total!"),
             ("ACCEPT", "Cafe Alba: €12.00"),
             ("ACCEPT", "Charges: Cafe Alba €12.00"),
@@ -5232,6 +5243,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             ("REFUSE", "€12.00. monthly total"),
             ("REFUSE", "€12.00. it's total"),
             ("REFUSE", "€12.00. its total"),
+            ("REFUSE", "€12.00. total spent"),
+            ("REFUSE", "€12.00. total paid"),
+            ("REFUSE", "€12.00. total charges"),
+            ("REFUSE", "€12.00. sum owed"),
+            ("REFUSE", "€12.00 (total cost)"),
+            ("REFUSE", "€12.00. overall spend"),
+            ("REFUSE", "€12.00. the total amount"),
+            ("REFUSE", "€12.00. total for November"),
             ("REFUSE", "€12.00 roughly about nearly exactly just total"),
             ("REFUSE", "€12.00 (in total roughly about nearly)"),
             ("REFUSE", "€12.00. a total"),
@@ -5317,6 +5336,66 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             steps=steps,
         )
         self.assertEqual(ok.amount, Decimal("39.00"))
+        # Stopword merchant alias ``a`` must not suppress ``a total``.
+        stop_cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="a",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="B",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="C",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-stopword-merchant",
+                title="€12.00. a total",
+                amount=Decimal("39.00"),
+                evidence=stop_cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        # Hard total-token bound: hedge stuffing fails closed (still binds).
+        hedge25 = "€12.00 " + ("roughly " * 25) + "total"
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-hedge25",
+                title=hedge25,
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        soft_hedge = ("€12.00. total " + ("roughly " * 24)).rstrip()
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-corpus-soft-hedge24",
+                title=soft_hedge,
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
 
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""

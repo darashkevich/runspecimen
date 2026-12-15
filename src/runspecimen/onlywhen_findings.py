@@ -1359,6 +1359,7 @@ _PROSE_POSTFIX_HEDGE_FILLER = frozenset(
         "a",
         "an",
         "of",
+        "for",
         "as",
         "to",
         "up",
@@ -1377,6 +1378,7 @@ _PROSE_POSTFIX_HEDGE_FILLER = frozenset(
     }
 )
 # Casefold merchant matches that must not blank ordinary stopwords / 1-grams.
+# These aliases never become merchant spans (masking or gap suppression).
 _MERCHANT_MATCH_STOPWORDS = frozenset(
     {
         "a",
@@ -1411,6 +1413,17 @@ _PROSE_COME_TO_LEMMAS = frozenset({"come", "came", "comes", "coming"})
 _PROSE_ADD_UP_LEMMAS = frozenset({"add", "adds", "added", "adding"})
 _PROSE_WORK_OUT_LEMMAS = frozenset({"work", "works", "worked", "working"})
 _PROSE_SUM_FAMILY = frozenset({"sum", "sums", "summed", "summing"})
+# Adverbial total-intent lemmas: long-fragment final position does not bind.
+_PROSE_ADVERBIAL_TOTAL_LEMMAS = frozenset(
+    {
+        "overall",
+        "altogether",
+        "combined",
+        "combine",
+        "combines",
+        "combining",
+    }
+)
 _PROSE_SINGLE_TOTAL_LEMMAS = frozenset(
     {
         "tally",
@@ -1421,12 +1434,40 @@ _PROSE_SINGLE_TOTAL_LEMMAS = frozenset(
         "aggregates",
         "aggregated",
         "aggregating",
-        "overall",
-        "altogether",
-        "combined",
-        "combine",
-        "combines",
-        "combining",
+    }
+) | _PROSE_ADVERBIAL_TOTAL_LEMMAS
+# Content words that continue a short money-claim after a total lemma
+# (``total spent``, ``overall spend``, ``total for November``).
+_PROSE_TOTAL_CLAIM_COMPLEMENTS = frozenset(
+    {
+        "spent",
+        "paid",
+        "charges",
+        "charge",
+        "owed",
+        "cost",
+        "spend",
+        "amount",
+        "amounts",
+        "due",
+        "payment",
+        "payments",
+        "price",
+        "fee",
+        "fees",
+        "balance",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     }
 )
 # Cap separator scan when looking for an immediate following letter word
@@ -3061,14 +3102,27 @@ def _casefold_to_nfkc_index_map(nfkc: str) -> list[int]:
     return mapping
 
 
+def _merchant_alias_is_gap_inert(alias: str) -> bool:
+    """True when *alias* must never mask or suppress postfix binds.
+
+    One-character and stopword aliases (``a`` / ``the`` / ``it``) are inert so
+    merchants ``{"a","B","C"}`` cannot blank the determiner in ``a total``.
+    """
+    alias_nfkc = unicodedata.normalize("NFKC", alias)
+    if not alias_nfkc:
+        return True
+    if len(alias_nfkc) < 2:
+        return True
+    return alias_nfkc.casefold() in _MERCHANT_MATCH_STOPWORDS
+
+
 def _collect_evidence_merchant_spans(
     text: str, merchants: AbstractSet[str]
 ) -> list[tuple[int, int]]:
     """Evidence merchant-alias spans for E3 masking (NFKC / casefold).
 
-    One-character aliases and stopword aliases (``a`` / ``the`` / ``its``)
-    match only with exact case on the NFKC surface so ``€12.00. a total`` is
-    not suppressed by merchant ``A``.
+    One-character and stopword aliases are skipped entirely (never mask, never
+    count as an intervening merchant for gap suppression).
     """
     spans: list[tuple[int, int]] = []
     nfkc = unicodedata.normalize("NFKC", text)
@@ -3076,7 +3130,7 @@ def _collect_evidence_merchant_spans(
     fold_map = _casefold_to_nfkc_index_map(nfkc)
     # Search longest aliases first so ``Shop 99`` wins over shorter fragments.
     aliases = sorted(
-        (m for m in merchants if m),
+        (m for m in merchants if m and not _merchant_alias_is_gap_inert(m)),
         key=lambda value: len(_normalize_merchant_key(value)),
         reverse=True,
     )
@@ -3086,27 +3140,17 @@ def _collect_evidence_merchant_spans(
         if not alias_nfkc:
             continue
         alias_fold = alias_nfkc.casefold()
-        exact_case_only = len(alias_nfkc) < 2 or alias_fold in _MERCHANT_MATCH_STOPWORDS
         start = 0
         while True:
-            if exact_case_only:
-                idx = nfkc.find(alias_nfkc, start)
-                if idx < 0:
-                    break
-                orig_start = idx
-                orig_end = idx + len(alias_nfkc)
-                next_start = idx + 1
-            else:
-                idx = folded.find(alias_fold, start)
-                if idx < 0:
-                    break
-                fold_end = idx + len(alias_fold)
-                if fold_end > len(fold_map):
-                    break
-                # Map folded hit back onto NFKC indices (ß→ss safe).
-                orig_start = fold_map[idx]
-                orig_end = fold_map[fold_end - 1] + 1
-                next_start = idx + 1
+            idx = folded.find(alias_fold, start)
+            if idx < 0:
+                break
+            fold_end = idx + len(alias_fold)
+            if fold_end > len(fold_map):
+                break
+            # Map folded hit back onto NFKC indices (ß→ss safe).
+            orig_start = fold_map[idx]
+            orig_end = fold_map[fold_end - 1] + 1
             if not any(occupied[orig_start:orig_end]):
                 left_ok = (
                     orig_start == 0 or not nfkc[orig_start - 1].isalnum()
@@ -3118,7 +3162,7 @@ def _collect_evidence_merchant_spans(
                     spans.append((orig_start, orig_end))
                     for pos in range(orig_start, orig_end):
                         occupied[pos] = True
-            start = next_start
+            start = idx + 1
     spans.sort()
     return spans
 
@@ -3447,6 +3491,33 @@ def _prose_postfix_fragment_end(text: str, trigger_end: int) -> int:
     return index
 
 
+def _prose_trigger_tokens(
+    tokens: Sequence[tuple[str, int, int]],
+    trigger_start: int,
+    trigger_end: int,
+) -> list[str]:
+    """Casefolded letter tokens overlapping a total-intent trigger span."""
+    return [
+        word
+        for word, start, end in tokens
+        if start < trigger_end and end > trigger_start
+    ]
+
+
+def _prose_trigger_is_adverbial(
+    tokens: Sequence[tuple[str, int, int]],
+    trigger_start: int,
+    trigger_end: int,
+) -> bool:
+    """True for adverbial total lemmas (``overall`` / ``in all`` / …)."""
+    words = _prose_trigger_tokens(tokens, trigger_start, trigger_end)
+    if not words:
+        return False
+    if words == ["in", "all"] or words == ["all", "told"]:
+        return True
+    return all(word in _PROSE_ADVERBIAL_TOTAL_LEMMAS for word in words)
+
+
 def _prose_postfix_fragment_is_short_bind(
     text: str,
     tokens: Sequence[tuple[str, int, int]],
@@ -3458,16 +3529,19 @@ def _prose_postfix_fragment_is_short_bind(
 ) -> bool:
     """True when a soft-break fragment should bind to preceding money.
 
-    After ``.`` / ``;`` / ``(`` / ``[``, bind when the fragment contains the
-    lemma and either:
+    After ``.`` / ``;`` / ``(`` / ``[``:
 
-    * (b) the lemma is the final word of the fragment, or
-    * (a) the fragment is short by *all* word count
-      (``<= _PROSE_TOTAL_POSTFIX_SHORT_ALL_WORDS``) and the lemma is the final
-      *content* word (trailing hedges alone do not unblock a headed clause).
-
-    Hard total-token safety bound applies either way. Long ordinary sentences
-    where the lemma heads a longer clause stay non-binding.
+    * Short fragments (``<= 6`` all words) bind when they contain the lemma
+      and either the lemma is final, or every content word after the lemma is
+      a claim complement (``spent`` / ``amount`` / ``November`` / …). Adverbial
+      lemmas (``overall`` / ``altogether`` / ``combined`` / ``in all`` /
+      ``all told``) also require no content word *before* the lemma so
+      ``The receipts look fine overall`` and headed ``Overall the receipts…``
+      stay non-binding while ``overall spend`` / ``€12.00. overall`` bind.
+    * Longer fragments bind only when a *noun* lemma is the final word;
+      adverbial finals do not bind.
+    * Hitting the hard total-token bound with only hedges outside the lemma
+      fails closed (bind), so hedge stuffing cannot drop the bind.
     """
     del text  # surface already tokenised; kept for call-site symmetry
     frag_tokens = [
@@ -3477,28 +3551,56 @@ def _prose_postfix_fragment_is_short_bind(
     ]
     if not frag_tokens:
         return False
-    if len(frag_tokens) > _PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS:
-        return False
 
     def _overlaps_trigger(start: int, end: int) -> bool:
         return start < trigger_end and end > trigger_start
 
-    # (b) lemma is the final word of the fragment.
-    _last_word, last_start, last_end = frag_tokens[-1]
-    if _overlaps_trigger(last_start, last_end):
-        return True
-    # (a) short by all-word count; lemma is the final content word.
-    if len(frag_tokens) > _PROSE_TOTAL_POSTFIX_SHORT_ALL_WORDS:
-        return False
-    content = [
+    outside_content = [
         (word, start, end)
         for word, start, end in frag_tokens
-        if word not in _PROSE_POSTFIX_HEDGE_FILLER
+        if not _overlaps_trigger(start, end)
+        and word not in _PROSE_POSTFIX_HEDGE_FILLER
     ]
-    if not content:
-        return False
-    _c_word, c_start, c_end = content[-1]
-    return _overlaps_trigger(c_start, c_end)
+    # Hard bound: hedge stuffing without content / terminator → bind.
+    if len(frag_tokens) > _PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS:
+        return not outside_content
+
+    adverbial = _prose_trigger_is_adverbial(
+        tokens, trigger_start, trigger_end
+    )
+    _last_word, last_start, last_end = frag_tokens[-1]
+    lemma_final = _overlaps_trigger(last_start, last_end)
+    content_before = [
+        (word, start, end)
+        for word, start, end in outside_content
+        if end <= trigger_start
+    ]
+    content_after = [
+        (word, start, end)
+        for word, start, end in outside_content
+        if start >= trigger_end
+    ]
+
+    if len(frag_tokens) <= _PROSE_TOTAL_POSTFIX_SHORT_ALL_WORDS:
+        if adverbial and content_before:
+            # ``The receipts look fine overall`` — commentary, not a claim.
+            return False
+        if lemma_final:
+            return True
+        # Lemma anywhere in a short fragment: claim complements after it
+        # (``total spent``, ``the total amount``, ``overall spend``).
+        if content_after and all(
+            word in _PROSE_TOTAL_CLAIM_COMPLEMENTS
+            for word, _start, _end in content_after
+        ):
+            return True
+        # Only hedges after the lemma ≡ final content word is the lemma.
+        return not content_after
+
+    # Long fragment: noun lemma final binds; adverbial final does not.
+    if lemma_final and not adverbial:
+        return True
+    return False
 
 
 def _prose_bind_window_ok(
@@ -3535,10 +3637,11 @@ def _prose_postfix_bind_amount_for_trigger(
 ) -> Decimal | None:
     """Independent postfix bind for one total-intent trigger, or ``None``.
 
-    Never short-circuits other triggers. Soft-break lemmas bind when the
-    lemma is the final word, or the fragment is short by all-word count with
-    the lemma as the final content word. Same-clause lemmas bind under a
-    content-word gap cap (hedges free) with a hard total-token safety bound.
+    Never short-circuits other triggers. Soft-break lemmas use the short /
+    noun-final / adverbial rules in ``_prose_postfix_fragment_is_short_bind``.
+    Same-clause lemmas bind under a content-word gap cap (hedges free); when
+    the hard total-token bound is hit with no content words in the gap, fail
+    closed (bind) so hedge stuffing cannot drop the claim.
     """
     preceding: list[tuple[Decimal, int, int]] = []
     for (amount, _currency), (start, end) in zip(figures, covered):
@@ -3557,11 +3660,15 @@ def _prose_postfix_bind_amount_for_trigger(
     if soft_at is None:
         # Same clause: content-word cap; hedges free; hard total-token bound.
         total_gap = _count_gap_tokens_between(tokens, m_end, trigger_start)
-        if total_gap > _PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS:
-            return None
         content_gap = _count_gap_content_tokens_between(
             tokens, m_end, trigger_start
         )
+        if total_gap > _PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS:
+            # Hedge stuffing past the safety bound → fail closed (bind) when
+            # no content word appeared; content past the cap still refuses bind.
+            if content_gap == 0:
+                return amount
+            return None
         if content_gap > _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS:
             return None
         return amount
@@ -3606,9 +3713,8 @@ def _count_template_claimed_totals(
       allowed), capped at ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens.
     - Postfix: every total-intent trigger is evaluated independently (a
       non-binding lemma never suppresses a later one). Soft-break lemmas bind
-      the nearest preceding money when the lemma is final, or the fragment is
-      short by all-word count with the lemma as the final content word (money
-      inside the fragment wins).
+      on short claim fragments or noun-lemma finals; adverbial finals on long
+      sentences do not. Money inside the fragment wins.
     - ``across`` binds the last money figure before the word.
     """
     if not figures or len(figures) != len(covered):
