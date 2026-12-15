@@ -68,6 +68,7 @@ from runspecimen.errors import ApprovalError  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
+    APPROVAL_METHOD_LOCAL_TTY,
     DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
     DEFAULT_CAMPAIGN_ID,
@@ -85,6 +86,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     PROMOTE_RECEIPT_FILENAME,
     PROMOTE_STARTED_EVENT,
     _REVIEWED_EXECUTOR_SOURCE,
+    _assert_approval_matches_prepare_channel,
     _atomic_write_pinned_bytes,
     _canonical_arguments_sha256,
     _find_promote_events_for_auth,
@@ -94,6 +96,11 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     promote_authorized_budget_patch,
     proposal_seal_sha256,
     run_budget_patch_after_approval,
+)
+from runspecimen.remote_confirm import (  # noqa: E402
+    arm_remote_confirm,
+    read_local_challenge_for_display,
+    settle_remote_confirm,
 )
 from runspecimen.atomic import atomic_write_bytes_via_dir_fd  # noqa: E402
 from runspecimen.preflight import preflight  # noqa: E402
@@ -481,6 +488,121 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         self.assertFalse((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).exists())
 
 
+class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
+    """OnlyWhen budget path requires prepare-recorded local TTY confirm_channel."""
+
+    def _settle_remote_human_confirm(self, contract_path: Path) -> None:
+        arm_remote_confirm(
+            contract_path=contract_path,
+            workspace=self.ws,
+            stdin=PhraseReader(""),
+            stdout=NullWriter(),
+            skip_tty_check=True,
+            now=float(NOW_UNIX),
+        )
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        challenge = read_local_challenge_for_display(state_dir)
+        self.assertIsNotNone(challenge)
+        settle_remote_confirm(
+            contract_path=contract_path,
+            workspace=self.ws,
+            challenge=challenge or "",
+            phrase="APPROVE",
+            now=float(NOW_UNIX),
+        )
+
+    def test_assert_refuses_missing_confirm_channel(self) -> None:
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            _assert_approval_matches_prepare_channel(
+                {},
+                expected_confirm_channel=APPROVAL_METHOD_LOCAL_TTY,
+            )
+        self.assertIn("missing", str(ctx.exception).lower())
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_assert_refuses_unknown_confirm_channel(self) -> None:
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            _assert_approval_matches_prepare_channel(
+                {"confirm_channel": "agent_auto_approve"},
+                expected_confirm_channel=APPROVAL_METHOD_LOCAL_TTY,
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_assert_refuses_remote_human_confirm_channel(self) -> None:
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            _assert_approval_matches_prepare_channel(
+                {"confirm_channel": "remote_human_confirm"},
+                expected_confirm_channel=APPROVAL_METHOD_LOCAL_TTY,
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_assert_accepts_local_tty_channel(self) -> None:
+        _assert_approval_matches_prepare_channel(
+            {"confirm_channel": APPROVAL_METHOD_LOCAL_TTY},
+            expected_confirm_channel=APPROVAL_METHOD_LOCAL_TTY,
+        )
+
+    def test_run_refuses_remote_human_confirm(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(binding.approval_method, APPROVAL_METHOD_LOCAL_TTY)
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        self._settle_remote_human_confirm(contract_path)
+        approval = load_approval(
+            run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        )
+        self.assertIsNotNone(approval)
+        self.assertEqual(approval["confirm_channel"], "remote_human_confirm")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_resume_refuses_remote_human_confirm(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        self._settle_remote_human_confirm(contract_path)
+        # Engine accepts remote_human_confirm for preflight/run.
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_run_accepts_local_tty_confirm_channel(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approval = approve(self.ws, contract_path, now=float(NOW_UNIX))
+        self.assertEqual(approval["confirm_channel"], APPROVAL_METHOD_LOCAL_TTY)
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+
+
 class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
     """Run/resume must bind to approval-bound seal (not forgeable binding)."""
 
@@ -761,8 +883,15 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         real_read = mod._read_approval_bound_proposal_seal
         state = {"swapped_for_authorize": False, "restored": False}
 
-        def require_then_swap(workspace, contract, *, now_unix):
-            out = real_require(workspace, contract, now_unix=now_unix)
+        def require_then_swap(
+            workspace, contract, *, now_unix, expected_confirm_channel
+        ):
+            out = real_require(
+                workspace,
+                contract,
+                now_unix=now_unix,
+                expected_confirm_channel=expected_confirm_channel,
+            )
             # Only arm the authorize-time window (first call); lease recheck
             # must see the restored original.
             if not state["swapped_for_authorize"]:

@@ -16,7 +16,12 @@ pattern) only after a human-created approval. Promote reads applied bytes once
 under the lease (``O_NOFOLLOW`` + fstat), validates them against the expected
 after-state and the bound proposal/contract/before digests **before** any
 replace, then writes those exact validated bytes (write-loop + fsync + parent
-dir fsync). Every promote path re-checks ``approval_is_valid`` (TTL / chain).
+dir fsync). Every promote path re-checks ``approval_is_valid`` (TTL / chain) and
+pins ``confirm_channel`` to the prepare-recorded local TTY method
+(``local_tty_approve`` / threat-model **T1**): ``remote_human_confirm``
+cannot satisfy this path even when the engine would accept it (**T8**
+planted/cross-channel refusal). Promote itself is the leased at-most-once
+live replace (**T14**).
 Run and resume re-bind the caller proposal to an **approval-bound** seal:
 prepare writes ``onlywhen/bindings/proposal-seal.v1.json`` under contract
 source roots (``operation``, ``target`` path+sha256, money digest) so TTY
@@ -1456,8 +1461,13 @@ def _promote_under_lease(
             state_dir = run_state_dir(
                 workspace, contract.campaign_id, contract.run_id
             )
-            # Re-check approval TTL / chain under the promote lease.
-            _require_valid_approval(workspace, contract, now_unix=now_unix)
+            # Re-check approval TTL / chain / local-TTY channel under lease.
+            _require_valid_approval(
+                workspace,
+                contract,
+                now_unix=now_unix,
+                expected_confirm_channel=binding.approval_method,
+            )
             # Immediately re-read seal under the same lease critical section.
             verified_seal_bytes_sha256 = _reassert_seal_under_promote_lease(
                 workspace,
@@ -1887,16 +1897,49 @@ def prepare_budget_approve_binding(
     )
 
 
+def _assert_approval_matches_prepare_channel(
+    approval: Mapping[str, Any],
+    *,
+    expected_confirm_channel: str,
+) -> None:
+    """Fail closed unless settled ``confirm_channel`` equals prepare method.
+
+    OnlyWhen budget run/promote requires interactive local TTY approve
+    (``APPROVAL_METHOD_LOCAL_TTY``). Engine ``approval_is_valid`` also accepts
+    ``remote_human_confirm``; that channel must not authorize this path.
+    Amount-free: refusal text never echoes monetary amounts.
+    """
+    if expected_confirm_channel != APPROVAL_METHOD_LOCAL_TTY:
+        raise OnlyWhenApproveError(
+            "prepare-recorded approval_method is not local TTY; refuse"
+        )
+    channel = approval.get("confirm_channel")
+    if not isinstance(channel, str) or not channel.strip():
+        raise OnlyWhenApproveError(
+            "approval confirm_channel missing; "
+            "OnlyWhen budget path requires local TTY approve"
+        )
+    if channel != expected_confirm_channel:
+        raise OnlyWhenApproveError(
+            "approval confirm_channel does not match prepare-recorded "
+            "local TTY method; OnlyWhen budget path refuses non-TTY approve"
+        )
+
+
 def _require_valid_approval(
     workspace: Path,
     contract: Contract,
     *,
     now_unix: int,
+    expected_confirm_channel: str,
 ) -> dict[str, Any]:
-    """Require a chained, non-expired approval (engine ``approval_is_valid``).
+    """Require a chained, non-expired local-TTY approval for OnlyWhen promote.
 
-    Fail-closed: after TTL expiry a human must re-approve. Planted
-    ``approval.json`` without a matching chained event cannot promote.
+    Uses engine ``approval_is_valid`` for TTL/chain/provenance, then pins
+    ``confirm_channel`` to the prepare-recorded local TTY method. Fail-closed:
+    after TTL expiry a human must re-approve. Planted ``approval.json`` without
+    a matching chained event cannot promote. ``remote_human_confirm`` cannot
+    authorize this path.
     """
     state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
     approval = load_approval(state_dir)
@@ -1920,6 +1963,9 @@ def _require_valid_approval(
     )
     if not ok:
         raise OnlyWhenApproveError(reason)
+    _assert_approval_matches_prepare_channel(
+        approval, expected_confirm_channel=expected_confirm_channel
+    )
     return approval
 
 
@@ -2133,7 +2179,13 @@ def _authorize_binding_context(
             "contract hash changed since binding; refuse stale authorization"
         )
     # Approval binds contract_hash + source_hash; seal lives under source roots.
-    _require_valid_approval(ws, contract, now_unix=clock)
+    # Pin confirm_channel to prepare-recorded local TTY (not remote confirm).
+    _require_valid_approval(
+        ws,
+        contract,
+        now_unix=clock,
+        expected_confirm_channel=binding.approval_method,
+    )
     # Single read: assert + recorded audit digest both come from these bytes.
     _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
         _read_approval_bound_proposal_seal(ws)
