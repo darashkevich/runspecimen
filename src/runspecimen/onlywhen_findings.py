@@ -70,20 +70,22 @@ Before digit-allowlist blanking, each prose field is checked on a
 **unified operand stream** of every numeric operand on the NFKC surface:
 validated money tokens (any wrap) and bare integers/decimals outside
 money and calendar-date spans. Gaps that are operators (``+``, ``plus``,
-``and``) or equality markers (``=``, ``equals``, ``is equal to``,
-``totals``, ``sums to``, ``comes to``, ``is``, ``makes``) must form a
-complete equation ``operand (op operand)* (= operand (op operand)*)+``.
-Every equality-separated side must evaluate (exact Decimal addition) to
-the same value; the leftmost addend multiset must equal the calculation
+``and``) or equality markers (lexicon below, plus ``=`` / ``≈`` / ``=>`` /
+``→`` / ``⇒``) must form a complete equation
+``operand (op operand)* (= operand (op operand)*)+``. Every
+equality-separated side must evaluate (exact Decimal addition) to the
+same value; the leftmost addend multiset must equal the calculation
 trace addends or a non-empty sub-multiset. Mixed money/bare chains are
-checked jointly. Subtraction (``-``, ``−``, ``minus``, ``less``), unknown
+checked jointly. Invariants: (I1) every ``=``/eq-symbol in the field must
+be consumed by a validated equation; (I2) an unclassifiable
+punctuation gap after an open/completed equation refuses when another
+numeric operand follows; (I3) the small-int allowlist admits a bare 1–2
+digit integer only when a letter-bearing word separates it from every
+money token and equation span; (I4) equality lexicon includes equals,
+equal to, is, are, makes, gives, yields, comes to, adds up to, sums to,
+totals, totalling/totaling, results in, amounts to, works out to, and
+``=``. Subtraction (spaced ``-`` / ``−``, ``minus``, ``less``), unknown
 verbal operators, dangling operators, and incomplete parses refuse.
-Operator gaps without equality refuse. Validated **sub-sums** of the
-addend multiset may appear as money figures. Separately, no validated
-money amount may appear in one field more times than evidence,
-calculation steps, and ``finding.amount`` together support. Intentional
-fail-closed residuals include id-keyword short counts and operator
-listings without equality.
 """
 
 from __future__ import annotations
@@ -999,24 +1001,40 @@ _BACKSTOP_ID_KEYWORDS = frozenset(
         "id",
     }
 )
-# Displayed money-equation markers between extracted money tokens.
+# Displayed money-equation markers between extracted money tokens (I4).
 _PROSE_EQ_GAP_PHRASES = frozenset(
     {
         "=",
         "equals",
+        "equal to",
         "is equal to",
-        "totals",
-        "sums to",
-        "comes to",
         "is",
+        "are",
         "makes",
+        "gives",
+        "yields",
+        "comes to",
+        "adds up to",
+        "sums to",
+        "totals",
+        "totalling",
+        "totaling",
+        "results in",
+        "amounts to",
+        "works out to",
     }
 )
+# Equality symbols that must be consumed by a validated equation (I1).
+_PROSE_EQ_SYMBOL_RE = re.compile(r"=>|⇒|→|≈|=")
+_PROSE_EQ_SYMBOL_CORES = frozenset({"=", "≈", "=>", "→", "⇒"})
+# Punctuation that may wrap a clean equality symbol in a gap (I1/P1).
+_PROSE_EQ_WRAP_PUNCT = frozenset("%.;:()[]{}~*,'\"`!?#/\\|_^")
 _PROSE_OP_GAP_TOKENS = frozenset({"+", "plus", "and"})
 # Subtraction between money / bare digit tokens refuses (fail closed).
 _PROSE_SUB_GAP_TOKENS = frozenset({"-", "−", "minus", "less"})
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
+_LETTER_WORD_RE = re.compile(r"[A-Za-z]+")
 # Subset-sum expansion for validated intermediate equation totals.
 _MAX_SUBSET_SUM_ADDENDS = 16
 # Date component separators for structural peel (ISO / D.M.Y / D/M/Y / D-M-Y).
@@ -2190,17 +2208,30 @@ def _backstop_collect_blanked_spans(
     return spans
 
 
+def _letter_word_between(text: str, start: int, end: int) -> bool:
+    """True when ``text[start:end]`` contains at least one letter-bearing word."""
+    if start >= end:
+        return False
+    return _LETTER_WORD_RE.search(text, start, end) is not None
+
+
 def _backstop_small_integer_allowed(
     original: str,
     start: int,
     end: int,
     *,
     blanked_spans: Sequence[tuple[int, int]],
+    money_spans: Sequence[tuple[int, int]] = (),
+    equation_spans: Sequence[tuple[int, int]] = (),
 ) -> bool:
     """Allow a 1–2 digit run with no leading zero (see module docstring).
 
     Neighbour checks use the **pre-blank** ``original`` text so a run next to
     a blanked money / date / id span (across whitespace) still refuses.
+
+    I3: a bare 1–2 digit integer is admitted only when a letter-bearing word
+    separates it from every money token and every equation span (never by
+    punctuation or whitespace alone).
     """
     run = original[start:end]
     if not (1 <= len(run) <= 2):
@@ -2241,6 +2272,14 @@ def _backstop_small_integer_allowed(
             return False
         if _backstop_neighbor_is_currency(original, right, facing="right"):
             return False
+    # I3: letter-bearing word must separate from money and equation spans.
+    for span_start, span_end in (*money_spans, *equation_spans):
+        if end <= span_start:
+            if not _letter_word_between(original, end, span_start):
+                return False
+        elif start >= span_end:
+            if not _letter_word_between(original, span_end, start):
+                return False
     return True
 
 
@@ -2250,6 +2289,7 @@ def _assert_no_residual_digits(
     covered: Sequence[tuple[int, int]],
     allowed_ids: AbstractSet[str],
     label: str,
+    equation_spans: Sequence[tuple[int, int]] = (),
 ) -> None:
     """Parser-independent digit allowlist backstop (see module docstring)."""
     nfkc = unicodedata.normalize("NFKC", text)
@@ -2270,6 +2310,8 @@ def _assert_no_residual_digits(
             match.start(),
             match.end(),
             blanked_spans=blanked,
+            money_spans=covered,
+            equation_spans=equation_spans,
         ):
             continue
         raise OnlyWhenFindingError(
@@ -2329,6 +2371,26 @@ def _backstop_id_keyword_before(text: str, start: int) -> bool:
     return j == 0 or not text[j - 1].isalnum()
 
 
+def _gap_is_clean_equality_symbol(gap: str) -> bool:
+    """True when ``gap`` is an equality symbol optionally wrapped in punct.
+
+    Used so ``%=``, ``.=``, ``*=``, and ``% =`` classify as equality (I1/P1)
+    rather than punctuation-only ``None``.
+    """
+    compact = "".join(
+        ch for ch in unicodedata.normalize("NFKC", gap) if not ch.isspace()
+    )
+    if not compact:
+        return False
+    i = 0
+    j = len(compact)
+    while i < j and compact[i] in _PROSE_EQ_WRAP_PUNCT:
+        i += 1
+    while j > i and compact[j - 1] in _PROSE_EQ_WRAP_PUNCT:
+        j -= 1
+    return compact[i:j] in _PROSE_EQ_SYMBOL_CORES
+
+
 def _prose_money_gap_role(gap: str) -> str | None:
     """Classify a gap between amount tokens.
 
@@ -2336,10 +2398,13 @@ def _prose_money_gap_role(gap: str) -> str | None:
     ``unknown`` (letter-bearing non-operator), or ``None`` (empty /
     punctuation-only).
     """
-    collapsed = " ".join(unicodedata.normalize("NFKC", gap).split()).casefold()
+    nfkc = unicodedata.normalize("NFKC", gap)
+    collapsed = " ".join(nfkc.split()).casefold()
     if not collapsed:
         return None
     if collapsed in _PROSE_EQ_GAP_PHRASES:
+        return "equality"
+    if _gap_is_clean_equality_symbol(nfkc):
         return "equality"
     if collapsed in _PROSE_OP_GAP_TOKENS:
         return "operator"
@@ -2347,12 +2412,31 @@ def _prose_money_gap_role(gap: str) -> str | None:
     if collapsed in {"minus", "less"}:
         return "subtraction"
     if collapsed in {"-", "−"}:
-        if any(ch.isspace() for ch in unicodedata.normalize("NFKC", gap)):
+        if any(ch.isspace() for ch in nfkc):
             return "subtraction"
         return None
     if any(ch.isalpha() for ch in collapsed):
         return "unknown"
     return None
+
+
+def _assert_equality_symbols_consumed(
+    text: str,
+    *,
+    consumed_eq_spans: Sequence[tuple[int, int]],
+    label: str,
+) -> None:
+    """I1: every ``=`` / ``≈`` / ``=>`` / ``→`` / ``⇒`` must sit in a
+    validated equality gap.
+    """
+    for match in _PROSE_EQ_SYMBOL_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if any(cs <= start and end <= ce for cs, ce in consumed_eq_spans):
+            continue
+        raise OnlyWhenFindingError(
+            f"{label} contains an equality marker that is not part of a "
+            "validated displayed equation"
+        )
 
 
 def _trace_addend_amounts(finding: Finding) -> list[Decimal]:
@@ -2514,16 +2598,21 @@ def _assert_unified_equation_stream(
     *,
     label: str,
     finding: Finding,
-) -> None:
+) -> tuple[list[tuple[int, int]], set[int]]:
     """Validate a unified operand/role stream (money + bare digits).
 
     Grammar for equality spans:
     ``operand (op operand)* (= operand (op operand)*)+``
     Every equality-separated side must evaluate to the same Decimal total
     via addition. Subtraction / unknown verbal ops / incomplete parses refuse.
+
+    Returns ``(equation_ranges, consumed_equality_role_indices)`` where each
+    range is ``(start_operand_index, end_operand_index_exclusive)`` for a
+    fully validated equation (I1/I3).
     """
+    empty: tuple[list[tuple[int, int]], set[int]] = ([], set())
     if len(amounts) < 2:
-        return
+        return empty
     if len(roles) != len(amounts) - 1:
         raise OnlyWhenFindingError(
             f"{label} contains an inconsistent equation operand stream"
@@ -2531,7 +2620,7 @@ def _assert_unified_equation_stream(
     if not any(
         role in {"operator", "equality", "subtraction"} for role in roles
     ):
-        return
+        return empty
 
     if any(role == "subtraction" for role in roles):
         raise OnlyWhenFindingError(
@@ -2546,9 +2635,11 @@ def _assert_unified_equation_stream(
             "consistent displayed equation"
         )
     if not any(role == "equality" for role in roles):
-        return
+        return empty
 
     trace_addends = _trace_addend_amounts(finding)
+    equation_ranges: list[tuple[int, int]] = []
+    consumed_eq_roles: set[int] = set()
     index = 0
     while index < len(amounts):
         if index >= len(roles):
@@ -2560,6 +2651,7 @@ def _assert_unified_equation_stream(
         side: list[Decimal] = [amounts[index]]
         cursor = index
         sides: list[list[Decimal]] = []
+        eq_role_indices: list[int] = []
         saw_equality = False
         while cursor < len(roles):
             role = roles[cursor]
@@ -2576,8 +2668,13 @@ def _assert_unified_equation_stream(
                     )
                 break
             if role is None:
+                # I2: never silently break past a punct gap to another
+                # operand while an equation is open or has completed.
                 if saw_equality or len(side) > 1:
-                    break
+                    raise OnlyWhenFindingError(
+                        f"{label} contains an unrecognized gap in a "
+                        "displayed money equation"
+                    )
                 break
             if role == "operator":
                 side.append(amounts[cursor + 1])
@@ -2586,6 +2683,7 @@ def _assert_unified_equation_stream(
             if role == "equality":
                 sides.append(side)
                 side = [amounts[cursor + 1]]
+                eq_role_indices.append(cursor)
                 saw_equality = True
                 cursor += 1
                 continue
@@ -2614,7 +2712,11 @@ def _assert_unified_equation_stream(
             label=label,
             trace_addends=trace_addends,
         )
-        index += sum(len(part) for part in sides)
+        end_index = index + sum(len(part) for part in sides)
+        equation_ranges.append((index, end_index))
+        consumed_eq_roles.update(eq_role_indices)
+        index = end_index
+    return equation_ranges, consumed_eq_roles
 
 
 def _assert_unified_prose_equations(
@@ -2624,22 +2726,50 @@ def _assert_unified_prose_equations(
     finding: Finding,
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
-) -> None:
-    """Single pre-blank equation pass over money + bare numeric operands."""
+) -> list[tuple[int, int]]:
+    """Single pre-blank equation pass over money + bare numeric operands.
+
+    Returns validated equation character spans for the I3 digit allowlist.
+    """
     nfkc = unicodedata.normalize("NFKC", text)
     operands = _collect_unified_equation_operands(
         nfkc, figures=figures, covered=covered
     )
     if len(operands) < 2:
-        return
+        # I1: a lone ``=`` with fewer than two operands still refuses.
+        _assert_equality_symbols_consumed(
+            nfkc, consumed_eq_spans=(), label=label
+        )
+        return []
     amounts = [amount for amount, _start, _end in operands]
     roles: list[str | None] = []
+    gap_spans: list[tuple[int, int]] = []
     for index in range(len(operands) - 1):
-        gap = nfkc[operands[index][2] : operands[index + 1][1]]
-        roles.append(_prose_money_gap_role(gap))
-    _assert_unified_equation_stream(
+        gap_start = operands[index][2]
+        gap_end = operands[index + 1][1]
+        gap_spans.append((gap_start, gap_end))
+        roles.append(_prose_money_gap_role(nfkc[gap_start:gap_end]))
+    equation_ranges, consumed_eq_roles = _assert_unified_equation_stream(
         amounts, roles, label=label, finding=finding
     )
+    # I1: every gap classified as equality must be consumed by a validated
+    # equation (covers lexicon words such as ``gives`` / ``totals``).
+    for role_index, role in enumerate(roles):
+        if role != "equality":
+            continue
+        if role_index not in consumed_eq_roles:
+            raise OnlyWhenFindingError(
+                f"{label} contains an equality marker that is not part of a "
+                "validated displayed equation"
+            )
+    consumed_eq_spans = [gap_spans[i] for i in sorted(consumed_eq_roles)]
+    _assert_equality_symbols_consumed(
+        nfkc, consumed_eq_spans=consumed_eq_spans, label=label
+    )
+    equation_spans: list[tuple[int, int]] = []
+    for start_i, end_i in equation_ranges:
+        equation_spans.append((operands[start_i][1], operands[end_i - 1][2]))
+    return equation_spans
 
 
 def _assert_prose_money_figures(finding: Finding) -> None:
@@ -2703,7 +2833,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
         )
         # Unified equation pass BEFORE digit-allowlist blanking so mixed
         # money/bare chains cannot skip an operand.
-        _assert_unified_prose_equations(
+        equation_spans = _assert_unified_prose_equations(
             text,
             label=label,
             finding=finding,
@@ -2715,6 +2845,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             covered=covered,
             allowed_ids=allowed_ids,
             label=label,
+            equation_spans=equation_spans,
         )
 
 

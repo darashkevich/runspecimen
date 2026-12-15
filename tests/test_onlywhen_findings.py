@@ -448,8 +448,15 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 ),
                 labels=(),
             )
-        self.assertIn("jointly", str(expr_ctx.exception).lower())
-        self.assertIn("verified saving", str(expr_ctx.exception).casefold())
+        expr_msg = str(expr_ctx.exception).casefold()
+        # Contiguous-window phrase check, or I1 equality refuse on
+        # ``savings = 12.00`` (lone ``=`` without a validated equation).
+        self.assertTrue(
+            ("jointly" in expr_msg and "verified saving" in expr_msg)
+            or "equality" in expr_msg
+            or "equation" in expr_msg,
+            msg=str(expr_ctx.exception),
+        )
 
         # title / summary / labels.
         with self.assertRaises(OnlyWhenFindingError) as lab_ctx:
@@ -503,8 +510,13 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 ),
                 labels=(),
             )
-        self.assertIn("jointly", str(guar_ctx.exception).lower())
-        self.assertIn("guaranteed saving", str(guar_ctx.exception).casefold())
+        guar_msg = str(guar_ctx.exception).casefold()
+        self.assertTrue(
+            ("jointly" in guar_msg and "guaranteed saving" in guar_msg)
+            or "equality" in guar_msg
+            or "equation" in guar_msg,
+            msg=str(guar_ctx.exception),
+        )
 
         # Deserialize path for title/summary/expression.
         raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
@@ -4275,6 +4287,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "€12+€18+€9=€39",
             "12 + 18 + 9 = 39",
             "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
+            "Summary: 1 merchant, €12.00",
         ):
             with self.subTest(ok=title):
                 ok = self._solo(
@@ -4287,6 +4300,156 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     steps=steps,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_i1_unconsumed_equality_markers_refuse(self) -> None:
+        """I1: every '=' / eq-symbol must be consumed by a validated equation."""
+        cites, steps = self._november_trace()
+        for text in (
+            "12.00 + 18.00 = 30.00%=39",
+            "12.00 + 18.00 = 30.00.=39",
+            "12.00 + 18.00 = 30.00% = 39",
+            "Price = €12.00",
+            "Observed => 39 without a left-hand equation",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-i1-eq-marker",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "equation" in msg
+                        or "equality" in msg
+                        or "digit" in msg,
+                        msg=str(ctx.exception),
+                    )
+
+    def test_i2_unclassified_gap_after_equation_refuses(self) -> None:
+        """I2: punct gap after a completed equation never silently breaks."""
+        cites, steps = self._november_trace()
+        for text in (
+            "12.00 + 18.00 = 30.00; 39",
+            "12.00 + 18.00 = 30.00 (39)",
+            "12.00 + 18.00 = 30.00: 39",
+            "12.00 + 18.00 = 30.00 ~ 39",
+            "12.00 + 18.00 = 30.00 [39]",
+            "12.00 + 18.00 = 30.00 {39}",
+            "12.00 + 18.00 = 30.00*=39",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-i2-gap",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "equation" in msg
+                        or "gap" in msg
+                        or "digit" in msg
+                        or "equality" in msg,
+                        msg=str(ctx.exception),
+                    )
+
+    def test_i3_small_int_requires_letter_word_separation(self) -> None:
+        """I3: bare small ints need a letter word vs money/equation spans."""
+        cites, steps = self._november_trace()
+        # Legitimate counts still accept.
+        for title in (
+            "Summary: 1 merchant, €12.00",
+            "3 charges observed for €12.00",
+        ):
+            with self.subTest(ok=title):
+                ok = self._solo(
+                    finding_id="finding-i3-ok",
+                    title=title,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+        # Punctuation / whitespace alone next to money must refuse.
+        for text in (
+            "€12.00; 39",
+            "€12.00 39",
+            "39, €12.00",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._solo(
+                            finding_id="finding-i3-refuse",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+
+    def test_i4_equality_lexicon_soft_words_refuse(self) -> None:
+        """I4: expanded equality lexicon treats soft words as equations."""
+        cites, steps = self._november_trace()
+        for text in (
+            "€30.00 gives 39",
+            "€39.00 gives 30",
+            "€30.00 yields 39",
+            "€12.00 amounts to 39",
+            "€12.00 works out to 99",
+            "€12.00 results in 99",
+            "€12.00 are 99",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-i4-lexicon",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "equation" in msg
+                        or "sum" in msg
+                        or "trace" in msg
+                        or "agree" in msg,
+                        msg=str(ctx.exception),
+                    )
 
     def test_p2_subtraction_in_equation_refuses(self) -> None:
         """P2-B: subtraction markers in equations refuse (fail closed)."""
@@ -4366,11 +4529,48 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             lambda a: a,
         )
         ops = ("+", "plus", "and")
-        eqs = ("=", "equals", "is equal to", "totals", "sums to", "comes to")
+        eqs = (
+            "=",
+            "equals",
+            "equal to",
+            "is equal to",
+            "totals",
+            "totalling",
+            "totaling",
+            "sums to",
+            "comes to",
+            "gives",
+            "yields",
+            "adds up to",
+            "results in",
+            "amounts to",
+            "works out to",
+            "is",
+            "are",
+            "makes",
+        )
+        punct_gaps = (
+            "%",
+            ".",
+            ";",
+            ":",
+            "~",
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "}",
+            "*=",
+            "%=",
+            ".=",
+            "% =",
+            "*=",
+        )
         spacings = (" ", "  ", "\u00a0")
         cases: list[str] = []
         seen: set[str] = set()
-        # Cartesian base (4×3×6=72) plus spacing jitter to ≥80 unique strings.
+        # Cartesian base plus spacing jitter to ≥80 unique strings.
         for wrap in wrappers:
             for op in ops:
                 for eq in eqs:
@@ -4398,6 +4598,18 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "12.00 + 18.00 = 30.00 equals 39",
             "€12.00 + €18.00 + €9.00 = €39.00 = 30",
             "12 + 18 = 30 = 39.00",
+            "12.00 + 18.00 = 30.00%=39",
+            "12.00 + 18.00 = 30.00.=39",
+            "12.00 + 18.00 = 30.00% = 39",
+            "12.00 + 18.00 = 30.00; 39",
+            "12.00 + 18.00 = 30.00 (39)",
+            "12.00 + 18.00 = 30.00: 39",
+            "12.00 + 18.00 = 30.00 ~ 39",
+            "12.00 + 18.00 = 30.00 [39]",
+            "12.00 + 18.00 = 30.00 {39}",
+            "12.00 + 18.00 = 30.00*=39",
+            "€30.00 gives 39",
+            "€39.00 gives 30",
             "12.00 minus 9.00 equals 9.00",
             "EUR 12.00 minus EUR 9.00 equals EUR 9.00",
             "12.00 - 9.00 = 9.00",
@@ -4412,8 +4624,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 seen.add(text)
                 cases.append(text)
         # Bounded extra samples (avoid an unbounded unique-set loop).
-        for i in range(80):
-            kind = ("chain", "sub", "bare", "mixed")[i % 4]
+        for i in range(120):
+            kind = ("chain", "sub", "bare", "mixed", "punct", "lexicon")[i % 6]
             if kind == "chain":
                 wrap = wrappers[i % len(wrappers)]
                 mid = ("30.00", "27.00", "21.00")[i % 3]
@@ -4432,9 +4644,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 eq = ("=", "equals", "totals")[i % 3]
                 total = ("39", "31", "40", "36")[i % 4]
                 text = f"12 {op} 12 {op} 12 {eq} {total}"
-            else:
+            elif kind == "mixed":
                 wrap = wrappers[i % len(wrappers)]
-                eq = ("=", "equals", "is", "makes")[i % 4]
+                eq = ("=", "equals", "is", "makes", "gives")[i % 5]
                 # Mixed money/bare: true mid-link, false trailing bare/money.
                 if i % 2 == 0:
                     text = (
@@ -4443,6 +4655,23 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     )
                 else:
                     text = f"12 + 18 = 30 {eq} {wrap('39.00')}"
+            elif kind == "punct":
+                # Random punctuation gap between a completed equation and a
+                # trailing operand (I2 / P1 / P2).
+                gap = punct_gaps[i % len(punct_gaps)]
+                trailing = ("39", "39.00", "30", "99")[i % 4]
+                if gap in {"(", "[", "{"}:
+                    text = f"12.00 + 18.00 = 30.00 {gap}{trailing})"
+                elif gap in {")", "]", "}"}:
+                    text = f"12.00 + 18.00 = 30.00{gap} {trailing}"
+                else:
+                    text = f"12.00 + 18.00 = 30.00{gap}{trailing}"
+            else:
+                # Random lexicon soft-equality word with disagreeing sides.
+                eq = eqs[i % len(eqs)]
+                left = ("€30.00", "€39.00", "€12.00", "30.00")[i % 4]
+                right = ("39", "30", "99", "12")[i % 4]
+                text = f"{left} {eq} {right}"
             if text not in seen:
                 seen.add(text)
                 cases.append(text)
