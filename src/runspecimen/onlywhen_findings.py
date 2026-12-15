@@ -3285,11 +3285,13 @@ def _collect_unified_equation_operands(
     Numbers inside money spans are not double-counted.
     """
     if len(figures) != len(covered):
+        # Fail closed (never silently truncate). Checked before zip so this
+        # stays correct on Python 3.9, which has no ``zip(..., strict=True)``.
         raise OnlyWhenFindingError("inconsistent money token stream")
     nfkc = unicodedata.normalize("NFKC", text)
     date_spans = list(_prose_date_spans(nfkc))
     operands: list[tuple[Decimal, int, int]] = []
-    for (amount, _currency), (start, end) in zip(figures, covered, strict=True):
+    for (amount, _currency), (start, end) in zip(figures, covered):
         operands.append((amount, start, end))
     for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
         start, end = match.start(), match.end()
