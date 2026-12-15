@@ -3887,7 +3887,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 evidence=(cite9,),
                 result_amount=Decimal("9.00"),
             )
-        self.assertIn("residual digit", str(ctx.exception).lower())
+        msg = str(ctx.exception).lower()
+        # Residual digit allowlist, or D1 adjacent-pair refuse (99 vs 9.00).
+        self.assertTrue(
+            "residual digit" in msg
+            or "adjacent" in msg
+            or "connector" in msg,
+            msg=str(ctx.exception),
+        )
 
     def test_p2_leading_decimal_fraction_is_not_integer(self) -> None:
         """P2: ``Paid .12 EUR`` must not parse as 12 against EUR 12."""
@@ -4464,6 +4471,68 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         or "agree" in msg,
                         msg=str(ctx.exception),
                     )
+
+    def test_d1_soft_equality_synonyms_and_boundary_refuse(self) -> None:
+        """D1/D2: synonym fillers and sentence-boundary gaps refuse."""
+        cites, steps = self._november_trace()
+        for text in (
+            "€30.00 matches our reported figure of €39.00",
+            "€30.00 matches what the statement shows €39.00",
+            "€30.00 hits our statement figure of €39.00",
+            "€30.00 reaches our statement figure of €39.00",
+            "€30.00 agrees with our statement figure of €39.00",
+            "€30.00 aligns with our statement figure of €39.00",
+            "€30.00 represents our statement figure of €39.00",
+            "€30.00. eq uals €39.00",
+            "€30.00 n-e-t €39.00",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-d1-synonym",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    msg = str(ctx.exception).lower()
+                    self.assertTrue(
+                        "adjacent" in msg
+                        or "equation" in msg
+                        or "agree" in msg
+                        or "connector" in msg
+                        or "list" in msg,
+                        msg=str(ctx.exception),
+                    )
+        # D1 keep-accepts.
+        for title in (
+            "Summary: 1 merchant, €12.00",
+            "3 charges totalling €12.00",
+            "Total €39.00 across 3 charges",
+            "Counts: 2 services, amount €12.00",
+            "(€12.00 + €18.00 + €9.00 = €39.00)",
+            "€12+€18+€9=€39",
+            "12 + 18 + 9 = 39",
+            "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
+        ):
+            with self.subTest(ok=title):
+                ok = self._solo(
+                    finding_id="finding-d1-keep",
+                    title=title,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
 
     def test_c1_fragmented_lexicon_stems_refuse(self) -> None:
         """C1: de-separated letter-stream stem hits force equality (no word cap)."""
@@ -5070,6 +5139,191 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             0,
             msg=f"ACCEPT count={accepts}; examples={examples!r}",
         )
+
+    def test_d1_random_filler_between_amounts_seeded_fuzz(self) -> None:
+        """D1 fuzz: random English filler between disagreeing amounts → 0 ACCEPT."""
+        import random
+
+        cites, steps = self._november_trace()
+        rng = random.Random(20261220)
+        verbs = (
+            "matches",
+            "matched",
+            "matching",
+            "hits",
+            "hit",
+            "hitting",
+            "reaches",
+            "reached",
+            "reaching",
+            "agrees",
+            "agreed",
+            "agreeing",
+            "aligns",
+            "aligned",
+            "aligning",
+            "represents",
+            "represented",
+            "representing",
+            "shows",
+            "showed",
+            "showing",
+            "reflects",
+            "reflected",
+            "mirrors",
+            "mirrored",
+            "confirms",
+            "confirmed",
+            "indicates",
+            "indicated",
+            "suggests",
+            "suggested",
+            "implies",
+            "implied",
+            "corresponds",
+            "corresponded",
+            "equalsish",
+            "approx",
+            "approximates",
+            "roughly",
+            "nearly",
+            "almost",
+            "about",
+            "around",
+            "somehow",
+            "clearly",
+            "basically",
+            "effectively",
+            "ultimately",
+            "possibly",
+            "maybe",
+            "perhaps",
+            "reportedly",
+            "apparently",
+            "ostensibly",
+        )
+        self.assertGreaterEqual(len(verbs), 50)
+        phrases = (
+            "our reported figure of",
+            "what the statement shows",
+            "our statement figure of",
+            "the observed total of",
+            "the cited amount of",
+            "in the statement as",
+        )
+        lefts = (
+            ("€30.00", Decimal("30.00")),
+            ("€12.00", Decimal("12.00")),
+            ("30.00", Decimal("30.00")),
+        )
+        rights = (
+            ("€39.00", Decimal("39.00")),
+            ("39", Decimal("39.00")),
+            ("€18.00", Decimal("18.00")),
+            ("99", Decimal("99.00")),
+        )
+        cases: list[str] = []
+        seen: set[str] = set()
+        while len(cases) < 400:
+            left, l_amt = rng.choice(lefts)
+            right, r_amt = rng.choice(rights)
+            if l_amt == r_amt:
+                continue
+            n = rng.randint(1, 10)
+            if rng.random() < 0.35:
+                filler = rng.choice(phrases)
+            else:
+                filler = " ".join(rng.choice(verbs) for _ in range(n))
+            text = f"{left} {filler} {right}"
+            if text not in seen:
+                seen.add(text)
+                cases.append(text)
+        accepts = 0
+        examples: list[str] = []
+        for text in cases:
+            try:
+                self._solo(
+                    finding_id="finding-d1-filler-fuzz",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+            except OnlyWhenFindingError:
+                continue
+            accepts += 1
+            if len(examples) < 8:
+                examples.append(text)
+        self.assertEqual(
+            accepts,
+            0,
+            msg=f"ACCEPT count={accepts}; examples={examples!r}",
+        )
+
+    def test_d1_money_merchant_list_template_positive_fuzz(self) -> None:
+        """D1(b) positive fuzz: money–merchant lists with cited aliases ACCEPT."""
+        import random
+
+        rng = random.Random(20261221)
+        merchants = ("Cafe Alba", "Northline Transit", "Streamlight Media")
+        cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=merchants[0],
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias=merchants[1],
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias=merchants[2],
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        _, steps = self._november_trace()
+        preps = ("at", "from", "for", "on", "with")
+        seps = (", ", "; ", " and ", ", and ")
+        amounts = (
+            (Decimal("12.00"), "€12.00"),
+            (Decimal("18.00"), "€18.00"),
+            (Decimal("9.00"), "€9.00"),
+        )
+        cases: list[str] = []
+        for _ in range(40):
+            n_items = rng.randint(2, 3)
+            picks = rng.sample(list(range(3)), n_items)
+            items = []
+            for idx in picks:
+                _amt, token = amounts[idx]
+                items.append(f"{token} {rng.choice(preps)} {merchants[idx]}")
+            text = rng.choice(seps).join(items)
+            cases.append(text)
+        for text in cases:
+            with self.subTest(text=text):
+                ok = self._solo(
+                    finding_id="finding-d1-list-fuzz",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
 
     def test_c1_fragmented_stem_separator_seeded_fuzz(self) -> None:
         """C1 fuzz: separators inside lexicon stems in 5–10 word gaps → 0 ACCEPT."""

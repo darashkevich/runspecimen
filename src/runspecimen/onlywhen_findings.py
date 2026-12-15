@@ -83,17 +83,20 @@ numeric operand follows; (I3/A1) when a field contains money or an
 equation, a residual bare 1–2 digit integer is admitted only when
 immediately followed by an allowlisted count noun (merchant, charge,
 payment, …) — a letter word alone is not enough; (I4/A3) equality lexicon
-includes equals/gives/yields/… plus lemma/inflection forms (gave, leaves,
-net, so, amounting to, …); (A2) a short same-sentence letter-only gap
-(≤4 words) between two numeric operands is candidate equality unless the
-**entire** gap exactly matches a safe-connector allowlist (and/or/vs/
-versus/then/per/across/from/to) — a leading count noun never makes a
-money–money gap safe; (C1) a de-separated letter stream of each
-same-sentence gap is substring-searched for equality stems of length ≥4
-(no word-count limit; fragmented ``eq uals`` / ``eq-uals`` refuse). Short
-lexicon words (is/are/so/net/to) stay token-based. Subtraction (spaced
-``-`` / ``−``, ``minus``, ``less``), unknown verbal operators, dangling
-operators, and incomplete parses refuse.
+includes equals/gives/yields/… plus lemma/inflection forms) and C1
+letter-stream stem hits **route into equation validation only** — they are
+not the safety boundary. **D1 (final):** a field with two or more numeric
+values (money, or a bare int not consumed as an A1 count) ACCEPTs only when
+every adjacent pair is joined by (a) a fully validated Decimal equation /
+chain, (b) a money–merchant list template (``<money> (at|from|for|on|with)
+<cited merchant>`` items separated by ``,`` / ``;`` / ``and`` / ``, and``),
+(c) a whole-gap safe connector (across / from / to / vs / versus / or /
+then / per, plus optional articles), or (d) the existing count templates
+(``<money> across N <count noun>`` / ``N <count noun> totalling <money>``,
+via A1 count exclusion). Anything else REFUSES. **D2:** a sentence boundary
+never makes a gap safe. **D3:** lexicon/C1 matching is routing only.
+Subtraction (spaced ``-`` / ``−``, ``minus``, ``less``), unknown verbal
+operators, dangling operators, and incomplete parses refuse.
 """
 
 from __future__ import annotations
@@ -1157,11 +1160,11 @@ _PROSE_COUNT_NOUNS = frozenset(
         "services",
     }
 )
-# A2: short letter gaps between operands are candidate equality unless the
-# whole gap is one of these safe connectors (not soft-equality verbs).
+# D1(c): whole-gap safe connectors (optional articles allowed). ``and`` is
+# NOT here — it is only a list-template separator under D1(b); lone
+# ``€12 and €18`` stays refuse via operator-without-equality.
 _PROSE_SAFE_CONNECTORS = frozenset(
     {
-        "and",  # listing amounts / clauses, not equality
         "or",  # alternatives, not equality
         "vs",  # comparison without claiming equal values
         "versus",  # same as vs
@@ -1172,13 +1175,15 @@ _PROSE_SAFE_CONNECTORS = frozenset(
         "to",  # price-change / range end (paired with from)
     }
 )
-# Real sentence end: terminator followed by whitespace (not ``eq.uals``).
-_PROSE_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?](?:\s|$)")
+_PROSE_SAFE_ARTICLES = frozenset({"a", "an", "the"})
+# D1(b): money–merchant list template.
+_PROSE_LIST_PREPS = frozenset({"at", "from", "for", "on", "with"})
+_PROSE_LIST_ITEM_SEP_RE = re.compile(
+    r"^\s*(?:,|;|,?\s+and)\s*$", re.IGNORECASE
+)
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
 _LETTER_WORD_RE = re.compile(r"[A-Za-z]+")
-# Soft-equality candidate: at most this many letter words in the gap (A2).
-_PROSE_SOFT_EQ_MAX_WORDS = 4
 # C1: equality stems (≥4 letters) searched in the de-separated letter stream.
 # Short lexicon words (is/are/so/net/to) stay token-based only.
 _PROSE_EQ_LETTER_STEMS = frozenset(
@@ -2636,34 +2641,14 @@ def _prose_gap_letter_words(gap: str) -> list[str]:
     return [match.group(0).casefold() for match in _LETTER_WORD_RE.finditer(gap)]
 
 
-def _gap_is_letter_and_punct_only(gap: str) -> bool:
-    """True when every non-space char is a letter or punctuation (no digits)."""
-    for ch in gap:
-        if ch.isspace() or ch.isalpha():
-            continue
-        if ch.isdigit():
-            return False
-        # Allow punctuation / symbols; reject other categories lightly.
-        if unicodedata.category(ch)[0] in {"L", "P", "S", "Z"}:
-            continue
-        return False
-    return True
-
-
-def _gap_has_sentence_boundary(gap: str) -> bool:
-    """True when the gap contains a sentence terminator (A2 same-sentence)."""
-    return _PROSE_SENTENCE_BOUNDARY_RE.search(gap) is not None
-
-
 def _gap_is_safe_connector(words: Sequence[str]) -> bool:
-    """B2: entire gap must match a safe-connector pattern exactly.
-
-    The count-noun exemption is A1-only (bare int → count noun) and must
-    never make a gap between two numeric values safe.
-    """
+    """D1(c)/B2: entire gap is a safe connector plus optional articles only."""
     if not words:
         return False
-    return " ".join(words) in _PROSE_SAFE_CONNECTORS
+    content = [w for w in words if w not in _PROSE_SAFE_ARTICLES]
+    if not content:
+        return False
+    return " ".join(content) in _PROSE_SAFE_CONNECTORS
 
 
 def _prose_eq_token_lemma(token: str) -> str:
@@ -2728,33 +2713,15 @@ def _gap_contains_equality_letter_stem(gap: str) -> bool:
     return False
 
 
-def _gap_is_soft_equality_candidate(gap: str, words: Sequence[str]) -> bool:
-    """A2: short same-sentence letter gap → candidate equality unless safe."""
-    if not words:
-        return False
-    if len(words) > _PROSE_SOFT_EQ_MAX_WORDS:
-        return False
-    if _gap_has_sentence_boundary(gap):
-        return False
-    if not _gap_is_letter_and_punct_only(gap):
-        return False
-    if _gap_is_safe_connector(words):
-        return False
-    return True
-
-
 def _prose_money_gap_role(gap: str) -> str | None:
-    """Classify a gap between amount tokens.
+    """Classify a gap between amount tokens (routing into equation / D1).
 
     Returns ``equality``, ``operator`` (addition), ``subtraction``,
-    ``unknown`` (letter-bearing non-operator / long safe prose), or
-    ``None`` (empty / punctuation-only).
-
-    B3: any equality-lexicon token in the gap forces equality. C1: a
-    de-separated letter-stream stem hit (same sentence, ≥4-letter stems)
-    forces equality with no word-count limit. A2: a short letter-only gap
-    (≤4 words, no sentence boundary) that is not an exact safe-connector
-    match is treated as equality so it must Decimal-validate or refuse.
+    ``unknown`` (letter-bearing non-operator / prose), or ``None``
+    (empty / punctuation-only). Lexicon / C1 hits route to equality
+    validation (D3); D1 is the safety boundary for unpaired gaps. Short
+    non-lexicon letter gaps are left ``unknown`` so D1 can allow list
+    templates / safe connectors without forcing a false equation.
     """
     nfkc = unicodedata.normalize("NFKC", gap)
     # Token collapse keeps symbols (``+``, ``=``); word collapse is letters only.
@@ -2767,10 +2734,8 @@ def _prose_money_gap_role(gap: str) -> str | None:
         return "equality"
     if _gap_contains_equality_token(words):
         return "equality"
-    # C1: fragmented lexicon stems across separators (same sentence only).
-    if not _gap_has_sentence_boundary(nfkc) and _gap_contains_equality_letter_stem(
-        nfkc
-    ):
+    # C1: fragmented lexicon stems (D2: ignore sentence boundaries).
+    if _gap_contains_equality_letter_stem(nfkc):
         return "equality"
     if _gap_is_clean_equality_symbol(nfkc):
         return "equality"
@@ -2784,11 +2749,108 @@ def _prose_money_gap_role(gap: str) -> str | None:
             return "subtraction"
         return None
     if words:
-        if _gap_is_soft_equality_candidate(nfkc, words):
-            return "equality"
         return "unknown"
     # Punctuation-only (or symbols without letters).
     return None
+
+
+def _normalize_merchant_key(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _field_matches_money_merchant_list(
+    text: str,
+    *,
+    money_spans: Sequence[tuple[int, int]],
+    merchants: AbstractSet[str],
+) -> bool:
+    """D1(b): whole field is a money–merchant list with allowlisted separators."""
+    if len(money_spans) < 2 or not merchants:
+        return False
+    merchant_keys = {_normalize_merchant_key(m) for m in merchants if m}
+    if not merchant_keys:
+        return False
+    nfkc = unicodedata.normalize("NFKC", text)
+    # Leading junk before the first money figure refuses the template.
+    if nfkc[: money_spans[0][0]].strip():
+        return False
+    for index, (start, end) in enumerate(money_spans):
+        is_last = index == len(money_spans) - 1
+        next_start = len(nfkc) if is_last else money_spans[index + 1][0]
+        after = nfkc[end:next_start]
+        words = _prose_gap_letter_words(after)
+        if len(words) < 2:
+            return False
+        prep = words[0]
+        if prep not in _PROSE_LIST_PREPS:
+            return False
+        # Merchant is the letter words after the prep, before a list separator.
+        # Locate prep in ``after``, then split merchant vs separator.
+        prep_match = re.search(rf"(?i)\b{re.escape(prep)}\b", after)
+        if prep_match is None:
+            return False
+        rest = after[prep_match.end() :]
+        if is_last:
+            merchant_raw = rest.strip(" \t\r\n,;")
+            if not merchant_raw or re.search(r"\d", merchant_raw):
+                return False
+            if _normalize_merchant_key(merchant_raw) not in merchant_keys:
+                return False
+            continue
+        # Non-last: merchant then list separator before next money.
+        # Split on the last separator-looking boundary.
+        sep_match = re.search(
+            r"(?i)(?:,|;|,?\s+and)\s*$", rest
+        )
+        if sep_match is None:
+            return False
+        merchant_raw = rest[: sep_match.start()].strip(" \t\r\n,;")
+        sep_raw = rest[sep_match.start() :]
+        if not merchant_raw or re.search(r"\d", merchant_raw):
+            return False
+        if _normalize_merchant_key(merchant_raw) not in merchant_keys:
+            return False
+        if _PROSE_LIST_ITEM_SEP_RE.match(sep_raw) is None:
+            return False
+    return True
+
+
+def _assert_d1_adjacent_pairs_allowed(
+    text: str,
+    *,
+    label: str,
+    operands: Sequence[tuple[Decimal, int, int]],
+    roles: Sequence[str | None],
+    equation_ranges: Sequence[tuple[int, int]],
+    money_spans: Sequence[tuple[int, int]],
+    merchants: AbstractSet[str],
+) -> None:
+    """D1: every adjacent numeric pair must be (a)/(b)/(c)/(d)-justified."""
+    if len(operands) < 2:
+        return
+    covered_pairs: set[int] = set()
+    for start_i, end_i in equation_ranges:
+        for index in range(start_i, end_i - 1):
+            covered_pairs.add(index)
+    list_ok = _field_matches_money_merchant_list(
+        text, money_spans=money_spans, merchants=merchants
+    )
+    for index in range(len(operands) - 1):
+        if index in covered_pairs:
+            continue  # (a) validated equation/chain
+        gap = text[operands[index][2] : operands[index + 1][1]]
+        words = _prose_gap_letter_words(gap)
+        if _gap_is_safe_connector(words):
+            continue  # (c)
+        if list_ok:
+            continue  # (b)
+        # (d) count templates are handled by excluding A1 counts from operands
+        # (leaving <2 values) or by (c) ``across`` between money and a count
+        # that somehow remained — refuse anything else.
+        raise OnlyWhenFindingError(
+            f"{label} contains adjacent numeric values that are not joined "
+            "by a validated equation, list template, or safe connector"
+        )
 
 
 def _assert_equality_symbols_consumed(
@@ -3147,6 +3209,7 @@ def _assert_unified_prose_equations(
     """Single pre-blank equation pass over money + bare numeric operands.
 
     Returns validated equation character spans for the I3 digit allowlist.
+    Applies D1 adjacent-pair allowlist after equation validation.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     id_spans = _collect_allowed_id_spans(nfkc, allowed_ids)
@@ -3174,7 +3237,7 @@ def _assert_unified_prose_equations(
         amounts, roles, label=label, finding=finding
     )
     # I1: every gap classified as equality must be consumed by a validated
-    # equation (covers lexicon words such as ``gives`` / ``totals``).
+    # equation (lexicon/C1 routing into (a)).
     for role_index, role in enumerate(roles):
         if role != "equality":
             continue
@@ -3186,6 +3249,20 @@ def _assert_unified_prose_equations(
     consumed_eq_spans = [gap_spans[i] for i in sorted(consumed_eq_roles)]
     _assert_equality_symbols_consumed(
         nfkc, consumed_eq_spans=consumed_eq_spans, label=label
+    )
+    merchants = {
+        cite.merchant_alias
+        for cite in finding.evidence
+        if cite.merchant_alias
+    }
+    _assert_d1_adjacent_pairs_allowed(
+        nfkc,
+        label=label,
+        operands=operands,
+        roles=roles,
+        equation_ranges=equation_ranges,
+        money_spans=covered,
+        merchants=merchants,
     )
     equation_spans: list[tuple[int, int]] = []
     for start_i, end_i in equation_ranges:

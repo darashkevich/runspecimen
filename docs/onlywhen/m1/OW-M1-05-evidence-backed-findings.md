@@ -157,24 +157,27 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   equation; (I2) an unclassifiable punctuation gap after an open/completed
   equation refuses when another numeric operand follows (never a silent
   break); (I3/A1) count-noun allowlist for residual bare ints beside money;
-  (I4/A3) equality lexicon + lemmas; (A2/B2) a short same-sentence
-  letter-only gap (≤4 words) between two numeric operands is candidate
-  equality unless the **entire** gap exactly matches a safe-connector
-  (``and``, ``or``, ``vs``, ``versus``, ``then``, ``per``, ``across``,
-  ``from``, ``to``) — a leading count noun never makes a money–money gap
-  safe (B1); (B3) any equality-lexicon token in a gap (lemma-aware token
-  scan) forces equality validation; (C1) a de-separated letter stream of
-  each same-sentence gap is substring-searched for equality stems of length
-  ≥4 (no word-count limit; fragmented ``eq uals`` / ``eq-uals`` refuse;
-  incidental ``totally``→``total`` is fail-closed). Bare 1–2 digit ints
-  followed by a count noun are A1 counts and are not equation operands
-  (``3 charges totalling €12.00``). Subtraction (spaced ``-`` / ``−``,
-  ``minus``, ``less``), unknown verbal operators, dangling operators, and
-  incomplete parses refuse. Validated **sub-sums** of the addend multiset
-  may appear as money figures. Operator listings without equality refuse.
-  Separately, one prose field must not show a validated money amount more
-  times than evidence citations, calculation-step amounts, and
-  ``finding.amount`` together support.
+  Lexicon phrases / lemma tokens / C1 letter-stream stems (≥4 letters;
+  fragmented ``eq uals`` / ``eq-uals``; incidental ``totally``→``total``
+  fail-closed) **route into equation validation only** (D3) — they are not
+  the safety boundary. **D1 (final):** a field with two or more numeric
+  values (money, or a bare int not an A1 count) ACCEPTs only when every
+  adjacent pair is joined by (a) a fully validated Decimal equation/chain,
+  (b) a money–merchant list template (``<money> (at|from|for|on|with)
+  <cited merchant>``; items separated by ``,`` / ``;`` / ``and`` / ``, and``),
+  (c) a whole-gap safe connector (``across`` / ``from`` / ``to`` / ``vs`` /
+  ``versus`` / ``or`` / ``then`` / ``per``, plus optional articles), or
+  (d) count templates (``<money> across N <count noun>`` /
+  ``N <count noun> totalling <money>``, via A1 count exclusion). Anything
+  else REFUSES. **D2:** a sentence boundary never makes a gap safe. Bare
+  1–2 digit ints followed by a count noun are A1 counts and are not
+  equation operands. Subtraction (spaced ``-`` / ``−``, ``minus``,
+  ``less``), unknown verbal operators, dangling operators, and incomplete
+  parses refuse. Validated **sub-sums** of the addend multiset may appear
+  as money figures. Operator listings without equality refuse. Separately,
+  one prose field must not show a validated money amount more times than
+  evidence citations, calculation-step amounts, and ``finding.amount``
+  together support.
 - **Intentional fail-closed residuals (pinned by tests):** short counts
   after id keywords refuse even when a cited money figure is also present
   (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).
