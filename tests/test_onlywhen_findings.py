@@ -5098,7 +5098,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     self.assertIn("total", str(ctx.exception).lower())
 
     def test_p2_total_label_colon_still_binds(self) -> None:
-        """P2: ``Total: €12`` colon after trigger must not break the window."""
+        """P2/P3: ``Total:`` / ``Total::`` / ``Total [€12]`` still bind."""
         cites, steps = self._november_trace()
         refuse = (
             "Total: €12.00",
@@ -5106,6 +5106,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Sum: €12.00",
             "Altogether: €12.00",
             "Overall: €12.00",
+            "Total:: €12.00",
+            "Total: : €12.00",
+            "Total [€12.00]",
         )
         for text in refuse:
             with self.subTest(text=text):
@@ -5130,6 +5133,59 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             steps=steps,
         )
         self.assertEqual(ok.amount, Decimal("39.00"))
+
+    def test_p2_postfix_soft_break_whole_fragment_only(self) -> None:
+        """P2: across ``. ; (`` bind only whole-fragment total-intent phrases."""
+        cites, steps = self._november_trace()
+        accept = (
+            "Cafe Alba charged €12.00. Altogether this month looked ordinary.",
+            "Cafe Alba charged €12.00. Overall the receipts look fine.",
+            "Cafe Alba charged €12.00. Combined notes were archived.",
+            "Paid €12.00. In total we discussed the audit later.",
+            "Paid €12.00; overall the team agreed next steps.",
+            "Paid €12.00 (overall notes only, no sum claimed).",
+            "€12.00. Sum of unrelated commentary follows here.",
+            "Cafe Alba: €12.00",
+            "Charges: Cafe Alba €12.00",
+        )
+        for text in accept:
+            with self.subTest(ok=text):
+                if text.startswith(("Cafe Alba:", "Charges:")):
+                    ok = self._solo(
+                        finding_id="finding-p2-soft-ok-solo",
+                        title=text,
+                    )
+                    self.assertEqual(ok.amount, Decimal("12.00"))
+                else:
+                    ok = self._solo(
+                        finding_id="finding-p2-soft-ok",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                    self.assertEqual(ok.amount, Decimal("39.00"))
+        refuse = (
+            "€12.00. in total",
+            "€12.00; in total",
+            "€12.00 (in total)",
+            "€12.00, in total",
+        )
+        for text in refuse:
+            with self.subTest(refuse=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._solo(
+                        finding_id="finding-p2-soft-refuse",
+                        title=text,
+                        amount=Decimal("39.00"),
+                        evidence=cites,
+                        expression="12.00 + 18.00 + 9.00 = 39.00",
+                        result_amount=Decimal("39.00"),
+                        steps=steps,
+                    )
+                self.assertIn("total", str(ctx.exception).lower())
 
     def test_p2_postfix_total_intent_binds_evidence(self) -> None:
         """P2: money then total-intent (``€12 in total``) binds to evidence sum."""

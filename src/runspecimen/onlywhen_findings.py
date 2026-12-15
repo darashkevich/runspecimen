@@ -1329,12 +1329,17 @@ _PROSE_TOTAL_BIND_MAX_GAP_TOKENS = 12
 # Postfix money → total-intent uses a smaller window.
 _PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS = 4
 # Clause / group boundaries that end a *prefix* bind window.
-# A colon immediately after the trigger (``Total: €12``) is not a break —
-# see ``_prose_prefix_gap_has_clause_break``.
+# Runs of ``:`` / whitespace and an opening ``[`` / ``(`` right after the
+# trigger are not breaks — see ``_prose_prefix_gap_has_clause_break``.
 _PROSE_CLAUSE_BREAK_CHARS = frozenset(".;:\n\r([")
 # Postfix money → total-intent only hard-breaks on newlines; light
 # punctuation / brackets (``; . ( )``) may bridge (``€12.00; in total``).
 _PROSE_POSTFIX_HARD_BREAK_CHARS = frozenset("\n\r")
+# Soft breaks that require the total-intent phrase to be the whole following
+# fragment (not the head of a longer sentence).
+_PROSE_POSTFIX_SOFT_BREAK_CHARS = frozenset(".;([")
+# Optional filler after a whole-fragment postfix trigger (``in total that is``).
+_PROSE_POSTFIX_TRIVIAL_FILLER = ("that", "is")
 # Multi-word total-intent lemma families (token stream; whitespace-insensitive).
 _PROSE_COME_TO_LEMMAS = frozenset({"come", "came", "comes", "coming"})
 _PROSE_ADD_UP_LEMMAS = frozenset({"add", "adds", "added", "adding"})
@@ -3282,21 +3287,21 @@ def _prose_gap_has_break_chars(
 
 
 def _prose_prefix_gap_has_clause_break(text: str, left: int, right: int) -> bool:
-    """Prefix gap break check; ``label:`` colon right after the trigger is ok.
+    """Prefix gap break check; ``label:`` / ``Total [€12]`` openers are ok.
 
-    Skips leading whitespace and at most one ``:`` (with surrounding
-    whitespace) so ``Total: €12`` / ``Total:€12`` still bind, then applies
-    ``_PROSE_CLAUSE_BREAK_CHARS`` to the remainder (``(`` keeps November
-    ``total from … (€12…`` unbound).
+    Skips any run of whitespace and ``:``, then at most one opening ``[`` or
+    ``(``, so ``Total: €12``, ``Total:: €12``, and ``Total [€12]`` still bind.
+    Remaining gap text uses ``_PROSE_CLAUSE_BREAK_CHARS`` (a later ``(`` still
+    keeps November ``total from … (€12…`` unbound).
     """
     if left < 0:
         left = 0
     if right > len(text):
         right = len(text)
     index = left
-    while index < right and text[index].isspace():
+    while index < right and (text[index].isspace() or text[index] == ":"):
         index += 1
-    if index < right and text[index] == ":":
+    if index < right and text[index] in "([":
         index += 1
         while index < right and text[index].isspace():
             index += 1
@@ -3312,6 +3317,49 @@ def _prose_merchant_starts_in_gap(
     return any(left <= start < right for start, _end in merchant_spans)
 
 
+def _prose_postfix_crossed_soft_break(text: str, left: int, right: int) -> bool:
+    """True when the money→trigger gap crosses ``.`` / ``;`` / ``(`` / ``[``."""
+    return _prose_gap_has_break_chars(
+        text, left, right, _PROSE_POSTFIX_SOFT_BREAK_CHARS
+    )
+
+
+def _prose_postfix_trigger_is_whole_fragment(
+    text: str,
+    tokens: Sequence[tuple[str, int, int]],
+    trigger_end: int,
+) -> bool:
+    """True when total-intent is the whole following fragment after a soft break.
+
+    Allows end of text, another clause-break char, a closing ``)``, or the
+    trivial filler ``that is`` before those ends. A trigger that heads a
+    longer sentence (``Altogether this month…``) does not bind.
+    """
+    after = [
+        (word, start, end)
+        for word, start, end in tokens
+        if start >= trigger_end
+    ]
+    filler_end = trigger_end
+    if (
+        len(after) >= len(_PROSE_POSTFIX_TRIVIAL_FILLER)
+        and tuple(word for word, _s, _e in after[: len(_PROSE_POSTFIX_TRIVIAL_FILLER)])
+        == _PROSE_POSTFIX_TRIVIAL_FILLER
+    ):
+        filler_end = after[len(_PROSE_POSTFIX_TRIVIAL_FILLER) - 1][2]
+        after = after[len(_PROSE_POSTFIX_TRIVIAL_FILLER) :]
+    if after:
+        return False
+    index = filler_end
+    while index < len(text) and text[index].isspace():
+        index += 1
+    if index >= len(text):
+        return True
+    if text[index] in ".;:\n\r)":
+        return True
+    return False
+
+
 def _prose_bind_window_ok(
     text: str,
     *,
@@ -3325,9 +3373,9 @@ def _prose_bind_window_ok(
 ) -> bool:
     """True when ``left..right`` stays in-window under the token hard cap.
 
-    Prefix windows use clause breaks (with ``label:`` colon exemption).
-    Postfix windows only hard-break on newlines so light punctuation /
-    brackets may bridge (``€12.00; in total``, ``€12.00 (in total)``).
+    Prefix windows use clause breaks (with ``:`` / ``[`` / ``(`` opener
+    exemption). Postfix windows only hard-break on newlines so light
+    punctuation / brackets may bridge (``€12.00; in total``).
     """
     if right < left:
         return False
@@ -3358,12 +3406,13 @@ def _count_template_claimed_totals(
 
     - Prefix: a total-intent trigger with no left-hand money binds the first
       following money figure in the same clause (stop at ``. ;`` / newline /
-      ``(`` / ``[``, another trigger, or a merchant-row start; a colon
-      immediately after the trigger is allowed), capped at
-      ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens.
+      a later ``(`` / ``[``, another trigger, or a merchant-row start; runs of
+      ``:`` / whitespace and one opening ``[`` / ``(`` after the trigger are
+      allowed), capped at ``_PROSE_TOTAL_BIND_MAX_GAP_TOKENS`` letter tokens.
     - Postfix: a money figure followed by a total-intent trigger within
-      ``_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS`` tokens also binds, bridging light
-      punctuation/brackets (``€12.00; in total``, ``€12.00 (in total)``).
+      ``_PROSE_TOTAL_POSTFIX_MAX_GAP_TOKENS`` tokens also binds. Across ``.`` /
+      ``;`` / ``(``, the trigger must be the whole following fragment (not the
+      head of a longer sentence).
     - ``across`` binds the last money figure before the word.
     """
     if not figures or len(figures) != len(covered):
@@ -3410,7 +3459,7 @@ def _count_template_claimed_totals(
             break
     # Postfix: money → total-intent (``€12 in total`` / ``€12 altogether``).
     for (amount, _currency), (_m_start, m_end) in zip(figures, covered):
-        for ts, _te in triggers:
+        for ts, te in triggers:
             if ts < m_end:
                 continue
             other_starts = [start for start in trigger_starts if start != ts]
@@ -3425,6 +3474,12 @@ def _count_template_claimed_totals(
                 prefix=False,
             ):
                 break
+            # Across . ; ( the phrase must be the whole following fragment.
+            if _prose_postfix_crossed_soft_break(scan, m_end, ts):
+                if not _prose_postfix_trigger_is_whole_fragment(
+                    scan, tokens, te
+                ):
+                    break
             claimed.append(amount)
             break
     return claimed
