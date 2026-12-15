@@ -52,6 +52,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     _MAX_PAYLOAD_SKELETON_STRINGS,
     _PROSE_SIGN_CHARS,
     _assert_uncertain_kind_certainty_labels,
+    _collect_unified_equation_operands,
     _joint_forbidden_phrase_hit,
     _money_figures_in_text,
     _ordered_pairs_forbidden_hit,
@@ -4895,6 +4896,18 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     msg=str(ctx.exception),
                 )
 
+    def test_p3_figures_covered_length_mismatch_refuses(self) -> None:
+        """P3: figures/covered length mismatch refuses (3.9-safe, no silent zip)."""
+        figures = [(Decimal("12.00"), "EUR"), (Decimal("18.00"), "EUR")]
+        covered = [(0, 6)]  # shorter than figures — must not truncate
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _collect_unified_equation_operands(
+                "€12.00 €18.00",
+                figures=figures,
+                covered=covered,
+            )
+        self.assertIn("inconsistent money token stream", str(ctx.exception))
+
     def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
         """P3: documented fail-closed residuals stay refused."""
         for title in (
@@ -6081,7 +6094,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 if amt_idxs == merch_idxs and n_items == 2:
                     continue
             items = []
-            for ai, mi in zip(amt_idxs, merch_idxs, strict=True):
+            assert len(amt_idxs) == len(merch_idxs)
+            for ai, mi in zip(amt_idxs, merch_idxs):
                 _amt, token, _m = pairs[ai]
                 _a2, _t2, merchant = pairs[mi]
                 items.append(f"{token} {rng.choice(preps)} {merchant}")
