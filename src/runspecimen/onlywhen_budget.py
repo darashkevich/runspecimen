@@ -19,15 +19,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from runspecimen.atomic import atomic_write_bytes_via_dir_fd
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.onlywhen_csv import (
+    DEFAULT_NOVEMBER_CHARGES_RELPATH,
     OnlyWhenCsvError,
     analyze_charges_csv_text,
     load_csv_text_nofollow,
@@ -317,11 +319,17 @@ class BudgetDocument:
         )
         if not isinstance(self.categories, tuple):
             raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
+        seen_ids: set[str] = set()
         for index, cat in enumerate(self.categories):
             if not isinstance(cat, BudgetCategory):
                 raise OnlyWhenBudgetError(
                     f"categories[{index}] must be a BudgetCategory"
                 )
+            if cat.category_id in seen_ids:
+                raise OnlyWhenBudgetError(
+                    f"duplicate budget category id: {cat.category_id!r}"
+                )
+            seen_ids.add(cat.category_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1049,19 +1057,79 @@ def _assert_card_evidence_digests(
         )
 
 
-def _load_evidence_index_for_findings(
-    workspace: Path | str,
+_BIND_AMOUNT_LEAK = re.compile(
+    r"cited\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*!=\s*"
+    r"actual\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_evidence_bind_error(message: str) -> str:
+    """Omit concrete money amounts from evidence-bind errors (P2-A)."""
+    text = str(message)
+    text = _BIND_AMOUNT_LEAK.sub("cited amount != actual amount", text)
+    # Defense in depth: strip remaining exact-cent literals from bind text.
+    text = re.sub(r"(?<![A-Za-z0-9_])[+-]?\d+\.\d{2}(?![A-Za-z0-9_])", "<amount>", text)
+    return text
+
+
+def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook`` that refuses duplicate JSON object keys."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise OnlyWhenBudgetError(f"duplicate JSON field: {key!r}")
+        result[key] = value
+    return result
+
+
+def _operator_selected_evidence_sources(proposal: Proposal) -> frozenset[str]:
+    """Resolve sealed proposal ``evidence_hashes`` keys to loadable relpaths."""
+    if not isinstance(proposal, Proposal):
+        raise OnlyWhenBudgetError("proposal must be a Proposal")
+    default_name = PurePosixPath(DEFAULT_NOVEMBER_CHARGES_RELPATH).name
+    sources: set[str] = set()
+    for key in proposal.evidence_hashes:
+        if not isinstance(key, str) or not key:
+            raise OnlyWhenBudgetError(
+                "evidence_hashes keys must be non-empty strings"
+            )
+        if "/" in key:
+            sources.add(_require_relpath(key, "evidence_hashes"))
+        elif key == default_name:
+            sources.add(DEFAULT_NOVEMBER_CHARGES_RELPATH)
+        else:
+            raise OnlyWhenBudgetError(
+                f"evidence_hashes key {key!r} is not a resolvable "
+                "operator-selected evidence source"
+            )
+    return frozenset(sources)
+
+
+def _assert_finding_sources_operator_selected(
     findings: Sequence[Finding],
+    allowed_sources: Collection[str],
+) -> None:
+    """Refuse citations that name a source outside the operator allowlist."""
+    allowed = frozenset(allowed_sources)
+    for index, finding in enumerate(findings):
+        for cite in finding.evidence:
+            if cite.source_relpath not in allowed:
+                raise OnlyWhenBudgetError(
+                    f"findings[{index}] evidence source "
+                    f"{cite.source_relpath!r} is not operator-selected"
+                )
+
+
+def _load_evidence_index_for_sources(
+    workspace: Path | str,
+    sources: Collection[str],
     *,
     byte_limit: int,
 ) -> dict[str, Any]:
-    """Load CSV evidence indexes for every source_relpath cited on findings."""
-    sources: set[str] = set()
-    for finding in findings:
-        for cite in finding.evidence:
-            sources.add(cite.source_relpath)
+    """Load CSV evidence indexes for operator-selected sources only."""
     merged: dict[str, Any] = {}
-    for source in sorted(sources):
+    for source in sorted(set(sources)):
         try:
             text = load_csv_text_nofollow(
                 workspace, source, byte_limit=byte_limit
@@ -1089,27 +1157,85 @@ def _bind_card_findings(
     evidence_index: Mapping[str, Any] | None,
     workspace: Path | str | None,
     byte_limit: int,
+    allowed_sources: Collection[str],
 ) -> None:
     """Require onlywhen_findings evidence binding for card findings."""
     if not findings:
         return
+    if not allowed_sources:
+        raise OnlyWhenBudgetError(
+            "proposal card findings require operator-selected evidence sources"
+        )
+    _assert_finding_sources_operator_selected(findings, allowed_sources)
     index: Mapping[str, Any] | None = evidence_index
     if index is None:
         if workspace is None:
             raise OnlyWhenBudgetError(
-                "proposal card reconstruction with findings requires "
+                "proposal card with findings requires "
                 "evidence_index or workspace for evidence binding"
             )
-        index = _load_evidence_index_for_findings(
-            workspace, findings, byte_limit=byte_limit
+        index = _load_evidence_index_for_sources(
+            workspace, allowed_sources, byte_limit=byte_limit
         )
     for index_i, finding in enumerate(findings):
         try:
             assert_evidence_bound(finding, index)
         except OnlyWhenFindingError as exc:
             raise OnlyWhenBudgetError(
-                f"findings[{index_i}] evidence binding failed: {exc}"
+                "findings["
+                f"{index_i}] evidence binding failed: "
+                f"{_sanitize_evidence_bind_error(str(exc))}"
             ) from exc
+
+
+def _assert_card_matches_sealed_proposal(
+    *,
+    proposal: Proposal,
+    proposal_id: str,
+    proposal_revision: int,
+    target_path: str,
+    target_sha256: str,
+    typed: TypedBudgetPatch,
+    expires_at_unix: int,
+    operation: str,
+    contract_version: int,
+) -> None:
+    """Bind reconstructed money/expiry/target to the sealed proposal revision."""
+    if not isinstance(proposal, Proposal):
+        raise OnlyWhenBudgetError("proposal must be a Proposal")
+    if proposal_id != proposal.proposal_id:
+        raise OnlyWhenBudgetError(
+            "proposal_id must match sealed proposal revision"
+        )
+    if proposal_revision != proposal.revision:
+        raise OnlyWhenBudgetError(
+            "proposal_revision must match sealed proposal revision"
+        )
+    if expires_at_unix != proposal.expires_at_unix:
+        raise OnlyWhenBudgetError(
+            "expires_at_unix must match sealed proposal revision"
+        )
+    if target_path != proposal.target.path:
+        raise OnlyWhenBudgetError(
+            "target.path must match sealed proposal revision"
+        )
+    if target_sha256.lower() != proposal.target.sha256.lower():
+        raise OnlyWhenBudgetError(
+            "target.sha256 must match sealed proposal revision"
+        )
+    if operation != proposal.operation:
+        raise OnlyWhenBudgetError(
+            "operation must match sealed proposal revision"
+        )
+    if contract_version != proposal.contract_version:
+        raise OnlyWhenBudgetError(
+            "contract_version must match sealed proposal revision"
+        )
+    sealed = patch_from_proposal(proposal)
+    if typed != sealed:
+        raise OnlyWhenBudgetError(
+            "card money/category/currency must match sealed proposal revision"
+        )
 
 
 def _after_rehearsal_sources_loaded(workspace: Path) -> None:
@@ -1252,9 +1378,11 @@ def load_budget_document_nofollow(
     except UnicodeDecodeError as exc:
         raise OnlyWhenBudgetError("budget document is not valid UTF-8") from exc
     try:
-        payload = json.loads(text)
+        payload = json.loads(text, object_pairs_hook=_object_without_duplicate_keys)
     except json.JSONDecodeError as exc:
         raise OnlyWhenBudgetError(f"budget JSON parse failed: {exc}") from exc
+    except OnlyWhenBudgetError:
+        raise
     if not isinstance(payload, dict):
         raise OnlyWhenBudgetError("budget document must be a JSON object")
     return parse_budget_document(payload)
@@ -1391,6 +1519,9 @@ def build_proposal_card(
     *,
     findings: Sequence[Finding] = (),
     approval_method: str = APPROVAL_METHOD_LOCAL_TTY,
+    evidence_index: Mapping[str, Any] | None = None,
+    workspace: Path | str | None = None,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> ProposalCard:
     """Build an exact proposal card; findings go through findings validators."""
     if isinstance(proposal, Mapping):
@@ -1441,6 +1572,16 @@ def build_proposal_card(
                 f"finding text failed findings validators: {exc}"
             ) from exc
 
+    if validated_findings:
+        # P2-B: bind at build time so fabricated citations never enter the card.
+        _bind_card_findings(
+            validated_findings,
+            evidence_index=evidence_index,
+            workspace=workspace,
+            byte_limit=byte_limit,
+            allowed_sources=_operator_selected_evidence_sources(parsed),
+        )
+
     return ProposalCard(
         schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
         proposal_id=parsed.proposal_id,
@@ -1460,18 +1601,34 @@ def build_proposal_card(
 def proposal_card_from_dict(
     raw: Mapping[str, Any] | dict[str, Any],
     *,
+    proposal: Proposal | Mapping[str, Any] | None = None,
     evidence_index: Mapping[str, Any] | None = None,
     workspace: Path | str | None = None,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> ProposalCard:
     """Rebuild a proposal card; raw ``finding_prose`` input is refused.
 
-    When findings are present, reconstruction requires evidence binding
+    Reconstruction requires a sealed ``proposal`` so money and expiry cannot
+    drift under the same ``proposal_id`` / revision. When findings are present,
+    evidence binding uses operator-selected sources from that proposal
     (``evidence_index`` or ``workspace`` CSV loads) and verifying the card
     ``evidence`` digests match the attached findings.
     """
     if not isinstance(raw, Mapping):
         raise OnlyWhenBudgetError("proposal card must be an object")
+    if proposal is None:
+        raise OnlyWhenBudgetError(
+            "proposal card reconstruction requires sealed proposal"
+        )
+    if isinstance(proposal, Mapping):
+        try:
+            sealed = parse_proposal(proposal)
+        except OnlyWhenSchemaError as exc:
+            raise OnlyWhenBudgetError(f"invalid proposal: {exc}") from exc
+    elif isinstance(proposal, Proposal):
+        sealed = proposal
+    else:
+        raise OnlyWhenBudgetError("proposal must be a Proposal or mapping")
     if "finding_prose" in raw:
         raise OnlyWhenBudgetError(
             "finding_prose is not accepted on input; carry serialized Findings "
@@ -1529,6 +1686,26 @@ def proposal_card_from_dict(
                 "(conflicting card representations refused)"
             )
 
+    proposal_id = _require_str(raw.get("proposal_id"), "proposal_id")
+    proposal_revision = _require_int(
+        raw.get("proposal_revision"), "proposal_revision"
+    )
+    target_path = _require_relpath(target.get("path"), "target.path")
+    target_sha256 = _require_str(target.get("sha256"), "target.sha256")
+    expires_at_unix = _require_int(raw.get("expires_at_unix"), "expires_at_unix")
+    operation = _require_str(raw.get("operation"), "operation")
+    _assert_card_matches_sealed_proposal(
+        proposal=sealed,
+        proposal_id=proposal_id,
+        proposal_revision=proposal_revision,
+        target_path=target_path,
+        target_sha256=target_sha256,
+        typed=typed,
+        expires_at_unix=expires_at_unix,
+        operation=operation,
+        contract_version=contract_version,
+    )
+
     findings_raw = raw.get("findings", [])
     if not isinstance(findings_raw, list):
         raise OnlyWhenBudgetError("findings must be an array")
@@ -1555,6 +1732,7 @@ def proposal_card_from_dict(
             evidence_index=evidence_index,
             workspace=workspace,
             byte_limit=byte_limit,
+            allowed_sources=_operator_selected_evidence_sources(sealed),
         )
     elif "evidence" in raw:
         evidence_raw = raw.get("evidence")
@@ -1567,14 +1745,14 @@ def proposal_card_from_dict(
         schema_version=_require_schema_version(
             _require_int(raw.get("schema_version"), "schema_version")
         ),
-        proposal_id=_require_str(raw.get("proposal_id"), "proposal_id"),
-        proposal_revision=_require_int(raw.get("proposal_revision"), "proposal_revision"),
-        target_path=_require_relpath(target.get("path"), "target.path"),
-        target_sha256=_require_str(target.get("sha256"), "target.sha256"),
+        proposal_id=proposal_id,
+        proposal_revision=proposal_revision,
+        target_path=target_path,
+        target_sha256=target_sha256,
         patch=typed,
-        expires_at_unix=_require_int(raw.get("expires_at_unix"), "expires_at_unix"),
+        expires_at_unix=expires_at_unix,
         approval_method=_require_str(raw.get("approval_method"), "approval_method"),
-        operation=_require_str(raw.get("operation"), "operation"),
+        operation=operation,
         rehearsal_authoritative=bool(raw.get("rehearsal_authoritative", False)),
         contract_version=contract_version,
         findings=tuple(findings),

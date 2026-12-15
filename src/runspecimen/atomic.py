@@ -40,6 +40,16 @@ def atomic_write_bytes_via_dir_fd(
         raise PathEscapeError(f"atomic write leaf name refused: {name!r}")
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError("atomic write data must be bytes")
+    if tmp_prefix is not None:
+        if (
+            not isinstance(tmp_prefix, str)
+            or not tmp_prefix
+            or "/" in tmp_prefix
+            or ".." in tmp_prefix
+        ):
+            raise PathEscapeError(
+                f"atomic write tmp_prefix refused: {tmp_prefix!r}"
+            )
 
     # Refuse replacing through an existing symlink leaf (nofollow lstat).
     try:
@@ -71,7 +81,8 @@ def atomic_write_bytes_via_dir_fd(
         for _ in range(128):
             candidate = f"{prefix}{os.urandom(8).hex()}.tmp"
             try:
-                fd = os.open(candidate, flags, 0o644, dir_fd=dir_fd)
+                # 0o600 regardless of umask; do not broaden existing modes.
+                fd = os.open(candidate, flags, 0o600, dir_fd=dir_fd)
             except FileExistsError:
                 continue
             except OSError as exc:
