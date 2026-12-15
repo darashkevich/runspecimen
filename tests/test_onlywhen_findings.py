@@ -5005,6 +5005,82 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             blob += str(huge_ctx.exception.__cause__)
         self.assertNotIn("123456789012345678901234567", blob)
 
+    def test_p2_infix_plus_date_spans_precomputed_not_quadratic(self) -> None:
+        """P2: repeated ``12.00 +`` must stay sub-quadratic (date spans once)."""
+        import time
+
+        cites, steps = self._november_trace()
+        # 2000 × ``12.00 + `` = 16_000 chars, under the 16 KiB prose cap.
+        text = ("12.00 + " * 2000)[:16384]
+        self.assertLessEqual(len(text), 16384)
+        t0 = time.perf_counter()
+        with self.assertRaises(OnlyWhenFindingError):
+            self._solo(
+                finding_id="finding-p2-plus-cpu",
+                title=text,
+                amount=Decimal("39.00"),
+                evidence=cites,
+                expression="12.00 + 18.00 + 9.00 = 39.00",
+                result_amount=Decimal("39.00"),
+                steps=steps,
+            )
+        elapsed = time.perf_counter() - t0
+        # Generous bound for CI flake; 18f591b took ~25s at half this length.
+        self.assertLess(
+            elapsed,
+            2.0,
+            f"infix-plus scan too slow ({elapsed:.3f}s); date spans must "
+            "be precomputed once per field",
+        )
+
+    def test_p2_claimed_total_without_count_binds_evidence(self) -> None:
+        """P2-3: totalling/total/sum bind without a preceding count digit."""
+        cites, steps = self._november_trace()
+        for text in (
+            "Charges totalling €12.00",
+            "Totalling €12.00",
+            "Total €12.00",
+            "In total €12.00",
+            "Sum €12.00",
+            "Charges totaling €12.00",
+            "Charges totalled €12.00",
+            "Totals €12.00",
+        ):
+            for field, kwargs in (
+                ("title", {"title": text}),
+                ("summary", {"summary": text}),
+                ("labels", {"labels": (text,)}),
+            ):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._solo(
+                            finding_id="finding-p2-3-nocount",
+                            amount=Decimal("39.00"),
+                            evidence=cites,
+                            expression="12.00 + 18.00 + 9.00 = 39.00",
+                            result_amount=Decimal("39.00"),
+                            steps=steps,
+                            **kwargs,
+                        )
+                    self.assertIn("total", str(ctx.exception).lower())
+        # Keep-accepts: count+total, total+across, bare equation.
+        for text in (
+            "3 charges totalling €39",
+            "Total €39 across 3 charges",
+            "€12+€18+€9=€39",
+        ):
+            with self.subTest(ok=text):
+                ok = self._solo(
+                    finding_id="finding-p2-3-nocount-ok",
+                    title=text,
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                )
+                self.assertEqual(ok.amount, Decimal("39.00"))
+
     def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
         """P3: documented fail-closed residuals stay refused."""
         for title in (

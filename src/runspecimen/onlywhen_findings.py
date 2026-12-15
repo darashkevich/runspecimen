@@ -1232,8 +1232,9 @@ _PROSE_CHARGE_COUNT_NOUNS = frozenset(
         "services",
     }
 )
-# Count-template verbs/preps that bind the money to the evidence sum (E4).
-# Include past-tense inflections (totalled/totaled) — P2-3.
+# Verbs/preps that bind a claimed total figure to the evidence sum (E4/P2-3).
+# Include past-tense inflections (totalled/totaled) and ``sum``/``sums``.
+# ``in total`` is covered by the bare ``total`` token after ``in``.
 _PROSE_COUNT_TOTAL_WORDS = frozenset(
     {
         "totalling",
@@ -1243,6 +1244,8 @@ _PROSE_COUNT_TOTAL_WORDS = frozenset(
         "totals",
         "total",
         "across",
+        "sum",
+        "sums",
     }
 )
 # Trailing/leading dangling arithmetic markers (P3-1).
@@ -1697,10 +1700,16 @@ def _prose_immediately_after_date(
     return any(ex_end == pos for _ex_start, ex_end in date_spans)
 
 
-def _prose_digits_begin_calendar_date(text: str, pos: int) -> bool:
+def _prose_digits_begin_calendar_date(
+    text: str,
+    pos: int,
+    date_spans: Sequence[tuple[int, int]] | None = None,
+) -> bool:
     """True when a validated calendar date begins at ``pos``."""
     if pos < 0 or pos >= len(text) or not text[pos].isdigit():
         return False
+    if date_spans is not None:
+        return any(start == pos for start, _end in date_spans)
     end = _prose_match_iso_date_at(text, pos)
     if end is None:
         end = _prose_match_numeric_date_at(text, pos)
@@ -1843,13 +1852,20 @@ def _prose_infix_plus_right(text: str, plus_idx: int) -> bool:
     return probe_num < len(text) and text[probe_num].isdigit()
 
 
-def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
+def _prose_infix_plus_left(
+    text: str,
+    plus_idx: int,
+    date_spans: Sequence[tuple[int, int]] | None = None,
+) -> bool:
     """True when ``+`` at ``plus_idx`` follows a prior amount (arithmetic).
 
     Includes suffix-currency forms such as ``12.00 EUR + 18.00 EUR`` where the
     character immediately before ``+`` is a letter of the ISO code, not a digit.
     Digits inside calendar-date spans do not count (P2-7:
     ``2026-11-12 +€12.00`` keeps the sign).
+
+    Callers in hot paths must pass precomputed ``date_spans``; recomputing
+    ``_prose_date_spans`` per ``+`` is quadratic in field length.
     """
     if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
         return False
@@ -1860,9 +1876,9 @@ def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
         prev -= 1
     if prev < 0:
         return False
-    date_spans = _prose_date_spans(text)
+    spans = date_spans if date_spans is not None else _prose_date_spans(text)
     if text[prev].isdigit():
-        if any(start <= prev < end for start, end in date_spans):
+        if any(start <= prev < end for start, end in spans):
             return False
         return True
     # Suffix currency marker ending at ``prev`` after an amount.
@@ -1876,7 +1892,7 @@ def _prose_infix_plus_left(text: str, plus_idx: int) -> bool:
         before -= 1
     if before < 0 or not text[before].isdigit():
         return False
-    if any(start <= before < end for start, end in date_spans):
+    if any(start <= before < end for start, end in spans):
         return False
     return True
 
@@ -1935,7 +1951,10 @@ def _prose_is_arrow_dash(text: str, idx: int, *, facing: str) -> bool:
 
 
 def _prose_neighborhood_is_signed(
-    text: str, token_start: int, token_end: int
+    text: str,
+    token_start: int,
+    token_end: int,
+    date_spans: Sequence[tuple[int, int]] | None = None,
 ) -> bool:
     """Fail-closed signed check: walk out across non-letter/non-number chars.
 
@@ -1957,7 +1976,7 @@ def _prose_neighborhood_is_signed(
             if _prose_is_arrow_dash(text, i, facing="left"):
                 i -= 1
                 continue
-            if _prose_infix_plus_left(text, i):
+            if _prose_infix_plus_left(text, i, date_spans=date_spans):
                 break
             return True
         if ch == "(":
@@ -2008,7 +2027,10 @@ def _prose_neighborhood_is_signed(
 
 
 def _expand_prose_money_token(
-    text: str, num_start: int, num_end: int
+    text: str,
+    num_start: int,
+    num_end: int,
+    date_spans: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[int, int, bool, list[str]]:
     """Expand a number span into a money token.
 
@@ -2045,7 +2067,7 @@ def _expand_prose_money_token(
             break
         cursor = probe - 1
         if text[cursor] in _PROSE_SIGN_CHARS:
-            if _prose_infix_plus_left(text, cursor):
+            if _prose_infix_plus_left(text, cursor, date_spans=date_spans):
                 break
             if _is_id_glued_hyphen(cursor):
                 # ``EUR-12.00``: hyphen after a currency marker is a sign,
@@ -2107,7 +2129,9 @@ def _expand_prose_money_token(
             digits_follow = after < len(text) and text[after].isdigit()
             # A calendar date after the marker is not a following amount
             # (``12.00 USD 2026-11-12`` keeps USD on 12.00).
-            if digits_follow and _prose_digits_begin_calendar_date(text, after):
+            if digits_follow and _prose_digits_begin_calendar_date(
+                text, after, date_spans=date_spans
+            ):
                 digits_follow = False
             if markers:
                 if digits_follow:
@@ -2262,7 +2286,7 @@ def _extract_prose_money_figures(
                         continue
 
         token_start, token_end, signed, markers = _expand_prose_money_token(
-            text, num_start, num_end
+            text, num_start, num_end, date_spans=excluded
         )
         if leading_fraction:
             token_start = min(token_start, num_start)
@@ -2274,7 +2298,9 @@ def _extract_prose_money_figures(
 
         # Fail-closed neighborhood walk (signs across any non-L*/N* separators).
         if markers or money_shaped:
-            if _prose_neighborhood_is_signed(text, token_start, token_end):
+            if _prose_neighborhood_is_signed(
+                text, token_start, token_end, date_spans=excluded
+            ):
                 signed = True
 
         # Word-glued letter-hyphen-amount with a following currency marker
@@ -3070,22 +3096,45 @@ def _expected_count_for_noun(finding: Finding, noun: str) -> int | None:
     return None
 
 
+# Letter words allowed between a total/sum lemma and its bound money figure
+# (``total of €39``, ``sum is €39``). Narrative gaps (``total from …``) do not
+# bind; merchant names are masked before the scan (E3).
+_PROSE_TOTAL_BIND_GAP_WORDS = frozenset(
+    {"of", "is", "are", "was", "were", "to", "at"}
+)
+
+
+def _prose_total_bind_gap_ok(text: str, word_end: int, money_start: int) -> bool:
+    """True when the gap may join a total/sum lemma to its money figure."""
+    if money_start < word_end:
+        return False
+    gap = text[word_end:money_start]
+    words = [match.group(0).casefold() for match in _LETTER_WORD_RE.finditer(gap)]
+    return all(word in _PROSE_TOTAL_BIND_GAP_WORDS for word in words)
+
+
 def _count_template_claimed_totals(
     text: str,
     *,
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> list[Decimal]:
-    """P2-3: money figures that are the object of totalling/across language.
+    """P2-3: money figures that are the object of totalling/across/sum language.
 
-    ``totalling`` / ``totalled`` / ``total`` bind the first money figure
-    after the word. ``across`` binds the last money figure before the word.
-    A later ``vs €39`` must not satisfy a ``totalling €12`` claim.
+    ``totalling`` / ``totalled`` / ``total`` / ``sum`` bind the first money
+    figure after the word when the gap has no unbound letter words.
+    ``across`` binds the last money figure before the word. A later ``vs €39``
+    must not satisfy a ``totalling €12`` claim. Binding does not require a
+    preceding count noun. Evidence merchant spans are masked so names like
+    ``Total Foods`` do not false-hit.
     """
     if not figures or len(figures) != len(covered):
         return []
+    # E3: mask merchants before lemma scan (same surface as equation routing).
+    scan = _mask_text_spans(text, merchant_spans) if merchant_spans else text
     claimed: list[Decimal] = []
-    for match in _LETTER_WORD_RE.finditer(text):
+    for match in _LETTER_WORD_RE.finditer(scan):
         word = match.group(0).casefold()
         if word not in _PROSE_COUNT_TOTAL_WORDS:
             continue
@@ -3098,9 +3147,11 @@ def _count_template_claimed_totals(
             if before is not None:
                 claimed.append(before)
             continue
-        # totalling / totaling / totalled / totaled / totals / total
+        # totalling / totaling / totalled / totaled / totals / total / sum
         for (amount, _currency), (start, end) in zip(figures, covered):
             if start >= we:
+                if not _prose_total_bind_gap_ok(scan, we, start):
+                    break
                 claimed.append(amount)
                 break
     return claimed
@@ -3113,8 +3164,14 @@ def _assert_count_templates_bound(
     finding: Finding,
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]] = (),
+    merchant_spans: Sequence[tuple[int, int]] = (),
 ) -> None:
-    """E4/P2-3: count N and totalling/across money must match evidence."""
+    """E4/P2-3: count N and claimed totals must match evidence.
+
+    Totalling / totaling / totalled / totaled / totals / total / sum / sums /
+    across (and ``in total`` via ``total``) bind their money figure to the
+    evidence sum whether or not a count noun precedes them.
+    """
     nfkc = unicodedata.normalize("NFKC", text)
     evidence_sum = sum((cite.amount for cite in finding.evidence), Decimal("0.00"))
     covered_spans = list(covered)
@@ -3126,7 +3183,10 @@ def _assert_count_templates_bound(
         except OnlyWhenFindingError:
             covered_spans = []
     claimed_totals = _count_template_claimed_totals(
-        nfkc, figures=figures, covered=covered_spans
+        nfkc,
+        figures=figures,
+        covered=covered_spans,
+        merchant_spans=merchant_spans,
     )
     # Scan bare ints that are A1 counts for charge/merchant templates.
     for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
@@ -3153,13 +3213,13 @@ def _assert_count_templates_bound(
                 f"{label} contains a count that does not match the cited "
                 "evidence"
             )
-        # Totalling/across/total language binds the *claimed* total figure.
-        if claimed_totals:
-            if not all(amount == evidence_sum for amount in claimed_totals):
-                raise OnlyWhenFindingError(
-                    f"{label} contains a count-template total that does not "
-                    "equal the sum of cited charges"
-                )
+    # Claimed totals bind even without a preceding count digit (P2-3).
+    if claimed_totals:
+        if not all(amount == evidence_sum for amount in claimed_totals):
+            raise OnlyWhenFindingError(
+                f"{label} contains a count-template total that does not "
+                "equal the sum of cited charges"
+            )
 
 
 def _assert_d1_adjacent_pairs_allowed(
@@ -3835,6 +3895,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             finding=finding,
             figures=figures,
             covered=covered,
+            merchant_spans=merchant_spans,
         )
         _assert_no_residual_digits(
             text,
