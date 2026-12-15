@@ -439,21 +439,36 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(activity_state_is_verified(view))
         self.assertEqual(self.live_path.read_bytes(), before_bytes)
 
-    def test_promote_before_postflight_refuses_to_seal(self) -> None:
-        # Reviewer probe: promote_* before certificate_issued must not seal.
+    def test_promote_before_issuance_never_seals_verified(self) -> None:
+        """P3 coverage: promote events before certificate_issued never seal verified.
+
+        Restores the #140 regression from 44f190e, adapted to current seal
+        semantics: approval-bound proposal seal, lease-verified seal-bytes
+        digest in promote events, and Outcome Check
+        ``require_trailing_promote=True`` (engine refuses empty trailing trail
+        after issuance when promote was recorded earlier).
+        """
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
         )
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         approve(self.ws, contract_path, now=float(NOW_UNIX))
-        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 5)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 6)
+        )
+
+        # Live looks promoted so financial equality is not the refusal reason.
+        after_bytes = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        self.live_path.write_bytes(after_bytes)
+
         contract = load_contract(contract_path)
         state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
         approval = latest_approval_event(state_dir)
         self.assertIsNotNone(approval)
-        after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
         # Promote events record lease-verified seal *file bytes* digest.
         seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         body = {
@@ -465,22 +480,23 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             "contract_hash": binding.contract_hash.lower(),
             "proposal_seal_sha256": seal_bytes_sha256,
             "before_digest": binding.live_input_sha256.lower(),
-            "after_digest": after_digest,
+            "after_digest": _sha256_file(self.live_path),
         }
         log = EventLog.for_state_dir(state_dir)
         log.append(PROMOTE_STARTED_EVENT, dict(body))
         log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+
+        # Issuance after the promote pair → trail after certificate_issued empty.
         postflight(contract_path=contract_path, workspace=self.ws)
-        # Make live look promoted so financial check is not the refusal reason.
-        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
+
         view = verify_and_seal_budget_activity(
             self.ws, binding, proposal, now_unix=NOW_UNIX + 20
         )
-        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
-        self.assertFalse(activity_state_is_verified(view))
-        self.assertFalse(view.verified)
         self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
 
     def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
