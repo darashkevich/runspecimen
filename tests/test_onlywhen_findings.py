@@ -5711,6 +5711,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Acme Corp charged €12.00",
             "€12.00 at Northline",
             "€39.00 at Acme Corp",
+            # Case / connector / separator class (structural attribution).
+            "€12.00 at acme corp",
+            "€12.00 via Acme",
+            "€12.00 to Acme",
+            "€12.00 @ Acme",
+            "Acme Corp, €12.00",
+            "€12.00 by acme",
+            "acme - €12.00",
+            "acme (€12.00)",
+            "€12.00 — Acme",
+            "spent €12.00 at acme",
+            "€12.00 at ACME CORP",
+            "€12.00 at Cafe Alba and €18.00 at acme",
             "12 + 18 + 9 = 39 equals",
             "12 + 18 + 9 = 39 plus.",
             "Total: €12.00",
@@ -5753,10 +5766,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "12 + 18 + 9 = 39",
             "Total: €39.00",
             "Cafe Alba: €12.00",
+            "cafe alba: €12.00",
             "Cafe Alba €12.00",
             "€12.00 at Cafe Alba",
             "Cafe Alba charged €12.00. Overall the receipts look fine.",
             "Total €39.00 across 3 charges",
+            "In November, €39.00 total",
+            "On Monday €12.00 at Cafe Alba",
+            "We used Cafe Alba Inc. Total: €39.00.",
             "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
         )
         for text in accept:
@@ -5788,6 +5805,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text, merchants in (
             ("Alba Ltd: €12.00", ("Alba Ltd", "Northline Transit", "Streamlight Media")),
             ("Alba S.A.: €12.00", ("Alba S.A.", "Northline Transit", "Streamlight Media")),
+            ("Alba & Co.: €12.00", ("Alba & Co.", "Northline Transit", "Streamlight Media")),
         ):
             with self.subTest(ok_merchant=text):
                 _check(text, merchants=merchants)
@@ -5854,6 +5872,56 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             )
         self.assertNotIn("123456789012345678901234567", str(dict_ctx.exception))
         self.assertIsNone(dict_ctx.exception.__cause__)
+
+    def test_p2_unknown_merchant_attribution_connector_corpus(self) -> None:
+        """P2: unknown merchant-like phrases refuse for any connector/case."""
+        november = build_november_total_finding(
+            _november_charges(),
+            source_relpath=self.source,
+        )
+
+        def _check(summary: str) -> None:
+            serialize_finding(dataclasses.replace(november, summary=summary))
+
+        refuse = (
+            "€12.00 at acme corp",
+            "€12.00 via Acme",
+            "€12.00 to Acme",
+            "€12.00 @ Acme",
+            "Acme Corp, €12.00",
+            "€12.00 by acme",
+            "acme - €12.00",
+            "acme (€12.00)",
+            "€12.00 — Acme",
+            "spent €12.00 at acme",
+            "€12.00 at ACME CORP",
+            "€12.00 at Cafe Alba and €18.00 at acme",
+            "€12.00 from Acme Corp",
+            "paid Acme Corp €12.00",
+            "Acme Corp charged €12.00",
+            "€12.00 at Northline",
+            "€39.00 at Acme Corp",
+        )
+        for text in refuse:
+            with self.subTest(refuse=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    _check(text)
+        accept = (
+            "€12.00 at Cafe Alba",
+            "cafe alba: €12.00",
+            "Cafe Alba €12.00",
+            "On Monday €12.00 at Cafe Alba",
+            "In November, €39.00 total",
+            "Total: €39.00",
+            "Total €39.00 across 3 charges",
+            "€12.00 + €18.00 + €9.00 equals €39.00",
+            "12 + 18 + 9 = 39",
+            "We used Cafe Alba Inc. Total: €39.00.",
+            november.summary,
+        )
+        for text in accept:
+            with self.subTest(ok=text):
+                _check(text)
 
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""
