@@ -3540,6 +3540,50 @@ def _strip_list_wrapper(text: str) -> str:
     return nfkc
 
 
+def _prose_phrase_is_capitalized_merchant_like(phrase: str) -> bool:
+    """True when *phrase* looks like a Title-Case merchant name.
+
+    Claim-phrase / inert aliases (``Total``, ``Sum Ltd``, ``Grand Total``) are
+    not merchant-like — they stay on the total-bind path. Bare juxtaposition
+    without an attribution cue is handled by the caller.
+    """
+    stripped = phrase.strip(" \t\r\n,;:")
+    if not stripped or not stripped[0].isupper():
+        return False
+    if not _prose_letter_tokens(stripped):
+        return False
+    if _merchant_alias_is_gap_inert(stripped):
+        return False
+    return True
+
+
+def _merchant_attribution_before_money(before: str) -> str | None:
+    """Merchant phrase from an explicit before-money cue, or ``None``.
+
+    Cues: ``paid <Name>``, ``<Name> charged``, ``<Name>:``. Bare juxtaposition
+    (``Cafe Alba €12.00``) is not an attribution cue and returns ``None``.
+    """
+    chunk = before.strip()
+    if not chunk:
+        return None
+    # Only the last clause after a sentence / soft break.
+    parts = re.split(r"[.!?;\n\r]+", chunk)
+    chunk = parts[-1].strip() if parts else ""
+    if not chunk:
+        return None
+    paid = re.match(r"(?i)^paid\s+(.+)$", chunk)
+    if paid is not None:
+        rest = paid.group(1).strip().rstrip(":")
+        rest = re.sub(r"(?i)\s+charged\s*$", "", rest).strip()
+        return rest or None
+    charged = re.match(r"(?i)^(.+?)\s+charged\s*$", chunk)
+    if charged is not None:
+        return charged.group(1).strip().rstrip(":") or None
+    if chunk.endswith(":"):
+        return chunk[:-1].strip() or None
+    return None
+
+
 def _assert_single_money_merchant_attributions(
     text: str,
     *,
@@ -3548,37 +3592,41 @@ def _assert_single_money_merchant_attributions(
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
 ) -> None:
-    """Refuse ``€18.00 at Cafe Alba`` when Cafe Alba's cited amount is €12.
+    """Refuse mismatched or unknown single-figure merchant attributions.
 
-    Single money→prep→merchant attributions must match an evidence
-    (merchant, amount) pair. Multi-item lists are handled by D1(b).
+    Covers ``€18.00 at Cafe Alba`` (wrong cite amount), ``€12.00 at Acme Corp``
+    (capitalized name absent from evidence), ``Acme Corp: €12.00``,
+    ``paid Acme Corp €12.00``, and ``Acme Corp charged €12.00``. Multi-item
+    lists are handled by D1(b). Bare true juxtapositions like
+    ``Cafe Alba €12.00`` stay outside this gate.
     """
     if len(figures) != 1 or len(covered) != 1:
         return
     amount, _currency = figures[0]
-    _start, end = covered[0]
+    start, end = covered[0]
     nfkc = unicodedata.normalize("NFKC", text)
-    after = nfkc[end:]
-    words = _prose_gap_letter_words(after)
-    if len(words) < 2:
-        return
-    prep = words[0]
-    if prep not in _PROSE_LIST_PREPS:
-        return
-    prep_match = re.search(rf"(?i)\b{re.escape(prep)}\b", after)
-    if prep_match is None:
-        return
-    merchant_raw = after[prep_match.end() :].strip(" \t\r\n,;.")
-    if not merchant_raw:
-        return
-    # Require the remainder to be the merchant phrase (no extra clauses).
-    if any(ch in merchant_raw for ch in ".!?;\n\r"):
-        return
-    merchant_key = _normalize_merchant_key(merchant_raw)
     evidence_pairs = {
         (_normalize_merchant_key(cite.merchant_alias), cite.amount)
         for cite in finding.evidence
     }
+
+    merchant_raw: str | None = None
+    # Pattern A: money → prep → merchant (remainder of the field).
+    after = nfkc[end:]
+    words = _prose_gap_letter_words(after)
+    if len(words) >= 2 and words[0] in _PROSE_LIST_PREPS:
+        prep_match = re.search(rf"(?i)\b{re.escape(words[0])}\b", after)
+        if prep_match is not None:
+            candidate = after[prep_match.end() :].strip(" \t\r\n,;.")
+            if candidate and not any(ch in candidate for ch in ".!?;\n\r"):
+                merchant_raw = candidate
+    # Pattern B: explicit before-money cues (paid / charged / label colon).
+    if merchant_raw is None:
+        merchant_raw = _merchant_attribution_before_money(nfkc[:start])
+    if merchant_raw is None:
+        return
+
+    merchant_key = _normalize_merchant_key(merchant_raw)
     if (merchant_key, amount) in evidence_pairs:
         return
     # Merchant mentioned but amount does not match that merchant's cite.
@@ -3586,6 +3634,12 @@ def _assert_single_money_merchant_attributions(
         raise OnlyWhenFindingError(
             f"{label} attributes a money figure to a merchant that does not "
             "match the cited evidence amount"
+        )
+    # Capitalized merchant-like name absent from evidence (fail closed).
+    if _prose_phrase_is_capitalized_merchant_like(merchant_raw):
+        raise OnlyWhenFindingError(
+            f"{label} attributes a money figure to a merchant that is not "
+            "present in the cited evidence"
         )
 
 

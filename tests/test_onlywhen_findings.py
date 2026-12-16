@@ -4112,12 +4112,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def _november_trace(self) -> tuple[
         tuple[EvidenceCitation, ...], tuple[CalculationStep, ...]
     ]:
+        # Use the real November merchant aliases so attribution prose
+        # (``Cafe Alba charged €12.00``) matches evidence rather than A/B/C.
         cites = (
             EvidenceCitation(
                 row_id="charge-1",
                 amount=Decimal("12.00"),
                 currency="EUR",
-                merchant_alias="A",
+                merchant_alias="Cafe Alba",
                 date="2026-11-01",
                 source_relpath=self.source,
             ),
@@ -4125,7 +4127,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 row_id="charge-2",
                 amount=Decimal("18.00"),
                 currency="EUR",
-                merchant_alias="B",
+                merchant_alias="Northline Transit",
                 date="2026-11-02",
                 source_relpath=self.source,
             ),
@@ -4133,7 +4135,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 row_id="charge-3",
                 amount=Decimal("9.00"),
                 currency="EUR",
-                merchant_alias="C",
+                merchant_alias="Streamlight Media",
                 date="2026-11-03",
                 source_relpath=self.source,
             ),
@@ -5701,6 +5703,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "USD,12.00",
             "12.00,USD",
             "€18.00 at Cafe Alba",
+            # Unknown / partial merchant attributions (not in evidence).
+            "€12.00 at Acme Corp",
+            "€12.00 from Acme Corp",
+            "Acme Corp: €12.00",
+            "paid Acme Corp €12.00",
+            "Acme Corp charged €12.00",
+            "€12.00 at Northline",
+            "€39.00 at Acme Corp",
             "12 + 18 + 9 = 39 equals",
             "12 + 18 + 9 = 39 plus.",
             "Total: €12.00",
@@ -5743,6 +5753,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "12 + 18 + 9 = 39",
             "Total: €39.00",
             "Cafe Alba: €12.00",
+            "Cafe Alba €12.00",
+            "€12.00 at Cafe Alba",
             "Cafe Alba charged €12.00. Overall the receipts look fine.",
             "Total €39.00 across 3 charges",
             "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
@@ -5762,6 +5774,15 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             _check(
                 "Total Foods: €12.00",
                 merchants=("Total Foods", "Northline Transit", "Streamlight Media"),
+            )
+        with self.subTest(ok="The Total Shop Ltd: €12.00"):
+            _check(
+                "The Total Shop Ltd: €12.00",
+                merchants=(
+                    "The Total Shop Ltd",
+                    "Northline Transit",
+                    "Streamlight Media",
+                ),
             )
         # Ordinary merchants with company suffixes stay line-item ACCEPT.
         for text, merchants in (
