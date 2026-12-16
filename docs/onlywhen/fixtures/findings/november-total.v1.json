@@ -4,7 +4,7 @@
   "finding_id": "finding-november-total-2026-11",
   "kind": "monthly_total",
   "certainty": "observed",
-  "title": "November charges total €39.00",
+  "title": "November observed total",
   "summary": "Observed November total from three cited statement rows (€12.00 + €18.00 + €9.00 = €39.00). Observation only - not a savings claim.",
   "currency": "EUR",
   "amount": "39.00",
@@ -35,13 +35,13 @@
     }
   ],
   "calculation": {
-    "expression": "12.00 + 18.00 + 9.00 = 39.00",
+    "expression": "€12.00 + €18.00 + €9.00 = €39.00",
     "result_amount": "39.00",
     "result_currency": "EUR",
     "steps": [
       {
         "op": "addend",
-        "label": "Cafe Alba (2026-11-03)",
+        "label": "Cafe Alba on 2026-11-03",
         "amount": "12.00",
         "currency": "EUR",
         "row_ids": [
@@ -50,7 +50,7 @@
       },
       {
         "op": "addend",
-        "label": "Northline Transit (2026-11-14)",
+        "label": "Northline Transit on 2026-11-14",
         "amount": "18.00",
         "currency": "EUR",
         "row_ids": [
@@ -59,7 +59,7 @@
       },
       {
         "op": "addend",
-        "label": "Streamlight Media (2026-11-22)",
+        "label": "Streamlight Media on 2026-11-22",
         "amount": "9.00",
         "currency": "EUR",
         "row_ids": [
@@ -68,7 +68,7 @@
       },
       {
         "op": "sum",
-        "label": "November total",
+        "label": "November observed total",
         "amount": "39.00",
         "currency": "EUR",
         "row_ids": [
