@@ -252,8 +252,14 @@ _ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "observation only",
 )
 _ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
+# Money+ISO-code adjacency (linear; no nested overlapping quantifiers).
+# Prefix: ``EUR 12`` / ``EUR12``. Suffix: ``12 EUR`` / ``12EUR`` / ``12.00 usd`` /
+# ``1,200 GBP``. Word-boundary on the code avoids ``Euronics`` / ``USD Cafe``.
+_ALIAS_CURRENCY_CODES_ALT = r"(?:usd|eur|gbp|jpy|inr|krw)"
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
-    r"(?:usd|eur|gbp|jpy|inr|krw)\s*\d", re.IGNORECASE
+    rf"(?:{_ALIAS_CURRENCY_CODES_ALT}\s*\d|"
+    rf"\d[\d.,]*\s*{_ALIAS_CURRENCY_CODES_ALT}\b)",
+    re.IGNORECASE,
 )
 _ALIAS_CURRENCY_SYMBOLS = frozenset("€$£¥₹₩")
 

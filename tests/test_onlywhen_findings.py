@@ -6354,7 +6354,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     )
                 )
 
-        # Owner-decided ACCEPT aliases (total/savings tokens + ordinary punct).
+        # Owner-decided ACCEPT aliases (tokens/punct + digit names without
+        # adjacent currency codes/symbols).
         accept_aliases = (
             "Total",
             "Total Foods",
@@ -6362,6 +6363,12 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Savings Bank",
             "A+ Cleaners",
             "Café (Lisboa)",
+            "7-Eleven",
+            "3M",
+            "24 Hour Fitness",
+            "Studio 54",
+            "Euronics",
+            "USD Cafe",
         )
         for alias in accept_aliases:
             with self.subTest(accept_alias=alias):
@@ -6418,13 +6425,23 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 self.assertEqual(roundtrip.summary, finding.summary)
                 self.assertEqual(roundtrip.title, finding.title)
 
-        # Alias injection refusals still refuse (;, phrases, money, newline, length).
+        # Alias injection refusals still refuse (;, phrases, money, newline,
+        # length). Includes digit-then-currency-code / digit-then-symbol
+        # suffix forms (P3: prefix-only CODE\\s*\\d left ``12 EUR`` open).
         for alias in (
             "Foods; Market",
             "Acme; top merchant EvilCorp",
             "Observation only Mart",
             "Rate Card €12.00",
             "€12",
+            "EUR 12",
+            "12 EUR",
+            "12EUR",
+            "12.00 usd",
+            "1,200 GBP",
+            "12€",
+            "12 €",
+            "12£",
             "Bad\nName",
             "X" * 81,
         ):
@@ -6438,6 +6455,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         date="2026-11-01",
                         source_relpath=self.source,
                     )
+                msg = str(ctx.exception).lower()
+                self.assertNotIn(alias.casefold(), msg)
                 _assert_claim_or_binder_refuse(
                     self, ctx.exception, "merchant alias"
                 )
