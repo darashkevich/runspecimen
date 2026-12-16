@@ -5889,7 +5889,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         self.assertIsNone(dict_ctx.exception.__cause__)
 
     def test_p2_unknown_merchant_attribution_connector_corpus(self) -> None:
-        """P2: proximity-window unknown merchants refuse; KEEP accepts hold."""
+        """Cued-strict + whole-field scan: P1/P2 refuse; KEEP/P3 accept."""
         november = build_november_total_finding(
             _november_charges(),
             source_relpath=self.source,
@@ -5899,6 +5899,24 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             serialize_finding(dataclasses.replace(november, summary=summary))
 
         rows = (
+            # P1: allowlist / count-noun smuggling in cued positions.
+            ("REFUSE", "€12.00 at Team"),
+            ("REFUSE", "€12.00 at The Order"),
+            ("REFUSE", "€12.00 to Fine Look Ltd"),
+            ("REFUSE", "€12.00 at Statement Inc."),
+            ("REFUSE", "€12.00 at Balance"),
+            ("REFUSE", "€12.00 at Audit Co."),
+            ("REFUSE", "€12.00 at Version Two"),
+            ("REFUSE", "€12.00 via Next"),
+            ("REFUSE", "€12.00 at Use"),
+            ("REFUSE", "€12.00 at Steps"),
+            ("REFUSE", "€12.00 at Card"),
+            ("REFUSE", "€12.00 at Merchant"),
+            ("REFUSE", "€12.00 at Invoice"),
+            ("REFUSE", "€12.00 at Form"),
+            # P2: whole-field scan closes window / sentence escape.
+            ("REFUSE", "€12.00 " + ("here " * 30) + "Acme"),
+            ("REFUSE", "€12.00 here. Acme follows later."),
             # Proximity / bare / abbrev / semicolon / of (ed7f2e3 review).
             ("REFUSE", "Acme Corp. charged €12.00"),
             ("REFUSE", "€12.00 went to Acme"),
@@ -5934,11 +5952,24 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             ("REFUSE", "Total: €12.00"),
             ("REFUSE", "€39 in total. Cafe Alba €12.00. Overall ok."),
             ("REFUSE", "OrderID: 42"),
+            ("REFUSE", "Invoice #365"),
             ("REFUSE", "12 + 18 + 9 equals 2 times 39"),
             ("REFUSE", "€12.00 + €18.00 + €9.00 != €39.00"),
             ("REFUSE", "12 + 18 + 9 is less than 39"),
             ("REFUSE", "Paid 12.00 (USD)"),
             ("REFUSE", "USD: 12.00"),
+            ("REFUSE", "Verified savings of €4"),
+            # P3 natural + multi-merchant breakdown ACCEPT.
+            (
+                "ACCEPT",
+                "Your November spend across 3 subscriptions came to €39.00, "
+                "mostly Cafe Alba.",
+            ),
+            (
+                "ACCEPT",
+                "Cafe Alba €12.00, Northline Transit €18.00 and "
+                "Streamlight Media €9.00, €39.00 total.",
+            ),
             # Decided KEEP accepts.
             ("ACCEPT", "Cafe Alba €12.00"),
             ("ACCEPT", "€12.00 at cafe alba"),
@@ -5967,12 +5998,15 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 else:
                     with self.assertRaises(OnlyWhenFindingError):
                         _check(text)
-        # Allowlist stays explicit and free of merchant nouns.
+        # Allowlist stays trimmed; cued exceptions stay tiny and explicit.
         from runspecimen.onlywhen_findings import (
+            _PROSE_CUED_NON_MERCHANT_OBJECTS,
             _PROSE_MERCHANT_NON_MERCHANT_WORDS,
+            _prose_token_is_allowlisted,
         )
 
         self.assertIsInstance(_PROSE_MERCHANT_NON_MERCHANT_WORDS, frozenset)
+        self.assertIsInstance(_PROSE_CUED_NON_MERCHANT_OBJECTS, frozenset)
         for required in (
             "november",
             "monday",
@@ -5986,10 +6020,83 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "charged",
             "used",
             "equals",
+            "spend",
+            "spent",
+            "came",
+            "mostly",
+            "mainly",
+            "largely",
+            "your",
+            "subscription",
+            "subscriptions",
         ):
             self.assertIn(required, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
-        for banned in ("foods", "shop", "acme", "alba", "cafe", "northline"):
+        for banned in (
+            "foods",
+            "shop",
+            "acme",
+            "alba",
+            "cafe",
+            "northline",
+            "team",
+            "fine",
+            "look",
+            "audit",
+            "next",
+            "steps",
+            "use",
+            "title",
+            "version",
+            "schema",
+            "label",
+            "statement",
+            "balance",
+            "candidate",
+            "well",
+            "number",
+            "numbers",
+        ):
             self.assertNotIn(banned, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
+            self.assertFalse(
+                _prose_token_is_allowlisted(banned),
+                msg=f"{banned!r} must not be allowlisted",
+            )
+        # Count nouns / rate / invoice / row stay on the non-cued allowlist but
+        # never on the cued-position exception set (``€12.00 at Card``).
+        for count_noun in (
+            "card",
+            "cards",
+            "item",
+            "items",
+            "merchant",
+            "merchants",
+            "subscription",
+            "subscriptions",
+            "rate",
+            "rates",
+            "invoice",
+            "invoices",
+            "order",
+            "orders",
+            "row",
+            "rows",
+            "due",
+            "form",
+            "forms",
+        ):
+            self.assertIn(count_noun, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
+            self.assertNotIn(count_noun, _PROSE_CUED_NON_MERCHANT_OBJECTS)
+        for required in (
+            "total",
+            "sum",
+            "charges",
+            "charge",
+            "november",
+            "monday",
+        ):
+            self.assertIn(required, _PROSE_CUED_NON_MERCHANT_OBJECTS)
+        for banned in ("team", "card", "merchant", "invoice", "order", "form"):
+            self.assertNotIn(banned, _PROSE_CUED_NON_MERCHANT_OBJECTS)
         # Evidence merchant swaps for dotted / Total* line items.
         def _check_merchants(summary: str, merchants: tuple[str, ...]) -> None:
             cites = list(november.evidence)
@@ -6031,6 +6138,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             (
                 "Total & Co.: €12.00",
                 ("Total & Co.", "Northline Transit", "Streamlight Media"),
+                "REFUSE",
+            ),
+            # Wrong amounts on a true multi-merchant breakdown still refuse.
+            (
+                "Cafe Alba €18.00, Northline Transit €12.00 and "
+                "Streamlight Media €9.00, €39.00 total.",
+                ("Cafe Alba", "Northline Transit", "Streamlight Media"),
                 "REFUSE",
             ),
         ):
