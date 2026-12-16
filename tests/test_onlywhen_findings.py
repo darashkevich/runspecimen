@@ -6369,6 +6369,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Studio 54",
             "Euronics",
             "USD Cafe",
+            "1 Euro Shop",
+            "Area 51 Eurostore",
+            "Route 66 Diner",
+            "99 Cents Only",
         )
         for alias in accept_aliases:
             with self.subTest(accept_alias=alias):
@@ -6426,8 +6430,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 self.assertEqual(roundtrip.title, finding.title)
 
         # Alias injection refusals still refuse (;, phrases, money, newline,
-        # length). Includes digit-then-currency-code / digit-then-symbol
-        # suffix forms (P3: prefix-only CODE\\s*\\d left ``12 EUR`` open).
+        # length). Digit↔currency with bounded non-alnum separators
+        # (``12-EUR``, ``EUR/12``, ``12-€``, …) refuse like spaced forms.
         for alias in (
             "Foods; Market",
             "Acme; top merchant EvilCorp",
@@ -6435,13 +6439,24 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Rate Card €12.00",
             "€12",
             "EUR 12",
+            "EUR-12",
+            "EUR/12",
+            "EUR_12",
+            "EUR:12",
+            "EUR.12",
             "12 EUR",
             "12EUR",
+            "12-EUR",
+            "12/EUR",
+            "12_EUR",
             "12.00 usd",
             "1,200 GBP",
             "12€",
             "12 €",
+            "12-€",
+            "€-12",
             "12£",
+            "£/12",
             "Bad\nName",
             "X" * 81,
         ):

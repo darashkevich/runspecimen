@@ -252,14 +252,23 @@ _ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "observation only",
 )
 _ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
-# Money+ISO-code adjacency (linear; no nested overlapping quantifiers).
-# Prefix: ``EUR 12`` / ``EUR12``. Suffix: ``12 EUR`` / ``12EUR`` / ``12.00 usd`` /
-# ``1,200 GBP``. Word-boundary on the code avoids ``Euronics`` / ``USD Cafe``.
+# Money+ISO-code adjacency after NFKC (linear; bounded sep, no nested overlap).
+# Separator: up to 3 non-alphanumerics (spaces, NBSP, ``-/_:.``, etc.) so
+# ``12-EUR`` / ``EUR/12`` refuse like ``12 EUR`` / ``EUR 12``. Digit body uses
+# ``\d+(?:[.,]\d+)*`` so it does not share chars with the sep class.
+# Code word-boundary keeps ``Euronics``, ``1 Euro Shop``, ``USD Cafe``.
 _ALIAS_CURRENCY_CODES_ALT = r"(?:usd|eur|gbp|jpy|inr|krw)"
+_ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
-    rf"(?:{_ALIAS_CURRENCY_CODES_ALT}\s*\d|"
-    rf"\d[\d.,]*\s*{_ALIAS_CURRENCY_CODES_ALT}\b)",
+    rf"(?:{_ALIAS_CURRENCY_CODES_ALT}{_ALIAS_CURRENCY_SEP}\d|"
+    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}{_ALIAS_CURRENCY_CODES_ALT}\b)",
     re.IGNORECASE,
+)
+# Digit↔symbol with the same bounded sep (covers ``12-€``, ``€-12``, ``£/12``).
+_ALIAS_CURRENCY_SYMBOL_CLASS = r"€$£¥₹₩"
+_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
+    rf"(?:[{_ALIAS_CURRENCY_SYMBOL_CLASS}]{_ALIAS_CURRENCY_SEP}\d|"
+    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}[{_ALIAS_CURRENCY_SYMBOL_CLASS}])"
 )
 _ALIAS_CURRENCY_SYMBOLS = frozenset("€$£¥₹₩")
 
@@ -7174,20 +7183,17 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
             raise OnlyWhenFindingError(
                 "merchant alias contains disallowed characters"
             )
-    folded = unicodedata.normalize("NFKC", alias).casefold()
+    nfkc = unicodedata.normalize("NFKC", alias)
+    folded = nfkc.casefold()
     for phrase in _ALIAS_FORBIDDEN_PHRASES:
         if phrase in folded:
             raise OnlyWhenFindingError(
                 "merchant alias contains disallowed template text"
             )
-    has_currency_symbol = any(ch in _ALIAS_CURRENCY_SYMBOLS for ch in alias)
-    has_digit = any(ch.isdigit() for ch in alias)
-    if has_currency_symbol and has_digit:
-        raise OnlyWhenFindingError(
-            "merchant alias contains disallowed money surface"
-        )
-    if _ALIAS_MONEY_AMOUNT_RE.search(alias) or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(
-        alias
+    if (
+        _ALIAS_MONEY_AMOUNT_RE.search(nfkc)
+        or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc)
+        or _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc)
     ):
         raise OnlyWhenFindingError(
             "merchant alias contains disallowed money surface"
