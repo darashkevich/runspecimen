@@ -5566,6 +5566,168 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         steps=multi_steps,
                     )
 
+    def test_codex_qa_p2_p3_serialize_fail_closed_corpus(self) -> None:
+        """Codex QA (ef3f2e2): pin every P2/P3 fail-open + keep corpus via serialize."""
+        cafe_cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-01",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-2",
+                amount=Decimal("18.00"),
+                currency="EUR",
+                merchant_alias="Northline Transit",
+                date="2026-11-02",
+                source_relpath=self.source,
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+        )
+        steps = self._november_trace()[1]
+        base = self._solo(
+            finding_id="finding-codex-qa-base",
+            title="November charges",
+            summary="Observation",
+            amount=Decimal("39.00"),
+            evidence=cafe_cites,
+            expression="12.00 + 18.00 + 9.00 = 39.00",
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+
+        def _check(summary: str, *, merchants=None) -> None:
+            finding = base
+            if merchants is not None:
+                cites = list(finding.evidence)
+                for index, alias in enumerate(merchants):
+                    cites[index] = dataclasses.replace(
+                        cites[index], merchant_alias=alias
+                    )
+                finding = dataclasses.replace(finding, evidence=tuple(cites))
+            object.__setattr__(finding, "summary", summary)
+            serialize_finding(finding)
+
+        refuse = (
+            "12 + 18 + 9 equals 2 times 39",
+            "€12.00 + €18.00 + €9.00 != €39.00",
+            "12 + 18 + 9 is less than 39",
+            "12 + 18 + 9 is greater than 30",
+            "12 + 18 + 9 more than 30",
+            "12 + 18 + 9 at least 39",
+            "Total for 3 charges: €12.00",
+            "3 charges totalling approx. €12.00",
+            "OrderID: 42",
+            "InvoiceNo: 42",
+            "Invoice number is 42",
+            "Paid 12.00 (USD)",
+            "USD: 12.00",
+            "€18.00 at Cafe Alba",
+            "12 + 18 + 9 = 39 equals",
+            "12 + 18 + 9 = 39 plus.",
+            "Total: €12.00",
+            "€39 in total. Cafe Alba €12.00. Overall ok.",
+        )
+        for text in refuse:
+            with self.subTest(refuse=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    _check(text)
+        for text, merchants in (
+            ("Grand Total: €12.00", ("Grand Total", "Northline Transit", "Streamlight Media")),
+            ("Invoice #365", ("Invoice #365", "Northline Transit", "Streamlight Media")),
+        ):
+            with self.subTest(refuse_merchant=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    _check(text, merchants=merchants)
+        accept = (
+            "€12.00 + €18.00 + €9.00 equals €39.00",
+            "12 + 18 + 9 = 39",
+            "Total: €39.00",
+            "Cafe Alba: €12.00",
+            "Cafe Alba charged €12.00. Overall the receipts look fine.",
+        )
+        for text in accept:
+            with self.subTest(ok=text):
+                _check(text)
+        with self.subTest(ok="Total Foods: €12.00"):
+            _check(
+                "Total Foods: €12.00",
+                merchants=("Total Foods", "Northline Transit", "Streamlight Media"),
+            )
+        # P3-10: length before schema path echo.
+        with self.assertRaises(OnlyWhenFindingError) as path_ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="A",
+                date="2026-11-01",
+                source_relpath=("a//" * 6000) + "x",
+            )
+        self.assertNotIn("a//", str(path_ctx.exception))
+        self.assertLess(len(str(path_ctx.exception)), 200)
+        # P3-11: amount-free quantize refusal (construct + finding_from_dict).
+        with self.assertRaises(OnlyWhenFindingError) as amt_ctx:
+            self._solo(
+                finding_id="finding-codex-qa-huge-amount",
+                amount=Decimal("123456789012345678901234567.89"),
+            )
+        self.assertNotIn("123456789012345678901234567", str(amt_ctx.exception))
+        self.assertIsNone(amt_ctx.exception.__cause__)
+        _assert_exc_amount_free(
+            self, amt_ctx.exception, "123456789012345678901234567.89"
+        )
+        with self.assertRaises(OnlyWhenFindingError) as dict_ctx:
+            finding_from_dict(
+                {
+                    "schema_kind": SCHEMA_KIND_FINDING,
+                    "finding_id": "finding-codex-qa-huge-dict",
+                    "kind": FINDING_KIND_MONTHLY_TOTAL,
+                    "certainty": CERTAINTY_OBSERVED,
+                    "title": "Ok",
+                    "summary": "Observation",
+                    "currency": "EUR",
+                    "amount": "123456789012345678901234567.89",
+                    "labels": ["observation"],
+                    "evidence": [
+                        {
+                            "row_id": "charge-1",
+                            "amount": "12.00",
+                            "currency": "EUR",
+                            "merchant_alias": "A",
+                            "date": "2026-11-01",
+                            "source_relpath": self.source,
+                        }
+                    ],
+                    "calculation": {
+                        "expression": "12.00 = 12.00",
+                        "result_amount": "12.00",
+                        "result_currency": "EUR",
+                        "steps": [
+                            {
+                                "op": "sum",
+                                "label": "solo",
+                                "amount": "12.00",
+                                "currency": "EUR",
+                                "row_ids": ["charge-1"],
+                            }
+                        ],
+                    },
+                }
+            )
+        self.assertNotIn("123456789012345678901234567", str(dict_ctx.exception))
+        self.assertIsNone(dict_ctx.exception.__cause__)
+
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""
         cites, steps = self._november_trace()
