@@ -42,6 +42,13 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
     LABEL_UNCERTAIN_MERCHANT_MATCH,
     SCHEMA_KIND_FINDING,
+    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+    SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+    SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN,
+    SUMMARY_TEMPLATE_TOTAL_ONLY,
+    SUMMARY_TEMPLATE_TOTAL_WITH_COUNT,
+    SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP,
+    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH,
     CalculationStep,
     CalculationTrace,
     EvidenceCitation,
@@ -55,7 +62,9 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     _collect_unified_equation_operands,
     _joint_forbidden_phrase_hit,
     _money_figures_in_text,
+    _normalize_summary_template_surface,
     _ordered_pairs_forbidden_hit,
+    allowed_finding_summaries,
     assert_evidence_bound,
     build_november_total_finding,
     build_uncertain_merchant_match_finding,
@@ -66,6 +75,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     findings_from_fixture_pack,
     make_finding,
     november_finding_from_workspace,
+    render_finding_summary,
     serialize_finding,
 )
 
@@ -238,7 +248,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Verified savings of €4",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -267,7 +277,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         kind=FINDING_KIND_MONTHLY_TOTAL,
                         certainty=CERTAINTY_OBSERVED,
                         title=title,
-                        summary="Observation",
+                        summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                         currency="EUR",
                         amount=Decimal("12.00"),
                         evidence=(cite,),
@@ -325,7 +335,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         kind=FINDING_KIND_MONTHLY_TOTAL,
                         certainty=CERTAINTY_OBSERVED,
                         title=title,
-                        summary="Observation",
+                        summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                         currency="EUR",
                         amount=Decimal("12.00"),
                         evidence=(cite,),
@@ -354,14 +364,14 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="November charges observation",
-            summary="We verified the savings account against cited rows.",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
             currency="EUR",
             amount=Decimal("12.00"),
             evidence=(cite,),
             calculation=calc,
         )
         self.assertEqual(ok.title, "November charges observation")
-        self.assertIn("verified the savings", ok.summary)
+        self.assertIn("Observed total", ok.summary)
 
     def test_intentional_fail_closed_mentions_refused(self) -> None:
         """'Not verified savings' / 'Unverified savings tip' refuse on purpose."""
@@ -377,7 +387,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         kind=FINDING_KIND_MONTHLY_TOTAL,
                         certainty=CERTAINTY_OBSERVED,
                         title=title,
-                        summary="Observation",
+                        summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                         currency="EUR",
                         amount=Decimal("12.00"),
                         evidence=(cite,),
@@ -400,7 +410,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         kind=FINDING_KIND_MONTHLY_TOTAL,
                         certainty=CERTAINTY_OBSERVED,
                         title=title,
-                        summary="Observation",
+                        summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                         currency="EUR",
                         amount=Decimal("12.00"),
                         evidence=(cite,),
@@ -409,7 +419,11 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 self.assertIn("disallowed character", str(ctx.exception).lower())
 
     def test_cross_field_skeleton_refuses_split_phrase(self) -> None:
-        """Reviewer repro: title='verified' + summary='savings observed'."""
+        """Reviewer repro: title='verified' + labels='savings observed'.
+
+        Summary is template-only, so the split uses title + labels instead.
+        Free-text summary alone also refuses (template gate).
+        """
         cite, calc, _source = _solo_cite_and_calc()
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             make_finding(
@@ -417,27 +431,42 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="verified",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+                labels=("savings observed",),
+            )
+        self.assertIn("jointly", str(ctx.exception).lower())
+        self.assertIn("verified saving", str(ctx.exception).casefold())
+        with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
+            make_finding(
+                finding_id="finding-cross-field-summary",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Ok",
                 summary="savings observed",
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
                 calculation=calc,
             )
-        self.assertIn("jointly", str(ctx.exception).lower())
-        self.assertIn("verified saving", str(ctx.exception).casefold())
+        self.assertIn("template", str(summary_ctx.exception).lower())
 
     def test_three_field_prose_splits_refuse(self) -> None:
         """P2 re-review 5: contiguous prose-window catches 3-piece splits."""
         cite, calc, _source = _solo_cite_and_calc()
+        ok_summary = render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,))
 
-        # title / summary / expression (empty labels → contiguous window).
+        # title / labels / expression (summary is template-only).
         with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
             make_finding(
                 finding_id="finding-three-expr",
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="verifi",
-                summary="ed",
+                summary=ok_summary,
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -447,7 +476,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                     result_currency="EUR",
                     steps=calc.steps,
                 ),
-                labels=(),
+                labels=("ed",),
             )
         expr_msg = str(expr_ctx.exception).casefold()
         # Contiguous-window phrase check, or I1 equality refuse on
@@ -459,31 +488,33 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
             msg=str(expr_ctx.exception),
         )
 
-        # title / summary / labels.
+        # title / labels (two-piece) spanning verified+savings.
         with self.assertRaises(OnlyWhenFindingError) as lab_ctx:
             make_finding(
                 finding_id="finding-three-labels",
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="verifi",
-                summary="ed",
+                summary=ok_summary,
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
                 calculation=calc,
-                labels=("savings",),
+                labels=("ed savings",),
             )
         self.assertIn("jointly", str(lab_ctx.exception).lower())
         self.assertIn("verified saving", str(lab_ctx.exception).casefold())
 
-        # finding_id / title / summary.
+        # finding_id / title (summary is template-only and sits between title
+        # and labels in canonical order, so the third fragment must live on
+        # title for the ordered-pair / contiguous join to fire).
         with self.assertRaises(OnlyWhenFindingError) as id_ctx:
             make_finding(
                 finding_id="veri",
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
-                title="fied",
-                summary="savings observed",
+                title="fied savings observed",
+                summary=ok_summary,
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -492,14 +523,31 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         self.assertIn("jointly", str(id_ctx.exception).lower())
         self.assertIn("verified saving", str(id_ctx.exception).casefold())
 
-        # guaran | teed | saving across title / summary / expression.
+        # Free-text summary fragments still refuse at the template gate.
+        for fragment in ("ed", "savings observed", "teed"):
+            with self.subTest(refuse_summary_fragment=fragment):
+                with self.assertRaises(OnlyWhenFindingError) as frag_ctx:
+                    make_finding(
+                        finding_id="finding-summary-fragment",
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title="Ok",
+                        summary=fragment,
+                        currency="EUR",
+                        amount=Decimal("12.00"),
+                        evidence=(cite,),
+                        calculation=calc,
+                    )
+                self.assertIn("template", str(frag_ctx.exception).lower())
+
+        # guaran | teed | saving across title / labels / expression.
         with self.assertRaises(OnlyWhenFindingError) as guar_ctx:
             make_finding(
                 finding_id="finding-guaranteed-split",
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="guaran",
-                summary="teed",
+                summary=ok_summary,
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -509,7 +557,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                     result_currency="EUR",
                     steps=calc.steps,
                 ),
-                labels=(),
+                labels=("teed",),
             )
         guar_msg = str(guar_ctx.exception).casefold()
         self.assertTrue(
@@ -538,7 +586,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="verified",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -587,7 +635,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="savings observed",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -632,7 +680,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -648,7 +696,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok title",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="verified savings",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -663,7 +711,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok title",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="verified savings",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -693,7 +741,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind="not_a_real_kind",
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -708,7 +756,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Ok",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
             currency="EUR",
             amount=Decimal("12.00"),
             evidence=(cite,),
@@ -738,7 +786,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title=title,
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
@@ -814,7 +862,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Dup",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, dup),
                 currency="EUR",
                 amount=Decimal("24.00"),
                 evidence=dup,
@@ -856,7 +904,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Dup",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite, cite)),
                 currency="EUR",
                 amount=Decimal("24.00"),
                 evidence=(cite, cite),
@@ -871,7 +919,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Ok",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
             currency="EUR",
             amount=Decimal("12.00"),
             evidence=(cite,),
@@ -933,13 +981,23 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
             )
         self.assertIn("source_relpath", str(ctx.exception).lower())
 
+        template_cite = EvidenceCitation(
+            row_id=row.row_id,
+            amount=row.amount,
+            currency=row.currency,
+            merchant_alias=row.merchant_alias,
+            date=row.date,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
         with self.assertRaises(OnlyWhenFindingError):
             make_finding(
                 finding_id="finding-escape-source",
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Escape",
-                summary="Observation",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (template_cite,)
+                ),
                 currency="EUR",
                 amount=row.amount,
                 evidence=(
@@ -983,7 +1041,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Wrong source",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (wrong,)),
             currency="EUR",
             amount=row.amount,
             evidence=(wrong,),
@@ -1013,7 +1071,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Wrong source",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (wrong,)),
                 currency="EUR",
                 amount=row.amount,
                 evidence=(wrong,),
@@ -1039,7 +1097,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="CR index",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)),
             currency="EUR",
             amount=row.amount,
             evidence=(cite,),
@@ -1064,27 +1122,26 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
         )
         # Solo calculation so construction reaches assert_evidence_bound
         # (addend↔citation multiset is checked in Finding.__post_init__).
+        ghost = EvidenceCitation(
+            row_id="charge-999",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Ghost Merchant",
+            date="2026-11-03",
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
         fake = Finding(
             schema_version=1,
             finding_id="finding-fabricated-row",
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Fabricated",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (ghost,)),
             currency="EUR",
             amount=Decimal("12.00"),
-            evidence=(
-                EvidenceCitation(
-                    row_id="charge-999",
-                    amount=Decimal("12.00"),
-                    currency="EUR",
-                    merchant_alias="Ghost Merchant",
-                    date="2026-11-03",
-                    source_relpath=(
-                        "docs/onlywhen/fixtures/statements/november-charges.csv"
-                    ),
-                ),
-            ),
+            evidence=(ghost,),
             calculation=CalculationTrace(
                 expression="12.00 = 12.00",
                 result_amount=Decimal("12.00"),
@@ -1139,7 +1196,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Tampered",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (bad,)),
             currency="EUR",
             amount=Decimal("99.00"),
             evidence=(bad,),
@@ -1304,7 +1361,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Double",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("24.00"),
                 evidence=(self.cite,),
@@ -1337,7 +1394,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(self.cite,),
@@ -1348,10 +1405,11 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
 
     def test_p2_uncertain_replace_to_observed_refused_in_post_init(self) -> None:
         """P2: replace(uncertain, certainty=observed, labels=()) fails closed."""
+        row = self.charges.rows[0]
         uncertain = build_uncertain_merchant_match_finding(
-            self.charges.rows[:1],
+            (row,),
             source_relpath=self.source,
-            candidate_alias="Streamlight",
+            candidate_alias=row.merchant_alias,
         )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             dataclasses.replace(uncertain, certainty="observed", labels=())
@@ -1402,7 +1460,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Ok",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (fake_cite,)),
             currency="EUR",
             amount=self.row.amount,
             evidence=(fake_cite,),
@@ -1475,7 +1533,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (c1, c2)),
                 currency="EUR",
                 amount=Decimal("2.01"),
                 evidence=(c1, c2),
@@ -1519,7 +1577,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(self.cite,),
@@ -1552,7 +1610,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
                 certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
                 title="Ok",
-                summary="Observation uncertain note",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, (self.cite,)
+                ),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(self.cite,),
@@ -1602,7 +1662,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("24.00"),
                 evidence=(self.cite,),
@@ -1649,7 +1709,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("24.00"),
                 evidence=(self.cite,),
@@ -1702,7 +1762,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite, cite2)),
                 currency="EUR",
                 amount=Decimal("99.00"),
                 evidence=(self.cite, cite2),
@@ -1745,7 +1805,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("99.00"),
                 evidence=(self.cite,),
@@ -1786,7 +1846,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("99.00"),
                 evidence=(self.cite,),
@@ -1819,7 +1879,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("99.00"),
                 evidence=(self.cite,),
@@ -1852,7 +1912,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("99.00"),
                 evidence=(self.cite,),
@@ -1889,7 +1949,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="USD",
                 amount=Decimal("12.00"),
                 evidence=(self.cite,),  # EUR
@@ -1926,7 +1986,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(self.cite,),
@@ -1977,7 +2037,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         *,
         finding_id: str,
         title: str = "Ok",
-        summary: str = "Observation",
+        summary: str | None = None,
         expression: str = "observation note",
         step_label: str = "note",
         labels: tuple[str, ...] = ("observation",),
@@ -1985,12 +2045,17 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         evidence: tuple[EvidenceCitation, ...] | None = None,
     ) -> Finding:
         cites = evidence if evidence is not None else (self.cite,)
+        summary_v = (
+            summary
+            if summary is not None
+            else render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, cites)
+        )
         return make_finding(
             finding_id=finding_id,
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=certainty,
             title=title,
-            summary=summary,
+            summary=summary_v,
             currency="EUR",
             amount=None,
             evidence=cites,
@@ -2018,17 +2083,22 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         amount: Decimal,
         cite: EvidenceCitation,
         title: str = "Ok",
-        summary: str = "Observation",
+        summary: str | None = None,
         expression: str | None = None,
         certainty: str = CERTAINTY_OBSERVED,
     ) -> Finding:
         expr = expression if expression is not None else f"{amount} = {amount}"
+        summary_v = (
+            summary
+            if summary is not None
+            else render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,))
+        )
         return make_finding(
             finding_id=finding_id,
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=certainty,
             title=title,
-            summary=summary,
+            summary=summary_v,
             currency="EUR",
             amount=amount,
             evidence=(cite,),
@@ -2171,15 +2241,14 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
 
     def test_p3c_dates_versions_ids_are_not_money(self) -> None:
         """P3-C: dates are not money; version/id shapes extract empty then digit-gate."""
-        for finding_id, title, summary in (
-            ("finding-p3c-dot-date", "Ok", "dated 12.11.2024"),
-            ("finding-p3c-slash-date", "Ok", "dated 12/11/2024"),
-            ("finding-p3c-iso-date", "Ok", "dated 2024-11-12"),
+        for finding_id, title in (
+            ("finding-p3c-dot-date", "dated 12.11.2024"),
+            ("finding-p3c-slash-date", "dated 12/11/2024"),
+            ("finding-p3c-iso-date", "dated 2024-11-12"),
         ):
             ok = self._amountless_note(
                 finding_id=finding_id,
                 title=title,
-                summary=summary,
             )
             self.assertIsNone(ok.amount)
 
@@ -2237,7 +2306,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         *,
         finding_id: str,
         title: str = "Possible match (uncertain)",
-        summary: str = "Merchant match is uncertain; confirm before acting.",
+        summary: str | None = None,
         expression: str | None = None,
         labels: tuple[str, ...] | None = None,
         step_label: str = "candidate row note",
@@ -2252,12 +2321,19 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             "estimate",
             "observation",
         )
+        summary_v = (
+            summary
+            if summary is not None
+            else render_finding_summary(
+                SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, (self.cite,)
+            )
+        )
         return make_finding(
             finding_id=finding_id,
             kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
             certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
             title=title,
-            summary=summary,
+            summary=summary_v,
             currency="EUR",
             amount=Decimal("12.00"),
             evidence=(self.cite,),
@@ -2291,9 +2367,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
             self._uncertain_amount_finding(
                 finding_id="finding-umm-summary-smuggle",
-                summary="Likely about 999.00 in total; match uncertain.",
+                summary="Likely total EUR 999.00",
             )
-        self.assertIn("money figure", str(summary_ctx.exception).lower())
+        self.assertIn("template", str(summary_ctx.exception).lower())
         _assert_exc_amount_free(self, summary_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
@@ -2321,7 +2397,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         ok = self._uncertain_amount_finding(
             finding_id="finding-umm-hedge-ok",
             title="Likely match for Streamlight (uncertain)",
-            summary="Possibly the same merchant; confirm before acting.",
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, (self.cite,)
+            ),
             expression="uncertain match -> 12.00 EUR",
         )
         self.assertEqual(ok.certainty, CERTAINTY_UNCERTAIN_MERCHANT_MATCH)
@@ -2363,7 +2441,6 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             self._amountless_note(
                 finding_id="finding-signed-id-ok",
                 title="charge-99.00",
-                summary="Observation",
             )
         self.assertIn("residual digit", str(id_ctx.exception).lower())
 
@@ -2635,7 +2712,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                         kind=FINDING_KIND_MONTHLY_TOTAL,
                         certainty=CERTAINTY_OBSERVED,
                         title=title,
-                        summary="Observation",
+                        summary=render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (cite,)),
                         currency="EUR",
                         amount=None,
                         evidence=(cite,),
@@ -2662,7 +2739,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Paid EUR 12.00",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (cite,)),
             currency="EUR",
             amount=None,
             evidence=(cite,),
@@ -2828,7 +2905,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title=title,
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (cite,)),
             currency="EUR",
             amount=None,
             evidence=(cite,),
@@ -2922,7 +2999,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         *,
         finding_id: str,
         title: str = "Ok",
-        summary: str = "Observation",
+        summary: str | None = None,
         amount: Decimal = Decimal("12.00"),
         evidence: tuple[EvidenceCitation, ...] | None = None,
         steps: tuple[CalculationStep, ...] | None = None,
@@ -2945,12 +3022,17 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             ),
         )
         expr = expression if expression is not None else f"{amount} = {amount}"
+        summary_v = (
+            summary
+            if summary is not None
+            else render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, cites)
+        )
         return make_finding(
             finding_id=finding_id,
             kind=kind,
             certainty=certainty,
             title=title,
-            summary=summary,
+            summary=summary_v,
             currency=currency,
             amount=amount,
             evidence=cites,
@@ -3696,7 +3778,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             kind=FINDING_KIND_MERCHANT_OBSERVATION,
             certainty=CERTAINTY_OBSERVED,
             title="Ok",
-            summary="Observation",
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE, cites
+            ),
             currency="EUR",
             amount=None,
             evidence=cites,
@@ -3727,7 +3811,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             kind=FINDING_KIND_MONTHLY_TOTAL,
             certainty=CERTAINTY_OBSERVED,
             title="Ok",
-            summary="Observation",
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
             currency="EUR",
             amount=Decimal("12.00"),
             evidence=(self.cite,),
@@ -3857,7 +3941,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="Ok",
-                summary="Observation",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)),
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(self.cite,),
@@ -4184,7 +4268,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text in false_eqs:
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4295,7 +4378,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text in false_chains:
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4309,7 +4391,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    self.assertIn("equation", str(ctx.exception).lower())
+                    msg = str(ctx.exception).lower()
+                    if field == "summary":
+                        self.assertIn("template", msg)
+                    else:
+                        self.assertIn("equation", msg)
         for title in (
             "€12.00 + €18.00 + €9.00 = €39.00",
             "(€12.00 + €18.00 + €9.00 = €39.00)",
@@ -4347,7 +4433,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4383,7 +4468,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4441,7 +4525,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4470,7 +4553,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4509,7 +4591,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4573,7 +4654,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4634,7 +4714,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4689,7 +4768,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4833,7 +4911,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -4935,7 +5012,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -5139,7 +5215,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text in refuse:
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -5153,7 +5228,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    self.assertIn("total", str(ctx.exception).lower())
+                    msg = str(ctx.exception).lower()
+                    if field == "summary":
+                        self.assertIn("template", msg)
+                    else:
+                        self.assertIn("total", msg)
 
     def test_p2_total_label_colon_still_binds(self) -> None:
         """P2/P3: ``Total:`` / ``Total::`` / ``Total [€12]`` still bind."""
@@ -5656,7 +5735,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         base = self._solo(
             finding_id="finding-codex-qa-base",
             title="November charges",
-            summary="Observation",
             amount=Decimal("39.00"),
             evidence=cafe_cites,
             expression="12.00 + 18.00 + 9.00 = 39.00",
@@ -5773,7 +5851,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(refuse_merchant=text):
                 with self.assertRaises(OnlyWhenFindingError):
                     _check(text, merchants=merchants)
-        accept = (
+        # Former free-text ACCEPT strings are now template-only REFUSE.
+        former_accept = (
             "€12.00 + €18.00 + €9.00 equals €39.00",
             "12 + 18 + 9 = 39",
             "Total: €39.00",
@@ -5790,10 +5869,16 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "We used Cafe Alba Inc. Total: €39.00.",
             "Observed on 03/11/2026 at Cafe Alba for €12.00",
             "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
+            "Total Foods: €12.00",
+            "The Total Shop Ltd: €12.00",
+            "Alba Ltd: €12.00",
+            "Alba S.A.: €12.00",
+            "Alba & Co.: €12.00",
         )
-        for text in accept:
-            with self.subTest(ok=text):
-                _check(text)
+        for text in former_accept:
+            with self.subTest(refuse_former_accept=text):
+                with self.assertRaises(OnlyWhenFindingError):
+                    _check(text)
         with self.subTest(ok="default builder summary"):
             november = build_november_total_finding(
                 _november_charges(),
@@ -5802,28 +5887,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             serialize_finding(
                 dataclasses.replace(november, summary=november.summary)
             )
-        with self.subTest(ok="Total Foods: €12.00"):
-            _check(
-                "Total Foods: €12.00",
-                merchants=("Total Foods", "Northline Transit", "Streamlight Media"),
-            )
-        with self.subTest(ok="The Total Shop Ltd: €12.00"):
-            _check(
-                "The Total Shop Ltd: €12.00",
-                merchants=(
-                    "The Total Shop Ltd",
-                    "Northline Transit",
-                    "Streamlight Media",
-                ),
-            )
-        # Ordinary merchants with company suffixes stay line-item ACCEPT.
-        for text, merchants in (
-            ("Alba Ltd: €12.00", ("Alba Ltd", "Northline Transit", "Streamlight Media")),
-            ("Alba S.A.: €12.00", ("Alba S.A.", "Northline Transit", "Streamlight Media")),
-            ("Alba & Co.: €12.00", ("Alba & Co.", "Northline Transit", "Streamlight Media")),
-        ):
-            with self.subTest(ok_merchant=text):
-                _check(text, merchants=merchants)
         # P3-10: length before schema path echo.
         with self.assertRaises(OnlyWhenFindingError) as path_ctx:
             EvidenceCitation(
@@ -5855,7 +5918,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     "kind": FINDING_KIND_MONTHLY_TOTAL,
                     "certainty": CERTAINTY_OBSERVED,
                     "title": "Ok",
-                    "summary": "Observation",
+                    "summary": (
+                        "Observed total €12.00. Observation only - "
+                        "not a savings claim."
+                    ),
                     "currency": "EUR",
                     "amount": "123456789012345678901234567.89",
                     "labels": ["observation"],
@@ -5888,272 +5954,204 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         self.assertNotIn("123456789012345678901234567", str(dict_ctx.exception))
         self.assertIsNone(dict_ctx.exception.__cause__)
 
-    def test_p2_unknown_merchant_attribution_connector_corpus(self) -> None:
-        """Cued-strict + whole-field scan: P1/P2 refuse; KEEP/P3 accept."""
+    def test_summary_template_only_corpus(self) -> None:
+        """Finding.summary is template-only: allowed surfaces ACCEPT, free text REFUSE."""
         november = build_november_total_finding(
             _november_charges(),
             source_relpath=self.source,
         )
-
-        def _check(summary: str) -> None:
-            serialize_finding(dataclasses.replace(november, summary=summary))
-
-        rows = (
-            # P1: allowlist / count-noun smuggling in cued positions.
-            ("REFUSE", "€12.00 at Team"),
-            ("REFUSE", "€12.00 at The Order"),
-            ("REFUSE", "€12.00 to Fine Look Ltd"),
-            ("REFUSE", "€12.00 at Statement Inc."),
-            ("REFUSE", "€12.00 at Balance"),
-            ("REFUSE", "€12.00 at Audit Co."),
-            ("REFUSE", "€12.00 at Version Two"),
-            ("REFUSE", "€12.00 via Next"),
-            ("REFUSE", "€12.00 at Use"),
-            ("REFUSE", "€12.00 at Steps"),
-            ("REFUSE", "€12.00 at Card"),
-            ("REFUSE", "€12.00 at Merchant"),
-            ("REFUSE", "€12.00 at Invoice"),
-            ("REFUSE", "€12.00 at Form"),
-            # P2: whole-field scan closes window / sentence escape.
-            ("REFUSE", "€12.00 " + ("here " * 30) + "Acme"),
-            ("REFUSE", "€12.00 here. Acme follows later."),
-            # Proximity / bare / abbrev / semicolon / of (ed7f2e3 review).
-            ("REFUSE", "Acme Corp. charged €12.00"),
-            ("REFUSE", "€12.00 went to Acme"),
-            ("REFUSE", "€12.00 paid out to Acme"),
-            ("REFUSE", "€12.00 sent to Acme"),
-            ("REFUSE", "€12.00 given to Acme"),
-            ("REFUSE", "went to Acme €12.00"),
-            ("REFUSE", "€12.00; Acme"),
-            ("REFUSE", "Acme; €12.00"),
-            ("REFUSE", "€12.00 of Acme"),
-            ("REFUSE", "Acme €12.00"),
-            ("REFUSE", "€12.00 Acme"),
-            ("REFUSE", "Acme's €12.00"),
-            # Earlier connector / case matrix.
-            ("REFUSE", "€12.00 at acme corp"),
-            ("REFUSE", "€12.00 via Acme"),
-            ("REFUSE", "€12.00 to Acme"),
-            ("REFUSE", "€12.00 @ Acme"),
-            ("REFUSE", "Acme Corp, €12.00"),
-            ("REFUSE", "€12.00 by acme"),
-            ("REFUSE", "acme - €12.00"),
-            ("REFUSE", "acme (€12.00)"),
-            ("REFUSE", "€12.00 — Acme"),
-            ("REFUSE", "spent €12.00 at acme"),
-            ("REFUSE", "€12.00 at ACME CORP"),
-            ("REFUSE", "€12.00 at Cafe Alba and €18.00 at acme"),
-            ("REFUSE", "€12.00 from Acme Corp"),
-            ("REFUSE", "paid Acme Corp €12.00"),
-            ("REFUSE", "Acme Corp charged €12.00"),
-            ("REFUSE", "€12.00 at Northline"),
-            ("REFUSE", "€39.00 at Acme Corp"),
-            ("REFUSE", "€18.00 at Cafe Alba"),
-            ("REFUSE", "Total: €12.00"),
-            ("REFUSE", "€39 in total. Cafe Alba €12.00. Overall ok."),
-            ("REFUSE", "OrderID: 42"),
-            ("REFUSE", "Invoice #365"),
-            ("REFUSE", "12 + 18 + 9 equals 2 times 39"),
-            ("REFUSE", "€12.00 + €18.00 + €9.00 != €39.00"),
-            ("REFUSE", "12 + 18 + 9 is less than 39"),
-            ("REFUSE", "Paid 12.00 (USD)"),
-            ("REFUSE", "USD: 12.00"),
-            ("REFUSE", "Verified savings of €4"),
-            # P3 natural + multi-merchant breakdown ACCEPT.
-            (
-                "ACCEPT",
-                "Your November spend across 3 subscriptions came to €39.00, "
-                "mostly Cafe Alba.",
-            ),
-            (
-                "ACCEPT",
-                "Cafe Alba €12.00, Northline Transit €18.00 and "
-                "Streamlight Media €9.00, €39.00 total.",
-            ),
-            # Decided KEEP accepts.
-            ("ACCEPT", "Cafe Alba €12.00"),
-            ("ACCEPT", "€12.00 at cafe alba"),
-            ("ACCEPT", "Paid Cafe Alba €12.00"),
-            ("ACCEPT", "€12.00 at Cafe Alba"),
-            ("ACCEPT", "cafe alba: €12.00"),
-            ("ACCEPT", "On Monday €12.00 at Cafe Alba"),
-            ("ACCEPT", "In November, €39.00 total"),
-            ("ACCEPT", "Total: €39.00"),
-            ("ACCEPT", "Total €39.00 across 3 charges"),
-            ("ACCEPT", "€12.00 + €18.00 + €9.00 equals €39.00"),
-            ("ACCEPT", "12 + 18 + 9 = 39"),
-            ("ACCEPT", "We used Cafe Alba Inc. Total: €39.00."),
-            ("ACCEPT", "Observed on 03/11/2026 at Cafe Alba for €12.00"),
-            ("ACCEPT", "Cafe Alba charged €12.00. Overall the receipts look fine."),
-            (
-                "ACCEPT",
-                "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
-            ),
-            ("ACCEPT", november.summary),
+        allowed = allowed_finding_summaries(november)
+        self.assertEqual(len(allowed), 6)
+        expected_kinds = (
+            SUMMARY_TEMPLATE_TOTAL_ONLY,
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT,
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP,
+            SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN,
+            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+            SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
         )
-        for expect, text in rows:
-            with self.subTest(expect=expect, text=text):
-                if expect == "ACCEPT":
-                    _check(text)
-                else:
-                    with self.assertRaises(OnlyWhenFindingError):
-                        _check(text)
-        # Allowlist stays trimmed; cued exceptions stay tiny and explicit.
-        from runspecimen.onlywhen_findings import (
-            _PROSE_CUED_NON_MERCHANT_OBJECTS,
-            _PROSE_MERCHANT_NON_MERCHANT_WORDS,
-            _prose_token_is_allowlisted,
-        )
-
-        self.assertIsInstance(_PROSE_MERCHANT_NON_MERCHANT_WORDS, frozenset)
-        self.assertIsInstance(_PROSE_CUED_NON_MERCHANT_OBJECTS, frozenset)
-        for required in (
-            "november",
-            "monday",
-            "total",
-            "charges",
-            "observed",
-            "three",
-            "cited",
-            "across",
-            "paid",
-            "charged",
-            "used",
-            "equals",
-            "spend",
-            "spent",
-            "came",
-            "mostly",
-            "mainly",
-            "largely",
-            "your",
-            "subscription",
-            "subscriptions",
-        ):
-            self.assertIn(required, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
-        for banned in (
-            "foods",
-            "shop",
-            "acme",
-            "alba",
-            "cafe",
-            "northline",
-            "team",
-            "fine",
-            "look",
-            "audit",
-            "next",
-            "steps",
-            "use",
-            "title",
-            "version",
-            "schema",
-            "label",
-            "statement",
-            "balance",
-            "candidate",
-            "well",
-            "number",
-            "numbers",
-        ):
-            self.assertNotIn(banned, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
-            self.assertFalse(
-                _prose_token_is_allowlisted(banned),
-                msg=f"{banned!r} must not be allowlisted",
-            )
-        # Count nouns / rate / invoice / row stay on the non-cued allowlist but
-        # never on the cued-position exception set (``€12.00 at Card``).
-        for count_noun in (
-            "card",
-            "cards",
-            "item",
-            "items",
-            "merchant",
-            "merchants",
-            "subscription",
-            "subscriptions",
-            "rate",
-            "rates",
-            "invoice",
-            "invoices",
-            "order",
-            "orders",
-            "row",
-            "rows",
-            "due",
-            "form",
-            "forms",
-        ):
-            self.assertIn(count_noun, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
-            self.assertNotIn(count_noun, _PROSE_CUED_NON_MERCHANT_OBJECTS)
-        for required in (
-            "total",
-            "sum",
-            "charges",
-            "charge",
-            "november",
-            "monday",
-        ):
-            self.assertIn(required, _PROSE_CUED_NON_MERCHANT_OBJECTS)
-        for banned in ("team", "card", "merchant", "invoice", "order", "form"):
-            self.assertNotIn(banned, _PROSE_CUED_NON_MERCHANT_OBJECTS)
-        # Evidence merchant swaps for dotted / Total* line items.
-        def _check_merchants(summary: str, merchants: tuple[str, ...]) -> None:
-            cites = list(november.evidence)
-            for index, alias in enumerate(merchants):
-                cites[index] = dataclasses.replace(
-                    cites[index], merchant_alias=alias
+        for kind in expected_kinds:
+            rendered = render_finding_summary(kind, november.evidence)
+            with self.subTest(accept_template=kind):
+                self.assertIn(rendered, allowed)
+                serialize_finding(
+                    dataclasses.replace(november, summary=rendered)
                 )
-            finding = dataclasses.replace(
-                november, evidence=tuple(cites), summary=summary
-            )
-            serialize_finding(finding)
+                # Whitespace / NFKC-equivalent surfaces still match.
+                spaced = "  " + rendered.replace(" ", "  ") + "  "
+                serialize_finding(
+                    dataclasses.replace(november, summary=spaced)
+                )
+                # Any single-character content change refuses.
+                tweaked = rendered[:-1] + ("X" if rendered[-1] != "X" else "Y")
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    serialize_finding(
+                        dataclasses.replace(november, summary=tweaked)
+                    )
+                self.assertIn("template", str(ctx.exception).lower())
 
-        for text, merchants, expect in (
-            (
-                "Total Foods: €12.00",
-                ("Total Foods", "Northline Transit", "Streamlight Media"),
-                "ACCEPT",
+        # Renamed-merchant variant: every template for the new evidence ACCEPT.
+        renamed_merchants = (
+            "Total Foods",
+            "Northline Transit",
+            "Streamlight Media",
+        )
+        renamed_cites = tuple(
+            dataclasses.replace(cite, merchant_alias=alias)
+            for cite, alias in zip(november.evidence, renamed_merchants)
+        )
+        # Replace summary + evidence together so step labels that still name
+        # the original merchants are not re-validated against the new set
+        # before we swap the summary onto a money-free template surface.
+        renamed_summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY, renamed_cites
+        )
+        renamed_steps = tuple(
+            dataclasses.replace(
+                step,
+                label=(
+                    f"{alias} ({cite.date})"
+                    if step.op == "addend" and index < len(renamed_merchants)
+                    else step.label
+                ),
+            )
+            for index, (step, alias, cite) in enumerate(
+                zip(
+                    november.calculation.steps[:-1],
+                    renamed_merchants,
+                    renamed_cites,
+                )
+            )
+        ) + (november.calculation.steps[-1],)
+        renamed = dataclasses.replace(
+            november,
+            evidence=renamed_cites,
+            summary=renamed_summary,
+            calculation=dataclasses.replace(
+                november.calculation, steps=renamed_steps
             ),
-            (
-                "The Total Shop Ltd: €12.00",
-                ("The Total Shop Ltd", "Northline Transit", "Streamlight Media"),
-                "ACCEPT",
-            ),
-            (
-                "Alba S.A.: €12.00",
-                ("Alba S.A.", "Northline Transit", "Streamlight Media"),
-                "ACCEPT",
-            ),
-            (
-                "Alba & Co.: €12.00",
-                ("Alba & Co.", "Northline Transit", "Streamlight Media"),
-                "ACCEPT",
-            ),
-            (
-                "Sum S.A.: €12.00",
-                ("Sum S.A.", "Northline Transit", "Streamlight Media"),
-                "REFUSE",
-            ),
-            (
-                "Total & Co.: €12.00",
-                ("Total & Co.", "Northline Transit", "Streamlight Media"),
-                "REFUSE",
-            ),
-            # Wrong amounts on a true multi-merchant breakdown still refuse.
-            (
-                "Cafe Alba €18.00, Northline Transit €12.00 and "
-                "Streamlight Media €9.00, €39.00 total.",
-                ("Cafe Alba", "Northline Transit", "Streamlight Media"),
-                "REFUSE",
-            ),
-        ):
-            with self.subTest(merchant_swap=text, expect=expect):
-                if expect == "ACCEPT":
-                    _check_merchants(text, merchants)
-                else:
-                    with self.assertRaises(OnlyWhenFindingError):
-                        _check_merchants(text, merchants)
+            title="November charges total €39.00",
+        )
+        renamed_allowed = allowed_finding_summaries(renamed)
+        for summary in renamed_allowed:
+            with self.subTest(renamed_accept=summary[:48]):
+                serialize_finding(
+                    dataclasses.replace(renamed, summary=summary)
+                )
+        # Merchant-bearing template from original evidence refuses when renamed.
+        original_breakdown = render_finding_summary(
+            SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, november.evidence
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            serialize_finding(
+                dataclasses.replace(renamed, summary=original_breakdown)
+            )
+
+        refuse = (
+            # Latest review holes + prior free-text must-refuse / former ACCEPT.
+            "€39.00, mostly acme",
+            "Order Co",
+            "Amount Ltd",
+            "Rate Card €12.00",
+            "Your November spend across 3 subscriptions came to €39.00, "
+            "mostly Cafe Alba.",
+            "€12.00 at Team",
+            "€12.00 at The Order",
+            "€12.00 to Fine Look Ltd",
+            "€12.00 at Statement Inc.",
+            "€12.00 at Balance",
+            "€12.00 at Audit Co.",
+            "€12.00 at Version Two",
+            "€12.00 via Next",
+            "€12.00 at Use",
+            "€12.00 at Steps",
+            "€12.00 at Card",
+            "€12.00 at Merchant",
+            "€12.00 at Invoice",
+            "€12.00 at Form",
+            "€12.00 " + ("here " * 30) + "Acme",
+            "€12.00 here. Acme follows later.",
+            "Acme Corp. charged €12.00",
+            "€12.00 went to Acme",
+            "€12.00 paid out to Acme",
+            "€12.00 sent to Acme",
+            "€12.00 given to Acme",
+            "went to Acme €12.00",
+            "€12.00; Acme",
+            "Acme; €12.00",
+            "€12.00 of Acme",
+            "Acme €12.00",
+            "€12.00 Acme",
+            "Acme's €12.00",
+            "€12.00 at acme corp",
+            "€12.00 via Acme",
+            "€12.00 to Acme",
+            "€12.00 @ Acme",
+            "Acme Corp, €12.00",
+            "€12.00 by acme",
+            "acme - €12.00",
+            "acme (€12.00)",
+            "€12.00 — Acme",
+            "spent €12.00 at acme",
+            "€12.00 at ACME CORP",
+            "€12.00 at Cafe Alba and €18.00 at acme",
+            "€12.00 from Acme Corp",
+            "paid Acme Corp €12.00",
+            "Acme Corp charged €12.00",
+            "€12.00 at Northline",
+            "€39.00 at Acme Corp",
+            "€18.00 at Cafe Alba",
+            "Total: €12.00",
+            "€39 in total. Cafe Alba €12.00. Overall ok.",
+            "OrderID: 42",
+            "Invoice #365",
+            "12 + 18 + 9 equals 2 times 39",
+            "€12.00 + €18.00 + €9.00 != €39.00",
+            "12 + 18 + 9 is less than 39",
+            "Paid 12.00 (USD)",
+            "USD: 12.00",
+            "Verified savings of €4",
+            "€12.00 + €18.00 + €9.00 equals €39.00",
+            "12 + 18 + 9 = 39",
+            "Total: €39.00",
+            "Total Foods: €12.00",
+            "Cafe Alba €12.00",
+            "€12.00 at Cafe Alba",
+            "Paid Cafe Alba €12.00",
+            "Total €39.00 across 3 charges",
+            "In November, €39.00 total",
+            "On Monday €12.00 at Cafe Alba",
+            "We used Cafe Alba Inc. Total: €39.00.",
+            "Observed on 03/11/2026 at Cafe Alba for €12.00",
+            "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
+            "Sum S.A.: €12.00",
+            "Total & Co.: €12.00",
+            "Cafe Alba €18.00, Northline Transit €12.00 and "
+            "Streamlight Media €9.00, €39.00 total.",
+        )
+        for text in refuse:
+            with self.subTest(refuse=text):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    serialize_finding(
+                        dataclasses.replace(november, summary=text)
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "template" in msg
+                    or "money" in msg
+                    or "merchant" in msg
+                    or "digit" in msg
+                    or "currency" in msg
+                    or "equation" in msg
+                    or "savings" in msg
+                    or "total" in msg,
+                    msg=str(ctx.exception),
+                )
+        # Exact per-merchant breakdown template still ACCEPT.
+        breakdown = render_finding_summary(
+            SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, november.evidence
+        )
+        serialize_finding(dataclasses.replace(november, summary=breakdown))
 
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""
@@ -6243,7 +6241,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text in refuse:
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -6257,7 +6254,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    self.assertIn("total", str(ctx.exception).lower())
+                    msg = str(ctx.exception).lower()
+                    if field == "summary":
+                        self.assertIn("template", msg)
+                    else:
+                        self.assertIn("total", msg)
         ok = self._solo(
             finding_id="finding-p2-postfix-ok",
             title="€39 in total",
@@ -7231,7 +7232,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text in refuse:
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -7246,17 +7246,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             **kwargs,
                         )
                     msg = str(ctx.exception).lower()
-                    self.assertTrue(
-                        "adjacent" in msg
-                        or "list" in msg
-                        or "connector" in msg
-                        or "equation" in msg,
-                        msg=str(ctx.exception),
-                    )
+                    if field == "summary":
+                        self.assertIn("template", msg)
+                    else:
+                        self.assertTrue(
+                            "adjacent" in msg
+                            or "list" in msg
+                            or "connector" in msg
+                            or "equation" in msg,
+                            msg=str(ctx.exception),
+                        )
         ok_text = "€12.00 at Cafe Alba and €18.00 at Northline Transit"
         for field, kwargs in (
             ("title", {"title": ok_text}),
-            ("summary", {"summary": ok_text}),
             ("labels", {"labels": (ok_text,)}),
         ):
             with self.subTest(ok_field=field):
@@ -7270,6 +7272,18 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     **kwargs,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        with self.subTest(refuse_summary=ok_text):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                self._solo(
+                    finding_id="finding-e1-summary-refuse",
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                    summary=ok_text,
+                )
+            self.assertIn("template", str(ctx.exception).lower())
 
     def test_e2_list_leading_label_and_trailing_period(self) -> None:
         """E2: optional leading label and trailing period around lists."""
@@ -7277,7 +7291,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         text = "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit."
         for field, kwargs in (
             ("title", {"title": text}),
-            ("summary", {"summary": text}),
             ("labels", {"labels": (text,)}),
         ):
             with self.subTest(field=field):
@@ -7291,6 +7304,18 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     **kwargs,
                 )
                 self.assertEqual(ok.amount, Decimal("39.00"))
+        with self.subTest(refuse_summary=text):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                self._solo(
+                    finding_id="finding-e2-summary-refuse",
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression="12.00 + 18.00 + 9.00 = 39.00",
+                    result_amount=Decimal("39.00"),
+                    steps=steps,
+                    summary=text,
+                )
+            self.assertIn("template", str(ctx.exception).lower())
 
     def test_e3_merchant_names_with_lexicon_words_or_digits(self) -> None:
         """E3: mask evidence merchant spans before lexicon/digit checks."""
@@ -7324,7 +7349,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         text = "€12.00 at Total Foods and €18.00 at Shop 99"
         for field, kwargs in (
             ("title", {"title": text}),
-            ("summary", {"summary": text}),
             ("labels", {"labels": (text,)}),
         ):
             with self.subTest(field=field):
@@ -7361,7 +7385,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
@@ -7375,7 +7398,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    self.assertIn("count", str(ctx.exception).lower())
+                    msg = str(ctx.exception).lower()
+                    if field == "summary":
+                        self.assertIn("template", msg)
+                    else:
+                        self.assertIn("count", msg)
         for text in (
             "3 charges totalling €39.00",
             "Total €39.00 across 3 charges",
@@ -7409,7 +7436,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         ):
             for field, kwargs in (
                 ("title", {"title": text}),
-                ("summary", {"summary": text}),
                 ("labels", {"labels": (text,)}),
             ):
                 with self.subTest(field=field, text=text):
