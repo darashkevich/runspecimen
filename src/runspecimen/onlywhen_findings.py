@@ -12,34 +12,35 @@ merchant). Fabricated row ids or mismatched amounts fail closed. Workspace
 CSV loads reuse ``onlywhen_snapshots.read_workspace_relpath_bytes`` via
 ``onlywhen_csv`` (held dir fds, ``O_NOFOLLOW``).
 
-Finding summary (template-only)
--------------------------------
-``Finding.summary`` is **not** free text. It must equal (after NFKC +
-whitespace normalization) one of ``allowed_finding_summaries(finding)``,
-each rendered only from cited evidence values via
-``render_finding_summary``. Builders must emit summaries through those
-templates. Existing prose money / merchant binders still run afterward as
-defense in depth; they do not authorize free-text summaries.
+Finding claim fields (template-only)
+------------------------------------
+``Finding.summary``, ``Finding.title``, ``calculation.expression``, and
+each ``calculation.steps[].label`` are **not** free text. Each must equal
+(after NFKC + whitespace normalization) a surface from the closed
+evidence-derived renderer for that field. ``Finding.labels`` is a closed
+enum vocabulary (no money / merchant text). Evidence ``merchant_alias``
+values are validated at citation construction so they cannot inject
+template punctuation or keywords. Builders must emit claim fields through
+the renderers. Existing prose money / merchant binders still run afterward
+as defense in depth; they do not authorize free-text claim fields.
 
 Prose / serializer gate
 -----------------------
-Free-text prose (title, labels, calculation expression / step labels) is
-**allowlisted** after NFKC to ASCII printable, the euro and pound signs,
-and Latin-1 Supplement / Latin Extended-A **letters**. Disallowed scripts
-and symbol sets fail closed. An alphanumeric **skeleton** check (kept on
-top) refuses banned claim phrases such as \"verified savings\", including
-when split across fields. Joint checks (construct / serialize /
-deserialize): (1) each non-evidence string alone; (2) full payload-walk
-concat; (3) prose-only concat in **canonical render order**
-(``finding_id``, ``title``, ``summary``, ``labels``, ``expression``, step
-labels) plus every contiguous sliding window of that list; (4) ordered
+Template / enum claim fields still pass through the allowlist + alphanumeric
+**skeleton** check (defense in depth) so banned claim phrases such as
+\"verified savings\" refuse even when split across fields. Joint checks
+(construct / serialize / deserialize): (1) each non-evidence string alone;
+(2) full payload-walk concat; (3) prose-only concat in **canonical render
+order** (``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
+step labels) plus every contiguous sliding window of that list; (4) ordered
 pairs over the payload-walk strings **in both concat directions**.
 Renderers must display prose in that canonical order. Reassembly across
 3+ non-adjacent, out-of-render-order fields is an accepted residual.
 Mentions such as \"Not verified savings\" are intentionally refused.
 Digits-for-letters obfuscation is a documented non-goal. Evidence-derived
 citation strings (merchant names, dates, row ids) are exempt from the
-allowlist because they are bound to source rows and are not free prose.
+allowlist because they are bound to source rows and are not free prose;
+merchant aliases still fail closed on template-injection shapes.
 
 Parser-independent digit allowlist (prose money backstop)
 ---------------------------------------------------------
@@ -228,6 +229,48 @@ KNOWN_CERTAINTIES = frozenset(
 LABEL_UNCERTAIN_MERCHANT_MATCH = "uncertain_merchant_match"
 LABEL_ESTIMATE = "estimate"
 LABEL_OBSERVATION = "observation"
+LABEL_CITED_ROWS = "cited_rows"
+KNOWN_FINDING_LABELS = frozenset(
+    {
+        LABEL_UNCERTAIN_MERCHANT_MATCH,
+        LABEL_ESTIMATE,
+        LABEL_OBSERVATION,
+        LABEL_CITED_ROWS,
+    }
+)
+
+# Merchant-alias template-injection gate (evidence ingestion / Finding).
+_MAX_MERCHANT_ALIAS_CHARS = 80
+_ALIAS_FORBIDDEN_CHARS = frozenset({";", ":", "(", ")", "=", "+"})
+_ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
+    "top merchant",
+    "observation only",
+)
+_ALIAS_FORBIDDEN_TOKENS = frozenset({"total", "savings"})
+_ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
+_ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
+    r"(?:usd|eur|gbp|jpy|inr|krw)\s*\d", re.IGNORECASE
+)
+_ALIAS_CURRENCY_SYMBOLS = frozenset("€$£¥₹₩")
+
+# Closed title template kinds.
+TITLE_TEMPLATE_MONTHLY_OBSERVED = "monthly_observed_total"
+TITLE_TEMPLATE_OBSERVED_TOTAL = "observed_total"
+TITLE_TEMPLATE_CITED_ROWS = "cited_rows"
+TITLE_TEMPLATE_UNCERTAIN_MATCH = "uncertain_match"
+TITLE_TEMPLATE_MERCHANT_OBSERVATION = "merchant_observation"
+KNOWN_TITLE_TEMPLATE_KINDS = frozenset(
+    {
+        TITLE_TEMPLATE_MONTHLY_OBSERVED,
+        TITLE_TEMPLATE_OBSERVED_TOTAL,
+        TITLE_TEMPLATE_CITED_ROWS,
+        TITLE_TEMPLATE_UNCERTAIN_MATCH,
+        TITLE_TEMPLATE_MERCHANT_OBSERVATION,
+    }
+)
+
+# Closed note-step label for uncertain findings.
+STEP_LABEL_UNCERTAIN_MERCHANT_MATCH = "Uncertain merchant match"
 
 # Human-readable forbidden claim phrases (for error messages).
 _FORBIDDEN_SERIALIZER_PHRASES: tuple[str, ...] = (
@@ -464,7 +507,6 @@ class EvidenceCitation:
             object.__setattr__(self, "source_relpath", normalized)
         for label, value in (
             ("row_id", self.row_id),
-            ("merchant_alias", self.merchant_alias),
             ("date", self.date),
         ):
             if not isinstance(value, str) or not value:
@@ -475,6 +517,11 @@ class EvidenceCitation:
                 raise OnlyWhenFindingError(
                     f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
                 )
+        object.__setattr__(
+            self,
+            "merchant_alias",
+            _assert_merchant_alias_safe(self.merchant_alias),
+        )
         if not isinstance(self.currency, str) or not self.currency:
             raise OnlyWhenFindingError("evidence.currency must be a non-empty string")
         if len(self.currency) > _MAX_STRING_CHARS:
@@ -6318,8 +6365,13 @@ def _assert_finding_invariants(finding: Finding) -> None:
     if finding.amount is not None:
         _require_money_amount(finding.amount, "amount")
     _assert_finding_arithmetic_invariant(finding)
-    # Summary is template-only (fail-closed); binders below are defense in depth.
+    # Claim fields are template/enum-only (fail-closed); binders below are
+    # defense in depth.
     _assert_summary_is_allowed_template(finding)
+    _assert_title_is_allowed_template(finding)
+    _assert_labels_are_allowed_vocabulary(finding)
+    _assert_expression_is_allowed_template(finding)
+    _assert_step_labels_are_allowed_templates(finding)
     _assert_prose_money_figures(finding)
     _assert_finding_prose_gates(finding)
 
@@ -7079,15 +7131,61 @@ def _citation_from_charge(
     )
 
 
-def _normalize_summary_template_surface(text: str) -> str:
-    """NFKC + whitespace collapse for summary template equality."""
+def _normalize_claim_template_surface(text: str) -> str:
+    """NFKC + whitespace collapse for claim-field template equality."""
     if not isinstance(text, str):
-        raise OnlyWhenFindingError("summary must be a string")
+        raise OnlyWhenFindingError("claim text must be a string")
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
+# Alias retained for older call sites / tests.
+def _normalize_summary_template_surface(text: str) -> str:
+    return _normalize_claim_template_surface(text)
+
+
+def _assert_merchant_alias_safe(alias: Any) -> str:
+    """Refuse merchant aliases that can forge claim-template surfaces."""
+    if not isinstance(alias, str) or not alias:
+        raise OnlyWhenFindingError("merchant alias is invalid")
+    if "\x00" in alias:
+        raise OnlyWhenFindingError("merchant alias is invalid")
+    if len(alias) > _MAX_MERCHANT_ALIAS_CHARS:
+        raise OnlyWhenFindingError("merchant alias exceeds max length")
+    for ch in alias:
+        category = unicodedata.category(ch)
+        if category.startswith("C") or ch in _ALIAS_FORBIDDEN_CHARS:
+            raise OnlyWhenFindingError(
+                "merchant alias contains disallowed characters"
+            )
+    folded = unicodedata.normalize("NFKC", alias).casefold()
+    for phrase in _ALIAS_FORBIDDEN_PHRASES:
+        if phrase in folded:
+            raise OnlyWhenFindingError(
+                "merchant alias contains disallowed template text"
+            )
+    tokens = re.findall(r"[a-z0-9]+", folded)
+    for token in tokens:
+        if token in _ALIAS_FORBIDDEN_TOKENS:
+            raise OnlyWhenFindingError(
+                "merchant alias contains disallowed template text"
+            )
+    has_currency_symbol = any(ch in _ALIAS_CURRENCY_SYMBOLS for ch in alias)
+    has_digit = any(ch.isdigit() for ch in alias)
+    if has_currency_symbol and has_digit:
+        raise OnlyWhenFindingError(
+            "merchant alias contains disallowed money surface"
+        )
+    if _ALIAS_MONEY_AMOUNT_RE.search(alias) or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(
+        alias
+    ):
+        raise OnlyWhenFindingError(
+            "merchant alias contains disallowed money surface"
+        )
+    return alias
+
+
 def _format_summary_money(amount: Decimal, currency: str) -> str:
-    """Canonical money surface for summary templates (symbol when known)."""
+    """Canonical money surface for claim templates (symbol when known)."""
     code = currency.upper()
     body = _decimal_str(_quantize_money(amount))
     symbol = _SUMMARY_CURRENCY_CODE_TO_SYMBOL.get(code)
@@ -7098,11 +7196,11 @@ def _format_summary_money(amount: Decimal, currency: str) -> str:
 
 def _summary_evidence_currency(evidence: Sequence[EvidenceCitation]) -> str:
     if not evidence:
-        raise OnlyWhenFindingError("summary templates require cited evidence")
+        raise OnlyWhenFindingError("claim templates require cited evidence")
     currency = evidence[0].currency.upper()
     if any(cite.currency.upper() != currency for cite in evidence):
         raise OnlyWhenFindingError(
-            "summary templates require a single evidence currency"
+            "claim templates require a single evidence currency"
         )
     return currency
 
@@ -7120,6 +7218,14 @@ def _summary_charge_count_noun(count: int) -> str:
 
 def _summary_count_word(count: int) -> str:
     return _SUMMARY_COUNT_WORDS.get(count, str(count))
+
+
+def _summary_cited_rows_noun_phrase(count: int) -> str:
+    """``one cited statement row`` / ``{word} cited statement rows``."""
+    word = _summary_count_word(count)
+    if count == 1:
+        return f"{word} cited statement row"
+    return f"{word} cited statement rows"
 
 
 def _summary_top_merchant_alias(evidence: Sequence[EvidenceCitation]) -> str:
@@ -7141,12 +7247,12 @@ def _summary_shared_month_name(evidence: Sequence[EvidenceCitation]) -> str:
         parsed = _parse_iso_calendar_date(cite.date)
         if parsed is None:
             raise OnlyWhenFindingError(
-                "monthly_total_equation requires ISO calendar evidence dates"
+                "monthly templates require ISO calendar evidence dates"
             )
         months.append((parsed.year, parsed.month))
     if len(set(months)) != 1:
         raise OnlyWhenFindingError(
-            "monthly_total_equation requires one shared evidence year-month"
+            "monthly templates require one shared evidence year-month"
         )
     return calendar.month_name[months[0][1]]
 
@@ -7155,20 +7261,54 @@ def _summary_observation_suffix() -> str:
     return "Observation only - not a savings claim."
 
 
+def _require_evidence_sequence(
+    evidence: Sequence[EvidenceCitation], *, label: str
+) -> tuple[EvidenceCitation, ...]:
+    if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
+        raise OnlyWhenFindingError(f"{label} require cited evidence")
+    if not evidence:
+        raise OnlyWhenFindingError(f"{label} require cited evidence")
+    cites = tuple(evidence)
+    for cite in cites:
+        if not isinstance(cite, EvidenceCitation):
+            raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+    return cites
+
+
+def _aggregate_merchant_amounts(
+    evidence: Sequence[EvidenceCitation],
+) -> list[tuple[str, Decimal]]:
+    """Sum per merchant alias; order by first citation appearance."""
+    totals: dict[str, Decimal] = {}
+    order: list[str] = []
+    for cite in evidence:
+        alias = cite.merchant_alias
+        amount = _quantize_money(cite.amount)
+        if alias not in totals:
+            totals[alias] = amount
+            order.append(alias)
+        else:
+            totals[alias] = _quantize_money(totals[alias] + amount)
+    return [(alias, totals[alias]) for alias in order]
+
+
 def _render_per_merchant_breakdown(
     evidence: Sequence[EvidenceCitation], *, currency: str, total: Decimal
 ) -> str:
     parts = [
-        f"{cite.merchant_alias} {_format_summary_money(cite.amount, currency)}"
-        for cite in evidence
+        f"{alias} {_format_summary_money(amount, currency)}"
+        for alias, amount in _aggregate_merchant_amounts(evidence)
     ]
     total_money = _format_summary_money(total, currency)
+    suffix = _summary_observation_suffix()
     if len(parts) == 1:
-        return f"{parts[0]}, {total_money} total."
-    if len(parts) == 2:
-        return f"{parts[0]} and {parts[1]}, {total_money} total."
-    head = ", ".join(parts[:-1])
-    return f"{head} and {parts[-1]}, {total_money} total."
+        body = f"{parts[0]}, {total_money} total."
+    elif len(parts) == 2:
+        body = f"{parts[0]} and {parts[1]}, {total_money} total."
+    else:
+        head = ", ".join(parts[:-1])
+        body = f"{head} and {parts[-1]}, {total_money} total."
+    return f"{body} {suffix}"
 
 
 def render_finding_summary(
@@ -7184,14 +7324,14 @@ def render_finding_summary(
       ``Observed total {money} across {n} {charge|charges}. Observation only - not a savings claim.``
     * ``total_with_count_and_top``:
       ``Observed total {money} across {n} {charge|charges}; top merchant {alias}. Observation only - not a savings claim.``
-    * ``per_merchant_breakdown``:
-      ``{alias} {money}, … and {alias} {money}, {total} total.``
+    * ``per_merchant_breakdown`` (aggregated per alias, first-cite order):
+      ``{alias} {money}, … and {alias} {money}, {total} total. Observation only - not a savings claim.``
     * ``monthly_total_equation``:
-      ``Observed {Month} total from {word} cited statement rows ({m1} + … = {total}). Observation only - not a savings claim.``
+      ``Observed {Month} total from {one cited statement row|{word} cited statement rows} ({m1} + … = {total}). Observation only - not a savings claim.``
     * ``uncertain_merchant_match``:
       ``Rows resemble {alias}, but the merchant match is uncertain. Labeled estimate/observation only - not a cancellable subscription claim.``
     * ``cited_rows_note`` (amount-less findings):
-      ``Observation of {word} cited statement rows. Observation only - not a savings claim.``
+      ``Observation of {one cited statement row|{word} cited statement rows}. Observation only - not a savings claim.``
     """
     kind_v = _require_str(kind, "summary_template_kind")
     if kind_v not in KNOWN_SUMMARY_TEMPLATE_KINDS:
@@ -7199,30 +7339,23 @@ def render_finding_summary(
             f"unknown summary template kind {kind_v!r}; "
             f"known: {sorted(KNOWN_SUMMARY_TEMPLATE_KINDS)}"
         )
-    if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
-        raise OnlyWhenFindingError("evidence must be a sequence of citations")
-    if not evidence:
-        raise OnlyWhenFindingError("summary templates require cited evidence")
-    for cite in evidence:
-        if not isinstance(cite, EvidenceCitation):
-            raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
-
-    count = len(evidence)
+    cites = _require_evidence_sequence(evidence, label="summary templates")
+    count = len(cites)
     suffix = _summary_observation_suffix()
+    rows_phrase = _summary_cited_rows_noun_phrase(count)
 
     if kind_v == SUMMARY_TEMPLATE_CITED_ROWS_NOTE:
-        word = _summary_count_word(count)
-        return f"Observation of {word} cited statement rows. {suffix}"
+        return f"Observation of {rows_phrase}. {suffix}"
     if kind_v == SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH:
-        alias = evidence[0].merchant_alias
+        alias = cites[0].merchant_alias
         return (
             f"Rows resemble {alias}, but the merchant match is uncertain. "
             "Labeled estimate/observation only - not a cancellable "
             "subscription claim."
         )
 
-    currency = _summary_evidence_currency(evidence)
-    total = _summary_evidence_total(evidence)
+    currency = _summary_evidence_currency(cites)
+    total = _summary_evidence_total(cites)
     total_money = _format_summary_money(total, currency)
     count_noun = _summary_charge_count_noun(count)
 
@@ -7233,23 +7366,22 @@ def render_finding_summary(
             f"Observed total {total_money} across {count} {count_noun}. {suffix}"
         )
     if kind_v == SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP:
-        alias = _summary_top_merchant_alias(evidence)
+        alias = _summary_top_merchant_alias(cites)
         return (
             f"Observed total {total_money} across {count} {count_noun}; "
             f"top merchant {alias}. {suffix}"
         )
     if kind_v == SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN:
         return _render_per_merchant_breakdown(
-            evidence, currency=currency, total=total
+            cites, currency=currency, total=total
         )
     if kind_v == SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION:
-        month = _summary_shared_month_name(evidence)
-        word = _summary_count_word(count)
+        month = _summary_shared_month_name(cites)
         addends = " + ".join(
-            _format_summary_money(cite.amount, currency) for cite in evidence
+            _format_summary_money(cite.amount, currency) for cite in cites
         )
         return (
-            f"Observed {month} total from {word} cited statement rows "
+            f"Observed {month} total from {rows_phrase} "
             f"({addends} = {total_money}). {suffix}"
         )
     raise OnlyWhenFindingError(f"unhandled summary template kind {kind_v!r}")
@@ -7297,14 +7429,230 @@ def allowed_finding_summaries(finding: Finding) -> frozenset[str]:
 def _assert_summary_is_allowed_template(finding: Finding) -> None:
     """Refuse summaries that are not an exact allowed template surface."""
     allowed = {
-        _normalize_summary_template_surface(text)
+        _normalize_claim_template_surface(text)
         for text in allowed_finding_summaries(finding)
     }
-    got = _normalize_summary_template_surface(finding.summary)
+    got = _normalize_claim_template_surface(finding.summary)
     if got not in allowed:
         raise OnlyWhenFindingError(
             "summary is not an allowed finding template"
         )
+
+
+def render_finding_title(
+    kind: str, evidence: Sequence[EvidenceCitation]
+) -> str:
+    """Render one closed title template from cited evidence only.
+
+    * ``monthly_observed_total``: ``{Month} observed total``
+    * ``observed_total``: ``Observed total``
+    * ``cited_rows``: ``Cited statement rows``
+    * ``uncertain_match``: ``Possible match: {alias}``
+    * ``merchant_observation``: ``Merchant observation``
+    """
+    kind_v = _require_str(kind, "title_template_kind")
+    if kind_v not in KNOWN_TITLE_TEMPLATE_KINDS:
+        raise OnlyWhenFindingError(
+            f"unknown title template kind {kind_v!r}; "
+            f"known: {sorted(KNOWN_TITLE_TEMPLATE_KINDS)}"
+        )
+    cites = _require_evidence_sequence(evidence, label="title templates")
+    if kind_v == TITLE_TEMPLATE_MONTHLY_OBSERVED:
+        month = _summary_shared_month_name(cites)
+        return f"{month} observed total"
+    if kind_v == TITLE_TEMPLATE_OBSERVED_TOTAL:
+        return "Observed total"
+    if kind_v == TITLE_TEMPLATE_CITED_ROWS:
+        return "Cited statement rows"
+    if kind_v == TITLE_TEMPLATE_UNCERTAIN_MATCH:
+        return f"Possible match: {cites[0].merchant_alias}"
+    if kind_v == TITLE_TEMPLATE_MERCHANT_OBSERVATION:
+        return "Merchant observation"
+    raise OnlyWhenFindingError(f"unhandled title template kind {kind_v!r}")
+
+
+def allowed_finding_titles(finding: Finding) -> frozenset[str]:
+    """Closed set of titles allowed for *finding* (evidence-derived)."""
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    evidence = finding.evidence
+    allowed: set[str] = set()
+    if finding.kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+        allowed.add(
+            render_finding_title(TITLE_TEMPLATE_UNCERTAIN_MATCH, evidence)
+        )
+        return frozenset(allowed)
+    if finding.kind == FINDING_KIND_MERCHANT_OBSERVATION:
+        allowed.add(
+            render_finding_title(TITLE_TEMPLATE_MERCHANT_OBSERVATION, evidence)
+        )
+        if finding.amount is None:
+            allowed.add(
+                render_finding_title(TITLE_TEMPLATE_CITED_ROWS, evidence)
+            )
+        else:
+            allowed.add(
+                render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, evidence)
+            )
+        return frozenset(allowed)
+    # monthly_total (and default amount-bearing / amount-less paths)
+    if finding.amount is None:
+        allowed.add(render_finding_title(TITLE_TEMPLATE_CITED_ROWS, evidence))
+        return frozenset(allowed)
+    allowed.add(render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, evidence))
+    try:
+        allowed.add(
+            render_finding_title(TITLE_TEMPLATE_MONTHLY_OBSERVED, evidence)
+        )
+    except OnlyWhenFindingError:
+        pass
+    return frozenset(allowed)
+
+
+def _assert_title_is_allowed_template(finding: Finding) -> None:
+    allowed = {
+        _normalize_claim_template_surface(text)
+        for text in allowed_finding_titles(finding)
+    }
+    got = _normalize_claim_template_surface(finding.title)
+    if got not in allowed:
+        raise OnlyWhenFindingError("title is not an allowed finding template")
+
+
+def _assert_labels_are_allowed_vocabulary(finding: Finding) -> None:
+    for index, lab in enumerate(finding.labels):
+        if lab not in KNOWN_FINDING_LABELS:
+            raise OnlyWhenFindingError(
+                f"labels[{index}] is not an allowed finding label"
+            )
+
+
+def render_finding_expression(
+    evidence: Sequence[EvidenceCitation],
+    *,
+    amount: Decimal | None,
+) -> str:
+    """Canonical calculation.expression from cited amounts (and total).
+
+    * Amount-bearing: ``{m1} + … + {mn} = {total}`` (currency-formatted).
+    * Single cite equals itself when total matches that cite.
+    * Amount-less: ``cited rows``.
+    """
+    cites = _require_evidence_sequence(evidence, label="expression templates")
+    if amount is None:
+        return "cited rows"
+    currency = _summary_evidence_currency(cites)
+    total = _quantize_money(amount)
+    cited_total = _summary_evidence_total(cites)
+    if total != cited_total:
+        raise OnlyWhenFindingError(
+            "expression total must equal the sum of cited evidence amounts"
+        )
+    addends = " + ".join(
+        _format_summary_money(cite.amount, currency) for cite in cites
+    )
+    total_money = _format_summary_money(total, currency)
+    return f"{addends} = {total_money}"
+
+
+def allowed_finding_expression(finding: Finding) -> str:
+    """Single canonical expression allowed for *finding*."""
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    return render_finding_expression(
+        finding.evidence, amount=finding.amount
+    )
+
+
+def _assert_expression_is_allowed_template(finding: Finding) -> None:
+    allowed = _normalize_claim_template_surface(
+        allowed_finding_expression(finding)
+    )
+    got = _normalize_claim_template_surface(finding.calculation.expression)
+    if got != allowed:
+        raise OnlyWhenFindingError(
+            "calculation.expression is not an allowed finding template"
+        )
+
+
+def render_addend_step_label(cite: EvidenceCitation) -> str:
+    """``{alias} on {date}``."""
+    if not isinstance(cite, EvidenceCitation):
+        raise OnlyWhenFindingError("addend step label requires a citation")
+    return f"{cite.merchant_alias} on {cite.date}"
+
+
+def render_sum_step_label(evidence: Sequence[EvidenceCitation]) -> str:
+    """``{Month} observed total`` when shared month else ``Observed total``."""
+    cites = _require_evidence_sequence(evidence, label="sum step labels")
+    try:
+        month = _summary_shared_month_name(cites)
+    except OnlyWhenFindingError:
+        return "Observed total"
+    return f"{month} observed total"
+
+
+def render_note_step_label(row_number: int) -> str:
+    """``Row {n}`` (1-based)."""
+    if not isinstance(row_number, int) or row_number < 1:
+        raise OnlyWhenFindingError("note step row number must be a positive int")
+    return f"Row {row_number}"
+
+
+def allowed_step_labels_for_step(
+    finding: Finding, step: CalculationStep
+) -> frozenset[str]:
+    """Closed step-label surfaces allowed for one calculation step."""
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    if not isinstance(step, CalculationStep):
+        raise OnlyWhenFindingError("step must be a CalculationStep")
+    evidence_by_id = {cite.row_id: cite for cite in finding.evidence}
+    if step.op == _CALC_OP_ADDEND:
+        if len(step.row_ids) != 1:
+            raise OnlyWhenFindingError(
+                "addend step labels require exactly one cited row_id"
+            )
+        cite = evidence_by_id.get(step.row_ids[0])
+        if cite is None:
+            raise OnlyWhenFindingError(
+                "addend step label cites an unknown evidence row"
+            )
+        return frozenset({render_addend_step_label(cite)})
+    if step.op == _CALC_OP_SUM:
+        return frozenset({render_sum_step_label(finding.evidence)})
+    if step.op == _CALC_OP_NOTE:
+        allowed: set[str] = set()
+        if finding.kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+            allowed.add(STEP_LABEL_UNCERTAIN_MERCHANT_MATCH)
+        # Row N where N is 1-based index of each cited row_id in evidence order.
+        index_by_id = {
+            cite.row_id: index for index, cite in enumerate(finding.evidence, start=1)
+        }
+        if step.row_ids:
+            for rid in step.row_ids:
+                row_number = index_by_id.get(rid)
+                if row_number is not None:
+                    allowed.add(render_note_step_label(row_number))
+        else:
+            for row_number in range(1, len(finding.evidence) + 1):
+                allowed.add(render_note_step_label(row_number))
+        return frozenset(allowed)
+    raise OnlyWhenFindingError(f"unknown calculation op {step.op!r}")
+
+
+def _assert_step_labels_are_allowed_templates(finding: Finding) -> None:
+    for index, step in enumerate(finding.calculation.steps):
+        allowed = {
+            _normalize_claim_template_surface(text)
+            for text in allowed_step_labels_for_step(finding, step)
+        }
+        got = _normalize_claim_template_surface(step.label)
+        if got not in allowed:
+            raise OnlyWhenFindingError(
+                f"calculation.steps[{index}].label is not an allowed "
+                "finding template"
+            )
 
 
 def build_november_total_finding(
@@ -7379,24 +7727,23 @@ def build_november_total_finding(
     steps = tuple(
         CalculationStep(
             op=_CALC_OP_ADDEND,
-            label=f"{r.merchant_alias} ({r.date})",
-            amount=_quantize_money(r.amount),
-            currency=r.currency.upper(),
-            row_ids=(r.row_id,),
+            label=render_addend_step_label(cite),
+            amount=_quantize_money(cite.amount),
+            currency=cite.currency.upper(),
+            row_ids=(cite.row_id,),
         )
-        for r in rows
+        for cite in evidence
     ) + (
         CalculationStep(
             op=_CALC_OP_SUM,
-            label="November total",
+            label=render_sum_step_label(evidence),
             amount=HANDOFF_NOVEMBER_SUM_EUR,
             currency="EUR",
-            row_ids=tuple(r.row_id for r in rows),
+            row_ids=tuple(cite.row_id for cite in evidence),
         ),
     )
-    expression = (
-        f"{_decimal_str(amounts[0])} + {_decimal_str(amounts[1])} + "
-        f"{_decimal_str(amounts[2])} = {_decimal_str(HANDOFF_NOVEMBER_SUM_EUR)}"
+    expression = render_finding_expression(
+        evidence, amount=HANDOFF_NOVEMBER_SUM_EUR
     )
     calc = CalculationTrace(
         expression=expression,
@@ -7409,7 +7756,7 @@ def build_november_total_finding(
         finding_id=finding_id,
         kind=FINDING_KIND_MONTHLY_TOTAL,
         certainty=CERTAINTY_OBSERVED,
-        title="November charges total €39.00",
+        title=render_finding_title(TITLE_TEMPLATE_MONTHLY_OBSERVED, evidence),
         summary=render_finding_summary(
             SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, evidence
         ),
@@ -7448,33 +7795,30 @@ def build_uncertain_merchant_match_finding(
     steps = tuple(
         CalculationStep(
             op=_CALC_OP_ADDEND,
-            label=f"candidate row {r.row_id}",
-            amount=_quantize_money(r.amount),
-            currency=r.currency.upper(),
-            row_ids=(r.row_id,),
+            label=render_addend_step_label(cite),
+            amount=_quantize_money(cite.amount),
+            currency=cite.currency.upper(),
+            row_ids=(cite.row_id,),
         )
-        for r in rows
+        for cite in cites
     ) + (
         CalculationStep(
             op=_CALC_OP_NOTE,
-            label=(
-                f"Merchant match to {alias!r} is uncertain; "
-                "confirm with the merchant before treating as a subscription"
-            ),
+            label=STEP_LABEL_UNCERTAIN_MERCHANT_MATCH,
             amount=None,
             currency=None,
-            row_ids=tuple(r.row_id for r in rows),
+            row_ids=tuple(cite.row_id for cite in cites),
         ),
     )
     calc = CalculationTrace(
-        expression=f"uncertain match -> {_decimal_str(amount)} {currency}",
+        expression=render_finding_expression(cites, amount=amount),
         result_amount=amount,
         result_currency=currency,
         steps=steps,
     )
     index = evidence_index_from_charge_rows(rows, source_relpath=source)
-    # Summary is evidence-derived only; candidate_alias must match a cited
-    # merchant (first cite) so the closed template stays honest.
+    # Claim templates are evidence-derived only; candidate_alias must match
+    # the first cite so title/summary stay honest.
     if cites[0].merchant_alias != alias:
         raise OnlyWhenFindingError(
             "uncertain match candidate_alias must equal the first cited "
@@ -7484,7 +7828,7 @@ def build_uncertain_merchant_match_finding(
         finding_id=finding_id,
         kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
         certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
-        title=f"Possible match for {alias} (uncertain)",
+        title=render_finding_title(TITLE_TEMPLATE_UNCERTAIN_MATCH, cites),
         summary=render_finding_summary(
             SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, cites
         ),
