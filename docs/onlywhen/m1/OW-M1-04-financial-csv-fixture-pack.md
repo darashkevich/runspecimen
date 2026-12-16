@@ -70,7 +70,8 @@ symlink / escape reads and formula-like cells.
 
 ## Non-goals (this ticket)
 
-- Evidence-backed finding objects (OW-M1-05)
+- Evidence-backed finding objects (OW-M1-05) —
+  see [`OW-M1-05-evidence-backed-findings.md`](OW-M1-05-evidence-backed-findings.md)
 - Budget proposal / rehearsal (OW-M1-06)
 - Binding proposals into live `approve` (OW-M1-07)
 - Policy `resource.kind` / path binding (open P3 from OW-M1-02; this ticket
