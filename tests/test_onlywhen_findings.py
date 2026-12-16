@@ -5041,6 +5041,62 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     "per-token prefix rescans must be precomputed",
                 )
 
+    def test_p3_period_abbreviation_helper_bounded(self) -> None:
+        """P3: per-period dotted-suffix scan stays O(1) and keeps outcomes."""
+        import time
+
+        abbrev = _onlywhen_findings._prose_period_is_abbreviation
+        # Outcomes unchanged for company / prose abbreviations vs sentence ends.
+        for text, expect in (
+            ("S.A.", True),
+            ("Sum S.A.", True),
+            ("Total & Co.", True),
+            ("Inc.", True),
+            ("Grand Total Inc.", True),
+            ("L.L.C.", True),
+            ("Total L.L.C.", True),
+            ("approx.", True),
+            ("p.m.", False),
+            ("Hello.", False),
+            ("done.", False),
+        ):
+            periods = [index for index, ch in enumerate(text) if ch == "."]
+            self.assertTrue(periods, msg=text)
+            for index in periods:
+                with self.subTest(text=text, index=index):
+                    self.assertEqual(abbrev(text, index), expect)
+
+        # Forced microbench: unbounded finditer was ~5s on 'a.'*8000.
+        dense_miss = "a." * 8000
+        t0 = time.perf_counter()
+        miss_hits = 0
+        for index, ch in enumerate(dense_miss):
+            if ch == ".":
+                miss_hits += 1
+                self.assertFalse(abbrev(dense_miss, index))
+        miss_elapsed = time.perf_counter() - t0
+        self.assertEqual(miss_hits, 8000)
+        self.assertLess(
+            miss_elapsed,
+            0.5,
+            f"'a.'*8000 per-period checks too slow ({miss_elapsed:.3f}s)",
+        )
+
+        dense_hit = "S.A." * 4000
+        t0 = time.perf_counter()
+        hit_hits = 0
+        for index, ch in enumerate(dense_hit):
+            if ch == ".":
+                hit_hits += 1
+                self.assertTrue(abbrev(dense_hit, index))
+        hit_elapsed = time.perf_counter() - t0
+        self.assertEqual(hit_hits, 8000)
+        self.assertLess(
+            hit_elapsed,
+            0.5,
+            f"'S.A.'*4000 per-period checks too slow ({hit_elapsed:.3f}s)",
+        )
+
     def test_p2_claimed_total_structural_binder_refuse_variants(self) -> None:
         """P2: structural total binder catches WS/hedge/inflection variants."""
         cites, steps = self._november_trace()

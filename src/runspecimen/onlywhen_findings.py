@@ -1263,6 +1263,9 @@ _PROSE_DOTTED_COMPANY_SUFFIX_RE = re.compile(
     r"Pty\."
     r")"
 )
+# Longest dotted form is 6 chars (``S.A.S.`` / ``L.L.C.``); pad the per-period
+# search window so ``finditer`` never walks the rest of a long field.
+_PROSE_DOTTED_COMPANY_SUFFIX_WINDOW = 8
 # A1: bare small ints beside money/equations require a following count noun.
 _PROSE_COUNT_NOUNS = frozenset(
     {
@@ -3841,12 +3844,17 @@ def _prose_period_is_abbreviation(text: str, period_index: int) -> bool:
         return True
     # Dotted company suffixes: any ``.`` inside a recognized span is inert
     # for binding (``S.A.`` does not tokenize to ``sa`` — it yields ``s`` /
-    # ``a``, so stem lookup alone cannot cover it).
-    window_start = max(0, period_index - 12)
-    for match in _PROSE_DOTTED_COMPANY_SUFFIX_RE.finditer(text, window_start):
-        if match.start() > period_index:
-            break
-        if match.start() <= period_index < match.end():
+    # ``a``, so stem lookup alone cannot cover it). Probe only starts in a
+    # fixed window around this period (O(1) per call) via ``match`` so
+    # overlapping forms like ``S.A.S.A.`` cannot skip a covering ``S.A.``.
+    window = _PROSE_DOTTED_COMPANY_SUFFIX_WINDOW
+    window_start = max(0, period_index - window)
+    window_end = min(len(text), period_index + window)
+    for start in range(window_start, period_index + 1):
+        matched = _PROSE_DOTTED_COMPANY_SUFFIX_RE.match(
+            text, start, window_end
+        )
+        if matched is not None and matched.start() <= period_index < matched.end():
             return True
     return False
 
