@@ -244,6 +244,24 @@ class ModelDestination:
     kind: str
     label: str
 
+    def __post_init__(self) -> None:
+        # Direct construction must match parse: refuse kinds like "webhook".
+        if not isinstance(self.kind, str) or not self.kind:
+            raise OnlyWhenSchemaError("model destination kind must be a non-empty string")
+        if self.kind not in MODEL_DESTINATION_KINDS:
+            raise OnlyWhenSchemaError(
+                f"model destination kind must be one of "
+                f"{sorted(MODEL_DESTINATION_KINDS)}; got {self.kind!r}"
+            )
+        if not isinstance(self.label, str) or not self.label:
+            raise OnlyWhenSchemaError(
+                "model destination label must be a non-empty string"
+            )
+        if "\x00" in self.label:
+            raise OnlyWhenSchemaError(
+                "model destination label must not contain NUL bytes"
+            )
+
     def to_dict(self) -> dict[str, str]:
         return {"kind": self.kind, "label": self.label}
 
