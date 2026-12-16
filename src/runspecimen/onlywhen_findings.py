@@ -1478,6 +1478,35 @@ _MERCHANT_MATCH_STOPWORDS = frozenset(
         "s",
     }
 )
+# Legal / company suffixes ignored when deciding merchant-alias gap inertness
+# (``Sum Ltd`` / ``Total LLC`` stay claim-inert; ``Total Foods`` stays active).
+# Letter tokenization already drops punctuation, so ``S.A.`` → ``sa`` parts and
+# ``& Co.`` → ``co`` are covered by the short-token / suffix rules below.
+_MERCHANT_COMPANY_SUFFIXES = frozenset(
+    {
+        "ltd",
+        "limited",
+        "inc",
+        "llc",
+        "llp",
+        "corp",
+        "co",
+        "company",
+        "gmbh",
+        "ag",
+        "sa",
+        "sas",
+        "sarl",
+        "lda",
+        "sl",
+        "bv",
+        "nv",
+        "plc",
+        "pty",
+        "oy",
+        "ab",
+    }
+)
 # Multi-word total-intent lemma families (token stream; whitespace-insensitive).
 _PROSE_COME_TO_LEMMAS = frozenset({"come", "came", "comes", "coming"})
 _PROSE_ADD_UP_LEMMAS = frozenset({"add", "adds", "added", "adding"})
@@ -2065,9 +2094,11 @@ def _prose_skip_space_right(text: str, idx: int) -> int:
     return probe
 
 
-# Light punctuation allowed between an amount and a currency marker
-# (``12.00 (USD)``, ``USD: 12.00``) without mixing markers.
-_PROSE_CURRENCY_ADJ_PUNCT = frozenset("():[]{}")
+# Light punctuation / separators allowed between an amount and a currency
+# marker (``12.00 (USD)``, ``USD: 12.00``, ``12.00/USD``, ``USD|12.00``)
+# without mixing markers. Hyphen stays a sign (not listed here) so
+# ``USD-12.00`` / ``EUR-12.00`` remain signed-refuse, not bare accepts.
+_PROSE_CURRENCY_ADJ_PUNCT = frozenset("():[]{}/|;,")
 
 
 def _prose_skip_currency_adj_right(text: str, idx: int) -> int:
@@ -2338,7 +2369,9 @@ def _expand_prose_money_token(
             start = cursor
             growing = True
             continue
-        # ``USD: 12.00`` / ``(USD) 12.00``: skip ``:`` / brackets to the marker.
+        # ``USD: 12.00`` / ``(USD) 12.00`` / ``USD/12.00``: skip ``:`` /
+        # brackets / slash-like separators to the marker. Hyphen stays in
+        # the sign branch below (``USD-12.00`` remains signed-refuse).
         currency_probe = _prose_skip_currency_adj_left(text, start)
         hit = _prose_currency_at(text, currency_probe, facing="left")
         if hit is not None:
@@ -2375,7 +2408,8 @@ def _expand_prose_money_token(
             end = cursor + 1
             growing = True
             continue
-        # ``12.00 (USD)``: skip brackets to the marker, then trailing closer.
+        # ``12.00 (USD)`` / ``12.00/USD``: skip brackets / separators to the
+        # marker, then trailing closer.
         currency_cursor = _prose_skip_currency_adj_right(text, end)
         hit = _prose_currency_at(text, currency_cursor, facing="right")
         if hit is not None:
@@ -3271,16 +3305,24 @@ def _merchant_token_is_total_lemma(word: str) -> bool:
     return word in _PROSE_WORK_OUT_LEMMAS
 
 
+def _merchant_token_is_company_suffix(word: str) -> bool:
+    """True when *word* is a common legal/company suffix (casefolded)."""
+    return word in _MERCHANT_COMPANY_SUFFIXES
+
+
 def _merchant_token_is_inert_part(word: str) -> bool:
     """True when one alias token is stopword / 1-char / total-intent lemma.
 
     Glue tokens from multi-word total lemmas (``to`` / ``up`` / ``out`` /
-    ``in`` / ``all`` / ``told``) count as inert parts so aliases like
-    ``in all`` stay inert while ``Total Foods`` does not.
+    ``in`` / ``all`` / ``told``) and legal/company suffixes (``ltd`` /
+    ``llc`` / ``inc`` / …) count as inert parts so aliases like ``in all``
+    and ``Sum Ltd`` stay inert while ``Total Foods`` does not.
     """
     if len(word) < 2:
         return True
     if word in _MERCHANT_MATCH_STOPWORDS:
+        return True
+    if _merchant_token_is_company_suffix(word):
         return True
     if _merchant_token_is_total_lemma(word):
         return True
@@ -3302,10 +3344,12 @@ def _merchant_alias_is_gap_inert(alias: str) -> bool:
 
     Inert when:
 
-    * every letter token is a stopword / 1-char / total-intent lemma, or
-    * the last content token is a total-intent lemma (``Grand Total``) so a
-      claim phrase used as a merchant name cannot blank ``Grand Total: €12``,
-      or
+    * every letter token is a stopword / 1-char / company suffix /
+      total-intent lemma, or
+    * after ignoring stopwords and company suffixes, a total-intent /
+      claim lemma remains with no ordinary content after it (``Grand Total``,
+      ``Sum Ltd``, ``Total LLC``, ``Grand Total LLC``) so a claim-phrase
+      merchant cannot blank ``Sum Ltd: €12``, or
     * the alias embeds an id keyword / ``#`` identifier (``Invoice #365``).
 
     Multi-word aliases with ordinary content after a lemma (``Total Foods``)
@@ -3327,15 +3371,25 @@ def _merchant_alias_is_gap_inert(alias: str) -> bool:
     words = [word for word, _s, _e in tokens]
     if all(_merchant_token_is_inert_part(word) for word in words):
         return True
+    # Ignore stopwords and legal/company suffixes when locating claim lemmas
+    # so ``Sum Ltd`` / ``Total LLC`` behave like ``Sum`` / ``Total``.
     content = [
         word
         for word in words
-        if word not in _MERCHANT_MATCH_STOPWORDS and len(word) >= 2
+        if word not in _MERCHANT_MATCH_STOPWORDS
+        and len(word) >= 2
+        and not _merchant_token_is_company_suffix(word)
     ]
-    # ``Grand Total`` / ``Net Total``: claim-phrase merchant → inert.
-    # ``Total Foods``: last content is ordinary → active.
+    # ``Grand Total`` / ``Sum Ltd`` / ``Total LLC``: claim-phrase merchant →
+    # inert. ``Total Foods``: last content is ordinary → active.
     if content and _merchant_token_is_total_lemma(content[-1]):
         return True
+    # Claim lemma anywhere among content with *only* claim/inert remainder
+    # (no ordinary noun): ``Total Sum`` / ``Sum Total`` stay inert even when
+    # a company suffix previously displaced the lemma from last position.
+    if content and any(_merchant_token_is_total_lemma(word) for word in content):
+        if all(_merchant_token_is_total_lemma(word) for word in content):
+            return True
     return False
 
 

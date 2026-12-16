@@ -5615,7 +5615,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         cites[index], merchant_alias=alias
                     )
                 finding = dataclasses.replace(finding, evidence=tuple(cites))
-            object.__setattr__(finding, "summary", summary)
+            # Prefer dataclasses.replace (runs invariants) over setattr bypass.
+            finding = dataclasses.replace(finding, summary=summary)
             serialize_finding(finding)
 
         refuse = (
@@ -5632,6 +5633,17 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Invoice number is 42",
             "Paid 12.00 (USD)",
             "USD: 12.00",
+            # P2-B: separators must bind currency (not bare 12.00 ACCEPT).
+            "12.00/USD",
+            "12.00 / USD",
+            "USD/12.00",
+            "USD-12.00",
+            "USD|12.00",
+            "12.00|USD",
+            "USD;12.00",
+            "12.00;USD",
+            "USD,12.00",
+            "12.00,USD",
             "€18.00 at Cafe Alba",
             "12 + 18 + 9 = 39 equals",
             "12 + 18 + 9 = 39 plus.",
@@ -5645,6 +5657,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for text, merchants in (
             ("Grand Total: €12.00", ("Grand Total", "Northline Transit", "Streamlight Media")),
             ("Invoice #365", ("Invoice #365", "Northline Transit", "Streamlight Media")),
+            # P2-A: claim lemma + company suffix must not mask the claim.
+            ("Sum Ltd: €12.00", ("Sum Ltd", "Northline Transit", "Streamlight Media")),
+            ("Sum Inc: €12.00", ("Sum Inc", "Northline Transit", "Streamlight Media")),
+            ("Total LLC: €12.00", ("Total LLC", "Northline Transit", "Streamlight Media")),
+            (
+                "Grand Total LLC: €12.00",
+                ("Grand Total LLC", "Northline Transit", "Streamlight Media"),
+            ),
         ):
             with self.subTest(refuse_merchant=text):
                 with self.assertRaises(OnlyWhenFindingError):
@@ -5655,10 +5675,20 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Total: €39.00",
             "Cafe Alba: €12.00",
             "Cafe Alba charged €12.00. Overall the receipts look fine.",
+            "Total €39.00 across 3 charges",
+            "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
         )
         for text in accept:
             with self.subTest(ok=text):
                 _check(text)
+        with self.subTest(ok="default builder summary"):
+            november = build_november_total_finding(
+                _november_charges(),
+                source_relpath=self.source,
+            )
+            serialize_finding(
+                dataclasses.replace(november, summary=november.summary)
+            )
         with self.subTest(ok="Total Foods: €12.00"):
             _check(
                 "Total Foods: €12.00",
