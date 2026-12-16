@@ -1319,36 +1319,9 @@ _PROSE_SAFE_ARTICLES = frozenset({"a", "an", "the"})
 _PROSE_FROM_TO_CONNECTORS = frozenset({"from", "to"})
 # D1(b): money–merchant list template.
 _PROSE_LIST_PREPS = frozenset({"at", "from", "for", "on", "with"})
-# Attribution connectors (broader than D1 list preps): money ↔ merchant.
-_PROSE_MERCHANT_ATTRIB_PREPS = frozenset(
-    {
-        "at",
-        "from",
-        "for",
-        "on",
-        "with",
-        "via",
-        "to",
-        "by",
-        "through",
-        "per",
-        "into",
-        "toward",
-        "towards",
-    }
-)
-_PROSE_MERCHANT_ATTRIB_VERBS = frozenset(
-    {"paid", "charged", "billed", "spent", "cost"}
-)
-# Symbol connectors between money and a merchant phrase (ASCII + common dashes).
-# Parentheses/brackets join on the *right* (``€12.00 (Acme)``); opening ``(``
-# before money is usually formula grouping (``rows (€12 + …)``) and is not a
-# left-side attribution separator — left uses ``_PROSE_MERCHANT_ATTRIB_LEFT_SEP``.
-_PROSE_MERCHANT_ATTRIB_SEP_CHARS = frozenset(",@:/-–—()[]")
-_PROSE_MERCHANT_ATTRIB_LEFT_SEP_CHARS = frozenset(",@:/-–—")
-# Max letter tokens pulled into one adjacent merchant phrase.
-_PROSE_MERCHANT_ATTRIB_MAX_TOKENS = 6
-# Non-merchant vocabulary: content words that do not make a phrase merchant-like.
+# Explicit non-merchant allowlist for proximity attribution (fail closed:
+# any unlisted content word near money that is not an evidence merchant refuses).
+# Keep this small and KEEP-driven — merchant nouns (foods/shop/…) stay off-list.
 _PROSE_MERCHANT_NON_MERCHANT_WORDS = frozenset(
     {
         # Months / weekdays.
@@ -1394,6 +1367,10 @@ _PROSE_MERCHANT_NON_MERCHANT_WORDS = frozenset(
         "balance",
         "payment",
         "payments",
+        "tally",
+        "tallies",
+        "aggregate",
+        "aggregates",
         # Currency words / codes.
         "eur",
         "usd",
@@ -1427,6 +1404,7 @@ _PROSE_MERCHANT_NON_MERCHANT_WORDS = frozenset(
         "dates",
         "time",
         "times",
+        # Builder / observation / decided-KEEP glue near money.
         "summary",
         "observation",
         "observed",
@@ -1463,6 +1441,206 @@ _PROSE_MERCHANT_NON_MERCHANT_WORDS = frozenset(
         "versions",
         "schema",
         "schemas",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "only",
+        "not",
+        "no",
+        "savings",
+        "claim",
+        "claims",
+        "claimed",
+        "equals",
+        "equal",
+        "across",
+        "used",
+        "use",
+        "using",
+        "paid",
+        "charged",
+        "billed",
+        "spent",
+        "cost",
+        "costs",
+        "went",
+        "sent",
+        "given",
+        "give",
+        "giving",
+        "out",
+        "fine",
+        "look",
+        "looked",
+        "looks",
+        "looking",
+        "ordinary",
+        "discussed",
+        "audit",
+        "later",
+        "unrelated",
+        "commentary",
+        "follows",
+        "follow",
+        "following",
+        "here",
+        "there",
+        "this",
+        "that",
+        "these",
+        "those",
+        "were",
+        "was",
+        "and",
+        "or",
+        "plus",
+        "about",
+        "roughly",
+        "approximately",
+        "nearly",
+        "exactly",
+        "just",
+        "via",
+        "per",
+        "into",
+        "through",
+        "toward",
+        "towards",
+        "over",
+        "under",
+        "between",
+        "among",
+        "within",
+        "without",
+        "against",
+        "after",
+        "during",
+        "until",
+        "since",
+        "than",
+        "then",
+        "when",
+        "where",
+        "while",
+        "because",
+        "but",
+        "also",
+        "still",
+        "already",
+        "all",
+        "told",
+        "up",
+        "in",
+        "of",
+        "to",
+        "for",
+        "on",
+        "at",
+        "with",
+        "from",
+        "by",
+        # Existing ACCEPT prose near money (digit-allowlist / rate / hedges).
+        "near",
+        "rate",
+        "rates",
+        "versus",
+        "vs",
+        "came",
+        "come",
+        "comes",
+        "coming",
+        "amounting",
+        "effectively",
+        "essentially",
+        "around",
+        "almost",
+        "precisely",
+        "well",
+        "some",
+        "any",
+        "so",
+        "as",
+        "an",
+        "a",
+        "the",
+        "counts",
+        "count",
+        # Uncertain-match / soft-break KEEP vocabulary near money.
+        "uncertain",
+        "match",
+        "matches",
+        "matching",
+        "likely",
+        "possibly",
+        "possible",
+        "candidate",
+        "confirm",
+        "before",
+        "acting",
+        "treating",
+        "resemble",
+        "resembles",
+        "labeled",
+        "cancellable",
+        "cancelable",
+        "team",
+        "agreed",
+        "next",
+        "steps",
+        "estimate",
+        "estimated",
+        "same",
+        "rows",
+        "row",
+        "form",
+        "forms",
+        "eu",  # EU-form grouping prose (``EU form 1.234,00``)
+        "mentions",
+        "mention",
+        "mentioned",
+        "also",
+    }
+)
+# Glue tokens that keep an evidence merchant "tightly" attributed to money for
+# wrong-amount checks (total-intent lemmas between merchant and money break
+# tightness so ``We used Cafe Alba Inc. Total: €39.00.`` stays ACCEPT).
+_PROSE_MERCHANT_TIGHT_ATTRIB_GLUE = frozenset(
+    {
+        "at",
+        "from",
+        "for",
+        "on",
+        "with",
+        "via",
+        "to",
+        "by",
+        "of",
+        "through",
+        "per",
+        "into",
+        "toward",
+        "towards",
+        "and",
+        "or",
+        "out",
+        "paid",
+        "charged",
+        "billed",
+        "spent",
+        "cost",
+        "costs",
+        "went",
+        "sent",
+        "given",
+        "give",
+        "giving",
     }
 )
 _PROSE_LIST_ITEM_SEP_RE = re.compile(
@@ -3686,334 +3864,229 @@ def _strip_list_wrapper(text: str) -> str:
     return nfkc
 
 
-def _prose_phrase_is_merchant_like(phrase: str) -> bool:
-    """True when *phrase* has merchant-like content (case-insensitive).
+def _prose_token_is_proximity_inert(word: str) -> bool:
+    """True when *word* is allowed near money without evidence matching."""
+    if len(word) < 2:
+        return True
+    if word in _MERCHANT_MATCH_STOPWORDS:
+        return True
+    if word in _PROSE_SAFE_ARTICLES:
+        return True
+    if _merchant_token_is_company_suffix(word):
+        return True
+    if word in _PROSE_MERCHANT_NON_MERCHANT_WORDS:
+        return True
+    if word in _PROSE_POSTFIX_HEDGE_FILLER:
+        return True
+    if word in _PROSE_SAFE_CONNECTORS:
+        return True
+    if word in _PROSE_COUNT_NOUNS or word in _PROSE_CHARGE_COUNT_NOUNS:
+        return True
+    if word in _PROSE_MERCHANT_COUNT_NOUNS:
+        return True
+    if _merchant_token_is_total_lemma(word):
+        return True
+    return False
 
-    A phrase is merchant-like when it has a non-stopword letter token outside
-    the non-merchant allowlist (months, totals, currency, time words). Inert
-    claim aliases (``Total``, ``Sum Ltd``) stay on the total-bind path.
+
+def _prose_sentence_bound_left(text: str, pos: int) -> int:
+    """Left edge of the sentence containing *pos* (abbrev-aware ``.``)."""
+    left = pos
+    while left > 0:
+        ch = text[left - 1]
+        if ch in "!?\n\r":
+            break
+        if ch == "." and not _prose_period_is_abbreviation(text, left - 1):
+            break
+        left -= 1
+    return left
+
+
+def _prose_sentence_bound_right(text: str, pos: int) -> int:
+    """Right edge (exclusive) of the sentence containing *pos*."""
+    right = pos
+    n = len(text)
+    while right < n:
+        ch = text[right]
+        if ch in "!?\n\r":
+            break
+        if ch == "." and not _prose_period_is_abbreviation(text, right):
+            break
+        right += 1
+    return right
+
+
+def _prose_money_proximity_window(
+    text: str,
+    money_start: int,
+    money_end: int,
+    *,
+    left_bound: int,
+    right_bound: int,
+) -> tuple[int, int]:
+    """Proximity window around one money span (± hard-bound tokens).
+
+    Truncates at sentence terminators (``!`` / ``?`` / newline / non-abbrev
+    ``.``), neighboring money spans, then the existing 24-token hard bound.
+    Does not truncate at ``;`` / ``,`` / ``:`` or abbreviation periods.
     """
-    stripped = phrase.strip(" \t\r\n,;:")
-    if not stripped:
-        return False
-    if _merchant_alias_is_gap_inert(stripped):
-        return False
-    tokens = _prose_letter_tokens(stripped)
-    if not tokens:
-        return False
-    for word, _s, _e in tokens:
-        if word in _MERCHANT_MATCH_STOPWORDS:
+    sent_left = _prose_sentence_bound_left(text, money_start)
+    sent_right = _prose_sentence_bound_right(text, money_end)
+    win_left = max(sent_left, left_bound)
+    win_right = min(sent_right, right_bound)
+    if win_left > money_start:
+        win_left = money_start
+    if win_right < money_end:
+        win_right = money_end
+    max_tokens = _PROSE_TOTAL_POSTFIX_MAX_TOTAL_TOKENS
+    left_tokens = [
+        (word, start, end)
+        for word, start, end in _prose_letter_tokens(text[win_left:money_start])
+    ]
+    if len(left_tokens) > max_tokens:
+        kept = left_tokens[-max_tokens:]
+        win_left = win_left + kept[0][1]
+    right_tokens = [
+        (word, start, end)
+        for word, start, end in _prose_letter_tokens(text[money_end:win_right])
+    ]
+    if len(right_tokens) > max_tokens:
+        kept = right_tokens[:max_tokens]
+        win_right = money_end + kept[-1][2]
+    return win_left, win_right
+
+
+def _extend_span_over_company_suffixes(text: str, end: int) -> int:
+    """Extend *end* over trailing Corp./Inc./Ltd/S.A.-style suffixes."""
+    n = len(text)
+    probe = end
+    while True:
+        probe = _prose_skip_space_right(text, probe)
+        if probe < n and text[probe] in "'’":
+            # Possessive ``'s`` / ``’s`` — consume and stop (alias already matched).
+            nxt = probe + 1
+            if nxt < n and text[nxt].casefold() == "s":
+                after_s = nxt + 1
+                if after_s >= n or not text[after_s].isalnum():
+                    return after_s
+            break
+        # Dotted legal suffix (``S.A.`` / ``L.L.C.``).
+        window_end = min(n, probe + _PROSE_DOTTED_COMPANY_SUFFIX_WINDOW)
+        dotted = _PROSE_DOTTED_COMPANY_SUFFIX_RE.match(text, probe, window_end)
+        if dotted is not None:
+            probe = dotted.end()
             continue
-        if len(word) < 2:
+        match = _LETTER_WORD_RE.match(text, probe)
+        if match is None:
+            break
+        word = match.group(0).casefold()
+        if not _merchant_token_is_company_suffix(word):
+            break
+        probe = match.end()
+        probe = _prose_skip_space_right(text, probe)
+        if probe < n and text[probe] == ".":
+            # ``Inc.`` / ``Corp.`` trailing period.
+            if _prose_period_is_abbreviation(text, probe):
+                probe += 1
+            else:
+                # Non-abbrev period ends the extension.
+                break
+        continue
+    return probe
+
+
+def _proximity_gap_is_tight_attribution(
+    text: str, left_end: int, right_start: int
+) -> bool:
+    """True when tokens in ``[left_end, right_start)`` are attribution glue only."""
+    if left_end > right_start:
+        left_end, right_start = right_start, left_end
+    for word, _s, _e in _prose_letter_tokens(text[left_end:right_start]):
+        if _merchant_token_is_total_lemma(word):
+            return False
+        if word in _MERCHANT_MATCH_STOPWORDS or len(word) < 2:
             continue
         if _merchant_token_is_company_suffix(word):
             continue
-        if word in _PROSE_MERCHANT_NON_MERCHANT_WORDS:
+        if word in _PROSE_MERCHANT_TIGHT_ATTRIB_GLUE:
             continue
-        if _merchant_token_is_total_lemma(word):
-            continue
-        return True
-    return False
-
-
-def _prose_skip_attrib_seps_right(text: str, idx: int) -> int:
-    """Skip spaces and attribution separator symbols to the right."""
-    probe = _prose_skip_space_right(text, idx)
-    while probe < len(text) and text[probe] in _PROSE_MERCHANT_ATTRIB_SEP_CHARS:
-        probe += 1
-        probe = _prose_skip_space_right(text, probe)
-    return probe
-
-
-def _prose_skip_attrib_seps_left(text: str, idx: int) -> int:
-    """Skip spaces and attribution separator symbols to the left."""
-    probe = _prose_skip_space_left(text, idx)
-    while probe > 0 and text[probe - 1] in _PROSE_MERCHANT_ATTRIB_SEP_CHARS:
-        probe -= 1
-        probe = _prose_skip_space_left(text, probe)
-    return probe
-
-
-def _prose_clause_bounds(text: str, pos: int) -> tuple[int, int]:
-    """Inclusive-exclusive clause span containing *pos* (split on ``.!?;``)."""
-    left = pos
-    while left > 0 and text[left - 1] not in ".!?;\n\r":
-        left -= 1
-    right = pos
-    n = len(text)
-    while right < n and text[right] not in ".!?;\n\r":
-        right += 1
-    return left, right
-
-
-def _prose_digits_look_like_money(text: str, index: int, limit: int) -> bool:
-    """True when digits at *index* are a money figure, not a merchant id tail.
-
-    ``Shop 99`` keeps the digits inside the merchant phrase; ``€18.00`` /
-    ``12.00`` / ``99 EUR`` still end the phrase.
-    """
-    if index >= limit or not text[index].isdigit():
         return False
-    j = index
-    while j < limit and (text[j].isdigit() or text[j] in ".,"):
-        j += 1
-    body = text[index:j]
-    if _prose_number_is_money_shaped(body):
-        return True
-    after = _prose_skip_space_right(text, j)
-    if after < limit and _prose_currency_at(text, after, facing="right") is not None:
-        return True
-    # Currency marker immediately before these digits.
-    before = _prose_skip_space_left(text, index)
-    if before > 0 and _prose_currency_at(text, before, facing="left") is not None:
-        return True
-    return False
+    return True
 
 
-def _prose_next_money_or_list_break(text: str, start: int, limit: int) -> int:
-    """End index for a merchant phrase: next money digit/currency or list ``and``.
-
-    Bounded scan — never walks past *limit* (clause end / gap cap). Digits that
-    are merchant-id tails (``Shop 99``) do not end the phrase.
-    """
-    index = start
-    while index < limit:
-        ch = text[index]
-        if ch in _PROSE_CURRENCY_SYMBOLS:
-            return index
-        if ch.isdigit():
-            if _prose_digits_look_like_money(text, index, limit):
-                return index
-            while index < limit and (text[index].isdigit() or text[index] in ".,"):
-                index += 1
-            continue
-        # Prefixed dollars / ISO codes before a number.
-        if ch.isalpha():
-            hit = _prose_currency_at(text, index, facing="right")
-            if hit is not None:
-                _raw, _ms, me = hit
-                after = _prose_skip_space_right(text, me)
-                if after < limit and text[after].isdigit():
-                    return index
-            # List separator ``and`` / ``or`` before another amount.
-            match = _LETTER_WORD_RE.match(text, index)
-            if match is not None:
-                word = match.group(0).casefold()
-                word_end = match.end()
-                if word in {"and", "or"}:
-                    probe = _prose_skip_space_right(text, word_end)
-                    # Optional prep then money.
-                    prep_match = _LETTER_WORD_RE.match(text, probe)
-                    if prep_match is not None and (
-                        prep_match.group(0).casefold()
-                        in _PROSE_MERCHANT_ATTRIB_PREPS
-                    ):
-                        probe = _prose_skip_space_right(text, prep_match.end())
-                    probe = _prose_skip_attrib_seps_right(text, probe)
-                    if probe < limit and (
-                        text[probe] in _PROSE_CURRENCY_SYMBOLS
-                        or _prose_digits_look_like_money(text, probe, limit)
-                    ):
-                        return index
-                index = word_end
-                continue
-        index += 1
-    return limit
-
-
-def _collect_merchant_phrase_tokens(
-    text: str, start: int, end: int
-) -> str | None:
-    """Merchant phrase surface in ``[start, end)`` (letters + id digits).
-
-    Keeps digit tails like ``Shop 99`` inside the alias. Caps letter-token
-    count so long gaps stay bounded.
-    """
-    if start >= end:
-        return None
-    chunk = text[start:end]
-    letters = list(_prose_letter_tokens(chunk))
-    if not letters:
-        return None
-    if len(letters) > _PROSE_MERCHANT_ATTRIB_MAX_TOKENS:
-        letters = letters[:_PROSE_MERCHANT_ATTRIB_MAX_TOKENS]
-        # Trim chunk to the last kept letter token; retain any immediate
-        # trailing id digits glued to that token (``Shop 99``).
-        last_end = letters[-1][2]
-        probe = last_end
-        while probe < len(chunk) and chunk[probe] in " \t":
-            probe += 1
-        while probe < len(chunk) and chunk[probe].isdigit():
-            probe += 1
-        chunk = chunk[:probe]
-    phrase = chunk.strip(" \t\r\n,;:")
-    return phrase or None
-
-
-def _merchant_phrase_after_money(text: str, money_end: int) -> str | None:
-    """Merchant phrase to the right of money joined by a connector, or ``None``."""
-    clause_left, clause_right = _prose_clause_bounds(text, money_end)
-    if money_end >= clause_right:
-        return None
-    probe = _prose_skip_space_right(text, money_end)
-    if probe >= clause_right:
-        return None
-    connected = False
-    # Symbol connector(s).
-    if text[probe] in _PROSE_MERCHANT_ATTRIB_SEP_CHARS:
-        probe = _prose_skip_attrib_seps_right(text, probe)
-        connected = True
-    else:
-        # Prep connector (``at`` / ``via`` / ``to`` / …).
-        match = _LETTER_WORD_RE.match(text, probe)
-        if match is not None and (
-            match.group(0).casefold() in _PROSE_MERCHANT_ATTRIB_PREPS
-        ):
-            probe = _prose_skip_space_right(text, match.end())
-            connected = True
-    if not connected or probe >= clause_right:
-        return None
-    phrase_end = _prose_next_money_or_list_break(text, probe, clause_right)
-    return _collect_merchant_phrase_tokens(text, probe, phrase_end)
-
-
-def _merchant_tokens_surface(
-    text: str, window_left: int, token_matches: Sequence[Any]
-) -> str | None:
-    """Slice the original surface covering *token_matches* (relative to window)."""
-    if not token_matches:
-        return None
-    # Bound to the attribution token cap (keep the trailing cluster).
-    body = token_matches
-    if len(body) > _PROSE_MERCHANT_ATTRIB_MAX_TOKENS:
-        body = body[-_PROSE_MERCHANT_ATTRIB_MAX_TOKENS :]
-    abs_start = window_left + body[0].start()
-    abs_end = window_left + body[-1].end()
-    return text[abs_start:abs_end].strip(" \t\r\n,;:") or None
-
-
-def _prose_trailing_has_attrib_left_sep(trailing: str) -> bool:
-    """True when *trailing* has a left attribution sep (not a textual arrow)."""
-    index = 0
-    n = len(trailing)
-    while index < n:
-        ch = trailing[index]
-        if ch in " \t\r\n":
-            index += 1
-            continue
-        # Textual arrows ``->`` / ``<-`` are not merchant separators.
-        if (
-            ch == "<"
-            and index + 1 < n
-            and unicodedata.normalize("NFKC", trailing[index + 1]) == "-"
-        ):
-            index += 2
-            continue
-        if (
-            unicodedata.normalize("NFKC", ch) == "-"
-            and index + 1 < n
-            and trailing[index + 1] == ">"
-        ):
-            index += 2
-            continue
-        if ch in _PROSE_MERCHANT_ATTRIB_LEFT_SEP_CHARS:
-            return True
-        # Other characters end the sep scan (no attribution cue).
-        return False
-    return False
-
-
-def _merchant_phrase_before_money(
+def _collect_proximity_evidence_hits(
     text: str,
-    money_start: int,
-    *,
-    left_bound: int | None = None,
-) -> str | None:
-    """Merchant phrase to the left of money joined by a connector, or ``None``.
+    window_left: int,
+    window_right: int,
+    merchants: AbstractSet[str],
+) -> list[tuple[int, int, str]]:
+    """Evidence merchant hits in ``[window_left, window_right)`` with suffix fold.
 
-    Bare juxtaposition (``Cafe Alba €12.00``) has no connector and returns
-    ``None``. Cues: trailing left-sep (``,`` / ``:`` / ``@`` / dash), trailing
-    attribution verb (``charged``), or leading verb (``paid`` / ``spent``)
-    before the merchant tokens. Opening ``(`` before money is not a left cue.
-    *left_bound* (prior money end) prevents list items from absorbing the
-    previous merchant across a comma.
+    Returns ``(abs_start, abs_end, merchant_key)``. The key is the matched
+    evidence alias (unextended); ``abs_end`` may include trailing Corp./Inc./
+    Ltd/S.A./possessive tails so residual scans do not see them as unknown.
     """
-    clause_left, _clause_right = _prose_clause_bounds(
-        text, max(0, money_start - 1)
-    )
-    if money_start <= clause_left:
-        return None
-    window_left = max(clause_left, money_start - 240)
-    if left_bound is not None:
-        window_left = max(window_left, left_bound)
-    if money_start <= window_left:
-        return None
-    segment = text[window_left:money_start]
-    tokens = list(_LETTER_WORD_RE.finditer(segment))
-    if not tokens:
-        return None
-
-    after_last = tokens[-1].end()
-    trailing = segment[after_last:]
-    has_trailing_sep = _prose_trailing_has_attrib_left_sep(trailing)
-
-    last_word = tokens[-1].group(0).casefold()
-    # ``Acme Corp charged €12`` / ``… billed €12``.
-    if last_word in _PROSE_MERCHANT_ATTRIB_VERBS and len(tokens) >= 2:
-        body = list(tokens[:-1])
-        if body[0].group(0).casefold() in _PROSE_MERCHANT_ATTRIB_VERBS:
-            body = body[1:]
-        return _merchant_tokens_surface(text, window_left, body)
-
-    if has_trailing_sep:
-        # Only the token cluster immediately before the separator (not the
-        # whole clause): ``Acme Corp, €12`` / ``November, €39``.
-        body = list(tokens)
-        if body[0].group(0).casefold() in _PROSE_MERCHANT_ATTRIB_VERBS:
-            body = body[1:]
-        if not body:
-            return None
-        # List residue after a prior money figure: ``on Streamlight Media, €12``
-        # — prep-led clusters are the previous item, not this money's merchant.
-        if body[0].group(0).casefold() in _PROSE_MERCHANT_ATTRIB_PREPS:
-            return None
-        return _merchant_tokens_surface(text, window_left, body)
-
-    # ``paid Acme Corp €12`` — leading attribution verb, merchant, money.
-    first_word = tokens[0].group(0).casefold()
-    if first_word in _PROSE_MERCHANT_ATTRIB_VERBS and len(tokens) >= 2:
-        body = list(tokens[1:])
-        if body[-1].group(0).casefold() in _PROSE_MERCHANT_ATTRIB_VERBS:
-            body = body[:-1]
-        return _merchant_tokens_surface(text, window_left, body)
-
-    # No connector — bare juxtaposition is not an attribution.
-    return None
+    if window_left >= window_right:
+        return []
+    chunk = text[window_left:window_right]
+    local_spans = _collect_evidence_merchant_spans(chunk, merchants)
+    hits: list[tuple[int, int, str]] = []
+    occupied = [False] * (window_right - window_left)
+    alias_keys = {
+        _normalize_merchant_key(alias)
+        for alias in merchants
+        if alias and not _merchant_alias_is_gap_inert(alias)
+    }
+    for loc_start, loc_end in local_spans:
+        key = _normalize_merchant_key(chunk[loc_start:loc_end])
+        if key not in alias_keys:
+            continue
+        abs_start = window_left + loc_start
+        abs_end = _extend_span_over_company_suffixes(
+            text, window_left + loc_end
+        )
+        abs_end = min(abs_end, window_right)
+        if abs_start >= abs_end:
+            continue
+        rel_hi = abs_end - window_left
+        if any(occupied[loc_start:rel_hi]):
+            continue
+        hits.append((abs_start, abs_end, key))
+        for pos in range(loc_start, rel_hi):
+            if 0 <= pos < len(occupied):
+                occupied[pos] = True
+    hits.sort(key=lambda item: item[0])
+    return hits
 
 
-def _check_merchant_phrase_against_evidence(
-    phrase: str,
-    amount: Decimal,
-    *,
-    label: str,
-    evidence_pairs: AbstractSet[tuple[str, Decimal]],
+def _mask_cited_row_id_spans(
+    text: str,
+    window_left: int,
+    window_right: int,
+    allowed_ids: AbstractSet[str],
+    masked: list[bool],
 ) -> None:
-    """Refuse wrong-amount or unknown merchant-like attribution phrases."""
-    merchant_key = _normalize_merchant_key(phrase)
-    if not merchant_key:
+    """Blank cited row-id surfaces inside the proximity window (letter tails)."""
+    if window_left >= window_right or not allowed_ids:
         return
-    if (merchant_key, amount) in evidence_pairs:
-        return
-    if any(key == merchant_key for key, _amt in evidence_pairs):
-        raise OnlyWhenFindingError(
-            f"{label} attributes a money figure to a merchant that does not "
-            "match the cited evidence amount"
-        )
-    if _prose_phrase_is_merchant_like(phrase):
-        raise OnlyWhenFindingError(
-            f"{label} attributes a money figure to a merchant that is not "
-            "present in the cited evidence"
-        )
+    chunk = text[window_left:window_right]
+    folded = chunk.casefold()
+    for row_id in allowed_ids:
+        if not row_id:
+            continue
+        needle = unicodedata.normalize("NFKC", row_id).casefold()
+        if not needle:
+            continue
+        start = 0
+        while True:
+            idx = folded.find(needle, start)
+            if idx < 0:
+                break
+            end = idx + len(needle)
+            for pos in range(idx, end):
+                if 0 <= pos < len(masked):
+                    masked[pos] = True
+            start = idx + 1
 
 
 def _assert_single_money_merchant_attributions(
@@ -4024,14 +4097,15 @@ def _assert_single_money_merchant_attributions(
     figures: Sequence[tuple[Decimal, str | None]],
     covered: Sequence[tuple[int, int]],
 ) -> None:
-    """Refuse mismatched or unknown money↔merchant attributions (all figures).
+    """Refuse unknown/wrong money↔merchant proximity (fail closed).
 
-    For each money span, inspect the adjacent clause-bound phrase on either
-    side joined by any attribution connector (prepositions, symbols, verbs).
-    Casefold/NFKC compare to evidence aliases. Merchant-like phrases that
-    match no evidence merchant refuse; matched merchants with the wrong
-    amount refuse. Bare juxtaposition (``Cafe Alba €12.00``) has no connector
-    and is not an attribution cue.
+    For every money span, take a window of up to the hard token bound on each
+    side, truncated only at non-abbreviation sentence terminators and at
+    neighboring money spans. Every content token in that window must belong to
+    an evidence merchant (NFKC/casefold, possessive / Corp./Inc./Ltd/S.A.
+    folded) or to the explicit non-merchant allowlist; otherwise REFUSE.
+    Evidence merchants tightly attributed to the money with the wrong amount
+    also REFUSE. Cited row-id surfaces are masked like evidence merchants.
     """
     if not figures or len(figures) != len(covered):
         return
@@ -4041,23 +4115,81 @@ def _assert_single_money_merchant_attributions(
         for cite in finding.evidence
         if cite.merchant_alias
     }
-    prev_end = 0
-    for (amount, _currency), (start, end) in zip(figures, covered):
-        for phrase in (
-            _merchant_phrase_after_money(nfkc, end),
-            _merchant_phrase_before_money(
-                nfkc, start, left_bound=prev_end
-            ),
-        ):
-            if phrase is None:
+    evidence_keys = {key for key, _amt in evidence_pairs}
+    merchants = {
+        cite.merchant_alias
+        for cite in finding.evidence
+        if cite.merchant_alias
+    }
+    allowed_ids = {cite.row_id for cite in finding.evidence if cite.row_id}
+    money_spans = list(covered)
+    for index, ((amount, _currency), (start, end)) in enumerate(
+        zip(figures, covered)
+    ):
+        left_bound = money_spans[index - 1][1] if index > 0 else 0
+        right_bound = (
+            money_spans[index + 1][0] if index + 1 < len(money_spans) else len(nfkc)
+        )
+        win_left, win_right = _prose_money_proximity_window(
+            nfkc,
+            start,
+            end,
+            left_bound=left_bound,
+            right_bound=right_bound,
+        )
+        # Inter-money gaps belong to the preceding figure's right window so
+        # ``€12 at Cafe Alba and €18 at Northline`` does not wrong-amount the
+        # second figure against Cafe Alba.
+        content_left = start if index > 0 else win_left
+        hits = _collect_proximity_evidence_hits(
+            nfkc, content_left, win_right, merchants
+        )
+        masked = [False] * max(0, win_right - content_left)
+        _mask_cited_row_id_spans(
+            nfkc, content_left, win_right, allowed_ids, masked
+        )
+        for hit_start, hit_end, key in hits:
+            if key not in evidence_keys:
                 continue
-            _check_merchant_phrase_against_evidence(
-                phrase,
-                amount,
-                label=label,
-                evidence_pairs=evidence_pairs,
+            if (key, amount) not in evidence_pairs:
+                # Wrong amount only when tightly attributed to this money.
+                if hit_end <= start:
+                    tight = _proximity_gap_is_tight_attribution(
+                        nfkc, hit_end, start
+                    )
+                elif end <= hit_start:
+                    tight = _proximity_gap_is_tight_attribution(
+                        nfkc, end, hit_start
+                    )
+                else:
+                    tight = True
+                if tight:
+                    raise OnlyWhenFindingError(
+                        f"{label} attributes a money figure to a merchant that "
+                        "does not match the cited evidence amount"
+                    )
+            for pos in range(hit_start, hit_end):
+                rel = pos - content_left
+                if 0 <= rel < len(masked):
+                    masked[rel] = True
+        # Residual content tokens in the window (outside the money span itself).
+        for word, tok_start, tok_end in _prose_letter_tokens(
+            nfkc[content_left:win_right]
+        ):
+            abs_start = content_left + tok_start
+            abs_end = content_left + tok_end
+            if abs_start >= start and abs_end <= end:
+                continue
+            rel_lo = tok_start
+            rel_hi = tok_end
+            if any(masked[rel_lo:rel_hi]):
+                continue
+            if _prose_token_is_proximity_inert(word):
+                continue
+            raise OnlyWhenFindingError(
+                f"{label} attributes a money figure to a merchant that is not "
+                "present in the cited evidence"
             )
-        prev_end = end
 
 
 def _field_matches_money_merchant_list(

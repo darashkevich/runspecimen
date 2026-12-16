@@ -5709,9 +5709,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Acme Corp: €12.00",
             "paid Acme Corp €12.00",
             "Acme Corp charged €12.00",
+            "Acme Corp. charged €12.00",
             "€12.00 at Northline",
             "€39.00 at Acme Corp",
-            # Case / connector / separator class (structural attribution).
+            # Case / connector / separator / proximity class.
             "€12.00 at acme corp",
             "€12.00 via Acme",
             "€12.00 to Acme",
@@ -5724,6 +5725,17 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "spent €12.00 at acme",
             "€12.00 at ACME CORP",
             "€12.00 at Cafe Alba and €18.00 at acme",
+            "€12.00 went to Acme",
+            "€12.00 paid out to Acme",
+            "€12.00 sent to Acme",
+            "€12.00 given to Acme",
+            "went to Acme €12.00",
+            "€12.00; Acme",
+            "Acme; €12.00",
+            "€12.00 of Acme",
+            "Acme €12.00",
+            "€12.00 Acme",
+            "Acme's €12.00",
             "12 + 18 + 9 = 39 equals",
             "12 + 18 + 9 = 39 plus.",
             "Total: €12.00",
@@ -5769,11 +5781,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "cafe alba: €12.00",
             "Cafe Alba €12.00",
             "€12.00 at Cafe Alba",
+            "€12.00 at cafe alba",
+            "Paid Cafe Alba €12.00",
             "Cafe Alba charged €12.00. Overall the receipts look fine.",
             "Total €39.00 across 3 charges",
             "In November, €39.00 total",
             "On Monday €12.00 at Cafe Alba",
             "We used Cafe Alba Inc. Total: €39.00.",
+            "Observed on 03/11/2026 at Cafe Alba for €12.00",
             "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
         )
         for text in accept:
@@ -5874,7 +5889,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         self.assertIsNone(dict_ctx.exception.__cause__)
 
     def test_p2_unknown_merchant_attribution_connector_corpus(self) -> None:
-        """P2: unknown merchant-like phrases refuse for any connector/case."""
+        """P2: proximity-window unknown merchants refuse; KEEP accepts hold."""
         november = build_november_total_finding(
             _november_charges(),
             source_relpath=self.source,
@@ -5883,45 +5898,148 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         def _check(summary: str) -> None:
             serialize_finding(dataclasses.replace(november, summary=summary))
 
-        refuse = (
-            "€12.00 at acme corp",
-            "€12.00 via Acme",
-            "€12.00 to Acme",
-            "€12.00 @ Acme",
-            "Acme Corp, €12.00",
-            "€12.00 by acme",
-            "acme - €12.00",
-            "acme (€12.00)",
-            "€12.00 — Acme",
-            "spent €12.00 at acme",
-            "€12.00 at ACME CORP",
-            "€12.00 at Cafe Alba and €18.00 at acme",
-            "€12.00 from Acme Corp",
-            "paid Acme Corp €12.00",
-            "Acme Corp charged €12.00",
-            "€12.00 at Northline",
-            "€39.00 at Acme Corp",
+        rows = (
+            # Proximity / bare / abbrev / semicolon / of (ed7f2e3 review).
+            ("REFUSE", "Acme Corp. charged €12.00"),
+            ("REFUSE", "€12.00 went to Acme"),
+            ("REFUSE", "€12.00 paid out to Acme"),
+            ("REFUSE", "€12.00 sent to Acme"),
+            ("REFUSE", "€12.00 given to Acme"),
+            ("REFUSE", "went to Acme €12.00"),
+            ("REFUSE", "€12.00; Acme"),
+            ("REFUSE", "Acme; €12.00"),
+            ("REFUSE", "€12.00 of Acme"),
+            ("REFUSE", "Acme €12.00"),
+            ("REFUSE", "€12.00 Acme"),
+            ("REFUSE", "Acme's €12.00"),
+            # Earlier connector / case matrix.
+            ("REFUSE", "€12.00 at acme corp"),
+            ("REFUSE", "€12.00 via Acme"),
+            ("REFUSE", "€12.00 to Acme"),
+            ("REFUSE", "€12.00 @ Acme"),
+            ("REFUSE", "Acme Corp, €12.00"),
+            ("REFUSE", "€12.00 by acme"),
+            ("REFUSE", "acme - €12.00"),
+            ("REFUSE", "acme (€12.00)"),
+            ("REFUSE", "€12.00 — Acme"),
+            ("REFUSE", "spent €12.00 at acme"),
+            ("REFUSE", "€12.00 at ACME CORP"),
+            ("REFUSE", "€12.00 at Cafe Alba and €18.00 at acme"),
+            ("REFUSE", "€12.00 from Acme Corp"),
+            ("REFUSE", "paid Acme Corp €12.00"),
+            ("REFUSE", "Acme Corp charged €12.00"),
+            ("REFUSE", "€12.00 at Northline"),
+            ("REFUSE", "€39.00 at Acme Corp"),
+            ("REFUSE", "€18.00 at Cafe Alba"),
+            ("REFUSE", "Total: €12.00"),
+            ("REFUSE", "€39 in total. Cafe Alba €12.00. Overall ok."),
+            ("REFUSE", "OrderID: 42"),
+            ("REFUSE", "12 + 18 + 9 equals 2 times 39"),
+            ("REFUSE", "€12.00 + €18.00 + €9.00 != €39.00"),
+            ("REFUSE", "12 + 18 + 9 is less than 39"),
+            ("REFUSE", "Paid 12.00 (USD)"),
+            ("REFUSE", "USD: 12.00"),
+            # Decided KEEP accepts.
+            ("ACCEPT", "Cafe Alba €12.00"),
+            ("ACCEPT", "€12.00 at cafe alba"),
+            ("ACCEPT", "Paid Cafe Alba €12.00"),
+            ("ACCEPT", "€12.00 at Cafe Alba"),
+            ("ACCEPT", "cafe alba: €12.00"),
+            ("ACCEPT", "On Monday €12.00 at Cafe Alba"),
+            ("ACCEPT", "In November, €39.00 total"),
+            ("ACCEPT", "Total: €39.00"),
+            ("ACCEPT", "Total €39.00 across 3 charges"),
+            ("ACCEPT", "€12.00 + €18.00 + €9.00 equals €39.00"),
+            ("ACCEPT", "12 + 18 + 9 = 39"),
+            ("ACCEPT", "We used Cafe Alba Inc. Total: €39.00."),
+            ("ACCEPT", "Observed on 03/11/2026 at Cafe Alba for €12.00"),
+            ("ACCEPT", "Cafe Alba charged €12.00. Overall the receipts look fine."),
+            (
+                "ACCEPT",
+                "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit.",
+            ),
+            ("ACCEPT", november.summary),
         )
-        for text in refuse:
-            with self.subTest(refuse=text):
-                with self.assertRaises(OnlyWhenFindingError):
+        for expect, text in rows:
+            with self.subTest(expect=expect, text=text):
+                if expect == "ACCEPT":
                     _check(text)
-        accept = (
-            "€12.00 at Cafe Alba",
-            "cafe alba: €12.00",
-            "Cafe Alba €12.00",
-            "On Monday €12.00 at Cafe Alba",
-            "In November, €39.00 total",
-            "Total: €39.00",
-            "Total €39.00 across 3 charges",
-            "€12.00 + €18.00 + €9.00 equals €39.00",
-            "12 + 18 + 9 = 39",
-            "We used Cafe Alba Inc. Total: €39.00.",
-            november.summary,
+                else:
+                    with self.assertRaises(OnlyWhenFindingError):
+                        _check(text)
+        # Allowlist stays explicit and free of merchant nouns.
+        from runspecimen.onlywhen_findings import (
+            _PROSE_MERCHANT_NON_MERCHANT_WORDS,
         )
-        for text in accept:
-            with self.subTest(ok=text):
-                _check(text)
+
+        self.assertIsInstance(_PROSE_MERCHANT_NON_MERCHANT_WORDS, frozenset)
+        for required in (
+            "november",
+            "monday",
+            "total",
+            "charges",
+            "observed",
+            "three",
+            "cited",
+            "across",
+            "paid",
+            "charged",
+            "used",
+            "equals",
+        ):
+            self.assertIn(required, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
+        for banned in ("foods", "shop", "acme", "alba", "cafe", "northline"):
+            self.assertNotIn(banned, _PROSE_MERCHANT_NON_MERCHANT_WORDS)
+        # Evidence merchant swaps for dotted / Total* line items.
+        def _check_merchants(summary: str, merchants: tuple[str, ...]) -> None:
+            cites = list(november.evidence)
+            for index, alias in enumerate(merchants):
+                cites[index] = dataclasses.replace(
+                    cites[index], merchant_alias=alias
+                )
+            finding = dataclasses.replace(
+                november, evidence=tuple(cites), summary=summary
+            )
+            serialize_finding(finding)
+
+        for text, merchants, expect in (
+            (
+                "Total Foods: €12.00",
+                ("Total Foods", "Northline Transit", "Streamlight Media"),
+                "ACCEPT",
+            ),
+            (
+                "The Total Shop Ltd: €12.00",
+                ("The Total Shop Ltd", "Northline Transit", "Streamlight Media"),
+                "ACCEPT",
+            ),
+            (
+                "Alba S.A.: €12.00",
+                ("Alba S.A.", "Northline Transit", "Streamlight Media"),
+                "ACCEPT",
+            ),
+            (
+                "Alba & Co.: €12.00",
+                ("Alba & Co.", "Northline Transit", "Streamlight Media"),
+                "ACCEPT",
+            ),
+            (
+                "Sum S.A.: €12.00",
+                ("Sum S.A.", "Northline Transit", "Streamlight Media"),
+                "REFUSE",
+            ),
+            (
+                "Total & Co.: €12.00",
+                ("Total & Co.", "Northline Transit", "Streamlight Media"),
+                "REFUSE",
+            ),
+        ):
+            with self.subTest(merchant_swap=text, expect=expect):
+                if expect == "ACCEPT":
+                    _check_merchants(text, merchants)
+                else:
+                    with self.assertRaises(OnlyWhenFindingError):
+                        _check_merchants(text, merchants)
 
     def test_p2_postfix_terminator_hedge_multilemma_adversarial(self) -> None:
         """Adversarial matrix: terminators × hedges × multi-lemma sentences."""
