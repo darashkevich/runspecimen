@@ -46,6 +46,7 @@ from runspecimen.onlywhen_findings import (
 )
 from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
     _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
+    _extract_prose_money_figures as _finding_extract_prose_money_figures,
     _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
 )
 from runspecimen.onlywhen_policy import (
@@ -271,6 +272,33 @@ class OnlyWhenBudgetError(RunSpecimenError):
     """Budget proposal / rehearsal refused (fail closed)."""
 
 
+def _assert_budget_visible_text(text: Any, label: str) -> str:
+    """Fail-closed gate for rehearsal document notes / category labels.
+
+    Reuses finding user-visible allowlist + claim-skeleton checks. Budget
+    documents have no evidence index, so any money figure surface is refused
+    (cannot be bound). Plain labels such as ``Groceries`` / ``Cafés (Lisboa)``
+    remain accepted.
+    """
+    value = _require_str(text, label)
+    try:
+        cleaned = assert_user_visible_finding_text(value, label=label)
+    except OnlyWhenFindingError:
+        # Amount-free wrapper: Finding messages may name money figures.
+        raise OnlyWhenBudgetError(
+            f"{label} failed user-visible text validation"
+        ) from None
+    try:
+        figures, _spans = _finding_extract_prose_money_figures(cleaned)
+    except OnlyWhenFindingError:
+        raise OnlyWhenBudgetError(
+            f"{label} must not contain money figures"
+        ) from None
+    if figures:
+        raise OnlyWhenBudgetError(f"{label} must not contain money figures")
+    return cleaned
+
+
 @dataclass(frozen=True)
 class BudgetCategory:
     """One budget category row (id + label + limit).
@@ -283,6 +311,11 @@ class BudgetCategory:
     limit_eur: Decimal
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "label",
+            _assert_budget_visible_text(self.label, "label"),
+        )
         object.__setattr__(
             self,
             "limit_eur",
@@ -318,6 +351,11 @@ class BudgetDocument:
             _require_limit_or_total_money(
                 self.planned_annual_total_eur, "planned_annual_total_eur"
             ),
+        )
+        object.__setattr__(
+            self,
+            "notes",
+            _assert_budget_visible_text(self.notes, "notes"),
         )
         if not isinstance(self.categories, tuple):
             raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
@@ -1537,7 +1575,9 @@ def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocu
         categories.append(
             BudgetCategory(
                 category_id=cat_id,
-                label=_require_str(item.get("label"), f"categories[{index}].label"),
+                label=_assert_budget_visible_text(
+                    item.get("label"), f"categories[{index}].label"
+                ),
                 limit_eur=_require_money(
                     item.get("limit_eur"), f"categories[{index}].limit_eur"
                 ),
@@ -1550,7 +1590,7 @@ def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocu
             raw.get("planned_annual_total_eur"), "planned_annual_total_eur"
         ),
         categories=tuple(categories),
-        notes=_require_str(raw.get("notes"), "notes"),
+        notes=_assert_budget_visible_text(raw.get("notes"), "notes"),
     )
 
 
