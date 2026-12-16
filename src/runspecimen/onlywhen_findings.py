@@ -1196,6 +1196,8 @@ _PROSE_MUL_GAP_TOKENS = frozenset({"times", "time", "x", "×", "*", "multiplied"
 # Subtraction between money / bare digit tokens refuses (fail closed).
 _PROSE_SUB_GAP_TOKENS = frozenset({"-", "−", "minus", "less"})
 # Abbreviation stems whose trailing ``.`` must not end a total-bind window.
+# Includes undotted company-suffix stems (``Inc.`` / ``Co.`` / ``Ltd.``) so a
+# claim-phrase merchant period cannot break ``Total Inc.: €12``.
 _PROSE_BIND_ABBREV_STEMS = frozenset(
     {
         "approx",
@@ -1215,7 +1217,51 @@ _PROSE_BIND_ABBREV_STEMS = frozenset(
         "nos",
         "vol",
         "fig",
+        # Legal / company suffix stems (single trailing period forms).
+        "co",
+        "inc",
+        "ltd",
+        "corp",
+        "plc",
+        "pty",
+        "gmbh",
+        "limited",
+        "company",
+        "llp",
+        "lda",
+        "sarl",
+        "ag",
+        "bv",
+        "nv",
+        "oy",
+        "ab",
+        "sa",
+        "sas",
+        "sl",
+        "llc",
     }
+)
+# Dotted company suffixes / abbreviations: periods inside these spans are not
+# clause breaks (``S.A.`` / ``L.L.C.`` / ``B.V.`` / ``Co.``). Longer forms
+# first so ``S.A.S.`` wins over ``S.A.``.
+_PROSE_DOTTED_COMPANY_SUFFIX_RE = re.compile(
+    r"(?ix)(?<![A-Za-z0-9])(?:"
+    r"S\.A\.S\.|"
+    r"S\.p\.A\.|"
+    r"L\.L\.C\.|"
+    r"P\.L\.C\.|"
+    r"S\.A\.|"
+    r"S\.L\.|"
+    r"N\.V\.|"
+    r"B\.V\.|"
+    r"A\.G\.|"
+    r"e\.V\.|"
+    r"Co\.|"
+    r"Inc\.|"
+    r"Ltd\.|"
+    r"Corp\.|"
+    r"Pty\."
+    r")"
 )
 # A1: bare small ints beside money/equations require a following count noun.
 _PROSE_COUNT_NOUNS = frozenset(
@@ -1480,8 +1526,10 @@ _MERCHANT_MATCH_STOPWORDS = frozenset(
 )
 # Legal / company suffixes ignored when deciding merchant-alias gap inertness
 # (``Sum Ltd`` / ``Total LLC`` stay claim-inert; ``Total Foods`` stays active).
-# Letter tokenization already drops punctuation, so ``S.A.`` → ``sa`` parts and
-# ``& Co.`` → ``co`` are covered by the short-token / suffix rules below.
+# Letter tokenization drops punctuation, so ``S.A.`` yields tokens ``s``, ``a``
+# (1-char → inert parts) and ``& Co.`` yields ``co`` (company suffix). Dotted
+# forms are also recognized as bind-window abbreviations via
+# ``_PROSE_DOTTED_COMPANY_SUFFIX_RE`` so their periods do not end a claim bind.
 _MERCHANT_COMPANY_SUFFIXES = frozenset(
     {
         "ltd",
@@ -3777,14 +3825,30 @@ def _prose_gap_has_break_chars(
 
 
 def _prose_period_is_abbreviation(text: str, period_index: int) -> bool:
-    """True when ``.`` at *period_index* is an abbreviation like ``approx.``."""
+    """True when ``.`` at *period_index* is an abbreviation, not a clause end.
+
+    Covers prose stems (``approx.``), company-suffix stems (``Inc.`` /
+    ``Co.`` / ``Ltd.``), and dotted legal forms (``S.A.`` / ``L.L.C.`` /
+    ``B.V.``) whose internal periods must not break a total-bind window.
+    """
     if period_index <= 0 or period_index >= len(text) or text[period_index] != ".":
         return False
     j = period_index
     while j > 0 and text[j - 1].isalpha():
         j -= 1
     stem = text[j:period_index].casefold()
-    return stem in _PROSE_BIND_ABBREV_STEMS
+    if stem in _PROSE_BIND_ABBREV_STEMS:
+        return True
+    # Dotted company suffixes: any ``.`` inside a recognized span is inert
+    # for binding (``S.A.`` does not tokenize to ``sa`` — it yields ``s`` /
+    # ``a``, so stem lookup alone cannot cover it).
+    window_start = max(0, period_index - 12)
+    for match in _PROSE_DOTTED_COMPANY_SUFFIX_RE.finditer(text, window_start):
+        if match.start() > period_index:
+            break
+        if match.start() <= period_index < match.end():
+            return True
+    return False
 
 
 def _prose_prefix_gap_has_clause_break(text: str, left: int, right: int) -> bool:
@@ -3793,8 +3857,9 @@ def _prose_prefix_gap_has_clause_break(text: str, left: int, right: int) -> bool
     Skips any run of whitespace and ``:``, then at most one opening ``[`` or
     ``(``, so ``Total: €12``, ``Total:: €12``, and ``Total [€12]`` still bind.
     A trailing label colon immediately before the money figure
-    (``Total for 3 charges: €12``) and abbreviation periods (``approx.``) do
-    not end the window. Remaining gap text uses ``_PROSE_CLAUSE_BREAK_CHARS``.
+    (``Total for 3 charges: €12``) and abbreviation periods (``approx.``,
+    ``S.A.``, ``Inc.``, ``Co.``) do not end the window. Remaining gap text
+    uses ``_PROSE_CLAUSE_BREAK_CHARS``.
     """
     if left < 0:
         left = 0

@@ -5665,6 +5665,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 "Grand Total LLC: €12.00",
                 ("Grand Total LLC", "Northline Transit", "Streamlight Media"),
             ),
+            # Dotted / abbrev company suffixes must not break the bind window.
+            ("Sum S.A.: €12.00", ("Sum S.A.", "Northline Transit", "Streamlight Media")),
+            ("Total & Co.: €12.00", ("Total & Co.", "Northline Transit", "Streamlight Media")),
+            (
+                "Grand Total Inc.: €12.00",
+                ("Grand Total Inc.", "Northline Transit", "Streamlight Media"),
+            ),
+            ("Total S.L.: €12.00", ("Total S.L.", "Northline Transit", "Streamlight Media")),
+            ("Sum B.V.: €12.00", ("Sum B.V.", "Northline Transit", "Streamlight Media")),
+            (
+                "Total L.L.C.: €12.00",
+                ("Total L.L.C.", "Northline Transit", "Streamlight Media"),
+            ),
         ):
             with self.subTest(refuse_merchant=text):
                 with self.assertRaises(OnlyWhenFindingError):
@@ -5694,6 +5707,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 "Total Foods: €12.00",
                 merchants=("Total Foods", "Northline Transit", "Streamlight Media"),
             )
+        # Ordinary merchants with company suffixes stay line-item ACCEPT.
+        for text, merchants in (
+            ("Alba Ltd: €12.00", ("Alba Ltd", "Northline Transit", "Streamlight Media")),
+            ("Alba S.A.: €12.00", ("Alba S.A.", "Northline Transit", "Streamlight Media")),
+        ):
+            with self.subTest(ok_merchant=text):
+                _check(text, merchants=merchants)
         # P3-10: length before schema path echo.
         with self.assertRaises(OnlyWhenFindingError) as path_ctx:
             EvidenceCitation(
