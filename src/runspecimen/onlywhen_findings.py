@@ -391,6 +391,16 @@ class EvidenceCitation:
     source_relpath: str
 
     def __post_init__(self) -> None:
+        # Length / emptiness first (cheap, value-free) so oversized paths never
+        # reach schema validation that echoes the input.
+        if not isinstance(self.source_relpath, str) or not self.source_relpath:
+            raise OnlyWhenFindingError("source_relpath must be a non-empty string")
+        if "\x00" in self.source_relpath:
+            raise OnlyWhenFindingError("source_relpath must not contain NUL bytes")
+        if len(self.source_relpath) > _MAX_STRING_CHARS:
+            raise OnlyWhenFindingError(
+                f"source_relpath exceeds max length {_MAX_STRING_CHARS} characters"
+            )
         # Validate source at construction (not only on deserialize/bind).
         # Evidence-derived strings (merchant/date/row_id) are NOT free prose:
         # no allowlist / skeleton here — they must match bound CSV rows.
@@ -398,18 +408,14 @@ class EvidenceCitation:
             normalized = validate_onlywhen_relpath(
                 self.source_relpath, label="source_relpath"
             )
-        except (OnlyWhenSchemaError, PathEscapeError, TypeError, ValueError) as exc:
-            raise OnlyWhenFindingError(f"invalid source_relpath: {exc}") from exc
-        if not isinstance(self.source_relpath, str) or not self.source_relpath:
-            raise OnlyWhenFindingError("source_relpath must be a non-empty string")
+        except (OnlyWhenSchemaError, PathEscapeError, TypeError, ValueError):
+            raise OnlyWhenFindingError("invalid source_relpath") from None
         if normalized != self.source_relpath:
             object.__setattr__(self, "source_relpath", normalized)
-        # Length / emptiness before date or currency parsing (cheap fail-closed).
         for label, value in (
             ("row_id", self.row_id),
             ("merchant_alias", self.merchant_alias),
             ("date", self.date),
-            ("source_relpath", self.source_relpath),
         ):
             if not isinstance(value, str) or not value:
                 raise OnlyWhenFindingError(f"{label} must be a non-empty string")
@@ -628,8 +634,9 @@ def _require_money_amount(value: Decimal, label: str) -> Decimal:
         raise OnlyWhenFindingError(f"{label} must be a finite decimal")
     try:
         quantized = value.quantize(_CURRENCY_MINOR_QUANTUM)
-    except InvalidOperation as exc:
-        raise OnlyWhenFindingError(f"amount cannot be quantized: {value!r}") from exc
+    except InvalidOperation:
+        # Amount-free: never echo the Decimal (or its cause) into the error.
+        raise OnlyWhenFindingError("amount cannot be quantized") from None
     # Refuse sub-cent inputs so displayed addends cannot disagree with results.
     if quantized != value:
         raise OnlyWhenFindingError(
@@ -1143,11 +1150,123 @@ _PROSE_EQ_LEMMA_TOKENS = frozenset(
 # Equality symbols that must be consumed by a validated equation (I1).
 _PROSE_EQ_SYMBOL_RE = re.compile(r"=>|⇒|→|≈|=")
 _PROSE_EQ_SYMBOL_CORES = frozenset({"=", "≈", "=>", "→", "⇒"})
+# Inequality symbols / phrases — never validate as equalities (fail closed).
+_PROSE_INEQ_SYMBOL_CORES = frozenset(
+    {"!=", "≠", "<>", "<=", ">=", "<", ">", "≮", "≯"}
+)
+_PROSE_INEQ_GAP_PHRASES = frozenset(
+    {
+        "!=",
+        "≠",
+        "<>",
+        "<=",
+        ">=",
+        "<",
+        ">",
+        "is less than",
+        "less than",
+        "is greater than",
+        "greater than",
+        "more than",
+        "is more than",
+        "fewer than",
+        "is fewer than",
+        "at least",
+        "at most",
+        "no more than",
+        "no less than",
+        "not equal",
+        "not equals",
+        "not equal to",
+        "does not equal",
+        "do not equal",
+        "isn't equal",
+        "isn't equal to",
+        "is not equal",
+        "is not equal to",
+        "unequal",
+        "unequals",
+    }
+)
 # Punctuation that may wrap a clean equality symbol in a gap (I1/P1).
-_PROSE_EQ_WRAP_PUNCT = frozenset("%.;:()[]{}~*,'\"`!?#/\\|_^")
+# ``!`` is intentionally absent so ``!=`` is not stripped down to ``=``.
+_PROSE_EQ_WRAP_PUNCT = frozenset("%.;:()[]{}~*,'\"`?#/\\|_^")
 _PROSE_OP_GAP_TOKENS = frozenset({"+", "plus", "and"})
+# Multiplication / scaling between operands refuses (fail closed).
+_PROSE_MUL_GAP_TOKENS = frozenset({"times", "time", "x", "×", "*", "multiplied"})
 # Subtraction between money / bare digit tokens refuses (fail closed).
 _PROSE_SUB_GAP_TOKENS = frozenset({"-", "−", "minus", "less"})
+# Abbreviation stems whose trailing ``.`` must not end a total-bind window.
+# Includes undotted company-suffix stems (``Inc.`` / ``Co.`` / ``Ltd.``) so a
+# claim-phrase merchant period cannot break ``Total Inc.: €12``.
+_PROSE_BIND_ABBREV_STEMS = frozenset(
+    {
+        "approx",
+        "ca",
+        "eg",
+        "ie",
+        "etc",
+        "vs",
+        "cf",
+        "al",
+        "dept",
+        "est",
+        "incl",
+        "excl",
+        "misc",
+        "no",
+        "nos",
+        "vol",
+        "fig",
+        # Legal / company suffix stems (single trailing period forms).
+        "co",
+        "inc",
+        "ltd",
+        "corp",
+        "plc",
+        "pty",
+        "gmbh",
+        "limited",
+        "company",
+        "llp",
+        "lda",
+        "sarl",
+        "ag",
+        "bv",
+        "nv",
+        "oy",
+        "ab",
+        "sa",
+        "sas",
+        "sl",
+        "llc",
+    }
+)
+# Dotted company suffixes / abbreviations: periods inside these spans are not
+# clause breaks (``S.A.`` / ``L.L.C.`` / ``B.V.`` / ``Co.``). Longer forms
+# first so ``S.A.S.`` wins over ``S.A.``.
+_PROSE_DOTTED_COMPANY_SUFFIX_RE = re.compile(
+    r"(?ix)(?<![A-Za-z0-9])(?:"
+    r"S\.A\.S\.|"
+    r"S\.p\.A\.|"
+    r"L\.L\.C\.|"
+    r"P\.L\.C\.|"
+    r"S\.A\.|"
+    r"S\.L\.|"
+    r"N\.V\.|"
+    r"B\.V\.|"
+    r"A\.G\.|"
+    r"e\.V\.|"
+    r"Co\.|"
+    r"Inc\.|"
+    r"Ltd\.|"
+    r"Corp\.|"
+    r"Pty\."
+    r")"
+)
+# Longest dotted form is 6 chars (``S.A.S.`` / ``L.L.C.``); pad the per-period
+# search window so ``finditer`` never walks the rest of a long field.
+_PROSE_DOTTED_COMPANY_SUFFIX_WINDOW = 8
 # A1: bare small ints beside money/equations require a following count noun.
 _PROSE_COUNT_NOUNS = frozenset(
     {
@@ -1407,6 +1526,37 @@ _MERCHANT_MATCH_STOPWORDS = frozenset(
         "if",
         "do",
         "s",
+    }
+)
+# Legal / company suffixes ignored when deciding merchant-alias gap inertness
+# (``Sum Ltd`` / ``Total LLC`` stay claim-inert; ``Total Foods`` stays active).
+# Letter tokenization drops punctuation, so ``S.A.`` yields tokens ``s``, ``a``
+# (1-char → inert parts) and ``& Co.`` yields ``co`` (company suffix). Dotted
+# forms are also recognized as bind-window abbreviations via
+# ``_PROSE_DOTTED_COMPANY_SUFFIX_RE`` so their periods do not end a claim bind.
+_MERCHANT_COMPANY_SUFFIXES = frozenset(
+    {
+        "ltd",
+        "limited",
+        "inc",
+        "llc",
+        "llp",
+        "corp",
+        "co",
+        "company",
+        "gmbh",
+        "ag",
+        "sa",
+        "sas",
+        "sarl",
+        "lda",
+        "sl",
+        "bv",
+        "nv",
+        "plc",
+        "pty",
+        "oy",
+        "ab",
     }
 )
 # Multi-word total-intent lemma families (token stream; whitespace-insensitive).
@@ -1996,6 +2146,31 @@ def _prose_skip_space_right(text: str, idx: int) -> int:
     return probe
 
 
+# Light punctuation / separators allowed between an amount and a currency
+# marker (``12.00 (USD)``, ``USD: 12.00``, ``12.00/USD``, ``USD|12.00``)
+# without mixing markers. Hyphen stays a sign (not listed here) so
+# ``USD-12.00`` / ``EUR-12.00`` remain signed-refuse, not bare accepts.
+_PROSE_CURRENCY_ADJ_PUNCT = frozenset("():[]{}/|;,")
+
+
+def _prose_skip_currency_adj_right(text: str, idx: int) -> int:
+    """Skip spaces and light punct when hunting a currency marker to the right."""
+    probe = _prose_skip_space_right(text, idx)
+    while probe < len(text) and text[probe] in _PROSE_CURRENCY_ADJ_PUNCT:
+        probe += 1
+        probe = _prose_skip_space_right(text, probe)
+    return probe
+
+
+def _prose_skip_currency_adj_left(text: str, idx: int) -> int:
+    """Skip spaces and light punct when hunting a currency marker to the left."""
+    probe = _prose_skip_space_left(text, idx)
+    while probe > 0 and text[probe - 1] in _PROSE_CURRENCY_ADJ_PUNCT | {":"}:
+        probe -= 1
+        probe = _prose_skip_space_left(text, probe)
+    return probe
+
+
 def _prose_infix_plus_right(text: str, plus_idx: int) -> bool:
     """True when ``+`` at ``plus_idx`` introduces another amount (arithmetic)."""
     if unicodedata.normalize("NFKC", text[plus_idx]) != "+":
@@ -2217,7 +2392,7 @@ def _expand_prose_money_token(
             return False
         return pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_")
 
-    # Grow left: spaces, then minus-type sign or currency (not bare '(' yet).
+    # Grow left: spaces / light punct, then minus-type sign or currency.
     growing = True
     while growing:
         growing = False
@@ -2246,10 +2421,14 @@ def _expand_prose_money_token(
             start = cursor
             growing = True
             continue
-        hit = _prose_currency_at(text, probe, facing="left")
+        # ``USD: 12.00`` / ``(USD) 12.00`` / ``USD/12.00``: skip ``:`` /
+        # brackets / slash-like separators to the marker. Hyphen stays in
+        # the sign branch below (``USD-12.00`` remains signed-refuse).
+        currency_probe = _prose_skip_currency_adj_left(text, start)
+        hit = _prose_currency_at(text, currency_probe, facing="left")
         if hit is not None:
             raw, m_start, m_end = hit
-            if m_end != probe:
+            if m_end != currency_probe:
                 break
             # Second marker on the same number → mixed / refuse (do not
             # silently drop). A separate preceding amount is a different
@@ -2264,7 +2443,7 @@ def _expand_prose_money_token(
             continue
         break
 
-    # Grow right: spaces, then minus-type sign or currency (not bare ')' yet).
+    # Grow right: spaces / light punct, then minus-type sign or currency.
     # Do not cross a second currency marker into another amount
     # (``€12.00 €999.00`` → two tokens). A trailing second marker with no
     # following digits (``€12.00$``) refuses as mixed.
@@ -2281,7 +2460,10 @@ def _expand_prose_money_token(
             end = cursor + 1
             growing = True
             continue
-        hit = _prose_currency_at(text, cursor, facing="right")
+        # ``12.00 (USD)`` / ``12.00/USD``: skip brackets / separators to the
+        # marker, then trailing closer.
+        currency_cursor = _prose_skip_currency_adj_right(text, end)
+        hit = _prose_currency_at(text, currency_cursor, facing="right")
         if hit is not None:
             raw, _m_start, m_end = hit
             after = _prose_skip_space_right(text, m_end)
@@ -2305,6 +2487,9 @@ def _expand_prose_money_token(
                 break
             markers.append(raw)
             end = m_end
+            closer = _prose_skip_space_right(text, end)
+            if closer < len(text) and text[closer] in ")]":
+                end = closer + 1
             growing = True
             continue
         break
@@ -2893,7 +3078,11 @@ def _backstop_char_is_id_sep(ch: str) -> bool:
 
 
 def _backstop_word_is_id_keyword(word: str) -> bool:
-    """True for id keywords, their plurals, or a long keyword as a suffix."""
+    """True for id keywords, their plurals, compounds, or long suffixes.
+
+    Compounds cover CamelCase / glued forms such as ``OrderID``,
+    ``InvoiceNo``, and ``InvoiceNumber``.
+    """
     w = word.casefold()
     if not w:
         return False
@@ -2901,6 +3090,19 @@ def _backstop_word_is_id_keyword(word: str) -> bool:
         return True
     if w.endswith("s") and w[:-1] in _BACKSTOP_ID_KEYWORDS:
         return True
+    # keyword+keyword compounds (``orderid``, ``invoiceno``, ``invoicenumber``).
+    for left in _BACKSTOP_ID_KEYWORDS:
+        if len(left) < 2:
+            continue
+        if not w.startswith(left):
+            continue
+        rest = w[len(left) :]
+        if not rest:
+            continue
+        if rest in _BACKSTOP_ID_KEYWORDS or (
+            rest.endswith("s") and rest[:-1] in _BACKSTOP_ID_KEYWORDS
+        ):
+            return True
     for keyword in _BACKSTOP_ID_KEYWORDS:
         # Short stems (``id``, ``no``, ``nr``) are exact/plural only — suffix
         # match would false-hit ordinary words (``paid``, ``valid``).
@@ -2917,6 +3119,8 @@ def _backstop_id_keyword_before(text: str, start: int) -> bool:
     After NFKC, skip a run of whitespace and punctuation (``:``, ``#``,
     ``.``, ``-``, ``_``, ``/``, ``№``, Zs/Pd/Po including NBSP), then match
     a case-insensitive keyword (including plurals / long suffixes) or ``№``.
+    Copulas (``is`` / ``are`` / ``was`` / ``were``) between the keyword and
+    digits are skipped so ``Invoice number is 42`` refuses.
     """
     i = start
     while i > 0 and _backstop_char_is_id_sep(text[i - 1]):
@@ -2925,33 +3129,65 @@ def _backstop_id_keyword_before(text: str, start: int) -> bool:
         i -= 1
     if i <= 0:
         return False
-    j = i
-    while j > 0 and text[j - 1].isalnum():
-        j -= 1
-    word = text[j:i]
-    if not _backstop_word_is_id_keyword(word):
-        return False
-    return j == 0 or not text[j - 1].isalnum()
+    # Optionally skip one copula, then re-skip seps to the keyword.
+    for _ in range(2):
+        j = i
+        while j > 0 and text[j - 1].isalnum():
+            j -= 1
+        word = text[j:i].casefold()
+        if _backstop_word_is_id_keyword(word):
+            return j == 0 or not text[j - 1].isalnum()
+        if word not in {"is", "are", "was", "were", "be", "been"}:
+            return False
+        i = j
+        while i > 0 and _backstop_char_is_id_sep(text[i - 1]):
+            i -= 1
+        if i <= 0:
+            return False
+    return False
 
 
-def _gap_is_clean_equality_symbol(gap: str) -> bool:
-    """True when ``gap`` is an equality symbol optionally wrapped in punct.
-
-    Used so ``%=``, ``.=``, ``*=``, and ``% =`` classify as equality (I1/P1)
-    rather than punctuation-only ``None``.
-    """
+def _gap_core_symbol(gap: str) -> str:
+    """Strip spaces and outer wrap punct; return the compact core."""
     compact = "".join(
         ch for ch in unicodedata.normalize("NFKC", gap) if not ch.isspace()
     )
     if not compact:
-        return False
+        return ""
     i = 0
     j = len(compact)
     while i < j and compact[i] in _PROSE_EQ_WRAP_PUNCT:
         i += 1
     while j > i and compact[j - 1] in _PROSE_EQ_WRAP_PUNCT:
         j -= 1
-    return compact[i:j] in _PROSE_EQ_SYMBOL_CORES
+    return compact[i:j]
+
+
+def _gap_is_clean_equality_symbol(gap: str) -> bool:
+    """True when ``gap`` is an equality symbol optionally wrapped in punct.
+
+    Used so ``%=``, ``.=``, ``*=``, and ``% =`` classify as equality (I1/P1)
+    rather than punctuation-only ``None``. ``!=`` is inequality, not equality.
+    """
+    core = _gap_core_symbol(gap)
+    if core in _PROSE_INEQ_SYMBOL_CORES:
+        return False
+    return core in _PROSE_EQ_SYMBOL_CORES
+
+
+def _gap_is_inequality(gap: str, words: Sequence[str], collapsed: str) -> bool:
+    """True when the gap is an inequality symbol or phrase."""
+    core = _gap_core_symbol(gap)
+    if core in _PROSE_INEQ_SYMBOL_CORES:
+        return True
+    word_collapsed = " ".join(words)
+    if collapsed in _PROSE_INEQ_GAP_PHRASES or word_collapsed in _PROSE_INEQ_GAP_PHRASES:
+        return True
+    # ``is less than`` / ``not equal to`` with optional articles.
+    content = [w for w in words if w not in _PROSE_SAFE_ARTICLES]
+    if " ".join(content) in _PROSE_INEQ_GAP_PHRASES:
+        return True
+    return False
 
 
 def _prose_gap_letter_words(gap: str) -> list[str]:
@@ -3035,11 +3271,12 @@ def _prose_money_gap_role(gap: str) -> str | None:
     """Classify a gap between amount tokens (routing into equation / D1).
 
     Returns ``equality``, ``operator`` (addition), ``subtraction``,
-    ``unknown`` (letter-bearing non-operator / prose), or ``None``
-    (empty / punctuation-only). Lexicon / C1 hits route to equality
-    validation (D3); D1 is the safety boundary for unpaired gaps. Short
-    non-lexicon letter gaps are left ``unknown`` so D1 can allow list
-    templates / safe connectors without forcing a false equation.
+    ``inequality``, ``multiplication``, ``unknown`` (letter-bearing
+    non-operator / prose), or ``None`` (empty / punctuation-only). Lexicon /
+    C1 hits route to equality validation (D3); D1 is the safety boundary for
+    unpaired gaps. Short non-lexicon letter gaps are left ``unknown`` so D1
+    can allow list templates / safe connectors without forcing a false
+    equation. Inequalities and multipliers never classify as equality.
     """
     nfkc = unicodedata.normalize("NFKC", gap)
     # Token collapse keeps symbols (``+``, ``=``); word collapse is letters only.
@@ -3048,6 +3285,10 @@ def _prose_money_gap_role(gap: str) -> str | None:
     word_collapsed = " ".join(words)
     if not collapsed:
         return None
+    if _gap_is_inequality(nfkc, words, collapsed):
+        return "inequality"
+    if collapsed in _PROSE_MUL_GAP_TOKENS or word_collapsed in _PROSE_MUL_GAP_TOKENS:
+        return "multiplication"
     if collapsed in _PROSE_EQ_GAP_PHRASES or word_collapsed in _PROSE_EQ_GAP_PHRASES:
         return "equality"
     if _gap_contains_equality_token(words):
@@ -3103,17 +3344,8 @@ def _casefold_to_nfkc_index_map(nfkc: str) -> list[int]:
     return mapping
 
 
-def _merchant_token_is_inert_part(word: str) -> bool:
-    """True when one alias token is stopword / 1-char / total-intent lemma.
-
-    Glue tokens from multi-word total lemmas (``to`` / ``up`` / ``out`` /
-    ``in`` / ``all`` / ``told``) count as inert parts so aliases like
-    ``in all`` stay inert while ``Total Foods`` does not.
-    """
-    if len(word) < 2:
-        return True
-    if word in _MERCHANT_MATCH_STOPWORDS:
-        return True
+def _merchant_token_is_total_lemma(word: str) -> bool:
+    """True when *word* is a total-intent lemma (not mere multi-word glue)."""
     if _prose_is_total_star(word) or _prose_is_equal_star(word):
         return True
     if _prose_is_amount_star(word):
@@ -3122,18 +3354,58 @@ def _merchant_token_is_inert_part(word: str) -> bool:
         return True
     if word in _PROSE_COME_TO_LEMMAS or word in _PROSE_ADD_UP_LEMMAS:
         return True
-    if word in _PROSE_WORK_OUT_LEMMAS:
+    return word in _PROSE_WORK_OUT_LEMMAS
+
+
+def _merchant_token_is_company_suffix(word: str) -> bool:
+    """True when *word* is a common legal/company suffix (casefolded)."""
+    return word in _MERCHANT_COMPANY_SUFFIXES
+
+
+def _merchant_token_is_inert_part(word: str) -> bool:
+    """True when one alias token is stopword / 1-char / total-intent lemma.
+
+    Glue tokens from multi-word total lemmas (``to`` / ``up`` / ``out`` /
+    ``in`` / ``all`` / ``told``) and legal/company suffixes (``ltd`` /
+    ``llc`` / ``inc`` / …) count as inert parts so aliases like ``in all``
+    and ``Sum Ltd`` stay inert while ``Total Foods`` does not.
+    """
+    if len(word) < 2:
+        return True
+    if word in _MERCHANT_MATCH_STOPWORDS:
+        return True
+    if _merchant_token_is_company_suffix(word):
+        return True
+    if _merchant_token_is_total_lemma(word):
         return True
     return word in {"to", "up", "out", "in", "all", "told"}
+
+
+def _merchant_alias_has_id_surface(alias: str) -> bool:
+    """True when the alias embeds an invoice/order keyword or ``#`` id."""
+    if any(ch in alias for ch in "#№\u2116"):
+        return True
+    for word, _s, _e in _prose_letter_tokens(alias):
+        if _backstop_word_is_id_keyword(word):
+            return True
+    return False
 
 
 def _merchant_alias_is_gap_inert(alias: str) -> bool:
     """True when *alias* must never mask or suppress postfix binds.
 
-    Inert when every letter token is a stopword, a one-character token, or a
-    total-intent lemma (``Total`` / ``Sum`` / ``Totalling`` / ``overall`` / …).
-    Multi-word aliases with ordinary content (``Total Foods``) stay active so
-    E3 still masks the merchant name without blanking a lone ``total`` claim.
+    Inert when:
+
+    * every letter token is a stopword / 1-char / company suffix /
+      total-intent lemma, or
+    * after ignoring stopwords and company suffixes, a total-intent /
+      claim lemma remains with no ordinary content after it (``Grand Total``,
+      ``Sum Ltd``, ``Total LLC``, ``Grand Total LLC``) so a claim-phrase
+      merchant cannot blank ``Sum Ltd: €12``, or
+    * the alias embeds an id keyword / ``#`` identifier (``Invoice #365``).
+
+    Multi-word aliases with ordinary content after a lemma (``Total Foods``)
+    stay active so E3 still masks the merchant name.
     """
     alias_nfkc = unicodedata.normalize("NFKC", alias)
     if not alias_nfkc:
@@ -3143,10 +3415,34 @@ def _merchant_alias_is_gap_inert(alias: str) -> bool:
     folded = alias_nfkc.casefold()
     if folded in _MERCHANT_MATCH_STOPWORDS:
         return True
+    if _merchant_alias_has_id_surface(alias_nfkc):
+        return True
     tokens = _prose_letter_tokens(alias_nfkc)
     if not tokens:
         return True
-    return all(_merchant_token_is_inert_part(word) for word, _s, _e in tokens)
+    words = [word for word, _s, _e in tokens]
+    if all(_merchant_token_is_inert_part(word) for word in words):
+        return True
+    # Ignore stopwords and legal/company suffixes when locating claim lemmas
+    # so ``Sum Ltd`` / ``Total LLC`` behave like ``Sum`` / ``Total``.
+    content = [
+        word
+        for word in words
+        if word not in _MERCHANT_MATCH_STOPWORDS
+        and len(word) >= 2
+        and not _merchant_token_is_company_suffix(word)
+    ]
+    # ``Grand Total`` / ``Sum Ltd`` / ``Total LLC``: claim-phrase merchant →
+    # inert. ``Total Foods``: last content is ordinary → active.
+    if content and _merchant_token_is_total_lemma(content[-1]):
+        return True
+    # Claim lemma anywhere among content with *only* claim/inert remainder
+    # (no ordinary noun): ``Total Sum`` / ``Sum Total`` stay inert even when
+    # a company suffix previously displaced the lemma from last position.
+    if content and any(_merchant_token_is_total_lemma(word) for word in content):
+        if all(_merchant_token_is_total_lemma(word) for word in content):
+            return True
+    return False
 
 
 def _collect_evidence_merchant_spans(
@@ -3243,6 +3539,55 @@ def _strip_list_wrapper(text: str) -> str:
     if match is not None:
         nfkc = nfkc[match.end() :]
     return nfkc
+
+
+def _assert_single_money_merchant_attributions(
+    text: str,
+    *,
+    label: str,
+    finding: Finding,
+    figures: Sequence[tuple[Decimal, str | None]],
+    covered: Sequence[tuple[int, int]],
+) -> None:
+    """Refuse ``€18.00 at Cafe Alba`` when Cafe Alba's cited amount is €12.
+
+    Single money→prep→merchant attributions must match an evidence
+    (merchant, amount) pair. Multi-item lists are handled by D1(b).
+    """
+    if len(figures) != 1 or len(covered) != 1:
+        return
+    amount, _currency = figures[0]
+    _start, end = covered[0]
+    nfkc = unicodedata.normalize("NFKC", text)
+    after = nfkc[end:]
+    words = _prose_gap_letter_words(after)
+    if len(words) < 2:
+        return
+    prep = words[0]
+    if prep not in _PROSE_LIST_PREPS:
+        return
+    prep_match = re.search(rf"(?i)\b{re.escape(prep)}\b", after)
+    if prep_match is None:
+        return
+    merchant_raw = after[prep_match.end() :].strip(" \t\r\n,;.")
+    if not merchant_raw:
+        return
+    # Require the remainder to be the merchant phrase (no extra clauses).
+    if any(ch in merchant_raw for ch in ".!?;\n\r"):
+        return
+    merchant_key = _normalize_merchant_key(merchant_raw)
+    evidence_pairs = {
+        (_normalize_merchant_key(cite.merchant_alias), cite.amount)
+        for cite in finding.evidence
+    }
+    if (merchant_key, amount) in evidence_pairs:
+        return
+    # Merchant mentioned but amount does not match that merchant's cite.
+    if any(key == merchant_key for key, _amt in evidence_pairs):
+        raise OnlyWhenFindingError(
+            f"{label} attributes a money figure to a merchant that does not "
+            "match the cited evidence amount"
+        )
 
 
 def _field_matches_money_merchant_list(
@@ -3483,13 +3828,47 @@ def _prose_gap_has_break_chars(
     return False
 
 
+def _prose_period_is_abbreviation(text: str, period_index: int) -> bool:
+    """True when ``.`` at *period_index* is an abbreviation, not a clause end.
+
+    Covers prose stems (``approx.``), company-suffix stems (``Inc.`` /
+    ``Co.`` / ``Ltd.``), and dotted legal forms (``S.A.`` / ``L.L.C.`` /
+    ``B.V.``) whose internal periods must not break a total-bind window.
+    """
+    if period_index <= 0 or period_index >= len(text) or text[period_index] != ".":
+        return False
+    j = period_index
+    while j > 0 and text[j - 1].isalpha():
+        j -= 1
+    stem = text[j:period_index].casefold()
+    if stem in _PROSE_BIND_ABBREV_STEMS:
+        return True
+    # Dotted company suffixes: any ``.`` inside a recognized span is inert
+    # for binding (``S.A.`` does not tokenize to ``sa`` — it yields ``s`` /
+    # ``a``, so stem lookup alone cannot cover it). Probe only starts in a
+    # fixed window around this period (O(1) per call) via ``match`` so
+    # overlapping forms like ``S.A.S.A.`` cannot skip a covering ``S.A.``.
+    window = _PROSE_DOTTED_COMPANY_SUFFIX_WINDOW
+    window_start = max(0, period_index - window)
+    window_end = min(len(text), period_index + window)
+    for start in range(window_start, period_index + 1):
+        matched = _PROSE_DOTTED_COMPANY_SUFFIX_RE.match(
+            text, start, window_end
+        )
+        if matched is not None and matched.start() <= period_index < matched.end():
+            return True
+    return False
+
+
 def _prose_prefix_gap_has_clause_break(text: str, left: int, right: int) -> bool:
     """Prefix gap break check; ``label:`` / ``Total [€12]`` openers are ok.
 
     Skips any run of whitespace and ``:``, then at most one opening ``[`` or
     ``(``, so ``Total: €12``, ``Total:: €12``, and ``Total [€12]`` still bind.
-    Remaining gap text uses ``_PROSE_CLAUSE_BREAK_CHARS`` (a later ``(`` still
-    keeps November ``total from … (€12…`` unbound).
+    A trailing label colon immediately before the money figure
+    (``Total for 3 charges: €12``) and abbreviation periods (``approx.``,
+    ``S.A.``, ``Inc.``, ``Co.``) do not end the window. Remaining gap text
+    uses ``_PROSE_CLAUSE_BREAK_CHARS``.
     """
     if left < 0:
         left = 0
@@ -3502,9 +3881,18 @@ def _prose_prefix_gap_has_clause_break(text: str, left: int, right: int) -> bool
         index += 1
         while index < right and text[index].isspace():
             index += 1
-    return _prose_gap_has_break_chars(
-        text, index, right, _PROSE_CLAUSE_BREAK_CHARS
-    )
+    for pos in range(index, right):
+        ch = text[pos]
+        if ch == ":":
+            # Label colon immediately before money: only whitespace follows.
+            if all(text[j].isspace() for j in range(pos + 1, right)):
+                continue
+            return True
+        if ch == "." and _prose_period_is_abbreviation(text, pos):
+            continue
+        if ch in _PROSE_CLAUSE_BREAK_CHARS:
+            return True
+    return False
 
 
 def _prose_merchant_starts_in_gap(
@@ -3754,6 +4142,36 @@ def _prose_postfix_bind_amount_for_trigger(
     return amount
 
 
+def _equal_star_trigger_is_equation_infix(
+    tokens: Sequence[tuple[str, int, int]],
+    trigger_start: int,
+    trigger_end: int,
+    covered: Sequence[tuple[int, int]],
+) -> bool:
+    """True when an ``equal*`` trigger sits between two money figures.
+
+    Verbal equations (``€12 + €18 + €9 equals €39``) must not also bind as
+    count-template totals; ``Charges equals €12`` (money only on the right)
+    still binds.
+    """
+    words = [
+        word
+        for word, start, end in tokens
+        if start < trigger_end and end > trigger_start
+    ]
+    if not words:
+        return False
+    if words[-1] == "to":
+        core = words[:-1]
+    else:
+        core = words
+    if not core or not all(_prose_is_equal_star(word) for word in core):
+        return False
+    has_left = any(end <= trigger_start for _start, end in covered)
+    has_right = any(start >= trigger_end for start, _end in covered)
+    return has_left and has_right
+
+
 def _count_template_claimed_totals(
     text: str,
     *,
@@ -3774,6 +4192,7 @@ def _count_template_claimed_totals(
       non-binding lemma never suppresses a later one). Soft-break lemmas bind
       on short claim fragments or noun-lemma finals; adverbial finals on long
       sentences do not. Money inside the fragment wins.
+    - ``equal*`` between two money figures is equation infix, not a total bind.
     - ``across`` binds the last money figure before the word.
     """
     if not figures or len(figures) != len(covered):
@@ -3796,6 +4215,8 @@ def _count_template_claimed_totals(
             claimed.append(before)
     # Prefix: total-intent → money (no left-hand money operand).
     for ps, pe in triggers:
+        if _equal_star_trigger_is_equation_infix(tokens, ps, pe, covered):
+            continue
         if any(
             end <= ps
             for (_amount, _currency), (_start, end) in zip(figures, covered)
@@ -3819,6 +4240,8 @@ def _count_template_claimed_totals(
             break
     # Postfix: every lemma independently (no short-circuit / suppression).
     for ts, te in triggers:
+        if _equal_star_trigger_is_equation_infix(tokens, ts, te, covered):
+            continue
         bound = _prose_postfix_bind_amount_for_trigger(
             scan,
             tokens,
@@ -4120,12 +4543,27 @@ def _bare_int_is_count_operand(text: str, start: int, end: int, body: str) -> bo
 
     ``3 charges totalling €39.00``: the ``3`` is consumed as a count noun
     phrase and must not form an equation gap with the following money.
+    ``2 times 39`` is multiplication, not an A1 count — keep ``2`` as an
+    operand so the multiplier gap refuses.
     """
     if any(ch in ".," for ch in body):
         return False
     if not (1 <= len(body) <= 2) or body[0] == "0":
         return False
-    return _followed_by_count_noun(text, end)
+    if not _followed_by_count_noun(text, end):
+        return False
+    noun = _next_letter_word(text, end)
+    if noun in {"time", "times"}:
+        # Skip the noun, then see whether another numeric operand follows.
+        noun_match = _LETTER_WORD_RE.search(text, end)
+        if noun_match is not None:
+            after = _prose_skip_space_right(text, noun_match.end())
+            if after < len(text) and (
+                text[after].isdigit()
+                or _prose_currency_at(text, after, facing="right") is not None
+            ):
+                return False
+    return True
 
 
 def _collect_unified_equation_operands(
@@ -4222,6 +4660,14 @@ def _assert_unified_equation_stream(
         raise OnlyWhenFindingError(
             f"{label} contains a displayed money equation with subtraction"
         )
+    if any(role == "inequality" for role in roles):
+        raise OnlyWhenFindingError(
+            f"{label} contains a displayed money inequality"
+        )
+    if any(role == "multiplication" for role in roles):
+        raise OnlyWhenFindingError(
+            f"{label} contains a displayed money equation with multiplication"
+        )
     # Operators without any equality in the field refuse (fail closed).
     if any(role == "operator" for role in roles) and not any(
         role == "equality" for role in roles
@@ -4255,6 +4701,15 @@ def _assert_unified_equation_stream(
                 raise OnlyWhenFindingError(
                     f"{label} contains a displayed money equation with "
                     "subtraction"
+                )
+            if role == "inequality":
+                raise OnlyWhenFindingError(
+                    f"{label} contains a displayed money inequality"
+                )
+            if role == "multiplication":
+                raise OnlyWhenFindingError(
+                    f"{label} contains a displayed money equation with "
+                    "multiplication"
                 )
             if role == "unknown":
                 if saw_equality or len(side) > 1:
@@ -4329,12 +4784,30 @@ def _assert_no_dangling_equation_ops(
     else:
         head = nfkc
         tail = ""
-    for fragment in (head, tail):
+    dangling_atoms = {
+        "+",
+        "plus",
+        "minus",
+        "less",
+        "=",
+        "≈",
+        "=>",
+        "→",
+        "⇒",
+        "times",
+    }
+    # Verbal ``equals`` / ``equal`` only dangle *after* the last operand
+    # (``… = 39 equals``). Before the first operand they are total-intent
+    # prefixes (``Charges equals €12``) handled by the binder.
+    tail_extra = {"equals", "equal"}
+    for which, fragment in (("head", head), ("tail", tail)):
         compact = " ".join(fragment.split()).casefold().strip()
         if not compact:
             continue
+        stripped = compact.rstrip(".,;:!?")
+        atoms = dangling_atoms | (tail_extra if which == "tail" else frozenset())
         # Lone / trailing operators or equality with an empty side.
-        if compact in {"+", "plus", "minus", "less", "=", "≈", "=>", "→", "⇒"}:
+        if compact in atoms or stripped in atoms:
             raise OnlyWhenFindingError(
                 f"{label} contains an incomplete displayed money equation"
             )
@@ -4342,7 +4815,10 @@ def _assert_no_dangling_equation_ops(
             raise OnlyWhenFindingError(
                 f"{label} contains an incomplete displayed money equation"
             )
-        if compact.endswith(("+", "plus", "minus", "less", "=", "≈")):
+        end_atoms = ("+", "plus", "minus", "less", "=", "≈", "times")
+        if which == "tail":
+            end_atoms = end_atoms + ("equals", "equal")
+        if stripped.endswith(end_atoms):
             raise OnlyWhenFindingError(
                 f"{label} contains an incomplete displayed money equation"
             )
@@ -4564,6 +5040,13 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             covered=covered,
             allowed_ids=allowed_ids,
             merchant_spans=merchant_spans,
+        )
+        _assert_single_money_merchant_attributions(
+            text,
+            label=label,
+            finding=finding,
+            figures=figures,
+            covered=covered,
         )
         _assert_count_templates_bound(
             text,
