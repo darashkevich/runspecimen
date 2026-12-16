@@ -243,7 +243,8 @@ class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
 
     def test_budget_notes_and_category_labels_user_visible_gates(self) -> None:
         # P3: rehearsal document notes / category labels are user-visible text.
-        # Plain labels stay accepted; claim phrases, controls, and unbound money refuse.
+        # Plain labels / period notes stay accepted (no space-group money join).
+        # Claim phrases, controls, and currency-adjacent / explicit money refuse.
         for index, label in enumerate(
             (
                 "Groceries",
@@ -251,6 +252,8 @@ class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
                 "Gym & Fitness",
                 "Cafés (Lisboa)",
                 "Subscriptions",
+                "Kids 2-5 activities",
+                "Room 12 rent split",
             )
         ):
             cat = budget_mod.BudgetCategory(
@@ -259,6 +262,27 @@ class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
                 limit_eur=Decimal("10.00"),
             )
             self.assertEqual(cat.label, label)
+
+        for notes in (
+            "Q4 2026 planning",
+            "Budget for 2027",
+            "Kids 2-5 activities",
+            "Room 12 rent split",
+        ):
+            doc_ok = budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes=notes,
+            )
+            self.assertEqual(doc_ok.notes, notes)
 
         with self.assertRaises(OnlyWhenBudgetError) as ctx_claim:
             budget_mod.BudgetCategory(
@@ -290,21 +314,28 @@ class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
             r"user-visible text validation|disallowed",
         )
 
-        with self.assertRaises(OnlyWhenBudgetError) as ctx_money:
-            budget_mod.BudgetDocument(
-                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
-                currency="EUR",
-                planned_annual_total_eur=Decimal("1200.00"),
-                categories=(
-                    budget_mod.BudgetCategory(
-                        category_id="subscriptions",
-                        label="Subscriptions",
-                        limit_eur=Decimal("35.00"),
+        for money_notes in (
+            "Planned spend €12.00 this month",
+            "saved €12",
+            "€1 200",
+            "1 200 EUR",
+            "12.00 EUR",
+        ):
+            with self.assertRaises(OnlyWhenBudgetError) as ctx_money:
+                budget_mod.BudgetDocument(
+                    schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                    currency="EUR",
+                    planned_annual_total_eur=Decimal("1200.00"),
+                    categories=(
+                        budget_mod.BudgetCategory(
+                            category_id="subscriptions",
+                            label="Subscriptions",
+                            limit_eur=Decimal("35.00"),
+                        ),
                     ),
-                ),
-                notes="Planned spend €12.00 this month",
-            )
-        self.assertRegex(str(ctx_money.exception).lower(), r"money figure")
+                    notes=money_notes,
+                )
+            self.assertRegex(str(ctx_money.exception).lower(), r"money figure")
 
         doc = json.loads(BEFORE.read_text(encoding="utf-8"))
         doc["notes"] = "verified savings in notes"
@@ -1028,17 +1059,50 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
         )
 
     def test_cross_finding_ordered_pair_intervening_summary_refused(self) -> None:
-        # Two findings: verified id then savings id with renderer summary/title
-        # intervening in the T13 line sequence (same claim-class refuse).
+        # Distinct from intervening_id: a third finding whose rendered summary
+        # sits between the straddling finding_ids in T13 order still refuses.
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
         finding_a = self._renderer_finding(base, finding_id="verified")
+        finding_mid = self._renderer_finding(base, finding_id="bridge-obs")
         finding_b = self._renderer_finding(base, finding_id="savings")
+        mid_summary = finding_mid.summary
+        self.assertTrue(mid_summary)
+        # Prove the mid finding's summary (after bridge-obs id) straddles.
+        sequence = (
+            finding_prose_display_lines(finding_a)
+            + finding_prose_display_lines(finding_mid)
+            + finding_prose_display_lines(finding_b)
+        )
+        texts = [text for _field, text in sequence]
+        verified_idx = texts.index("verified")
+        savings_idx = texts.index("savings")
+        bridge_id_idx = next(
+            i
+            for i, (_field, text) in enumerate(sequence)
+            if _field == "finding_id" and text == "bridge-obs"
+        )
+        mid_summary_idx = next(
+            i
+            for i, (_field, text) in enumerate(sequence)
+            if (
+                _field == "summary"
+                and text == mid_summary
+                and i > bridge_id_idx
+                and i < savings_idx
+            )
+        )
+        self.assertLess(verified_idx, bridge_id_idx)
+        self.assertLess(bridge_id_idx, mid_summary_idx)
+        self.assertLess(mid_summary_idx, savings_idx)
+        self.assertNotEqual(finding_mid.finding_id, "fb-x")
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
-                proposal, findings=(finding_a, finding_b), workspace=ROOT
+                proposal,
+                findings=(finding_a, finding_mid, finding_b),
+                workspace=ROOT,
             )
         self.assertRegex(
             str(ctx.exception).lower(),

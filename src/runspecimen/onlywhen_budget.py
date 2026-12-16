@@ -21,6 +21,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
@@ -45,8 +46,10 @@ from runspecimen.onlywhen_findings import (
     serialize_finding,
 )
 from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
+    _ALIAS_CURRENCY_CODE_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE,
+    _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE,
+    _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
     _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
-    _extract_prose_money_figures as _finding_extract_prose_money_figures,
     _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
 )
 from runspecimen.onlywhen_policy import (
@@ -272,13 +275,30 @@ class OnlyWhenBudgetError(RunSpecimenError):
     """Budget proposal / rehearsal refused (fail closed)."""
 
 
+def _budget_visible_text_has_money_surface(text: str) -> bool:
+    """True when *text* carries an explicit / currency-adjacent money surface.
+
+    Uses the same bounded (≤3 non-alnum separator) adjacency rules as merchant
+    aliases. Does **not** join space-separated digit groups without a currency
+    marker, so ``Q4 2026 planning`` is not treated as money. Findings-prose
+    money extraction is intentionally not used here (it space-groups).
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    return (
+        _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc) is not None
+    )
+
+
 def _assert_budget_visible_text(text: Any, label: str) -> str:
     """Fail-closed gate for rehearsal document notes / category labels.
 
     Reuses finding user-visible allowlist + claim-skeleton checks. Budget
-    documents have no evidence index, so any money figure surface is refused
-    (cannot be bound). Plain labels such as ``Groceries`` / ``Cafés (Lisboa)``
-    remain accepted.
+    documents have no evidence index, so currency-adjacent / explicit money
+    surfaces are refused (cannot be bound). Space-separated digit groups
+    without a currency marker (``Q4 2026 planning``) are not money. Plain
+    labels such as ``Groceries`` / ``Cafés (Lisboa)`` remain accepted.
     """
     value = _require_str(text, label)
     try:
@@ -288,13 +308,7 @@ def _assert_budget_visible_text(text: Any, label: str) -> str:
         raise OnlyWhenBudgetError(
             f"{label} failed user-visible text validation"
         ) from None
-    try:
-        figures, _spans = _finding_extract_prose_money_figures(cleaned)
-    except OnlyWhenFindingError:
-        raise OnlyWhenBudgetError(
-            f"{label} must not contain money figures"
-        ) from None
-    if figures:
+    if _budget_visible_text_has_money_surface(cleaned):
         raise OnlyWhenBudgetError(f"{label} must not contain money figures")
     return cleaned
 
