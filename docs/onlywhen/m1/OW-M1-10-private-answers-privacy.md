@@ -50,11 +50,14 @@ Previews **never** accept rendered `finding_prose_lines` on input (fail
 closed if that key is present). An optional attached Finding stays
 **process-local**: preview JSON under `finding` carries only a local
 `{"finding_id": …}` reference — never evidence, merchants, dates, or
-calculation step labels such as `Cafe Alba (2026-11-03)`. Full Finding
-payloads on the preview wire are refused. The in-memory Finding is validated
-via `serialize_finding` (allowlist, skeleton, joint / T13 windows). Display
-lines are always derived afterward with `finding_prose_display_lines` in
-canonical order:
+calculation step labels such as `Cafe Alba on 2026-11-03`. Full Finding
+payloads on the preview wire are refused. Attached Findings must already
+satisfy OW-M1-05 template-only claim fields (`render_finding_summary` /
+title / expression / step-label renderers); Private Answers does not invent
+free-text finding prose. The in-memory Finding is validated via
+`serialize_finding` (template bind, allowlist, skeleton, joint / T13
+windows). Display lines are always derived afterward with
+`finding_prose_display_lines` in canonical order:
 
 `finding_id` → `title` → `summary` → `labels` → `expression` → step labels
 

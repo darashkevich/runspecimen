@@ -246,7 +246,7 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
             "Cafe Alba",
             "user@example.com",
             "/etc/passwd",
-            "Cafe Alba (2026-11-03)",
+            "Cafe Alba on 2026-11-03",
         )
         for bad in samples:
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
@@ -663,10 +663,11 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             "2026-11-03",
             "2026-11-14",
             "2026-11-22",
-            "Cafe Alba (2026-11-03)",
+            "Cafe Alba on 2026-11-03",
         ):
             self.assertNotIn(needle, blob)
-        # Display still derived locally from the in-memory Finding.
+        # Display still derived locally from the in-memory Finding
+        # (template-rendered claim fields from onlywhen_findings).
         self.assertEqual(
             preview.finding_prose_display_lines(),
             finding_prose_display_lines(finding),
@@ -676,7 +677,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             for key, text in preview.finding_prose_display_lines()
             if key == "step_labels"
         ]
-        self.assertIn("Cafe Alba (2026-11-03)", step_labels)
+        self.assertIn("Cafe Alba on 2026-11-03", step_labels)
         restored = preview_from_dict(payload)
         self.assertIsNone(restored.finding)
         self.assertEqual(restored.finding_id, finding.finding_id)
