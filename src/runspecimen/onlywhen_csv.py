@@ -91,6 +91,9 @@ WARNING_HOOK_CODES: frozenset[str] = frozenset(
 
 _MAX_ROWS = 10_000
 _MAX_CELL_CHARS = 4_096
+# Bound ASCII digits before Decimal() so oversize integers cannot reach
+# quantize (default Decimal precision is 28; 27-digit ints fail closed).
+_MAX_AMOUNT_DIGITS = 16
 _AMOUNT_DOT = re.compile(r"^-?\d+(\.\d{1,4})?$")
 _AMOUNT_COMMA_DECIMAL = re.compile(r"^-?\d+,\d{1,4}$")
 
@@ -268,9 +271,22 @@ def _amount_duplicate_key(amount: Decimal) -> Decimal:
     try:
         return amount.quantize(_CURRENCY_MINOR_QUANTUM)
     except InvalidOperation as exc:
+        # Amount-free: never echo the oversize Decimal into the error text.
         raise OnlyWhenCsvError(
-            f"amount cannot be quantized for duplicate detection: {amount!r}"
+            "amount cannot be quantized for duplicate detection"
         ) from exc
+
+
+def _assert_amount_digit_budget(text: str, *, row_id: str, label: str) -> None:
+    """Refuse amount tokens whose ASCII digit count exceeds the bound."""
+    digits = 0
+    for ch in text:
+        if ch.isdigit():
+            digits += 1
+            if digits > _MAX_AMOUNT_DIGITS:
+                raise OnlyWhenCsvError(
+                    f"{label} exceeds max digits at {row_id}"
+                )
 
 
 def _require_schema_version(schema_version: int) -> int:
@@ -333,6 +349,7 @@ def parse_amount_token(
             text = text.lstrip()[1:].strip()
 
     if _AMOUNT_DOT.fullmatch(text):
+        _assert_amount_digit_budget(text, row_id=row_id, label=label)
         try:
             return Decimal(text), tuple(warnings)
         except InvalidOperation as exc:
@@ -346,6 +363,7 @@ def parse_amount_token(
                 (row_id,),
             )
         )
+        _assert_amount_digit_budget(text, row_id=row_id, label=label)
         try:
             return Decimal(text.replace(",", ".")), tuple(warnings)
         except InvalidOperation as exc:

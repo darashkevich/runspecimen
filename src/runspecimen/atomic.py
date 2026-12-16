@@ -14,6 +14,123 @@ from runspecimen.errors import PathEscapeError
 from runspecimen.paths import assert_control_plane_not_symlinked, ensure_dir
 
 
+def _cloexec(flags: int) -> int:
+    if hasattr(os, "O_CLOEXEC"):
+        return flags | os.O_CLOEXEC
+    return flags
+
+
+def atomic_write_bytes_via_dir_fd(
+    dir_fd: int,
+    name: str,
+    data: bytes,
+    *,
+    tmp_prefix: str | None = None,
+) -> None:
+    """Atomically write ``name`` relative to a held directory fd.
+
+    Creates a temp leaf with ``O_CREAT|O_EXCL|O_NOFOLLOW`` via ``dir_fd``,
+    fsyncs the file, ``os.replace``s with ``src_dir_fd``/``dst_dir_fd``, then
+    fsyncs the directory. Callers must open ``dir_fd`` with a nofollow walk so
+    a parent-component symlink swap cannot redirect the write.
+    """
+    if not isinstance(dir_fd, int) or dir_fd < 0:
+        raise PathEscapeError("atomic write requires a valid directory fd")
+    if not isinstance(name, str) or not name or name in {".", ".."} or "/" in name:
+        raise PathEscapeError(f"atomic write leaf name refused: {name!r}")
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("atomic write data must be bytes")
+    if tmp_prefix is not None:
+        if (
+            not isinstance(tmp_prefix, str)
+            or not tmp_prefix
+            or "/" in tmp_prefix
+            or ".." in tmp_prefix
+        ):
+            raise PathEscapeError(
+                f"atomic write tmp_prefix refused: {tmp_prefix!r}"
+            )
+
+    # Refuse replacing through an existing symlink leaf (nofollow lstat).
+    try:
+        existing = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+            raise PathEscapeError(
+                f"refusing to write through a symlink leaf: {name}"
+            ) from exc
+        raise
+    else:
+        if stat.S_ISLNK(existing.st_mode):
+            raise PathEscapeError(f"refusing to write through a symlink leaf: {name}")
+        if not stat.S_ISREG(existing.st_mode):
+            raise PathEscapeError(
+                f"refusing to write to non-regular leaf: {name}"
+            )
+
+    prefix = tmp_prefix if tmp_prefix is not None else f".{name}."
+    flags = _cloexec(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    tmp_name: str | None = None
+    fd = -1
+    try:
+        for _ in range(128):
+            candidate = f"{prefix}{os.urandom(8).hex()}.tmp"
+            try:
+                # 0o600 regardless of umask; do not broaden existing modes.
+                fd = os.open(candidate, flags, 0o600, dir_fd=dir_fd)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                    raise PathEscapeError(
+                        f"refusing symlink temp leaf under dir_fd: {candidate}"
+                    ) from exc
+                raise
+            tmp_name = candidate
+            break
+        if tmp_name is None or fd < 0:
+            raise PathEscapeError("could not create exclusive temp leaf via dir_fd")
+
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write during atomic dir_fd write")
+                written += n
+            os.fsync(fd)
+        finally:
+            # Release ownership before close so a raising close() cannot be
+            # retried by the outer cleanup (never double-close).
+            close_fd = fd
+            fd = -1
+            os.close(close_fd)
+
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        os.fsync(dir_fd)
+    except Exception:
+        if fd >= 0:
+            close_fd = fd
+            fd = -1
+            try:
+                os.close(close_fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path = Path(path)
     assert_control_plane_not_symlinked(path)

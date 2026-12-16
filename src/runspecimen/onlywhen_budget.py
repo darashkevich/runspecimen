@@ -1,0 +1,2492 @@
+"""OnlyWhen budget proposal + rehearsal-on-copy (OW-M1-06).
+
+Typed budget patch (€35→€40 subscriptions limit / €1200→€1205 planned
+annual total), proposal card fields, and a rehearsal writer that mutates
+only an app-owned rehearsal copy.
+
+No model calls. No network. Never mutates the real before-file or user
+sources from the rehearsal path. Does not weaken TTY ``APPROVE``, the
+read-only dashboard, or protected-mode coverage refusals. Agents never
+type ``APPROVE`` or pass ``--human-invoked``.
+
+Opening a proposal card never marks Activity as verified (threat-model
+T10). User-visible finding text on cards goes through
+``onlywhen_findings`` validators and canonical prose order (T13).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import unicodedata
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Collection, Mapping, Sequence
+
+from runspecimen.atomic import atomic_write_bytes_via_dir_fd
+from runspecimen.errors import PathEscapeError, RunSpecimenError
+from runspecimen.onlywhen_csv import (
+    DEFAULT_NOVEMBER_CHARGES_RELPATH,
+    OnlyWhenCsvError,
+    analyze_charges_csv_text,
+    decode_csv_bytes,
+)
+from runspecimen.onlywhen_findings import (
+    Finding,
+    OnlyWhenFindingError,
+    assert_evidence_bound,
+    assert_user_visible_finding_text,
+    evidence_index_from_charge_rows,
+    finding_from_dict,
+    finding_prose_display_lines as _finding_prose_display_lines,
+    serialize_finding,
+)
+from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
+    _ALIAS_CURRENCY_CODE_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE,
+    _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE,
+    _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
+    _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
+    _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
+)
+from runspecimen.onlywhen_policy import (
+    DECISION_ALLOW,
+    RESOURCE_KIND_BUDGET_FILE,
+    RESOURCE_KIND_BUDGET_REHEARSAL_COPY,
+    OnlyWhenPolicyError,
+    PolicyResource,
+    decision_allows_without_proposal,
+    decision_is_propose_only,
+    evaluate_operation,
+)
+from runspecimen.onlywhen_schemas import (
+    CURRENT_CONTRACT_VERSION,
+    Proposal,
+    OnlyWhenSchemaError,
+    parse_proposal,
+    validate_onlywhen_relpath,
+)
+from runspecimen.onlywhen_snapshots import (
+    DEFAULT_PER_FILE_BYTE_LIMIT,
+    OnlyWhenSnapshotError,
+    assert_proposal_target_path_safe,
+    read_workspace_relpath_bytes,
+)
+from runspecimen.onlywhen_snapshots import (  # noqa: PLC2701 — reuse nofollow dir walks
+    _held_dir_walk,
+)
+from runspecimen.paths import resolve_workspace
+
+CURRENT_BUDGET_SCHEMA_VERSION = 1
+SUPPORTED_BUDGET_SCHEMA_VERSIONS = frozenset({1})
+
+SCHEMA_KIND_BUDGET_DOCUMENT = "onlywhen.budget.fixture.v1"
+SCHEMA_KIND_TYPED_BUDGET_PATCH = "onlywhen.typed_budget_patch"
+SCHEMA_KIND_PROPOSAL_CARD = "onlywhen.proposal_card"
+SCHEMA_KIND_ACTIVITY_VIEW = "onlywhen.activity_view"
+SCHEMA_KIND_REHEARSAL_RESULT = "onlywhen.budget_rehearsal_result"
+
+# Handoff-authoritative first-flow patch (EUR major units).
+HANDOFF_CATEGORY_ID = "subscriptions"
+HANDOFF_LIMIT_EUR_BEFORE = Decimal("35.00")
+HANDOFF_LIMIT_EUR_AFTER = Decimal("40.00")
+HANDOFF_ANNUAL_EUR_BEFORE = Decimal("1200.00")
+HANDOFF_ANNUAL_EUR_AFTER = Decimal("1205.00")
+HANDOFF_CURRENCY = "EUR"
+
+DEFAULT_BUDGET_BEFORE_RELPATH = "docs/onlywhen/fixtures/budget/budget-before.json"
+DEFAULT_BUDGET_AFTER_RELPATH = "docs/onlywhen/fixtures/budget/budget-after.json"
+DEFAULT_BUDGET_REHEARSAL_RELPATH = (
+    "docs/onlywhen/fixtures/budget/budget-rehearsal-copy.json"
+)
+
+# Community approval method shown on proposal cards (display only — does not
+# settle approval). Live approve binding is OW-M1-07.
+APPROVAL_METHOD_LOCAL_TTY = "local_tty_approve"
+KNOWN_APPROVAL_METHODS = frozenset({APPROVAL_METHOD_LOCAL_TTY})
+
+# Minimal Activity vocabulary for this ticket. Full authorize→execute→verify
+# machine is OW-M1-08; here we only need "opened card ≠ verified".
+ACTIVITY_STATE_PROPOSED = "proposed"
+ACTIVITY_STATE_CARD_OPENED = "card_opened"
+ACTIVITY_STATE_REHEARSED = "rehearsed"
+ACTIVITY_STATE_AWAITING_AUTH = "awaiting_auth"
+ACTIVITY_STATE_VERIFIED = "verified"
+ACTIVITY_STATES = frozenset(
+    {
+        ACTIVITY_STATE_PROPOSED,
+        ACTIVITY_STATE_CARD_OPENED,
+        ACTIVITY_STATE_REHEARSED,
+        ACTIVITY_STATE_AWAITING_AUTH,
+        ACTIVITY_STATE_VERIFIED,
+    }
+)
+
+REHEARSAL_LABEL_NON_AUTHORITATIVE = "non_authoritative_rehearsal"
+
+# Read-only source / expected-after fixtures — never write destinations.
+_PROTECTED_BUDGET_RELPATHS: frozenset[str] = frozenset(
+    {
+        DEFAULT_BUDGET_BEFORE_RELPATH,
+        DEFAULT_BUDGET_AFTER_RELPATH,
+    }
+)
+
+_MAX_STRING_CHARS = 16 * 1024
+_MAX_CATEGORIES = 64
+_MAX_CARD_FINDINGS = 64
+_BUDGET_DOC_FIELDS = frozenset(
+    {
+        "schema",
+        "currency",
+        "planned_annual_total_eur",
+        "categories",
+        "notes",
+    }
+)
+_CATEGORY_FIELDS = frozenset({"id", "label", "limit_eur"})
+_PATCH_FIELDS = frozenset(
+    {
+        "schema_kind",
+        "schema_version",
+        "category_id",
+        "currency",
+        "limit_eur_before",
+        "limit_eur_after",
+        "planned_annual_total_eur_before",
+        "planned_annual_total_eur_after",
+        "contract_version",
+    }
+)
+
+def _install_outcome_check_seal() -> tuple[
+    Callable[["OutcomeCheckSuccess"], object],
+    Callable[[object, str, int], bool],
+]:
+    """Mint/verify verified-Activity seals without an importable marker (T10).
+
+    Auth metadata lives in a per-process closure registry keyed by seal
+    identity. Importing module-private names is not enough to forge
+    ``state=verified``. Same-process residual: a caller that can inspect
+    this function's ``__closure__`` cells (or otherwise mutate process
+    memory) can still plant a registry entry — accepted residual. The
+    public ``OutcomeCheckSuccess`` mint remains the M1-07/08 residual.
+    """
+    import weakref
+
+    registry: weakref.WeakKeyDictionary[object, tuple[str, str, int]] = (
+        weakref.WeakKeyDictionary()
+    )
+
+    class _OutcomeCheckSeal:
+        __slots__ = ("__weakref__",)
+
+    def mint(result: OutcomeCheckSuccess) -> object:
+        if not isinstance(result, OutcomeCheckSuccess):
+            raise OnlyWhenBudgetError(
+                "outcome seal requires an OutcomeCheckSuccess result object"
+            )
+        seal = _OutcomeCheckSeal()
+        registry[seal] = (
+            result.proposal_id,
+            result.verify_receipt_sha256,
+            result.contract_version,
+        )
+        return seal
+
+    def matches(seal: object, proposal_id: str, contract_version: int) -> bool:
+        if seal is None or not isinstance(seal, _OutcomeCheckSeal):
+            return False
+        try:
+            meta = registry.get(seal)
+        except TypeError:
+            # Non-weakrefable impostors fail closed.
+            return False
+        if meta is None:
+            return False
+        sealed_proposal_id, _digest, sealed_contract_version = meta
+        return (
+            sealed_proposal_id == proposal_id
+            and sealed_contract_version == contract_version
+        )
+
+    return mint, matches
+
+
+_seal_outcome_check_success, _outcome_seal_matches = _install_outcome_check_seal()
+
+
+__all__ = [
+    "ACTIVITY_STATE_AWAITING_AUTH",
+    "ACTIVITY_STATE_CARD_OPENED",
+    "ACTIVITY_STATE_PROPOSED",
+    "ACTIVITY_STATE_REHEARSED",
+    "ACTIVITY_STATE_VERIFIED",
+    "ACTIVITY_STATES",
+    "APPROVAL_METHOD_LOCAL_TTY",
+    "CURRENT_BUDGET_SCHEMA_VERSION",
+    "DEFAULT_BUDGET_AFTER_RELPATH",
+    "DEFAULT_BUDGET_BEFORE_RELPATH",
+    "DEFAULT_BUDGET_REHEARSAL_RELPATH",
+    "HANDOFF_ANNUAL_EUR_AFTER",
+    "HANDOFF_ANNUAL_EUR_BEFORE",
+    "HANDOFF_CATEGORY_ID",
+    "HANDOFF_CURRENCY",
+    "HANDOFF_LIMIT_EUR_AFTER",
+    "HANDOFF_LIMIT_EUR_BEFORE",
+    "KNOWN_APPROVAL_METHODS",
+    "OnlyWhenBudgetError",
+    "OutcomeCheckSuccess",
+    "ProposalCard",
+    "ProposalCardEvidence",
+    "REHEARSAL_LABEL_NON_AUTHORITATIVE",
+    "RehearsalResult",
+    "SCHEMA_KIND_ACTIVITY_VIEW",
+    "SCHEMA_KIND_BUDGET_DOCUMENT",
+    "SCHEMA_KIND_PROPOSAL_CARD",
+    "SCHEMA_KIND_REHEARSAL_RESULT",
+    "SCHEMA_KIND_TYPED_BUDGET_PATCH",
+    "SUPPORTED_BUDGET_SCHEMA_VERSIONS",
+    "TypedBudgetPatch",
+    "BudgetCategory",
+    "BudgetDocument",
+    "ActivityView",
+    "activity_state_is_verified",
+    "activity_view_from_outcome_check_success",
+    "apply_typed_budget_patch",
+    "assert_proposal_matches_patch",
+    "budget_documents_financially_equal",
+    "build_proposal_card",
+    "handoff_subscriptions_limit_patch",
+    "load_budget_document_nofollow",
+    "open_proposal_card",
+    "parse_budget_document",
+    "parse_typed_budget_patch",
+    "patch_from_proposal",
+    "proposal_card_from_dict",
+    "rehearse_budget_patch_on_copy",
+]
+
+
+class OnlyWhenBudgetError(RunSpecimenError):
+    """Budget proposal / rehearsal refused (fail closed)."""
+
+
+def _budget_visible_text_has_money_surface(text: str) -> bool:
+    """True when *text* carries an explicit / currency-adjacent money surface.
+
+    Uses the same bounded (≤3 non-alnum separator) adjacency rules as merchant
+    aliases. Does **not** join space-separated digit groups without a currency
+    marker, so ``Q4 2026 planning`` is not treated as money. Findings-prose
+    money extraction is intentionally not used here (it space-groups).
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    return (
+        _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc) is not None
+    )
+
+
+def _assert_budget_visible_text(text: Any, label: str) -> str:
+    """Fail-closed gate for rehearsal document notes / category labels.
+
+    Reuses finding user-visible allowlist + claim-skeleton checks. Budget
+    documents have no evidence index, so currency-adjacent / explicit money
+    surfaces are refused (cannot be bound). Space-separated digit groups
+    without a currency marker (``Q4 2026 planning``) are not money. Plain
+    labels such as ``Groceries`` / ``Cafés (Lisboa)`` remain accepted.
+    """
+    value = _require_str(text, label)
+    try:
+        cleaned = assert_user_visible_finding_text(value, label=label)
+    except OnlyWhenFindingError:
+        # Amount-free wrapper: Finding messages may name money figures.
+        raise OnlyWhenBudgetError(
+            f"{label} failed user-visible text validation"
+        ) from None
+    if _budget_visible_text_has_money_surface(cleaned):
+        raise OnlyWhenBudgetError(f"{label} must not contain money figures")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class BudgetCategory:
+    """One budget category row (id + label + limit).
+
+    ``limit_eur`` is a limit (not a delta): must be finite and >= 0.
+    """
+
+    category_id: str
+    label: str
+    limit_eur: Decimal
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "label",
+            _assert_budget_visible_text(self.label, "label"),
+        )
+        object.__setattr__(
+            self,
+            "limit_eur",
+            _require_limit_or_total_money(self.limit_eur, "limit_eur"),
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "id": self.category_id,
+            "label": self.label,
+            "limit_eur": _decimal_str(self.limit_eur),
+        }
+
+
+@dataclass(frozen=True)
+class BudgetDocument:
+    """Synthetic budget planning file (fixture schema v1).
+
+    ``planned_annual_total_eur`` is a total (not a delta): must be finite
+    and >= 0. Category limits are validated by ``BudgetCategory``.
+    """
+
+    schema: str
+    currency: str
+    planned_annual_total_eur: Decimal
+    categories: tuple[BudgetCategory, ...]
+    notes: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur, "planned_annual_total_eur"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "notes",
+            _assert_budget_visible_text(self.notes, "notes"),
+        )
+        if not isinstance(self.categories, tuple):
+            raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
+        seen_ids: set[str] = set()
+        for index, cat in enumerate(self.categories):
+            if not isinstance(cat, BudgetCategory):
+                raise OnlyWhenBudgetError(
+                    f"categories[{index}] must be a BudgetCategory"
+                )
+            if cat.category_id in seen_ids:
+                raise OnlyWhenBudgetError(
+                    f"duplicate budget category id: {cat.category_id!r}"
+                )
+            seen_ids.add(cat.category_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "currency": self.currency,
+            "planned_annual_total_eur": _decimal_str(self.planned_annual_total_eur),
+            "categories": [c.to_dict() for c in self.categories],
+            "notes": self.notes,
+        }
+
+    def category(self, category_id: str) -> BudgetCategory:
+        for cat in self.categories:
+            if cat.category_id == category_id:
+                return cat
+        raise OnlyWhenBudgetError(f"budget category not found: {category_id!r}")
+
+
+@dataclass(frozen=True)
+class TypedBudgetPatch:
+    """Exact typed patch for subscriptions limit + planned annual total.
+
+    All money fields are absolute limit / total amounts (not deltas): each
+    must be finite and >= 0. There is no signed-delta money field in the
+    first pack; if a future field is a genuine delta, document
+    ``allow_negative`` at that entry point only.
+    """
+
+    schema_version: int
+    category_id: str
+    currency: str
+    limit_eur_before: Decimal
+    limit_eur_after: Decimal
+    planned_annual_total_eur_before: Decimal
+    planned_annual_total_eur_after: Decimal
+    contract_version: int
+
+    def __post_init__(self) -> None:
+        # Same parser invariants as parse_typed_budget_patch: direct construction
+        # must not skip schema / contract / category gates.
+        object.__setattr__(
+            self,
+            "schema_version",
+            _require_schema_version(self.schema_version),
+        )
+        object.__setattr__(
+            self,
+            "category_id",
+            _require_str(self.category_id, "category_id"),
+        )
+        contract_version = _require_int(self.contract_version, "contract_version")
+        if contract_version != CURRENT_CONTRACT_VERSION:
+            raise OnlyWhenBudgetError(
+                f"contract_version must be {CURRENT_CONTRACT_VERSION}"
+            )
+        object.__setattr__(self, "contract_version", contract_version)
+        currency = _require_str(self.currency, "currency").upper()
+        if currency != HANDOFF_CURRENCY:
+            raise OnlyWhenBudgetError(
+                f"first-pack typed patch currency must be {HANDOFF_CURRENCY!r}; "
+                f"got {currency!r}"
+            )
+        object.__setattr__(self, "currency", currency)
+        object.__setattr__(
+            self,
+            "limit_eur_before",
+            _require_limit_or_total_money(self.limit_eur_before, "limit_eur_before"),
+        )
+        object.__setattr__(
+            self,
+            "limit_eur_after",
+            _require_limit_or_total_money(self.limit_eur_after, "limit_eur_after"),
+        )
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur_before",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur_before,
+                "planned_annual_total_eur_before",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "planned_annual_total_eur_after",
+            _require_limit_or_total_money(
+                self.planned_annual_total_eur_after,
+                "planned_annual_total_eur_after",
+            ),
+        )
+        if (
+            self.limit_eur_before == self.limit_eur_after
+            and self.planned_annual_total_eur_before
+            == self.planned_annual_total_eur_after
+        ):
+            raise OnlyWhenBudgetError(
+                "typed budget patch must change at least one value"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_kind": SCHEMA_KIND_TYPED_BUDGET_PATCH,
+            "schema_version": self.schema_version,
+            "category_id": self.category_id,
+            "currency": self.currency,
+            "limit_eur_before": _decimal_str(self.limit_eur_before),
+            "limit_eur_after": _decimal_str(self.limit_eur_after),
+            "planned_annual_total_eur_before": _decimal_str(
+                self.planned_annual_total_eur_before
+            ),
+            "planned_annual_total_eur_after": _decimal_str(
+                self.planned_annual_total_eur_after
+            ),
+            "contract_version": self.contract_version,
+        }
+
+    def canonical_arguments(self) -> dict[str, str]:
+        """Proposal.canonical_arguments shape (agent prose cannot replace)."""
+        return {
+            "category_id": self.category_id,
+            "currency": self.currency,
+            "limit_eur_before": _decimal_str(self.limit_eur_before),
+            "limit_eur_after": _decimal_str(self.limit_eur_after),
+            "planned_annual_total_eur_before": _decimal_str(
+                self.planned_annual_total_eur_before
+            ),
+            "planned_annual_total_eur_after": _decimal_str(
+                self.planned_annual_total_eur_after
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class ProposalCardEvidence:
+    """Evidence link on a proposal card (finding id + optional digest)."""
+
+    finding_id: str
+    content_sha256: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"finding_id": self.finding_id}
+        if self.content_sha256 is not None:
+            out["content_sha256"] = self.content_sha256
+        return out
+
+
+@dataclass(frozen=True)
+class ProposalCard:
+    """Exact proposal card fields (F10 / A2). Agent prose cannot replace payload.
+
+    Findings are carried as validated ``Finding`` objects (rebuilt via
+    ``finding_from_dict`` in ``__post_init__``). Display prose is **always**
+    derived with ``finding_prose_display_lines`` (T13) — never stored or
+    accepted as raw split fields.
+    """
+
+    schema_version: int
+    proposal_id: str
+    proposal_revision: int
+    target_path: str
+    target_sha256: str
+    patch: TypedBudgetPatch
+    expires_at_unix: int
+    approval_method: str
+    operation: str
+    rehearsal_authoritative: bool
+    contract_version: int
+    findings: tuple[Finding, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
+            raise OnlyWhenBudgetError(
+                f"unsupported proposal-card schema_version: {self.schema_version}"
+            )
+        proposal_id = _require_str(self.proposal_id, "proposal_id")
+        revision = _require_int(self.proposal_revision, "proposal_revision")
+        if revision < 1:
+            raise OnlyWhenBudgetError("proposal_revision must be >= 1")
+        target_path = _require_relpath(self.target_path, "target_path")
+        target_sha = _require_str(self.target_sha256, "target_sha256")
+        if len(target_sha) != 64 or any(
+            ch not in "0123456789abcdef" for ch in target_sha.lower()
+        ):
+            raise OnlyWhenBudgetError("target_sha256 must be a 64-char hex digest")
+        if not isinstance(self.patch, TypedBudgetPatch):
+            raise OnlyWhenBudgetError("patch must be a TypedBudgetPatch")
+        # Re-parse so replace()/direct construction cannot retain a patch that
+        # skipped schema / contract / category invariants.
+        object.__setattr__(
+            self, "patch", parse_typed_budget_patch(self.patch.to_dict())
+        )
+        expires = _require_int(self.expires_at_unix, "expires_at_unix")
+        if expires < 0:
+            raise OnlyWhenBudgetError("expires_at_unix must be >= 0")
+        method = _require_str(self.approval_method, "approval_method")
+        if method not in KNOWN_APPROVAL_METHODS:
+            raise OnlyWhenBudgetError(
+                f"unknown approval_method {method!r}; "
+                f"known: {sorted(KNOWN_APPROVAL_METHODS)}"
+            )
+        operation = _require_str(self.operation, "operation")
+        if operation != "budget_limit_patch":
+            raise OnlyWhenBudgetError(
+                f"proposal card operation must be 'budget_limit_patch'; "
+                f"got {operation!r}"
+            )
+        if type(self.rehearsal_authoritative) is not bool:
+            raise OnlyWhenBudgetError("rehearsal_authoritative must be a bool")
+        if self.rehearsal_authoritative:
+            raise OnlyWhenBudgetError(
+                "proposal card rehearsal_authoritative must be False"
+            )
+        contract_version = _require_int(self.contract_version, "contract_version")
+        if contract_version != CURRENT_CONTRACT_VERSION:
+            raise OnlyWhenBudgetError(
+                f"contract_version must be {CURRENT_CONTRACT_VERSION}"
+            )
+        if not isinstance(self.findings, tuple):
+            raise OnlyWhenBudgetError("findings must be a tuple of Finding objects")
+        if len(self.findings) > _MAX_CARD_FINDINGS:
+            raise OnlyWhenBudgetError(
+                f"findings exceeds max {_MAX_CARD_FINDINGS}"
+            )
+
+        rebuilt: list[Finding] = []
+        # Raise outside except so amount-bearing Finding errors are not chained.
+        rebuild_failure: OnlyWhenBudgetError | None = None
+        for index, finding in enumerate(self.findings):
+            if not isinstance(finding, Finding):
+                raise OnlyWhenBudgetError(
+                    f"findings[{index}] must be a Finding (got {type(finding).__name__})"
+                )
+            try:
+                # Round-trip through findings validators (same structural gate as
+                # sibling OW-M1-10): serialize → finding_from_dict rebuilds and
+                # re-runs allowlist / joint skeleton checks.
+                payload = serialize_finding(finding)
+                rebuilt.append(finding_from_dict(payload))
+                # Derive T13 lines now so construction fails closed on gate bugs.
+                _finding_prose_display_lines(rebuilt[-1])
+            except OnlyWhenFindingError:
+                rebuild_failure = _amount_free_findings_validator_error(
+                    f"findings[{index}] failed findings validators"
+                )
+                break
+        if rebuild_failure is not None:
+            raise rebuild_failure
+
+        # Cross-finding T13: joint skeleton over the card's rendered line
+        # sequence (adjacent findings can otherwise form banned claims).
+        card_lines: list[tuple[str, str]] = []
+        prose_failure: OnlyWhenBudgetError | None = None
+        for finding in rebuilt:
+            try:
+                card_lines.extend(_finding_prose_display_lines(finding))
+            except OnlyWhenFindingError:
+                prose_failure = _amount_free_findings_validator_error(
+                    "finding prose display failed"
+                )
+                break
+        if prose_failure is not None:
+            raise prose_failure
+        _assert_card_rendered_claim_skeleton(card_lines)
+
+        object.__setattr__(self, "proposal_id", proposal_id)
+        object.__setattr__(self, "proposal_revision", revision)
+        object.__setattr__(self, "target_path", target_path)
+        object.__setattr__(self, "target_sha256", target_sha.lower())
+        object.__setattr__(self, "expires_at_unix", expires)
+        object.__setattr__(self, "approval_method", method)
+        object.__setattr__(self, "operation", operation)
+        object.__setattr__(self, "contract_version", contract_version)
+        object.__setattr__(self, "findings", tuple(rebuilt))
+
+    def evidence(self) -> tuple[ProposalCardEvidence, ...]:
+        """Evidence links derived from attached findings (not free-form)."""
+        out: list[ProposalCardEvidence] = []
+        for finding in self.findings:
+            out.append(
+                ProposalCardEvidence(
+                    finding_id=finding.finding_id,
+                    content_sha256=_finding_content_digest(finding),
+                )
+            )
+        return tuple(out)
+
+    def finding_prose_display_lines(self) -> tuple[tuple[str, str], ...]:
+        """T13 display lines derived from attached Findings (never stored)."""
+        lines: list[tuple[str, str]] = []
+        prose_failure: OnlyWhenBudgetError | None = None
+        for finding in self.findings:
+            try:
+                lines.extend(_finding_prose_display_lines(finding))
+            except OnlyWhenFindingError:
+                prose_failure = _amount_free_findings_validator_error(
+                    "finding prose display failed"
+                )
+                break
+        if prose_failure is not None:
+            raise prose_failure
+        _assert_card_rendered_claim_skeleton(lines)
+        return tuple(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        prose = self.finding_prose_display_lines()
+        return {
+            "schema_kind": SCHEMA_KIND_PROPOSAL_CARD,
+            "schema_version": self.schema_version,
+            "proposal_id": self.proposal_id,
+            "proposal_revision": self.proposal_revision,
+            "target": {"path": self.target_path, "sha256": self.target_sha256},
+            "before_after": {
+                "limit_eur": {
+                    "before": _decimal_str(self.patch.limit_eur_before),
+                    "after": _decimal_str(self.patch.limit_eur_after),
+                },
+                "planned_annual_total_eur": {
+                    "before": _decimal_str(
+                        self.patch.planned_annual_total_eur_before
+                    ),
+                    "after": _decimal_str(self.patch.planned_annual_total_eur_after),
+                },
+                "category_id": self.patch.category_id,
+                "currency": self.patch.currency,
+            },
+            "evidence": [e.to_dict() for e in self.evidence()],
+            "expires_at_unix": self.expires_at_unix,
+            "approval_method": self.approval_method,
+            "operation": self.operation,
+            "rehearsal_authoritative": self.rehearsal_authoritative,
+            "findings": [serialize_finding(f) for f in self.findings],
+            # Derived only — never accepted as input (see proposal_card_from_dict).
+            "finding_prose": [
+                {"field": name, "text": text} for name, text in prose
+            ],
+            "contract_version": self.contract_version,
+        }
+
+
+@dataclass(frozen=True)
+class ActivityView:
+    """Minimal Activity surface for proposal-card open semantics (not verified).
+
+    ``state=verified`` / ``verified=True`` is sealed: construction and
+    ``dataclasses.replace`` require a seal minted only by
+    ``activity_view_from_outcome_check_success`` (closure registry; importing
+    module-private names is not enough to forge).
+    """
+
+    schema_version: int
+    proposal_id: str
+    state: str
+    verified: bool
+    card_opened: bool
+    contract_version: int
+    _outcome_seal: object | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
+            raise OnlyWhenBudgetError(
+                f"unsupported activity-view schema_version: {self.schema_version}"
+            )
+        proposal_id = _require_str(self.proposal_id, "proposal_id")
+        state = _require_str(self.state, "state")
+        if state not in ACTIVITY_STATES:
+            raise OnlyWhenBudgetError(f"unknown activity state: {state!r}")
+        if not isinstance(self.verified, bool):
+            raise OnlyWhenBudgetError("verified must be a bool")
+        if not isinstance(self.card_opened, bool):
+            raise OnlyWhenBudgetError("card_opened must be a bool")
+        # Card-open / proposed / rehearsed states must never claim verified.
+        if state != ACTIVITY_STATE_VERIFIED and self.verified:
+            raise OnlyWhenBudgetError(
+                f"activity state {state!r} must not set verified=True"
+            )
+        if state == ACTIVITY_STATE_VERIFIED and not self.verified:
+            raise OnlyWhenBudgetError(
+                "verified activity state requires verified=True"
+            )
+        contract_version = _require_int(self.contract_version, "contract_version")
+        if contract_version != CURRENT_CONTRACT_VERSION:
+            raise OnlyWhenBudgetError(
+                f"contract_version must be {CURRENT_CONTRACT_VERSION}"
+            )
+
+        seal = self._outcome_seal
+        if state == ACTIVITY_STATE_VERIFIED:
+            if not _outcome_seal_matches(seal, proposal_id, contract_version):
+                raise OnlyWhenBudgetError(
+                    "verified Activity requires a sealed OutcomeCheckSuccess "
+                    "from activity_view_from_outcome_check_success"
+                )
+        elif seal is not None:
+            raise OnlyWhenBudgetError(
+                "non-verified Activity must not carry an outcome seal"
+            )
+
+        object.__setattr__(self, "proposal_id", proposal_id)
+        object.__setattr__(self, "state", state)
+        object.__setattr__(self, "contract_version", contract_version)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_kind": SCHEMA_KIND_ACTIVITY_VIEW,
+            "schema_version": self.schema_version,
+            "proposal_id": self.proposal_id,
+            "state": self.state,
+            "verified": self.verified,
+            "card_opened": self.card_opened,
+            "contract_version": self.contract_version,
+        }
+
+
+@dataclass(frozen=True)
+class OutcomeCheckSuccess:
+    """Successful Outcome Check / verify receipt (cannot forge with a bare bool).
+
+    Public Activity verified transitions require this typed result. A caller
+    cannot pass ``outcome_check_passed=True`` alone.
+    """
+
+    proposal_id: str
+    verify_receipt_sha256: str
+    contract_version: int = CURRENT_CONTRACT_VERSION
+
+    def __post_init__(self) -> None:
+        proposal_id = _require_str(self.proposal_id, "proposal_id")
+        digest = _require_str(self.verify_receipt_sha256, "verify_receipt_sha256")
+        if len(digest) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest.lower()
+        ):
+            raise OnlyWhenBudgetError(
+                "verify_receipt_sha256 must be a 64-char hex digest"
+            )
+        contract_version = _require_int(self.contract_version, "contract_version")
+        if contract_version != CURRENT_CONTRACT_VERSION:
+            raise OnlyWhenBudgetError(
+                f"contract_version must be {CURRENT_CONTRACT_VERSION}"
+            )
+        object.__setattr__(self, "proposal_id", proposal_id)
+        object.__setattr__(self, "verify_receipt_sha256", digest.lower())
+        object.__setattr__(self, "contract_version", contract_version)
+
+
+@dataclass(frozen=True)
+class RehearsalResult:
+    """Result of applying a typed patch to an app-owned rehearsal copy only."""
+
+    schema_version: int
+    rehearsal_relpath: str
+    before_relpath: str
+    before_unchanged: bool
+    before_sha256: str
+    after_document: BudgetDocument
+    matches_expected_after: bool
+    authoritative: bool
+    label: str
+    policy_decision: str
+    contract_version: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_kind": SCHEMA_KIND_REHEARSAL_RESULT,
+            "schema_version": self.schema_version,
+            "rehearsal_relpath": self.rehearsal_relpath,
+            "before_relpath": self.before_relpath,
+            "before_unchanged": self.before_unchanged,
+            "before_sha256": self.before_sha256,
+            "after_document": self.after_document.to_dict(),
+            "matches_expected_after": self.matches_expected_after,
+            "authoritative": self.authoritative,
+            "label": self.label,
+            "policy_decision": self.policy_decision,
+            "contract_version": self.contract_version,
+        }
+
+
+def _require_str(obj: Any, label: str) -> str:
+    if not isinstance(obj, str) or not obj:
+        raise OnlyWhenBudgetError(f"{label} must be a non-empty string")
+    if "\x00" in obj:
+        raise OnlyWhenBudgetError(f"{label} must not contain NUL bytes")
+    if len(obj) > _MAX_STRING_CHARS:
+        raise OnlyWhenBudgetError(
+            f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
+        )
+    return obj
+
+
+def _require_int(obj: Any, label: str) -> int:
+    if isinstance(obj, bool) or not isinstance(obj, int):
+        raise OnlyWhenBudgetError(f"{label} must be a JSON integer")
+    return obj
+
+
+# Unix time bounds: reject negatives and absurdly large clocks (fail closed).
+_MIN_UNIX_CLOCK = 0
+_MAX_UNIX_CLOCK = 4_102_444_800  # 2100-01-01 UTC
+
+
+def _require_unix_clock(value: Any, label: str = "now_unix") -> int:
+    """Require a finite non-negative unix clock integer (fail closed)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OnlyWhenBudgetError(
+            f"{label} must be a finite non-negative JSON integer"
+        )
+    if value < _MIN_UNIX_CLOCK or value > _MAX_UNIX_CLOCK:
+        raise OnlyWhenBudgetError(
+            f"{label} out of accepted unix range "
+            f"[{_MIN_UNIX_CLOCK}, {_MAX_UNIX_CLOCK}]: {value}"
+        )
+    return value
+
+
+def _wall_clock_unix() -> int:
+    """Wall-clock unix seconds for open_proposal_card default now."""
+    import time
+
+    return int(time.time())
+
+
+def _require_schema_version(schema_version: int) -> int:
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise OnlyWhenBudgetError("schema_version must be a JSON integer")
+    if schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
+        raise OnlyWhenBudgetError(
+            f"unsupported budget schema_version: {schema_version}"
+        )
+    return schema_version
+
+
+def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> None:
+    unknown = sorted(set(obj) - allowed)
+    if unknown:
+        raise OnlyWhenBudgetError(
+            f"{label} contains unknown field(s): {', '.join(unknown)}"
+        )
+
+
+def _decimal_str(value: Decimal) -> str:
+    quantized = _require_limit_or_total_money(value, "money")
+    return f"{quantized:.2f}"
+
+
+def _assert_finite_money(value: Decimal, label: str) -> Decimal:
+    """Refuse every non-finite Decimal (NaN, sNaN, ±Infinity). Fail closed."""
+    if not isinstance(value, Decimal):
+        raise OnlyWhenBudgetError(f"{label} must be a Decimal money value")
+    # is_finite() is False for NaN / sNaN / ±Infinity; check before quantize
+    # because Decimal('NaN').quantize(...) quietly returns NaN.
+    if not value.is_finite():
+        raise OnlyWhenBudgetError(
+            f"{label} must be a finite money amount (non-finite refused)"
+        )
+    return value
+
+
+def _quantize_money(value: Decimal) -> Decimal:
+    _assert_finite_money(value, "money")
+    try:
+        quantized = value.quantize(Decimal("0.01"))
+    except (InvalidOperation, AttributeError) as exc:
+        raise OnlyWhenBudgetError(f"invalid money value: {value!r}") from exc
+    # Defense in depth: quantize must not reintroduce non-finites.
+    quantized = _assert_finite_money(quantized, "money")
+    # Exact-cent gate: refuse sub-cent inputs that would otherwise round
+    # (e.g. 40.004 displaying as 40.00 while applying a different value).
+    if value != quantized:
+        raise OnlyWhenBudgetError(
+            f"money must be an exact cent amount (sub-cent refused): {value!r}"
+        )
+    return quantized
+
+
+def _require_limit_or_total_money(obj: Any, label: str) -> Decimal:
+    """Validate a limit or total money amount: finite Decimal, quantized, >= 0.
+
+    First-pack money fields are limits / totals, never signed deltas. Negatives
+    are refused here. If a future field is a genuine delta, add a dedicated
+    helper that documents ``allow_negative`` rather than widening this gate.
+    """
+    return _require_money(obj, label, allow_negative=False)
+
+
+def _require_money(
+    obj: Any, label: str, *, allow_negative: bool = False
+) -> Decimal:
+    """Parse/normalize money; refuse non-finite Decimals fail-closed.
+
+    ``allow_negative`` defaults False (limits / totals). Pass True only for a
+    field that genuinely represents a signed delta, and document that field.
+    """
+    if isinstance(obj, bool):
+        raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
+    try:
+        if isinstance(obj, Decimal):
+            quantized = _quantize_money(obj)
+        elif isinstance(obj, int):
+            # Accept int majors (e.g. 35) but refuse bool (handled above).
+            quantized = _quantize_money(Decimal(obj))
+        elif isinstance(obj, str):
+            text = _require_str(obj, label)
+            try:
+                quantized = _quantize_money(Decimal(text))
+            except OnlyWhenBudgetError:
+                # Preserve exact-cent / non-finite messages (do not wrap).
+                raise
+            except InvalidOperation as exc:
+                raise OnlyWhenBudgetError(f"invalid {label}: {text!r}") from exc
+        else:
+            raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
+    except OnlyWhenBudgetError:
+        raise
+    if not allow_negative and quantized < 0:
+        raise OnlyWhenBudgetError(f"{label} must be >= 0 (limit/total)")
+    # Match findings `_require_money_amount`: Decimal("-0.00") == 0 but is
+    # signed; refuse and normalize unsigned zero to 0.00.
+    if quantized == 0 and quantized.is_signed():
+        raise OnlyWhenBudgetError(f"{label} must not be signed zero")
+    if quantized == 0:
+        return Decimal("0.00")
+    return quantized
+
+
+def _require_relpath(path_str: Any, label: str) -> str:
+    try:
+        return validate_onlywhen_relpath(
+            _require_str(path_str, label), label=label
+        )
+    except (OnlyWhenSchemaError, PathEscapeError) as exc:
+        raise OnlyWhenBudgetError(f"invalid {label}: {exc}") from exc
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _finding_content_digest(finding: Finding) -> str:
+    payload = serialize_finding(finding)
+    return _sha256_hex(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+
+
+def _map_card_prose_finding_error(exc: BaseException) -> OnlyWhenBudgetError:
+    """Map Finding prose errors to amount-free card messages by class.
+
+    Do not echo inner Finding text (may contain arithmetic amounts). Allowlist
+    and length failures must not be labeled as forbidden-claim hits.
+    """
+    msg = str(exc).lower()
+    if "disallowed character" in msg:
+        return OnlyWhenBudgetError("card finding prose failed allowlist")
+    if "exceeds max length" in msg:
+        return OnlyWhenBudgetError("card finding prose exceeds max length")
+    if "forbidden claim" in msg:
+        return OnlyWhenBudgetError(
+            "card finding prose jointly contains forbidden claim language"
+        )
+    return OnlyWhenBudgetError("card finding prose failed findings validators")
+
+
+def _assert_card_rendered_claim_skeleton(
+    lines: Sequence[tuple[str, str]],
+) -> None:
+    """Joint T13 check over the card's actual rendered line sequence.
+
+    Per-finding gates already cover one Finding. Proposal cards concatenate
+    multiple findings' display lines; banned claims must not form across
+    findings. Coverage matches onlywhen_findings joint prose: full concat /
+    contiguous windows (near-linear via ``_contiguous_window_forbidden_hit``)
+    **and** ordered pairs in **both concat directions**, so an intervening
+    alphanumeric field cannot bypass the gate (e.g. step label \"Verified\" +
+    later title \"savings\" with ``fb-x`` between them, or the reverse order).
+    """
+    texts = [text for _field, text in lines]
+    # Per-line allowlist / length / claim (amount-free mapped errors).
+    line_failure: OnlyWhenBudgetError | None = None
+    for text in texts:
+        try:
+            assert_user_visible_finding_text(text, label="card.finding_prose")
+        except OnlyWhenFindingError as exc:
+            line_failure = _map_card_prose_finding_error(exc)
+            break
+    if line_failure is not None:
+        raise line_failure
+    # Near-linear joint claim surface (replaces cubic window loop).
+    window_hit = _finding_contiguous_window_forbidden_hit(texts)
+    if window_hit is not None:
+        # window_hit is a claim token (not arithmetic); keep for diagnostics.
+        raise OnlyWhenBudgetError(
+            "card finding prose jointly contains forbidden claim language "
+            f"{window_hit!r}"
+        )
+    pair_hit = _finding_ordered_pairs_forbidden_hit(texts)
+    if pair_hit is not None:
+        raise OnlyWhenBudgetError(
+            "card finding prose jointly contains forbidden claim language "
+            f"{pair_hit!r} (ordered pair across render sequence)"
+        )
+
+
+def _budget_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    return (
+        json.dumps(
+            dict(payload), indent=2, sort_keys=False, separators=(",", ": ")
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def _patch_from_before_after(
+    before_after: Mapping[str, Any],
+    *,
+    contract_version: int,
+) -> TypedBudgetPatch:
+    """Build a typed patch from a card ``before_after`` object."""
+    _reject_unknown(
+        before_after,
+        {
+            "limit_eur",
+            "planned_annual_total_eur",
+            "category_id",
+            "currency",
+        },
+        "before_after",
+    )
+    limit = before_after.get("limit_eur")
+    annual = before_after.get("planned_annual_total_eur")
+    if not isinstance(limit, Mapping) or not isinstance(annual, Mapping):
+        raise OnlyWhenBudgetError("before_after limit/annual must be objects")
+    _reject_unknown(limit, {"before", "after"}, "before_after.limit_eur")
+    _reject_unknown(
+        annual, {"before", "after"}, "before_after.planned_annual_total_eur"
+    )
+    if "currency" not in before_after:
+        raise OnlyWhenBudgetError(
+            "before_after.currency is required "
+            f"(first pack requires {HANDOFF_CURRENCY!r}; no silent default)"
+        )
+    return parse_typed_budget_patch(
+        {
+            "schema_kind": SCHEMA_KIND_TYPED_BUDGET_PATCH,
+            "schema_version": CURRENT_BUDGET_SCHEMA_VERSION,
+            "category_id": before_after.get("category_id"),
+            "currency": before_after.get("currency"),
+            "limit_eur_before": limit.get("before"),
+            "limit_eur_after": limit.get("after"),
+            "planned_annual_total_eur_before": annual.get("before"),
+            "planned_annual_total_eur_after": annual.get("after"),
+            "contract_version": contract_version,
+        }
+    )
+
+
+def _assert_card_evidence_digests(
+    findings: Sequence[Finding],
+    evidence_raw: Any,
+) -> None:
+    """Require card ``evidence`` digests to match attached findings."""
+    if not isinstance(evidence_raw, list):
+        raise OnlyWhenBudgetError("evidence must be an array")
+    expected = [
+        {
+            "finding_id": finding.finding_id,
+            "content_sha256": _finding_content_digest(finding),
+        }
+        for finding in findings
+    ]
+    if len(evidence_raw) != len(expected):
+        raise OnlyWhenBudgetError(
+            "evidence length must match attached findings "
+            f"(got {len(evidence_raw)}, expected {len(expected)})"
+        )
+    actual: list[dict[str, str]] = []
+    for index, item in enumerate(evidence_raw):
+        if not isinstance(item, Mapping):
+            raise OnlyWhenBudgetError(f"evidence[{index}] must be an object")
+        _reject_unknown(item, {"finding_id", "content_sha256"}, f"evidence[{index}]")
+        finding_id = _require_str(item.get("finding_id"), f"evidence[{index}].finding_id")
+        digest = _require_str(
+            item.get("content_sha256"), f"evidence[{index}].content_sha256"
+        )
+        if len(digest) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest.lower()
+        ):
+            raise OnlyWhenBudgetError(
+                f"evidence[{index}].content_sha256 must be a 64-char hex digest"
+            )
+        actual.append(
+            {"finding_id": finding_id, "content_sha256": digest.lower()}
+        )
+    if actual != expected:
+        raise OnlyWhenBudgetError(
+            "evidence digests must match attached findings "
+            "(stale or fabricated reconstruction refused)"
+        )
+
+
+_BIND_AMOUNT_LEAK = re.compile(
+    r"cited\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*!=\s*"
+    r"actual\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_evidence_bind_error(message: str) -> str:
+    """Omit concrete money amounts from evidence-bind errors (P2-A)."""
+    text = str(message)
+    text = _BIND_AMOUNT_LEAK.sub("cited amount != actual amount", text)
+    # Defense in depth: strip remaining exact-cent literals from bind text.
+    text = re.sub(r"(?<![A-Za-z0-9_])[+-]?\d+\.\d{2}(?![A-Za-z0-9_])", "<amount>", text)
+    return text
+
+
+def _amount_free_findings_validator_error(label: str) -> OnlyWhenBudgetError:
+    """Budget wrapper for finding validators without echoing inner text.
+
+    ``OnlyWhenFindingError`` messages may include arithmetic amounts
+    (``got 12.00 != 1.00``). Callers must raise the returned error *outside*
+    the ``except`` body so ``__cause__`` / ``__context__`` stay ``None``.
+    """
+    return OnlyWhenBudgetError(label)
+
+
+def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``object_pairs_hook`` that refuses duplicate JSON object keys."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise OnlyWhenBudgetError(f"duplicate JSON field: {key!r}")
+        result[key] = value
+    return result
+
+
+def _json_parse_int_refuse_signed_zero(token: str) -> int:
+    """``json.loads`` parse_int hook: refuse the JSON ``-0`` number token."""
+    if token == "-0":
+        raise OnlyWhenBudgetError("JSON number must not be signed zero")
+    try:
+        return int(token)
+    except ValueError as exc:
+        # CPython refuses integers beyond the digit limit (~4300); map to an
+        # amount-free budget error (do not echo the oversized token).
+        raise OnlyWhenBudgetError("JSON integer exceeds conversion limits") from exc
+
+
+def _json_parse_float_refuse_signed_zero(token: str) -> float:
+    """``json.loads`` parse_float hook: refuse signed-zero float tokens."""
+    try:
+        value = Decimal(token)
+    except (InvalidOperation, ValueError) as exc:
+        raise OnlyWhenBudgetError(f"invalid JSON number token: {token!r}") from exc
+    if value == 0 and (token.startswith("-") or value.is_signed()):
+        raise OnlyWhenBudgetError("JSON number must not be signed zero")
+    return float(token)
+
+
+def _loads_budget_json(text: str) -> Any:
+    """Parse budget JSON; refuse duplicate keys and signed-zero number tokens."""
+    return json.loads(
+        text,
+        object_pairs_hook=_object_without_duplicate_keys,
+        parse_int=_json_parse_int_refuse_signed_zero,
+        parse_float=_json_parse_float_refuse_signed_zero,
+    )
+
+
+def _operator_selected_evidence_bindings(proposal: Proposal) -> dict[str, str]:
+    """Resolve sealed ``evidence_hashes`` to loadable relpath → digest map."""
+    if not isinstance(proposal, Proposal):
+        raise OnlyWhenBudgetError("proposal must be a Proposal")
+    default_name = PurePosixPath(DEFAULT_NOVEMBER_CHARGES_RELPATH).name
+    bindings: dict[str, str] = {}
+    for key, digest in proposal.evidence_hashes.items():
+        if not isinstance(key, str) or not key:
+            raise OnlyWhenBudgetError(
+                "evidence_hashes keys must be non-empty strings"
+            )
+        if not isinstance(digest, str) or not digest:
+            raise OnlyWhenBudgetError(
+                f"evidence_hashes[{key!r}] must be a non-empty sha256 hex digest"
+            )
+        digest_l = digest.lower()
+        if len(digest_l) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest_l
+        ):
+            raise OnlyWhenBudgetError(
+                f"evidence_hashes[{key!r}] must be a 64-char hex digest"
+            )
+        if "/" in key:
+            source = _require_relpath(key, "evidence_hashes")
+        elif key == default_name:
+            source = DEFAULT_NOVEMBER_CHARGES_RELPATH
+        else:
+            raise OnlyWhenBudgetError(
+                f"evidence_hashes key {key!r} is not a resolvable "
+                "operator-selected evidence source"
+            )
+        prior = bindings.get(source)
+        if prior is not None and prior != digest_l:
+            raise OnlyWhenBudgetError(
+                f"conflicting evidence_hashes digests for source {source!r}"
+            )
+        bindings[source] = digest_l
+    return bindings
+
+
+def _operator_selected_evidence_sources(proposal: Proposal) -> frozenset[str]:
+    """Resolve sealed proposal ``evidence_hashes`` keys to loadable relpaths."""
+    return frozenset(_operator_selected_evidence_bindings(proposal))
+
+
+def _assert_finding_sources_operator_selected(
+    findings: Sequence[Finding],
+    allowed_sources: Collection[str],
+) -> None:
+    """Refuse citations that name a source outside the operator allowlist."""
+    allowed = frozenset(allowed_sources)
+    for index, finding in enumerate(findings):
+        for cite in finding.evidence:
+            if cite.source_relpath not in allowed:
+                raise OnlyWhenBudgetError(
+                    f"findings[{index}] evidence source "
+                    f"{cite.source_relpath!r} is not operator-selected"
+                )
+
+
+def _load_evidence_index_for_sources(
+    workspace: Path | str,
+    sources: Collection[str],
+    *,
+    byte_limit: int,
+    evidence_bindings: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Load CSV evidence indexes for operator-selected sources only.
+
+    When ``evidence_bindings`` is provided, each source's raw bytes must match
+    the sealed sha256 before the CSV is parsed into an evidence index.
+    """
+    bindings = dict(evidence_bindings) if evidence_bindings is not None else None
+    if bindings is not None:
+        missing = set(sources) - set(bindings)
+        if missing:
+            raise OnlyWhenBudgetError(
+                "evidence_hashes missing sealed digest for source(s): "
+                f"{sorted(missing)!r}"
+            )
+    merged: dict[str, Any] = {}
+    for source in sorted(set(sources)):
+        try:
+            raw = read_workspace_relpath_bytes(
+                workspace, source, byte_limit=byte_limit
+            )
+        except OnlyWhenSnapshotError as exc:
+            raise OnlyWhenBudgetError(
+                f"evidence source read refused for {source!r}: {exc}"
+            ) from exc
+        if bindings is not None:
+            expected = bindings[source].lower()
+            actual = _sha256_hex(raw)
+            if actual != expected:
+                raise OnlyWhenBudgetError(
+                    f"evidence source {source!r} does not match sealed "
+                    "evidence_hashes"
+                )
+        try:
+            text = decode_csv_bytes(raw)
+        except OnlyWhenCsvError as exc:
+            raise OnlyWhenBudgetError(
+                f"evidence source read refused for {source!r}: {exc}"
+            ) from exc
+        analysis = analyze_charges_csv_text(text)
+        index = evidence_index_from_charge_rows(
+            analysis.rows, source_relpath=source
+        )
+        for row_id, citation in index.items():
+            if row_id in merged and merged[row_id] != citation:
+                raise OnlyWhenBudgetError(
+                    f"conflicting evidence index entries for row_id {row_id!r}"
+                )
+            merged[row_id] = citation
+    return merged
+
+
+def _bind_card_findings(
+    findings: Sequence[Finding],
+    *,
+    evidence_index: Mapping[str, Any] | None,
+    workspace: Path | str | None,
+    byte_limit: int,
+    allowed_sources: Collection[str],
+    evidence_bindings: Mapping[str, str] | None = None,
+) -> None:
+    """Require onlywhen_findings evidence binding for card findings.
+
+    The evidence index must be derived from (or verified equal to an index
+    derived from) workspace CSV bytes whose sealed digests matched. A
+    caller-supplied index alone skips digest verification and is refused.
+    """
+    if not findings:
+        return
+    if not allowed_sources:
+        raise OnlyWhenBudgetError(
+            "proposal card findings require operator-selected evidence sources"
+        )
+    _assert_finding_sources_operator_selected(findings, allowed_sources)
+    bindings = dict(evidence_bindings) if evidence_bindings is not None else None
+    if bindings is not None and set(bindings) != set(allowed_sources):
+        raise OnlyWhenBudgetError(
+            "evidence_bindings keys must match operator-selected evidence sources"
+        )
+    # Fail closed: without workspace bytes, sealed digests cannot be checked
+    # and a stale/cached index must not bind citations on its own.
+    if workspace is None:
+        raise OnlyWhenBudgetError(
+            "proposal card with findings requires workspace for evidence binding"
+        )
+    derived = _load_evidence_index_for_sources(
+        workspace,
+        allowed_sources,
+        byte_limit=byte_limit,
+        evidence_bindings=bindings,
+    )
+    if evidence_index is not None and dict(evidence_index) != derived:
+        raise OnlyWhenBudgetError(
+            "evidence_index does not match sealed workspace evidence"
+        )
+    index: Mapping[str, Any] = derived
+    # Raise outside the except body so sanitized bind failures do not retain
+    # amount-bearing Finding errors on __cause__ / __context__ (P2-A).
+    bind_failure: OnlyWhenBudgetError | None = None
+    for index_i, finding in enumerate(findings):
+        try:
+            assert_evidence_bound(finding, index)
+        except OnlyWhenFindingError as exc:
+            bind_failure = OnlyWhenBudgetError(
+                "findings["
+                f"{index_i}] evidence binding failed: "
+                f"{_sanitize_evidence_bind_error(str(exc))}"
+            )
+            break
+    if bind_failure is not None:
+        raise bind_failure
+
+
+def _assert_card_matches_sealed_proposal(
+    *,
+    proposal: Proposal,
+    proposal_id: str,
+    proposal_revision: int,
+    target_path: str,
+    target_sha256: str,
+    typed: TypedBudgetPatch,
+    expires_at_unix: int,
+    operation: str,
+    contract_version: int,
+) -> None:
+    """Bind reconstructed money/expiry/target to the sealed proposal revision."""
+    if not isinstance(proposal, Proposal):
+        raise OnlyWhenBudgetError("proposal must be a Proposal")
+    if proposal_id != proposal.proposal_id:
+        raise OnlyWhenBudgetError(
+            "proposal_id must match sealed proposal revision"
+        )
+    if proposal_revision != proposal.revision:
+        raise OnlyWhenBudgetError(
+            "proposal_revision must match sealed proposal revision"
+        )
+    if expires_at_unix != proposal.expires_at_unix:
+        raise OnlyWhenBudgetError(
+            "expires_at_unix must match sealed proposal revision"
+        )
+    if target_path != proposal.target.path:
+        raise OnlyWhenBudgetError(
+            "target.path must match sealed proposal revision"
+        )
+    if target_sha256.lower() != proposal.target.sha256.lower():
+        raise OnlyWhenBudgetError(
+            "target.sha256 must match sealed proposal revision"
+        )
+    if operation != proposal.operation:
+        raise OnlyWhenBudgetError(
+            "operation must match sealed proposal revision"
+        )
+    if contract_version != proposal.contract_version:
+        raise OnlyWhenBudgetError(
+            "contract_version must match sealed proposal revision"
+        )
+    # Same strict canonical-string check as build_proposal_card /
+    # assert_proposal_matches_patch — Decimal equality would accept '4E1'
+    # against '40.00' while construction refuses.
+    match_failure: OnlyWhenBudgetError | None = None
+    try:
+        assert_proposal_matches_patch(proposal, typed)
+    except OnlyWhenBudgetError:
+        match_failure = OnlyWhenBudgetError(
+            "card money/category/currency must match sealed proposal revision"
+        )
+    if match_failure is not None:
+        raise match_failure
+
+
+def _after_rehearsal_sources_loaded(workspace: Path) -> None:
+    """Test seam after safe reads / before the dir_fd atomic write.
+
+    Production is a no-op. Tests monkeypatch this to swap ``fixtures/`` for an
+    outside symlink between read and write (P1 TOCTOU).
+    """
+    return None
+
+
+def handoff_subscriptions_limit_patch() -> TypedBudgetPatch:
+    """Canonical first-flow patch: €35→€40 / €1200→€1205."""
+    return TypedBudgetPatch(
+        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+        category_id=HANDOFF_CATEGORY_ID,
+        currency=HANDOFF_CURRENCY,
+        limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+        limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+        planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+        planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+        contract_version=CURRENT_CONTRACT_VERSION,
+    )
+
+
+def parse_typed_budget_patch(raw: Mapping[str, Any] | dict[str, Any]) -> TypedBudgetPatch:
+    """Parse a typed budget patch; unknown fields fail closed."""
+    if not isinstance(raw, Mapping):
+        raise OnlyWhenBudgetError("typed budget patch must be an object")
+    _reject_unknown(raw, _PATCH_FIELDS, "typed_budget_patch")
+    kind = _require_str(raw.get("schema_kind"), "schema_kind")
+    if kind != SCHEMA_KIND_TYPED_BUDGET_PATCH:
+        raise OnlyWhenBudgetError(
+            f"schema_kind must be {SCHEMA_KIND_TYPED_BUDGET_PATCH!r}; got {kind!r}"
+        )
+    currency = _require_str(raw.get("currency"), "currency").upper()
+    if currency != HANDOFF_CURRENCY:
+        # First pack is EUR-only; refuse silent FX (T12).
+        raise OnlyWhenBudgetError(
+            f"first-pack typed patch currency must be {HANDOFF_CURRENCY!r}; "
+            f"got {currency!r}"
+        )
+    limit_before = _require_money(raw.get("limit_eur_before"), "limit_eur_before")
+    limit_after = _require_money(raw.get("limit_eur_after"), "limit_eur_after")
+    annual_before = _require_money(
+        raw.get("planned_annual_total_eur_before"),
+        "planned_annual_total_eur_before",
+    )
+    annual_after = _require_money(
+        raw.get("planned_annual_total_eur_after"),
+        "planned_annual_total_eur_after",
+    )
+    if limit_before == limit_after and annual_before == annual_after:
+        raise OnlyWhenBudgetError("typed budget patch must change at least one value")
+    contract_version = _require_int(raw.get("contract_version"), "contract_version")
+    if contract_version != CURRENT_CONTRACT_VERSION:
+        raise OnlyWhenBudgetError(
+            f"contract_version must be {CURRENT_CONTRACT_VERSION}"
+        )
+    return TypedBudgetPatch(
+        schema_version=_require_schema_version(
+            _require_int(raw.get("schema_version"), "schema_version")
+        ),
+        category_id=_require_str(raw.get("category_id"), "category_id"),
+        currency=currency,
+        limit_eur_before=limit_before,
+        limit_eur_after=limit_after,
+        planned_annual_total_eur_before=annual_before,
+        planned_annual_total_eur_after=annual_after,
+        contract_version=contract_version,
+    )
+
+
+def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocument:
+    """Parse a budget fixture document; unknown fields fail closed."""
+    if not isinstance(raw, Mapping):
+        raise OnlyWhenBudgetError("budget document must be an object")
+    _reject_unknown(raw, _BUDGET_DOC_FIELDS, "budget")
+    schema = _require_str(raw.get("schema"), "schema")
+    if schema != SCHEMA_KIND_BUDGET_DOCUMENT:
+        raise OnlyWhenBudgetError(
+            f"budget.schema must be {SCHEMA_KIND_BUDGET_DOCUMENT!r}; got {schema!r}"
+        )
+    currency = _require_str(raw.get("currency"), "currency").upper()
+    if currency != HANDOFF_CURRENCY:
+        raise OnlyWhenBudgetError(
+            f"first-pack budget currency must be {HANDOFF_CURRENCY!r}; got {currency!r}"
+        )
+    categories_raw = raw.get("categories")
+    if not isinstance(categories_raw, list) or not categories_raw:
+        raise OnlyWhenBudgetError("budget.categories must be a non-empty array")
+    if len(categories_raw) > _MAX_CATEGORIES:
+        raise OnlyWhenBudgetError("budget.categories exceeds max length")
+    categories: list[BudgetCategory] = []
+    seen_ids: set[str] = set()
+    for index, item in enumerate(categories_raw):
+        if not isinstance(item, Mapping):
+            raise OnlyWhenBudgetError(f"categories[{index}] must be an object")
+        _reject_unknown(item, _CATEGORY_FIELDS, f"categories[{index}]")
+        cat_id = _require_str(item.get("id"), f"categories[{index}].id")
+        if cat_id in seen_ids:
+            raise OnlyWhenBudgetError(f"duplicate budget category id: {cat_id!r}")
+        seen_ids.add(cat_id)
+        categories.append(
+            BudgetCategory(
+                category_id=cat_id,
+                label=_assert_budget_visible_text(
+                    item.get("label"), f"categories[{index}].label"
+                ),
+                limit_eur=_require_money(
+                    item.get("limit_eur"), f"categories[{index}].limit_eur"
+                ),
+            )
+        )
+    return BudgetDocument(
+        schema=schema,
+        currency=currency,
+        planned_annual_total_eur=_require_money(
+            raw.get("planned_annual_total_eur"), "planned_annual_total_eur"
+        ),
+        categories=tuple(categories),
+        notes=_assert_budget_visible_text(raw.get("notes"), "notes"),
+    )
+
+
+def load_budget_document_nofollow(
+    workspace: Path | str,
+    relpath: str,
+    *,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> BudgetDocument:
+    """Load a workspace-relative budget JSON via snapshot nofollow reads."""
+    rel = _require_relpath(relpath, "relpath")
+    try:
+        raw_bytes = read_workspace_relpath_bytes(
+            workspace, rel, byte_limit=byte_limit
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenBudgetError(f"budget read refused: {exc}") from exc
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OnlyWhenBudgetError("budget document is not valid UTF-8") from exc
+    try:
+        payload = _loads_budget_json(text)
+    except json.JSONDecodeError as exc:
+        raise OnlyWhenBudgetError(f"budget JSON parse failed: {exc}") from exc
+    except OnlyWhenBudgetError:
+        raise
+    if not isinstance(payload, dict):
+        raise OnlyWhenBudgetError("budget document must be a JSON object")
+    return parse_budget_document(payload)
+
+
+def budget_documents_financially_equal(
+    left: BudgetDocument, right: BudgetDocument
+) -> bool:
+    """Compare schema / currency / annual total / category limits (not notes).
+
+    Fixture ``notes`` are commentary and may differ between before / after /
+    rehearsal copies; acceptance equality for the typed patch is the money
+    and category state.
+    """
+    if left.schema != right.schema:
+        return False
+    if left.currency != right.currency:
+        return False
+    if left.planned_annual_total_eur != right.planned_annual_total_eur:
+        return False
+    if len(left.categories) != len(right.categories):
+        return False
+    for a, b in zip(left.categories, right.categories):
+        if (
+            a.category_id != b.category_id
+            or a.label != b.label
+            or a.limit_eur != b.limit_eur
+        ):
+            return False
+    return True
+
+
+def apply_typed_budget_patch(
+    document: BudgetDocument, patch: TypedBudgetPatch
+) -> BudgetDocument:
+    """Return a new document with the typed patch applied (pure; fail closed)."""
+    if not isinstance(document, BudgetDocument):
+        raise OnlyWhenBudgetError("document must be a BudgetDocument")
+    if not isinstance(patch, TypedBudgetPatch):
+        raise OnlyWhenBudgetError("patch must be a TypedBudgetPatch")
+    # Re-validate money at apply: limits/totals must stay finite and >= 0
+    # even if a TypedBudgetPatch was built via object.__new__ bypass.
+    _require_limit_or_total_money(patch.limit_eur_before, "limit_eur_before")
+    _require_limit_or_total_money(patch.limit_eur_after, "limit_eur_after")
+    _require_limit_or_total_money(
+        patch.planned_annual_total_eur_before, "planned_annual_total_eur_before"
+    )
+    _require_limit_or_total_money(
+        patch.planned_annual_total_eur_after, "planned_annual_total_eur_after"
+    )
+    _require_limit_or_total_money(
+        document.planned_annual_total_eur, "planned_annual_total_eur"
+    )
+    if document.currency != patch.currency:
+        raise OnlyWhenBudgetError(
+            f"currency mismatch: document {document.currency!r} vs "
+            f"patch {patch.currency!r}"
+        )
+    if document.planned_annual_total_eur != patch.planned_annual_total_eur_before:
+        raise OnlyWhenBudgetError(
+            "planned_annual_total_eur_before does not match document "
+            f"(document={_decimal_str(document.planned_annual_total_eur)}, "
+            f"patch={_decimal_str(patch.planned_annual_total_eur_before)})"
+        )
+    cat = document.category(patch.category_id)
+    _require_limit_or_total_money(cat.limit_eur, "limit_eur")
+    if cat.limit_eur != patch.limit_eur_before:
+        raise OnlyWhenBudgetError(
+            "limit_eur_before does not match document category "
+            f"(document={_decimal_str(cat.limit_eur)}, "
+            f"patch={_decimal_str(patch.limit_eur_before)})"
+        )
+    new_categories: list[BudgetCategory] = []
+    for item in document.categories:
+        if item.category_id == patch.category_id:
+            new_categories.append(
+                BudgetCategory(
+                    category_id=item.category_id,
+                    label=item.label,
+                    limit_eur=patch.limit_eur_after,
+                )
+            )
+        else:
+            new_categories.append(item)
+    return BudgetDocument(
+        schema=document.schema,
+        currency=document.currency,
+        planned_annual_total_eur=patch.planned_annual_total_eur_after,
+        categories=tuple(new_categories),
+        notes=document.notes,
+    )
+
+
+def patch_from_proposal(proposal: Proposal) -> TypedBudgetPatch:
+    """Extract a typed patch from a Proposal's canonical_arguments."""
+    if not isinstance(proposal, Proposal):
+        raise OnlyWhenBudgetError("proposal must be a Proposal")
+    if proposal.operation != "budget_limit_patch":
+        raise OnlyWhenBudgetError(
+            f"proposal.operation must be 'budget_limit_patch'; "
+            f"got {proposal.operation!r}"
+        )
+    args = dict(proposal.canonical_arguments)
+    if "currency" not in args:
+        raise OnlyWhenBudgetError(
+            "proposal.canonical_arguments must include currency "
+            f"(first pack requires {HANDOFF_CURRENCY!r})"
+        )
+    args.setdefault("schema_kind", SCHEMA_KIND_TYPED_BUDGET_PATCH)
+    args.setdefault("schema_version", CURRENT_BUDGET_SCHEMA_VERSION)
+    args.setdefault("contract_version", proposal.contract_version)
+    return parse_typed_budget_patch(args)
+
+
+def assert_proposal_matches_patch(proposal: Proposal, patch: TypedBudgetPatch) -> None:
+    """Fail closed when agent-facing args diverge from the typed patch."""
+    if proposal.operation != "budget_limit_patch":
+        raise OnlyWhenBudgetError(
+            f"proposal.operation must be 'budget_limit_patch'; "
+            f"got {proposal.operation!r}"
+        )
+    expected = patch.canonical_arguments()
+    actual = dict(proposal.canonical_arguments)
+    if actual != expected:
+        raise OnlyWhenBudgetError(
+            "proposal.canonical_arguments must equal typed patch payload; "
+            "agent prose cannot replace the canonical before/after values"
+        )
+
+
+def build_proposal_card(
+    proposal: Proposal | Mapping[str, Any],
+    patch: TypedBudgetPatch | None = None,
+    *,
+    findings: Sequence[Finding] = (),
+    approval_method: str = APPROVAL_METHOD_LOCAL_TTY,
+    evidence_index: Mapping[str, Any] | None = None,
+    workspace: Path | str | None = None,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> ProposalCard:
+    """Build an exact proposal card; findings go through findings validators."""
+    if isinstance(proposal, Mapping):
+        try:
+            parsed = parse_proposal(proposal)
+        except OnlyWhenSchemaError as exc:
+            raise OnlyWhenBudgetError(f"invalid proposal: {exc}") from exc
+    elif isinstance(proposal, Proposal):
+        parsed = proposal
+    else:
+        raise OnlyWhenBudgetError("proposal must be a Proposal or mapping")
+
+    typed = patch if patch is not None else patch_from_proposal(parsed)
+    # Re-parse so a directly constructed TypedBudgetPatch cannot skip parser
+    # invariants (schema / contract / category / money) at the card boundary.
+    typed = parse_typed_budget_patch(typed.to_dict())
+    assert_proposal_matches_patch(parsed, typed)
+
+    method = _require_str(approval_method, "approval_method")
+    if method not in KNOWN_APPROVAL_METHODS:
+        raise OnlyWhenBudgetError(
+            f"unknown approval_method {method!r}; "
+            f"known: {sorted(KNOWN_APPROVAL_METHODS)}"
+        )
+
+    # Policy: real budget mutation is propose_only (never agent-settled).
+    try:
+        decision = evaluate_operation(
+            "budget_limit_patch",
+            PolicyResource(
+                resource_id="budget-json",
+                kind=RESOURCE_KIND_BUDGET_FILE,
+            ),
+        )
+    except OnlyWhenPolicyError as exc:
+        raise OnlyWhenBudgetError(f"policy evaluation failed: {exc}") from exc
+    if not decision_is_propose_only(decision):
+        raise OnlyWhenBudgetError(
+            "budget_limit_patch must remain propose_only for proposal cards"
+        )
+
+    if len(findings) > _MAX_CARD_FINDINGS:
+        raise OnlyWhenBudgetError(
+            f"findings exceeds max {_MAX_CARD_FINDINGS}"
+        )
+    validated_findings: list[Finding] = []
+    validate_failure: OnlyWhenBudgetError | None = None
+    for finding in findings:
+        if not isinstance(finding, Finding):
+            raise OnlyWhenBudgetError("findings must be Finding objects")
+        try:
+            # Rebuild via findings gates so the card never holds raw prose.
+            validated_findings.append(finding_from_dict(serialize_finding(finding)))
+        except OnlyWhenFindingError:
+            validate_failure = _amount_free_findings_validator_error(
+                "finding text failed findings validators"
+            )
+            break
+    if validate_failure is not None:
+        raise validate_failure
+
+    if validated_findings:
+        # P2-B: bind at build time so fabricated citations never enter the card.
+        evidence_bindings = _operator_selected_evidence_bindings(parsed)
+        _bind_card_findings(
+            validated_findings,
+            evidence_index=evidence_index,
+            workspace=workspace,
+            byte_limit=byte_limit,
+            allowed_sources=frozenset(evidence_bindings),
+            evidence_bindings=evidence_bindings,
+        )
+
+    return ProposalCard(
+        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+        proposal_id=parsed.proposal_id,
+        proposal_revision=parsed.revision,
+        target_path=parsed.target.path,
+        target_sha256=parsed.target.sha256,
+        patch=typed,
+        expires_at_unix=parsed.expires_at_unix,
+        approval_method=method,
+        operation=parsed.operation,
+        rehearsal_authoritative=False,
+        contract_version=parsed.contract_version,
+        findings=tuple(validated_findings),
+    )
+
+
+def proposal_card_from_dict(
+    raw: Mapping[str, Any] | dict[str, Any],
+    *,
+    proposal: Proposal | Mapping[str, Any] | None = None,
+    evidence_index: Mapping[str, Any] | None = None,
+    workspace: Path | str | None = None,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> ProposalCard:
+    """Rebuild a proposal card; raw ``finding_prose`` input is refused.
+
+    Reconstruction requires a sealed ``proposal`` so money and expiry cannot
+    drift under the same ``proposal_id`` / revision. When findings are present,
+    evidence binding requires ``workspace`` CSV bytes whose sealed digests
+    match (a caller-supplied ``evidence_index`` is verified against that
+    derived index) and verifying the card ``evidence`` digests match the
+    attached findings.
+    """
+    if not isinstance(raw, Mapping):
+        raise OnlyWhenBudgetError("proposal card must be an object")
+    if proposal is None:
+        raise OnlyWhenBudgetError(
+            "proposal card reconstruction requires sealed proposal"
+        )
+    if isinstance(proposal, Mapping):
+        try:
+            sealed = parse_proposal(proposal)
+        except OnlyWhenSchemaError as exc:
+            raise OnlyWhenBudgetError(f"invalid proposal: {exc}") from exc
+    elif isinstance(proposal, Proposal):
+        sealed = proposal
+    else:
+        raise OnlyWhenBudgetError("proposal must be a Proposal or mapping")
+    if "finding_prose" in raw:
+        raise OnlyWhenBudgetError(
+            "finding_prose is not accepted on input; carry serialized Findings "
+            "under 'findings' and derive display via finding_prose_display_lines "
+            "(T13 order)"
+        )
+    allowed = {
+        "schema_kind",
+        "schema_version",
+        "proposal_id",
+        "proposal_revision",
+        "target",
+        "before_after",
+        "evidence",
+        "expires_at_unix",
+        "approval_method",
+        "operation",
+        "rehearsal_authoritative",
+        "findings",
+        "contract_version",
+        "patch",
+    }
+    _reject_unknown(raw, allowed, "proposal_card")
+    kind = _require_str(raw.get("schema_kind"), "schema_kind")
+    if kind != SCHEMA_KIND_PROPOSAL_CARD:
+        raise OnlyWhenBudgetError(
+            f"schema_kind must be {SCHEMA_KIND_PROPOSAL_CARD!r}; got {kind!r}"
+        )
+    target = raw.get("target")
+    if not isinstance(target, Mapping):
+        raise OnlyWhenBudgetError("target must be an object")
+    _reject_unknown(target, {"path", "sha256"}, "target")
+
+    contract_version = _require_int(raw.get("contract_version"), "contract_version")
+    patch_raw = raw.get("patch")
+    before_after = raw.get("before_after")
+    # before_after is required on reconstruction so a lone patch cannot diverge
+    # from the card's displayed money (e.g. omit before_after, set after=999).
+    if not isinstance(before_after, Mapping):
+        raise OnlyWhenBudgetError(
+            "before_after is required on proposal card reconstruction"
+        )
+    typed_from_before_after = _patch_from_before_after(
+        before_after, contract_version=contract_version
+    )
+    if patch_raw is None:
+        typed = typed_from_before_after
+    else:
+        if not isinstance(patch_raw, Mapping):
+            raise OnlyWhenBudgetError("patch must be an object")
+        typed = parse_typed_budget_patch(patch_raw)
+        if typed != typed_from_before_after:
+            raise OnlyWhenBudgetError(
+                "before_after must match patch money/category/currency "
+                "(conflicting card representations refused)"
+            )
+
+    proposal_id = _require_str(raw.get("proposal_id"), "proposal_id")
+    proposal_revision = _require_int(
+        raw.get("proposal_revision"), "proposal_revision"
+    )
+    target_path = _require_relpath(target.get("path"), "target.path")
+    target_sha256 = _require_str(target.get("sha256"), "target.sha256")
+    expires_at_unix = _require_int(raw.get("expires_at_unix"), "expires_at_unix")
+    operation = _require_str(raw.get("operation"), "operation")
+    _assert_card_matches_sealed_proposal(
+        proposal=sealed,
+        proposal_id=proposal_id,
+        proposal_revision=proposal_revision,
+        target_path=target_path,
+        target_sha256=target_sha256,
+        typed=typed,
+        expires_at_unix=expires_at_unix,
+        operation=operation,
+        contract_version=contract_version,
+    )
+
+    findings_raw = raw.get("findings", [])
+    if not isinstance(findings_raw, list):
+        raise OnlyWhenBudgetError("findings must be an array")
+    if len(findings_raw) > _MAX_CARD_FINDINGS:
+        raise OnlyWhenBudgetError(
+            f"findings exceeds max {_MAX_CARD_FINDINGS}"
+        )
+    findings: list[Finding] = []
+    findings_failure: OnlyWhenBudgetError | None = None
+    for index, item in enumerate(findings_raw):
+        if not isinstance(item, Mapping):
+            raise OnlyWhenBudgetError(f"findings[{index}] must be an object")
+        try:
+            findings.append(finding_from_dict(item))
+        except OnlyWhenFindingError:
+            findings_failure = _amount_free_findings_validator_error(
+                f"findings[{index}] failed findings validators"
+            )
+            break
+    if findings_failure is not None:
+        raise findings_failure
+
+    if findings:
+        if "evidence" not in raw:
+            raise OnlyWhenBudgetError(
+                "proposal card with findings requires evidence digests "
+                "for reconstruction binding"
+            )
+        _assert_card_evidence_digests(findings, raw.get("evidence"))
+        evidence_bindings = _operator_selected_evidence_bindings(sealed)
+        _bind_card_findings(
+            findings,
+            evidence_index=evidence_index,
+            workspace=workspace,
+            byte_limit=byte_limit,
+            allowed_sources=frozenset(evidence_bindings),
+            evidence_bindings=evidence_bindings,
+        )
+    elif "evidence" in raw:
+        evidence_raw = raw.get("evidence")
+        if not isinstance(evidence_raw, list) or evidence_raw:
+            raise OnlyWhenBudgetError(
+                "evidence must be an empty array when findings are absent"
+            )
+
+    rehearsal_raw = raw.get("rehearsal_authoritative", False)
+    if type(rehearsal_raw) is not bool:
+        raise OnlyWhenBudgetError("rehearsal_authoritative must be a bool")
+
+    return ProposalCard(
+        schema_version=_require_schema_version(
+            _require_int(raw.get("schema_version"), "schema_version")
+        ),
+        proposal_id=proposal_id,
+        proposal_revision=proposal_revision,
+        target_path=target_path,
+        target_sha256=target_sha256,
+        patch=typed,
+        expires_at_unix=expires_at_unix,
+        approval_method=_require_str(raw.get("approval_method"), "approval_method"),
+        operation=operation,
+        rehearsal_authoritative=rehearsal_raw,
+        contract_version=contract_version,
+        findings=tuple(findings),
+    )
+
+
+def open_proposal_card(
+    card: ProposalCard,
+    *,
+    now_unix: int | None = None,
+) -> ActivityView:
+    """Open a proposal card for review.
+
+    Returns an Activity view that is **not** verified. Opening the card
+    (or showing Terminal approve instructions) never settles Outcome Check
+    (threat-model T10 / acceptance A2). Expired cards refuse
+    (``expires_at_unix <= now_unix``). Finding prose is re-derived via
+    ``finding_prose_display_lines`` and compared; raw prose fields are never
+    accepted.
+    """
+    if not isinstance(card, ProposalCard):
+        raise OnlyWhenBudgetError("card must be a ProposalCard")
+    # Defence in depth: dataclasses.replace cannot inject finding_prose, but
+    # re-run findings round-trip + T13 derive/compare on open.
+    rebuilt: list[Finding] = []
+    open_rebuild_failure: OnlyWhenBudgetError | None = None
+    for index, finding in enumerate(card.findings):
+        try:
+            payload = serialize_finding(finding)
+            rebuilt.append(finding_from_dict(payload))
+        except OnlyWhenFindingError:
+            open_rebuild_failure = _amount_free_findings_validator_error(
+                f"open finding[{index}] failed findings validators"
+            )
+            break
+    if open_rebuild_failure is not None:
+        raise open_rebuild_failure
+    if len(rebuilt) > _MAX_CARD_FINDINGS:
+        raise OnlyWhenBudgetError(
+            f"findings exceeds max {_MAX_CARD_FINDINGS}"
+        )
+    derived_lines: list[tuple[str, str]] = []
+    open_prose_failure: OnlyWhenBudgetError | None = None
+    for finding in rebuilt:
+        try:
+            derived_lines.extend(_finding_prose_display_lines(finding))
+        except OnlyWhenFindingError:
+            open_prose_failure = _amount_free_findings_validator_error(
+                "open finding prose derivation failed"
+            )
+            break
+    if open_prose_failure is not None:
+        raise open_prose_failure
+    derived = tuple(derived_lines)
+    expected = card.finding_prose_display_lines()
+    if derived != expected:
+        raise OnlyWhenBudgetError(
+            "finding prose derivation mismatch on open (fail closed)"
+        )
+
+    clock = _require_unix_clock(
+        now_unix if now_unix is not None else _wall_clock_unix(),
+        "now_unix",
+    )
+    if card.expires_at_unix <= clock:
+        raise OnlyWhenBudgetError(
+            f"proposal card expired at {card.expires_at_unix} "
+            f"(now_unix={clock})"
+        )
+
+    return ActivityView(
+        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+        proposal_id=card.proposal_id,
+        state=ACTIVITY_STATE_CARD_OPENED,
+        verified=False,
+        card_opened=True,
+        contract_version=card.contract_version,
+    )
+
+
+def activity_state_is_verified(view: ActivityView) -> bool:
+    """True only for an explicit verified Activity state (not card-opened)."""
+    if not isinstance(view, ActivityView):
+        raise OnlyWhenBudgetError("view must be an ActivityView")
+    if view.state not in ACTIVITY_STATES:
+        raise OnlyWhenBudgetError(f"unknown activity state: {view.state!r}")
+    return view.state == ACTIVITY_STATE_VERIFIED and view.verified is True
+
+
+def activity_view_from_outcome_check_success(
+    result: OutcomeCheckSuccess,
+) -> ActivityView:
+    """Create a verified Activity view from a typed Outcome Check success.
+
+    Public API — requires ``OutcomeCheckSuccess`` (receipt digest), not a
+    caller-supplied boolean. Mints a module-private seal so direct
+    ``ActivityView`` / ``dataclasses.replace`` cannot forge verified.
+    Live verify wiring remains OW-M1-07 / OW-M1-08.
+    """
+    seal = _seal_outcome_check_success(result)
+    return ActivityView(
+        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+        proposal_id=result.proposal_id,
+        state=ACTIVITY_STATE_VERIFIED,
+        verified=True,
+        card_opened=True,
+        contract_version=result.contract_version,
+        _outcome_seal=seal,
+    )
+
+
+def _activity_view_from_outcome_check_success_for_tests(
+    result: OutcomeCheckSuccess,
+) -> ActivityView:
+    """Test-only alias of ``activity_view_from_outcome_check_success``."""
+    return activity_view_from_outcome_check_success(result)
+
+
+def _assert_distinct_paths(left: str, right: str, *, label: str) -> None:
+    if left == right:
+        raise OnlyWhenBudgetError(label)
+
+
+def _workspace_join(workspace: Path, relpath: str) -> Path:
+    return workspace.joinpath(*Path(relpath).parts)
+
+
+def _assert_rehearsal_write_destination_safe(
+    workspace: Path,
+    dest_relpath: str,
+) -> Path:
+    """Refuse writes except to the pinned rehearsal copy path.
+
+    Sources (before / after) are read-only. Destination must not equal or
+    alias those paths by relpath, realpath, inode, or hardlink.
+    """
+    if dest_relpath != DEFAULT_BUDGET_REHEARSAL_RELPATH:
+        raise OnlyWhenBudgetError(
+            "write destination is pinned to the rehearsal fixture path "
+            f"{DEFAULT_BUDGET_REHEARSAL_RELPATH!r}; attacker-chosen paths refused"
+        )
+    if dest_relpath in _PROTECTED_BUDGET_RELPATHS:
+        raise OnlyWhenBudgetError(
+            f"refusing write to protected budget path: {dest_relpath!r}"
+        )
+
+    dest = _workspace_join(workspace, dest_relpath)
+    if dest.is_symlink():
+        raise OnlyWhenBudgetError(
+            f"refusing symlink rehearsal destination: {dest_relpath}"
+        )
+
+    dest_stat: os.stat_result | None = None
+    if dest.exists():
+        try:
+            dest_stat = os.lstat(dest)
+        except OSError as exc:
+            raise OnlyWhenBudgetError(
+                f"cannot lstat rehearsal destination: {dest_relpath}"
+            ) from exc
+        if stat.S_ISLNK(dest_stat.st_mode):
+            raise OnlyWhenBudgetError(
+                f"refusing symlink rehearsal destination: {dest_relpath}"
+            )
+        if not stat.S_ISREG(dest_stat.st_mode):
+            raise OnlyWhenBudgetError(
+                f"rehearsal destination is not a regular file: {dest_relpath}"
+            )
+
+    for protected_rel in sorted(_PROTECTED_BUDGET_RELPATHS):
+        protected = _workspace_join(workspace, protected_rel)
+        if dest == protected:
+            raise OnlyWhenBudgetError(
+                f"rehearsal destination aliases protected path {protected_rel!r}"
+            )
+        # realpath alias (follows symlinks on both sides when present)
+        try:
+            if dest.exists() and protected.exists():
+                if dest.resolve() == protected.resolve():
+                    raise OnlyWhenBudgetError(
+                        "rehearsal destination realpath aliases protected "
+                        f"path {protected_rel!r}"
+                    )
+        except OnlyWhenBudgetError:
+            raise
+        except OSError:
+            pass
+        # inode / hardlink identity via lstat (do not follow)
+        if dest_stat is not None and protected.exists() and not protected.is_symlink():
+            try:
+                prot_stat = os.lstat(protected)
+            except OSError:
+                continue
+            if stat.S_ISREG(prot_stat.st_mode) and (
+                dest_stat.st_dev,
+                dest_stat.st_ino,
+            ) == (prot_stat.st_dev, prot_stat.st_ino):
+                raise OnlyWhenBudgetError(
+                    "rehearsal destination is a hardlink/inode alias of "
+                    f"protected path {protected_rel!r}"
+                )
+    return dest
+
+
+def _atomic_write_rehearsal_json(
+    workspace: Path,
+    payload: Mapping[str, Any],
+    *,
+    byte_limit: int | None = None,
+) -> Path:
+    """Atomically write JSON only to the pinned rehearsal copy path.
+
+    Writes relative to a held, ``O_NOFOLLOW``-verified parent directory fd
+    (openat / exclusive temp leaf / ``os.replace`` with dir fds / dir fsync)
+    so a parent-component symlink swap after the safe reads cannot redirect
+    the write outside the workspace.
+    """
+    dest = _assert_rehearsal_write_destination_safe(
+        workspace, DEFAULT_BUDGET_REHEARSAL_RELPATH
+    )
+    data = _budget_json_bytes(payload)
+    if byte_limit is not None and len(data) > byte_limit:
+        raise OnlyWhenBudgetError(
+            f"rehearsal output exceeds per-file byte_limit ({byte_limit}); "
+            "refusing before mutation"
+        )
+
+    rel = DEFAULT_BUDGET_REHEARSAL_RELPATH
+    parts = PurePosixPath(rel).parts
+    *dir_parts, leaf = parts
+    try:
+        with _held_dir_walk(
+            workspace, dir_parts, create=False, label=rel
+        ) as (parent_fd, _parent_path):
+            try:
+                atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
+            except PathEscapeError as exc:
+                raise OnlyWhenBudgetError(f"rehearsal write refused: {exc}") from exc
+            except OSError as exc:
+                raise OnlyWhenBudgetError(
+                    f"rehearsal write refused: {exc}"
+                ) from exc
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenBudgetError(f"rehearsal write path refused: {exc}") from exc
+
+    # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
+    _assert_rehearsal_write_destination_safe(
+        workspace, DEFAULT_BUDGET_REHEARSAL_RELPATH
+    )
+    return dest
+
+
+def rehearse_budget_patch_on_copy(
+    workspace: Path | str,
+    *,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+    patch: TypedBudgetPatch | None = None,
+    rehearsal_relpath: str = DEFAULT_BUDGET_REHEARSAL_RELPATH,
+    before_relpath: str = DEFAULT_BUDGET_BEFORE_RELPATH,
+    expected_after_relpath: str = DEFAULT_BUDGET_AFTER_RELPATH,
+) -> RehearsalResult:
+    """Apply the handoff typed patch to the pinned rehearsal fixture copy.
+
+    Pinned (attacker-chosen values refuse):
+    * patch must be omitted or equal ``handoff_subscriptions_limit_patch()``
+    * ``rehearsal_relpath`` / ``before_relpath`` / ``expected_after_relpath``
+      must stay the default fixture paths under the workspace
+
+    Policy ``rehearse_budget_patch`` must evaluate to ``allow``. The real
+    before-file is read for an integrity digest and must remain byte-identical
+    after the write. Rehearsal is labeled non-authoritative.
+    """
+    handoff = handoff_subscriptions_limit_patch()
+    if patch is not None:
+        if not isinstance(patch, TypedBudgetPatch):
+            raise OnlyWhenBudgetError("patch must be a TypedBudgetPatch")
+        if patch != handoff:
+            raise OnlyWhenBudgetError(
+                "rehearsal is pinned to the handoff subscriptions patch "
+                "(€35→€40 / €1200→€1205); arbitrary TypedBudgetPatch refused"
+            )
+    typed = handoff
+
+    if rehearsal_relpath != DEFAULT_BUDGET_REHEARSAL_RELPATH:
+        raise OnlyWhenBudgetError(
+            "rehearsal_relpath is pinned to the fixture path "
+            f"{DEFAULT_BUDGET_REHEARSAL_RELPATH!r}; attacker-chosen paths refused"
+        )
+    if before_relpath != DEFAULT_BUDGET_BEFORE_RELPATH:
+        raise OnlyWhenBudgetError(
+            "before_relpath is pinned to the fixture path "
+            f"{DEFAULT_BUDGET_BEFORE_RELPATH!r}; attacker-chosen paths refused"
+        )
+    if expected_after_relpath != DEFAULT_BUDGET_AFTER_RELPATH:
+        raise OnlyWhenBudgetError(
+            "expected_after_relpath is pinned to the fixture path "
+            f"{DEFAULT_BUDGET_AFTER_RELPATH!r}; attacker-chosen paths refused"
+        )
+
+    rehearsal = DEFAULT_BUDGET_REHEARSAL_RELPATH
+    before = DEFAULT_BUDGET_BEFORE_RELPATH
+    expected_after = DEFAULT_BUDGET_AFTER_RELPATH
+    _assert_distinct_paths(
+        rehearsal,
+        before,
+        label="rehearsal_relpath must differ from before_relpath",
+    )
+    _assert_distinct_paths(
+        rehearsal,
+        expected_after,
+        label="rehearsal_relpath must differ from expected_after_relpath",
+    )
+
+    try:
+        decision = evaluate_operation(
+            "rehearse_budget_patch",
+            PolicyResource(
+                resource_id="budget-rehearsal-copy",
+                kind=RESOURCE_KIND_BUDGET_REHEARSAL_COPY,
+            ),
+        )
+    except OnlyWhenPolicyError as exc:
+        raise OnlyWhenBudgetError(f"policy evaluation failed: {exc}") from exc
+    if not decision_allows_without_proposal(decision):
+        raise OnlyWhenBudgetError(
+            "rehearse_budget_patch refused by policy "
+            f"(decision={decision.decision!r})"
+        )
+    if decision.decision != DECISION_ALLOW:
+        raise OnlyWhenBudgetError(
+            f"rehearse_budget_patch must be allow; got {decision.decision!r}"
+        )
+
+    ws = resolve_workspace(workspace)
+    try:
+        assert_proposal_target_path_safe(ws, rehearsal, must_exist=True)
+        assert_proposal_target_path_safe(ws, before, must_exist=True)
+        assert_proposal_target_path_safe(ws, expected_after, must_exist=True)
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenBudgetError(f"path safety refused: {exc}") from exc
+
+    before_bytes = read_workspace_relpath_bytes(
+        ws, before, byte_limit=byte_limit
+    )
+    before_digest = _sha256_hex(before_bytes)
+
+    before_doc = load_budget_document_nofollow(
+        ws, before, byte_limit=byte_limit
+    )
+    current = load_budget_document_nofollow(
+        ws, rehearsal, byte_limit=byte_limit
+    )
+    if not budget_documents_financially_equal(current, before_doc):
+        raise OnlyWhenBudgetError(
+            "rehearsal copy must financially match before-file before patch "
+            "(stale or divergent copy refused)"
+        )
+    updated = apply_typed_budget_patch(current, typed)
+    expected = load_budget_document_nofollow(
+        ws, expected_after, byte_limit=byte_limit
+    )
+    matches = budget_documents_financially_equal(updated, expected)
+    if not matches:
+        raise OnlyWhenBudgetError(
+            "rehearsal result does not financially match expected after document"
+        )
+
+    # Pre-compute output bytes and refuse before mutating when over limit.
+    out_payload = updated.to_dict()
+    out_bytes = _budget_json_bytes(out_payload)
+    if len(out_bytes) > byte_limit:
+        raise OnlyWhenBudgetError(
+            f"rehearsal output exceeds per-file byte_limit ({byte_limit}); "
+            "refusing before mutation"
+        )
+
+    # Test seam: swap fixtures/ → outside symlink between read and write.
+    _after_rehearsal_sources_loaded(ws)
+
+    # Write only the pinned rehearsal path via held dir fd (alias / symlink refuse).
+    _atomic_write_rehearsal_json(ws, out_payload, byte_limit=byte_limit)
+
+    # Re-read before-file; must be unchanged.
+    after_before_bytes = read_workspace_relpath_bytes(
+        ws, before, byte_limit=byte_limit
+    )
+    if after_before_bytes != before_bytes:
+        raise OnlyWhenBudgetError(
+            "real before-file changed during rehearsal (fail closed)"
+        )
+
+    # Confirm written rehearsal matches what we intended.
+    written = load_budget_document_nofollow(
+        ws, rehearsal, byte_limit=byte_limit
+    )
+    if not budget_documents_financially_equal(written, expected):
+        raise OnlyWhenBudgetError(
+            "written rehearsal copy does not match expected after document"
+        )
+    return RehearsalResult(
+        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+        rehearsal_relpath=rehearsal,
+        before_relpath=before,
+        before_unchanged=True,
+        before_sha256=before_digest,
+        after_document=written,
+        matches_expected_after=True,
+        authoritative=False,
+        label=REHEARSAL_LABEL_NON_AUTHORITATIVE,
+        policy_decision=decision.decision,
+        contract_version=CURRENT_CONTRACT_VERSION,
+    )
+
+
+def _seed_rehearsal_copy_from_before(
+    workspace: Path | str,
+    *,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> BudgetDocument:
+    """Private helper: reset the pinned rehearsal copy from the before fixture.
+
+    Not part of the public API (leading underscore; omitted from ``__all__``).
+    Sources are read-only. Writes only ``DEFAULT_BUDGET_REHEARSAL_RELPATH``.
+    No caller-chosen relpaths and no free-text notes overrides.
+    """
+    before_rel = DEFAULT_BUDGET_BEFORE_RELPATH
+    rehearsal_rel = DEFAULT_BUDGET_REHEARSAL_RELPATH
+    _assert_distinct_paths(
+        before_rel,
+        rehearsal_rel,
+        label="before_relpath must differ from rehearsal_relpath",
+    )
+    ws = resolve_workspace(workspace)
+    try:
+        assert_proposal_target_path_safe(ws, before_rel, must_exist=True)
+        assert_proposal_target_path_safe(ws, rehearsal_rel, must_exist=False)
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenBudgetError(f"path safety refused: {exc}") from exc
+
+    source = load_budget_document_nofollow(
+        ws, before_rel, byte_limit=byte_limit
+    )
+    # Preserve source notes exactly — no free-text override surface.
+    seeded = BudgetDocument(
+        schema=source.schema,
+        currency=source.currency,
+        planned_annual_total_eur=source.planned_annual_total_eur,
+        categories=source.categories,
+        notes=source.notes,
+    )
+    out_payload = seeded.to_dict()
+    out_bytes = _budget_json_bytes(out_payload)
+    if len(out_bytes) > byte_limit:
+        raise OnlyWhenBudgetError(
+            f"rehearsal seed output exceeds per-file byte_limit ({byte_limit}); "
+            "refusing before mutation"
+        )
+    _after_rehearsal_sources_loaded(ws)
+    _atomic_write_rehearsal_json(ws, out_payload, byte_limit=byte_limit)
+    return seeded
