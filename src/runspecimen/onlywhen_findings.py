@@ -240,13 +240,17 @@ KNOWN_FINDING_LABELS = frozenset(
 )
 
 # Merchant-alias template-injection gate (evidence ingestion / Finding).
+# Claim fields are closed templates with exact-match validation, so ordinary
+# merchant punctuation / tokens (``Total``, ``A+``, ``Café (Lisboa)``, ``:``)
+# cannot forge another allowed rendering. Keep only separators/phrases that
+# still appear as template clause boundaries (``;``, ``top merchant``,
+# ``observation only``) plus money/control/length gates.
 _MAX_MERCHANT_ALIAS_CHARS = 80
-_ALIAS_FORBIDDEN_CHARS = frozenset({";", ":", "(", ")", "=", "+"})
+_ALIAS_FORBIDDEN_CHARS = frozenset({";"})
 _ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "top merchant",
     "observation only",
 )
-_ALIAS_FORBIDDEN_TOKENS = frozenset({"total", "savings"})
 _ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     r"(?:usd|eur|gbp|jpy|inr|krw)\s*\d", re.IGNORECASE
@@ -7144,7 +7148,14 @@ def _normalize_summary_template_surface(text: str) -> str:
 
 
 def _assert_merchant_alias_safe(alias: Any) -> str:
-    """Refuse merchant aliases that can forge claim-template surfaces."""
+    """Refuse merchant aliases that can forge claim-template surfaces.
+
+    Exact-match claim templates make ``total`` / ``savings`` / ``()+:=``
+    tokens safe as merchant text (owner-decided ACCEPTs include
+    ``Total Foods`` / ``A+ Cleaners`` / ``Café (Lisboa)``). ``;`` remains
+    banned because summary templates use it as a clause separator
+    (``…; top merchant {alias}``).
+    """
     if not isinstance(alias, str) or not alias:
         raise OnlyWhenFindingError("merchant alias is invalid")
     if "\x00" in alias:
@@ -7160,12 +7171,6 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
     folded = unicodedata.normalize("NFKC", alias).casefold()
     for phrase in _ALIAS_FORBIDDEN_PHRASES:
         if phrase in folded:
-            raise OnlyWhenFindingError(
-                "merchant alias contains disallowed template text"
-            )
-    tokens = re.findall(r"[a-z0-9]+", folded)
-    for token in tokens:
-        if token in _ALIAS_FORBIDDEN_TOKENS:
             raise OnlyWhenFindingError(
                 "merchant alias contains disallowed template text"
             )

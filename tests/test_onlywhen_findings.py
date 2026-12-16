@@ -5665,19 +5665,18 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             )
 
     def test_p1_total_lemma_merchant_alias_never_masks_lemma(self) -> None:
-        """P1: alias gate refuses token ``total``; other lemmas + free titles refuse."""
+        """P1: ``total`` aliases ACCEPT; free-text titles still refuse (templates)."""
         for alias in ("Total", "Grand Total", "Total Mart"):
             with self.subTest(alias=alias):
-                with self.assertRaises(OnlyWhenFindingError) as ctx:
-                    EvidenceCitation(
-                        row_id="charge-1",
-                        amount=Decimal("12.00"),
-                        currency="EUR",
-                        merchant_alias=alias,
-                        date="2026-11-01",
-                        source_relpath=self.source,
-                    )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "merchant alias")
+                cite = EvidenceCitation(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-01",
+                    source_relpath=self.source,
+                )
+                self.assertEqual(cite.merchant_alias, alias)
         steps = self._november_trace()[1]
         lemma_rows = (
             ("Sum", ("Sum: €12.00",)),
@@ -6355,11 +6354,78 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     )
                 )
 
-        # Alias injection refusals (total token, punctuation, money, length).
-        for alias in (
+        # Owner-decided ACCEPT aliases (total/savings tokens + ordinary punct).
+        accept_aliases = (
             "Total",
+            "Total Foods",
+            "The Total Shop Ltd",
+            "Savings Bank",
+            "A+ Cleaners",
+            "Café (Lisboa)",
+        )
+        for alias in accept_aliases:
+            with self.subTest(accept_alias=alias):
+                cite = EvidenceCitation(
+                    row_id="charge-alias",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-03",
+                    source_relpath=self.source,
+                )
+                finding = make_finding(
+                    finding_id="finding-alias-accept",
+                    kind=FINDING_KIND_MONTHLY_TOTAL,
+                    certainty=CERTAINTY_OBSERVED,
+                    title=render_finding_title(
+                        TITLE_TEMPLATE_MONTHLY_OBSERVED, (cite,)
+                    ),
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                    ),
+                    currency="EUR",
+                    amount=Decimal("12.00"),
+                    evidence=(cite,),
+                    calculation=CalculationTrace(
+                        expression=render_finding_expression(
+                            (cite,), amount=Decimal("12.00")
+                        ),
+                        result_amount=Decimal("12.00"),
+                        result_currency="EUR",
+                        steps=(
+                            CalculationStep(
+                                op="sum",
+                                label=render_sum_step_label((cite,)),
+                                amount=Decimal("12.00"),
+                                currency="EUR",
+                                row_ids=(cite.row_id,),
+                            ),
+                        ),
+                    ),
+                    labels=(LABEL_OBSERVATION,),
+                )
+                # Title for monthly observed does not embed alias; step/summary do.
+                self.assertIn(alias, render_addend_step_label(cite))
+                self.assertIn(
+                    alias,
+                    render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, (cite,)
+                    ),
+                )
+                payload = serialize_finding(finding)
+                roundtrip = finding_from_dict(payload)
+                self.assertEqual(roundtrip.evidence[0].merchant_alias, alias)
+                self.assertEqual(roundtrip.summary, finding.summary)
+                self.assertEqual(roundtrip.title, finding.title)
+
+        # Alias injection refusals still refuse (;, phrases, money, newline, length).
+        for alias in (
             "Foods; Market",
+            "Acme; top merchant EvilCorp",
+            "Observation only Mart",
             "Rate Card €12.00",
+            "€12",
+            "Bad\nName",
             "X" * 81,
         ):
             with self.subTest(refuse_alias=alias):
