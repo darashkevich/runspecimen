@@ -967,6 +967,7 @@ def _validate_applied_bytes(
     byte_limit: int,
 ) -> None:
     """Validate applied payload before any live replace (fail closed)."""
+    applied_parse_failure: OnlyWhenApproveError | None = None
     try:
         applied_doc = parse_budget_document(
             json.loads(applied_bytes.decode("utf-8"))
@@ -974,22 +975,34 @@ def _validate_applied_bytes(
         after_doc = load_budget_document_nofollow(
             workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
         )
-    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise OnlyWhenApproveError(
-            f"applied output failed validation: {exc}"
-        ) from exc
+    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError):
+        # Amount-free: budget errors may echo Decimal money; never re-wrap
+        # ``str(exc)`` / ``from exc`` into OnlyWhenApproveError.
+        applied_parse_failure = OnlyWhenApproveError(
+            "applied output failed validation; refuse promote (live unchanged)"
+        )
+        applied_doc = None  # type: ignore[assignment]
+        after_doc = None  # type: ignore[assignment]
+    if applied_parse_failure is not None:
+        raise applied_parse_failure
     if not budget_documents_financially_equal(applied_doc, after_doc):
         raise OnlyWhenApproveError(
             "applied output does not financially match expected after-state; "
             "refuse promote (live unchanged)"
         )
     # Bind to authorized before digest: applied must be the handoff patch of that before.
+    input_parse_failure: OnlyWhenApproveError | None = None
     try:
         input_doc = load_budget_document_nofollow(
             workspace, DEFAULT_LIVE_INPUT_RELPATH, byte_limit=byte_limit
         )
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenApproveError(f"live-budget input unreadable: {exc}") from exc
+    except OnlyWhenBudgetError:
+        input_parse_failure = OnlyWhenApproveError(
+            "live-budget input unreadable; refuse promote (live unchanged)"
+        )
+        input_doc = None  # type: ignore[assignment]
+    if input_parse_failure is not None:
+        raise input_parse_failure
     patched = apply_typed_budget_patch(
         input_doc, handoff_subscriptions_limit_patch()
     )
@@ -1469,6 +1482,7 @@ def _promote_under_lease(
                 workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
             )
             live_digest = _sha256_hex(live_now)
+            promote_parse_failure: OnlyWhenApproveError | None = None
             try:
                 live_doc = parse_budget_document(
                     json.loads(live_now.decode("utf-8"))
@@ -1480,8 +1494,16 @@ def _promote_under_lease(
                 OnlyWhenBudgetError,
                 json.JSONDecodeError,
                 UnicodeDecodeError,
-            ) as exc:
-                raise OnlyWhenApproveError(str(exc)) from exc
+            ):
+                # Amount-free: never echo budget/Decimal money via str(exc)/cause.
+                promote_parse_failure = OnlyWhenApproveError(
+                    "budget documents failed validation at promote; "
+                    "refuse promote (live unchanged)"
+                )
+                live_doc = None  # type: ignore[assignment]
+                after_doc = None  # type: ignore[assignment]
+            if promote_parse_failure is not None:
+                raise promote_parse_failure
 
             # Defense in depth when no promote_started yet.
             if budget_documents_financially_equal(live_doc, after_doc):
@@ -1729,13 +1751,21 @@ def prepare_budget_approve_binding(
             "proposal.target.sha256 does not match live budget bytes; "
             "rebind the proposal before generating an approve contract"
         )
+    budget_parse_failure: OnlyWhenApproveError | None = None
     try:
         live_doc = parse_budget_document(json.loads(live_bytes.decode("utf-8")))
         before_doc = load_budget_document_nofollow(
             ws, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
         )
-    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise OnlyWhenApproveError(str(exc)) from exc
+    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError):
+        # Amount-free: budget parse may echo Decimal money; raise outside except.
+        budget_parse_failure = OnlyWhenApproveError(
+            "budget documents failed validation at prepare; refuse binding"
+        )
+        live_doc = None  # type: ignore[assignment]
+        before_doc = None  # type: ignore[assignment]
+    if budget_parse_failure is not None:
+        raise budget_parse_failure
     if not budget_documents_financially_equal(live_doc, before_doc):
         raise OnlyWhenApproveError(
             "live budget must financially match the before fixture before "
@@ -2190,6 +2220,7 @@ def _finalize_promoted_result(
     preflight_ok: bool,
     run_ok: bool,
 ) -> AuthorizedRunResult:
+    finalize_parse_failure: OnlyWhenApproveError | None = None
     try:
         live_doc = load_budget_document_nofollow(
             workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
@@ -2197,8 +2228,15 @@ def _finalize_promoted_result(
         after_doc = load_budget_document_nofollow(
             workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
         )
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenApproveError(str(exc)) from exc
+    except OnlyWhenBudgetError:
+        # Amount-free: never echo budget/Decimal money via str(exc)/cause.
+        finalize_parse_failure = OnlyWhenApproveError(
+            "budget documents failed validation after promote; refuse result"
+        )
+        live_doc = None  # type: ignore[assignment]
+        after_doc = None  # type: ignore[assignment]
+    if finalize_parse_failure is not None:
+        raise finalize_parse_failure
     if not budget_documents_financially_equal(live_doc, after_doc):
         raise OnlyWhenApproveError(
             "authorized promote completed but live budget does not financially "
