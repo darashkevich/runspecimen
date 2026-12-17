@@ -477,44 +477,37 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
     ) -> None:
         """P3b: joint payload-walk pairs refuse a verified/savings straddle.
 
-        Split title='verified' + step label='savings' with a benign summary
-        gap and a valid equation expression (avoid lone ``savings =``, which
-        the equality-marker gate refuses before the joint check). Pins that
-        the joint forbidden-phrase gate over payload-walk ordered pairs
-        refuses with jointly / ``verified saving``, and that the fixture
-        reaches that joint gate rather than the equality early-exit.
-        ``make_finding`` and shuffled-key ``finding_from_dict`` both refuse.
+        Split title='verified' + labels='savings' with a renderer-built
+        summary and calculation (template-only claim fields). Construction
+        may refuse at the title/label template gate first (stricter than
+        joint); deserialize still runs payload-walk ordered pairs before
+        construction and must refuse with jointly / ``verified saving``
+        (not an equality early-exit). Shuffled key order keeps calculation
+        before title in the walk.
         """
         cite, calc, _source = _solo_cite_and_calc()
-        savings_step = CalculationStep(
-            op=calc.steps[0].op,
-            label="savings",
-            amount=calc.steps[0].amount,
-            currency=calc.steps[0].currency,
-            row_ids=calc.steps[0].row_ids,
-        )
+        ok_summary = render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,))
         with self.assertRaises(OnlyWhenFindingError) as make_ctx:
             make_finding(
                 finding_id="finding-shuffled-pairs",
                 kind=FINDING_KIND_MONTHLY_TOTAL,
                 certainty=CERTAINTY_OBSERVED,
                 title="verified",
-                summary="Observation only",
+                summary=ok_summary,
                 currency="EUR",
                 amount=Decimal("12.00"),
                 evidence=(cite,),
-                calculation=CalculationTrace(
-                    expression="12.00 = 12.00",
-                    result_amount=Decimal("12.00"),
-                    result_currency="EUR",
-                    steps=(savings_step,),
-                ),
+                calculation=calc,
+                labels=("savings",),
             )
-        self.assertIn("jointly", str(make_ctx.exception).lower())
-        self.assertIn("verified saving", str(make_ctx.exception).casefold())
+        # Template gate may fire before joint on construction; both refuse.
+        _assert_claim_or_binder_refuse(self, make_ctx.exception, "jointly")
+        _assert_claim_or_binder_refuse(
+            self, make_ctx.exception, "verified saving"
+        )
 
         base = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
-        # Insert keys so calculation (step label) appears before title in walk.
+        # Insert keys so calculation appears before title in walk.
         shuffled: dict[str, object] = {}
         for key in (
             "schema_kind",
@@ -533,22 +526,14 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
             shuffled[key] = base[key]
         shuffled["finding_id"] = "finding-shuffled-pairs"
         shuffled["title"] = "verified"
-        shuffled["summary"] = "Observation only"
-        shuffled["labels"] = []
-        base_steps = list(base["calculation"]["steps"])
-        base_steps[0] = {**base_steps[0], "label": "savings"}
-        shuffled["calculation"] = {
-            **base["calculation"],
-            "expression": "12.00 = 12.00",
-            "result_amount": "12.00",
-            "result_currency": "EUR",
-            "steps": base_steps,
-        }
+        # Keep fixture summary/expression/steps (renderer templates).
+        shuffled["labels"] = ["savings"]
         # Confirm dict iteration sees calculation before title.
         keys = list(shuffled.keys())
         self.assertLess(keys.index("calculation"), keys.index("title"))
         with self.assertRaises(OnlyWhenFindingError) as deser_ctx:
             finding_from_dict(shuffled)
+        # Deserialize payload-walk pairs fire before template construction.
         self.assertIn("jointly", str(deser_ctx.exception).lower())
         self.assertIn("verified saving", str(deser_ctx.exception).casefold())
 
