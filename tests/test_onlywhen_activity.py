@@ -98,6 +98,11 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
 )
 import runspecimen.onlywhen_budget as budget_mod  # noqa: E402
 from runspecimen.onlywhen_schemas import parse_proposal  # noqa: E402
+from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT  # noqa: E402
+from runspecimen.paths import run_state_dir  # noqa: E402
+from runspecimen.postflight import postflight  # noqa: E402
+from runspecimen.preflight import preflight  # noqa: E402
+from runspecimen.run import run_contract  # noqa: E402
 FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
 BUDGET_DIR = FIXTURES / "budget"
 BEFORE = BUDGET_DIR / "budget-before.json"
@@ -500,21 +505,36 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(activity_state_is_verified(view))
         self.assertEqual(self.live_path.read_bytes(), before_bytes)
 
-    def test_promote_before_postflight_refuses_to_seal(self) -> None:
-        # Reviewer probe: promote_* before certificate_issued must not seal.
+    def test_promote_before_issuance_never_seals_verified(self) -> None:
+        """P3 coverage: promote events before certificate_issued never seal verified.
+
+        Restores the #140 regression from 44f190e, adapted to current seal
+        semantics: approval-bound proposal seal, lease-verified seal-bytes
+        digest in promote events, and Outcome Check
+        ``require_trailing_promote=True`` (engine refuses empty trailing trail
+        after issuance when promote was recorded earlier).
+        """
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
             self.ws, proposal, now_unix=NOW_UNIX
         )
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         approve(self.ws, contract_path, now=float(NOW_UNIX))
-        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 5)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 6)
+        )
+
+        # Live looks promoted so financial equality is not the refusal reason.
+        after_bytes = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        self.live_path.write_bytes(after_bytes)
+
         contract = load_contract(contract_path)
         state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
         approval = latest_approval_event(state_dir)
         self.assertIsNotNone(approval)
-        after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
         # Promote events record lease-verified seal *file bytes* digest.
         seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         body = {
@@ -526,22 +546,23 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             "contract_hash": binding.contract_hash.lower(),
             "proposal_seal_sha256": seal_bytes_sha256,
             "before_digest": binding.live_input_sha256.lower(),
-            "after_digest": after_digest,
+            "after_digest": _sha256_file(self.live_path),
         }
         log = EventLog.for_state_dir(state_dir)
         log.append(PROMOTE_STARTED_EVENT, dict(body))
         log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+
+        # Issuance after the promote pair → trail after certificate_issued empty.
         postflight(contract_path=contract_path, workspace=self.ws)
-        # Make live look promoted so financial check is not the refusal reason.
-        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
+
         view = verify_and_seal_budget_activity(
             self.ws, binding, proposal, now_unix=NOW_UNIX + 20
         )
-        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
-        self.assertFalse(activity_state_is_verified(view))
-        self.assertFalse(view.verified)
         self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
 
     def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
@@ -630,16 +651,44 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(view.verified)
         self.assertFalse(activity_state_is_verified(view))
 
-    def test_recheck_fails_closed_when_after_digest_missing(self) -> None:
+    def test_recheck_empty_after_digest_fails_closed(self) -> None:
+        """P3: empty/missing/whitespace after_digest must not soft-skip."""
         self._prepare_approve_and_promote()
-        ok, reason = _recheck_live_after_under_lease(
+        ok_empty, reason_empty = _recheck_live_after_under_lease(
             self.ws,
             completed_body={"after_digest": ""},
-            byte_limit=1_048_576,
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
         )
-        self.assertFalse(ok)
-        self.assertIsNotNone(reason)
-        self.assertRegex(str(reason).lower(), r"after_digest|missing|refuse")
+        self.assertFalse(ok_empty)
+        self.assertIsNotNone(reason_empty)
+        self.assertIn("after_digest", (reason_empty or "").lower())
+
+        ok_missing, reason_missing = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_missing)
+        self.assertIsNotNone(reason_missing)
+        self.assertIn("after_digest", (reason_missing or "").lower())
+
+        ok_ws, reason_ws = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": "   "},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_ws)
+        self.assertIsNotNone(reason_ws)
+        self.assertIn("after_digest", (reason_ws or "").lower())
+
+        after_digest = _sha256_file(self.live_path)
+        ok_good, reason_good = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": after_digest},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertTrue(ok_good)
+        self.assertIsNone(reason_good)
 
     def test_transition_record_tracks_authorize_execute_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
