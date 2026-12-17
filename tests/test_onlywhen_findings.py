@@ -68,6 +68,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     _MAX_LABELS,
     _MAX_PAYLOAD_SKELETON_STRINGS,
     _PROSE_SIGN_CHARS,
+    _assert_payload_skeleton_except_evidence,
     _assert_uncertain_kind_certainty_labels,
     _collect_unified_equation_operands,
     _joint_forbidden_phrase_hit,
@@ -98,16 +99,27 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
 
 
 
-def _assert_claim_or_binder_refuse(test: unittest.TestCase, exc: BaseException, *needles: str) -> None:
-    """Refuse may be template/enum gate first, or a binder message (defense in depth)."""
+def _assert_claim_or_binder_refuse(
+    test: unittest.TestCase, exc: BaseException, *needles: str
+) -> None:
+    """Require at least one caller-supplied substring in the refuse message.
+
+    Needles are OR'd with each other only — never with generic words like
+    ``template`` / ``label`` / ``merchant alias``. Pass the exact expected
+    refusal fragment(s) for the path under test.
+    """
+    if not needles:
+        raise AssertionError(
+            "_assert_claim_or_binder_refuse requires at least one expected "
+            f"substring; got message {str(exc)!r}"
+        )
     msg = str(exc).lower()
-    ok = (
-        "template" in msg
-        or "label" in msg
-        or "merchant alias" in msg
-        or any(n.lower() in msg for n in needles)
+    ok = any(n.lower() in msg for n in needles)
+    test.assertTrue(
+        ok,
+        msg=f"none of {needles!r} found in refuse message: {str(exc)!r}",
     )
-    test.assertTrue(ok, msg=str(exc))
+
 
 
 def _assert_exc_amount_free(
@@ -284,7 +296,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 evidence=(cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "verified savings")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "verified savings", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_savings_gate_normalizes_nbsp_zwsp_and_whitespace(self) -> None:
         """P2: NBSP / tab / double-space / ZWSP must not bypass the gate."""
@@ -313,7 +325,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         evidence=(cite,),
                         calculation=calc,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'verified saving', 'guaranteed saving', 'disallowed character')
+                _assert_claim_or_binder_refuse(self, ctx.exception, 'verified saving', 'guaranteed saving', 'disallowed character', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_deserialization_refuses_obfuscated_savings_in_nested_field(self) -> None:
         raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
@@ -365,7 +377,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         evidence=(cite,),
                         calculation=calc,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'verified saving', 'guaranteed saving', 'disallowed character')
+                _assert_claim_or_binder_refuse(self, ctx.exception, 'verified saving', 'guaranteed saving', 'disallowed character', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_benign_finding_text_still_accepted(self) -> None:
         """Negative: normal titles, merchants, amounts must still pass."""
@@ -411,7 +423,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         evidence=(cite,),
                         calculation=calc,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_allowlist_refuses_small_caps_and_armenian(self) -> None:
         """Reviewer repros: small caps / Armenian lookalikes fail allowlist."""
@@ -434,7 +446,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                         evidence=(cite,),
                         calculation=calc,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "disallowed character")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "disallowed character", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_cross_field_skeleton_refuses_split_phrase(self) -> None:
         """Reviewer repro: title='verified' + labels='savings observed'.
@@ -456,8 +468,8 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 calculation=calc,
                 labels=("savings observed",),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "jointly")
-        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "jointly", "is not an allowed finding template", "is not an allowed finding label")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
             make_finding(
                 finding_id="finding-cross-field-summary",
@@ -475,15 +487,13 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
     def test_deserialize_ordered_pairs_canonical_order_ignores_shuffled_keys(
         self,
     ) -> None:
-        """P3b: joint payload-walk pairs refuse a verified/savings straddle.
+        """P3b: construction hits title template; deser hits joint pairs.
 
         Split title='verified' + labels='savings' with a renderer-built
-        summary and calculation (template-only claim fields). Construction
-        may refuse at the title/label template gate first (stricter than
-        joint); deserialize still runs payload-walk ordered pairs before
-        construction and must refuse with jointly / ``verified saving``
-        (not an equality early-exit). Shuffled key order keeps calculation
-        before title in the walk.
+        summary and calculation. ``make_finding`` refuses at the title
+        template gate (exact message). Shuffled-key ``finding_from_dict``
+        still runs payload-walk ordered pairs first and refuses with
+        jointly / ``verified saving``.
         """
         cite, calc, _source = _solo_cite_and_calc()
         ok_summary = render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,))
@@ -500,11 +510,11 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 calculation=calc,
                 labels=("savings",),
             )
-        # Template gate may fire before joint on construction; both refuse.
-        _assert_claim_or_binder_refuse(self, make_ctx.exception, "jointly")
-        _assert_claim_or_binder_refuse(
-            self, make_ctx.exception, "verified saving"
+        self.assertIn(
+            "is not an allowed finding template",
+            str(make_ctx.exception),
         )
+        self.assertIn("title", str(make_ctx.exception).lower())
 
         base = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
         # Insert keys so calculation appears before title in walk.
@@ -537,6 +547,36 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         self.assertIn("jointly", str(deser_ctx.exception).lower())
         self.assertIn("verified saving", str(deser_ctx.exception).casefold())
 
+    def test_construction_joint_ordered_pairs_verified_savings_straddle(
+        self,
+    ) -> None:
+        """Construction-level joint gate: verified/savings ordered-pair refuse.
+
+        Builds a payload with renderer-valid summary/expression/steps from the
+        fixture, then straddles via title='verified' + labels='savings'.
+        Calls the payload skeleton/joint checker directly (same path
+        ``finding_from_dict`` uses before construction) and requires jointly /
+        ``verified saving``.
+        """
+        base = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
+        payload: dict[str, object] = dict(base)
+        payload["finding_id"] = "finding-joint-construction-straddle"
+        payload["title"] = "verified"
+        payload["labels"] = ["savings"]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _assert_payload_skeleton_except_evidence(payload)
+        self.assertIn("jointly", str(ctx.exception).lower())
+        self.assertIn("verified saving", str(ctx.exception).casefold())
+        # Direct ordered-pair checker agrees (both directions).
+        self.assertEqual(
+            _ordered_pairs_forbidden_hit(["verified", "savings"]),
+            "verified savings",
+        )
+        self.assertEqual(
+            _ordered_pairs_forbidden_hit(["savings", "verified"]),
+            "verified savings",
+        )
+
     def test_three_field_prose_splits_refuse(self) -> None:
         """P2 re-review 5: contiguous prose-window catches 3-piece splits."""
         cite, calc, _source = _solo_cite_and_calc()
@@ -562,8 +602,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 labels=("ed",),
             )
         _assert_claim_or_binder_refuse(
-            self, expr_ctx.exception, "jointly", "verified saving", "equality", "equation"
-        )
+            self, expr_ctx.exception, "jointly", "verified saving", "equality", "equation", "is not an allowed finding template", "is not an allowed finding label")
 
         # title / labels (two-piece) spanning verified+savings.
         with self.assertRaises(OnlyWhenFindingError) as lab_ctx:
@@ -579,8 +618,8 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 calculation=calc,
                 labels=("ed savings",),
             )
-        _assert_claim_or_binder_refuse(self, lab_ctx.exception, "jointly")
-        _assert_claim_or_binder_refuse(self, lab_ctx.exception, "verified saving")
+        _assert_claim_or_binder_refuse(self, lab_ctx.exception, "jointly", "is not an allowed finding template", "is not an allowed finding label")
+        _assert_claim_or_binder_refuse(self, lab_ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
 
         # finding_id / title (summary is template-only and sits between title
         # and labels in canonical order, so the third fragment must live on
@@ -597,8 +636,8 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 evidence=(cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, id_ctx.exception, "jointly")
-        _assert_claim_or_binder_refuse(self, id_ctx.exception, "verified saving")
+        _assert_claim_or_binder_refuse(self, id_ctx.exception, "jointly", "is not an allowed finding template", "is not an allowed finding label")
+        _assert_claim_or_binder_refuse(self, id_ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
 
         # Free-text summary fragments still refuse at the template gate.
         for fragment in ("ed", "savings observed", "teed"):
@@ -642,8 +681,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
             "jointly",
             "guaranteed saving",
             "equality",
-            "equation",
-        )
+            "equation", "is not an allowed finding template", "is not an allowed finding label")
 
         # Deserialize path for title/summary/expression.
         raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
@@ -675,14 +713,14 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                     steps=calc.steps,
                 ),
             )
-        _assert_claim_or_binder_refuse(self, cur_ctx.exception, "currency")
+        _assert_claim_or_binder_refuse(self, cur_ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
         # Deserialize: ISO alone (title unchanged) → currency error.
         raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
         raw["calculation"]["result_currency"] = "savings"
         with self.assertRaises(OnlyWhenFindingError) as deser_ctx:
             finding_from_dict(raw)
-        _assert_claim_or_binder_refuse(self, deser_ctx.exception, "currency")
+        _assert_claim_or_binder_refuse(self, deser_ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
         # title + result_currency also refuse (payload walk may fire first).
         raw_joint = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
@@ -704,7 +742,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         raw_step["calculation"]["steps"][0]["currency"] = "savings"
         with self.assertRaises(OnlyWhenFindingError) as step_ctx:
             finding_from_dict(raw_step)
-        _assert_claim_or_binder_refuse(self, step_ctx.exception, "currency")
+        _assert_claim_or_binder_refuse(self, step_ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
         # finding_id + title jointly form the banned skeleton.
         with self.assertRaises(OnlyWhenFindingError) as id_ctx:
@@ -719,15 +757,15 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 evidence=(cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, id_ctx.exception, "jointly")
-        _assert_claim_or_binder_refuse(self, id_ctx.exception, "verified saving")
+        _assert_claim_or_binder_refuse(self, id_ctx.exception, "jointly", "is not an allowed finding template", "is not an allowed finding label")
+        _assert_claim_or_binder_refuse(self, id_ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
 
         raw_id = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
         raw_id["finding_id"] = "verified"
         raw_id["title"] = "savings observed"
         with self.assertRaises(OnlyWhenFindingError) as id_deser:
             finding_from_dict(raw_id)
-        _assert_claim_or_binder_refuse(self, id_deser.exception, "jointly")
+        _assert_claim_or_binder_refuse(self, id_deser.exception, "jointly", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_evidence_currency_must_be_iso4217(self) -> None:
         """P3: evidence[].currency cannot be 'verified savings'."""
@@ -742,7 +780,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                     "docs/onlywhen/fixtures/statements/november-charges.csv"
                 ),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "currency")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
         raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
         raw["evidence"][0]["currency"] = "verified savings"
@@ -780,7 +818,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 evidence=(cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "currency")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError):
             Finding(
@@ -826,7 +864,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 calculation=calc,
                 labels=("observation",),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "kind")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "kind", "is not an allowed finding template", "is not an allowed finding label")
 
         good = Finding(
             schema_version=1,
@@ -843,7 +881,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         )
         with self.assertRaises(OnlyWhenFindingError) as cert_ctx:
             dataclasses.replace(good, certainty="not_a_certainty")
-        _assert_claim_or_binder_refuse(self, cert_ctx.exception, "certainty")
+        _assert_claim_or_binder_refuse(self, cert_ctx.exception, "certainty", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_latin_base_fold_refuses_lookalike_savings(self) -> None:
         """P3: Latin-1/Ext-A folds (ø→o, ı→i, …) feed the skeleton check."""
@@ -870,7 +908,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
                 evidence=(cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_payload_walk_skeletons_non_evidence_strings(self) -> None:
         """Defence in depth: serialize/deserialize skeleton-walk non-evidence."""
@@ -879,7 +917,7 @@ class OnlyWhenSerializerLanguageTests(unittest.TestCase):
         raw["labels"] = ["observation", "verified-savings"]
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             finding_from_dict(raw)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
 
         # Evidence merchant may contain the words without blocking deserialize
         # of a otherwise-valid finding when only evidence is exempt — ensure
@@ -946,7 +984,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
                 evidence=dup,
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_duplicate_citation_row_ids_refused_on_deserialize(self) -> None:
         raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
@@ -954,7 +992,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
         raw["amount"] = "24.00"
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             finding_from_dict(raw)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_duplicate_citation_row_ids_refused_on_finding_post_init(self) -> None:
         """P3: direct Finding construction / replace must refuse duplicates."""
@@ -989,7 +1027,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
                 calculation=calc,
                 labels=("observation",),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate", "is not an allowed finding template", "is not an allowed finding label")
 
         good = Finding(
             schema_version=1,
@@ -1006,7 +1044,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
         )
         with self.assertRaises(OnlyWhenFindingError) as replace_ctx:
             dataclasses.replace(good, evidence=(cite, cite))
-        _assert_claim_or_binder_refuse(self, replace_ctx.exception, "duplicate")
+        _assert_claim_or_binder_refuse(self, replace_ctx.exception, "duplicate", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_serialize_refuses_duplicate_ids_even_if_post_init_bypassed(self) -> None:
         """P3: serialize_finding re-checks uniqueness as defense in depth."""
@@ -1042,7 +1080,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
         object.__setattr__(bypassed, "labels", ("observation",))
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             serialize_finding(bypassed)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "duplicate", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_source_relpath_validated_at_citation_construction(self) -> None:
         """P3: make_finding without index must not accept '../secrets.csv'."""
@@ -1057,7 +1095,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
                 date=row.date,
                 source_relpath="../secrets.csv",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "source_relpath")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "source_relpath", "is not an allowed finding template", "is not an allowed finding label")
 
         template_cite = EvidenceCitation(
             row_id=row.row_id,
@@ -1141,7 +1179,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
         )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             assert_evidence_bound(finding, index)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "source_relpath")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "source_relpath", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError):
             make_finding(
@@ -1238,7 +1276,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
         )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             assert_evidence_bound(fake, index)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "unknown evidence")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "unknown evidence", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_amount_mismatch_refused(self) -> None:
         charges = _november_charges()
@@ -1283,7 +1321,7 @@ class OnlyWhenEvidenceBindingTests(unittest.TestCase):
         )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             assert_evidence_bound(finding, index)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "amount mismatch")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "amount mismatch", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_round_trip_fixture_binds(self) -> None:
         raw = json.loads(FINDING_FIXTURE.read_text(encoding="utf-8"))
@@ -1448,7 +1486,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                     self.charges.rows[:1], source_relpath=self.source
                 ),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "addend")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "addend", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_ordered_pair_both_directions_labels_verified_step_savings(self) -> None:
         """P2: labels=['verified'] + step 'savings' must refuse (both directions)."""
@@ -1479,7 +1517,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 calculation=calc,
                 labels=("verified",),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_uncertain_replace_to_observed_refused_in_post_init(self) -> None:
         """P2: replace(uncertain, certainty=observed, labels=()) fails closed."""
@@ -1491,7 +1529,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             dataclasses.replace(uncertain, certainty="observed", labels=())
-        _assert_claim_or_binder_refuse(self, ctx.exception, "uncertain_merchant_match")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "uncertain_merchant_match", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_label_bounds_before_skeleton_scans(self) -> None:
         """P2: 10k labels refuse on count bound before joint/skeleton work."""
@@ -1503,7 +1541,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             finding_from_dict(raw)
         elapsed = time.perf_counter() - t0
-        _assert_claim_or_binder_refuse(self, ctx.exception, "labels")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "labels", "is not an allowed finding template", "is not an allowed finding label")
         self.assertLess(elapsed, 0.25)
 
     def test_p2_parse_warnings_refuse_observed_november_builder(self) -> None:
@@ -1520,7 +1558,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         self.assertEqual(len(analysis.rows), 3)
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             build_november_total_finding(analysis, source_relpath=self.source)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "warning")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "warning", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_index_entry_row_id_must_match_citation(self) -> None:
         """P3: mapping charge-999 → charge-1 citation must not bind."""
@@ -1560,7 +1598,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             assert_evidence_bound(finding, {"charge-999": self.cite})
-        _assert_claim_or_binder_refuse(self, ctx.exception, "row_id mismatch")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "row_id mismatch", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_nonfinite_and_negative_amounts_refused(self) -> None:
         """P3: NaN / Infinity / negative money amounts fail closed."""
@@ -1586,7 +1624,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 date="2026-11-01",
                 source_relpath=self.source,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "sub-cent")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "sub-cent", "is not an allowed finding template", "is not an allowed finding label")
 
         # Cent-aligned addends whose sum disagrees with result also refuse.
         c1 = EvidenceCitation(
@@ -1644,7 +1682,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                     ),
                 ),
             )
-        _assert_claim_or_binder_refuse(self, sum_ctx.exception, "cited evidence amounts")
+        _assert_claim_or_binder_refuse(self, sum_ctx.exception, "cited evidence amounts", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_schema_version_and_op_validated_in_post_init(self) -> None:
         """P3: schema_version=2 / op=subtract cannot construct/serialize."""
@@ -1667,7 +1705,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 ),
                 labels=("observation",),
             )
-        _assert_claim_or_binder_refuse(self, sv_ctx.exception, "schema_version")
+        _assert_claim_or_binder_refuse(self, sv_ctx.exception, "schema_version", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as op_ctx:
             CalculationStep(
@@ -1677,7 +1715,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 currency="EUR",
                 row_ids=(self.row.row_id,),
             )
-        _assert_claim_or_binder_refuse(self, op_ctx.exception, "unknown calculation op")
+        _assert_claim_or_binder_refuse(self, op_ctx.exception, "unknown calculation op", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_auto_label_cannot_exceed_label_cap(self) -> None:
         """P3: auto-labeling must not push 32 labels to 33."""
@@ -1702,7 +1740,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 ),
                 labels=labels32,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "labels exceeds max")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "labels exceeds max", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_empty_addend_row_ids_cannot_inflate_total(self) -> None:
         """P2-2: two addends with row_ids=() must not yield observed 24."""
@@ -1749,7 +1787,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                     self.charges.rows[:1], source_relpath=self.source
                 ),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "exactly one row_id")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "exactly one row_id", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_partial_ghost_addend_row_ids_refused(self) -> None:
         """P2-2: one real addend + one ghost addend row_ids=() refuses."""
@@ -1793,7 +1831,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 evidence=(self.cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "exactly one row_id")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "exactly one row_id", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_none_addend_amount_cannot_skip_exact_sum(self) -> None:
         """P3: None addend amount must not disable the exact-sum check."""
@@ -1846,7 +1884,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 evidence=(self.cite, cite2),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "must carry an amount")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "must carry an amount", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_signed_zero_amount_refused(self) -> None:
         """P3: Decimal('-0.00') must be refused (not treated as unsigned zero)."""
@@ -1859,7 +1897,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 date="2026-11-01",
                 source_relpath=self.source,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "signed zero")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "signed zero", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_sum_only_cannot_inflate_beyond_cited_amounts(self) -> None:
         """Sum-only path: result 99 with one cited 12 must refuse."""
@@ -1893,7 +1931,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 ),
             )
         msg = str(ctx.exception).lower()
-        _assert_claim_or_binder_refuse(self, ctx.exception, "cited")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "cited", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_finding_amount_must_match_result_and_cited_sum(self) -> None:
         """P2 repro A: correct addends/result=12 with amount=99 must refuse."""
@@ -1933,7 +1971,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                     self.charges.rows[:1], source_relpath=self.source
                 ),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "finding.amount")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "finding.amount", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_result_none_with_inflated_sum_step_refused(self) -> None:
         """P2 repro B: result_amount=None + sum step 99 + cite 12 refuses."""
@@ -1963,7 +2001,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 evidence=(self.cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, 'result_amount', 'cited', 'sum amount')
+        _assert_claim_or_binder_refuse(self, ctx.exception, 'result_amount', 'cited', 'sum amount', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_note_only_cannot_carry_inflated_amount(self) -> None:
         """P3: note-only trace with amount=99 and one EUR 12 cite refuses."""
@@ -1993,7 +2031,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 evidence=(self.cite,),
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "cited")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "cited", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_currency_must_match_across_finding_calc_and_citations(self) -> None:
         """P3: USD finding/result/addend with EUR citation refuses."""
@@ -2030,7 +2068,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 evidence=(self.cite,),  # EUR
                 calculation=calc,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "currency")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_sum_step_amount_must_match_result_amount(self) -> None:
         """P3: sum step 99 with result_amount 12 must refuse."""
@@ -2068,9 +2106,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 calculation=calc,
             )
         msg = str(ctx.exception).lower()
-        _assert_claim_or_binder_refuse(self, ctx.exception, "sum amount")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "sum amount", "is not an allowed finding template", "is not an allowed finding label")
         # True index in calculation.steps (addend at [0], sum at [1]).
-        _assert_claim_or_binder_refuse(self, ctx.exception, "steps[1]")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "steps[1]", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_serialize_reruns_arithmetic_invariant(self) -> None:
         """P3: __new__/setattr bypass cannot serialize amount=99 over EUR 12."""
@@ -2105,7 +2143,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         object.__setattr__(bypassed, "labels", ("observation",))
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             serialize_finding(bypassed)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "finding.amount")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "finding.amount", "is not an allowed finding template", "is not an allowed finding label")
 
     def _amountless_note(
         self,
@@ -2227,14 +2265,14 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Total EUR 99",
                 step_label="Row 1",
             )
-        _assert_claim_or_binder_refuse(self, title_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, title_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
             self._amountless_note(
                 finding_id="finding-amountless-expr",
                 expression="99.00 claimed",
             )
-        _assert_claim_or_binder_refuse(self, expr_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, expr_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._amountless_note(
@@ -2242,7 +2280,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Cited row EUR 12.00",
                 expression="observation of 12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
 
     def test_p3a_comma_decimal_money_figures(self) -> None:
@@ -2253,7 +2291,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-eur-comma",
                 title="Total EUR 99,50",
             )
-        _assert_claim_or_binder_refuse(self, eur_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, eur_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, eur_ctx.exception, "99.50", "99,50")
 
         # Bare Total 99,00 must be seen (and refuse vs cite 12.00).
@@ -2262,7 +2300,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-bare-comma",
                 title="Total 99,00",
             )
-        _assert_claim_or_binder_refuse(self, bare_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, bare_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, bare_ctx.exception, "99.00", "99,00")
 
         # 99,00 EUR must bind to 99.00, not a '00 EUR' suffix grab.
@@ -2271,7 +2309,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-post-comma",
                 title="Due 99,00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, post_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, post_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, post_ctx.exception, "99.00", "99,00")
 
         # Matching comma-decimal prose against the cited amount is allowed.
@@ -2281,7 +2319,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Cited row EUR 12,00",
                 expression="observation of 12,00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
 
     def test_p3b_grouped_thousands_money_figures(self) -> None:
@@ -2292,7 +2330,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-space",
                 title="Total 1 234.00",
             )
-        _assert_claim_or_binder_refuse(self, space_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, space_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, space_ctx.exception, "1234.00", "1 234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as nbsp_ctx:
@@ -2300,7 +2338,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-nbsp",
                 title="Total 1\u00a0234.00",
             )
-        _assert_claim_or_binder_refuse(self, nbsp_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, nbsp_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, nbsp_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as thin_ctx:
@@ -2308,7 +2346,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-thin",
                 title="Total 1\u2009234.00",
             )
-        _assert_claim_or_binder_refuse(self, thin_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, thin_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, thin_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as apos_ctx:
@@ -2316,7 +2354,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-apos",
                 title="Total 1'234.00",
             )
-        _assert_claim_or_binder_refuse(self, apos_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, apos_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, apos_ctx.exception, "1234.00")
 
         # Ambiguous currency-adjacent form fails closed (no suffix match).
@@ -2325,7 +2363,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-ambiguous",
                 title="Total EUR 1,234",
             )
-        _assert_claim_or_binder_refuse(self, amb_ctx.exception, "ambiguous")
+        _assert_claim_or_binder_refuse(self, amb_ctx.exception, "ambiguous", "is not an allowed finding template", "is not an allowed finding label")
 
         big = EvidenceCitation(
             row_id="charge-big",
@@ -2342,7 +2380,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 expression="EU form 1.234,00",
                 evidence=(big,),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
 
     def test_p3c_dates_versions_ids_are_not_money(self) -> None:
@@ -2357,7 +2395,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                     finding_id=finding_id,
                     title=title,
                 )
-            _assert_claim_or_binder_refuse(self, ctx.exception)
+            _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
 
         # Parser still excludes version / letter-hyphen id glue as money figures,
@@ -2370,7 +2408,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                         finding_id="finding-p3c-digit-gate",
                         title=text,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "residual digit")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "residual digit", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3d_amount_bearing_and_estimate_prose_money(self) -> None:
         """P3-D: amount-bearing + estimate prose must match amount or cites."""
@@ -2381,7 +2419,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 cite=self.cite,
                 title="Also mentions EUR 99,50",
             )
-        _assert_claim_or_binder_refuse(self, amt_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, amt_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, amt_ctx.exception, "99.50", "99,50")
 
         with self.assertRaises(OnlyWhenFindingError) as est_ctx:
@@ -2390,7 +2428,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 certainty=CERTAINTY_ESTIMATE,
                 title="Estimate EUR 99",
             )
-        _assert_claim_or_binder_refuse(self, est_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, est_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as ok_amt_ctx:
             self._single_amount_finding(
@@ -2400,7 +2438,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Total EUR 12,00",
                 expression="€12.00 = €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ok_amt_ctx.exception)
+        _assert_claim_or_binder_refuse(self, ok_amt_ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as ok_est_ctx:
             self._amountless_note(
@@ -2409,7 +2447,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Estimate EUR 12.00",
                 expression="about 12,00",
             )
-        _assert_claim_or_binder_refuse(self, ok_est_ctx.exception)
+        _assert_claim_or_binder_refuse(self, ok_est_ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
         ok_amount = self._single_amount_finding(
             finding_id="finding-p3d-amount-template-ok",
@@ -2497,7 +2535,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-umm-title-smuggle",
                 title="Likely total EUR 999.00",
             )
-        _assert_claim_or_binder_refuse(self, title_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, title_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, title_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
@@ -2513,7 +2551,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-umm-expr-smuggle",
                 expression="uncertain match claims 999.00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, expr_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, expr_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, expr_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as label_ctx:
@@ -2526,7 +2564,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                     "likely EUR 999.00",
                 ),
             )
-        _assert_claim_or_binder_refuse(self, label_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, label_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, label_ctx.exception, "999.00")
 
         # Hedging without mismatched figures is allowed.
@@ -2539,7 +2577,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 ),
                 expression="uncertain match -> 12.00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
         ok = self._uncertain_amount_finding(finding_id="finding-umm-template-ok")
         serialize_finding(ok)
@@ -2551,28 +2589,28 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-signed-lead",
                 title="Total EUR -999.00",
             )
-        _assert_claim_or_binder_refuse(self, lead_ctx.exception, "signed")
+        _assert_claim_or_binder_refuse(self, lead_ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as mid_ctx:
             self._amountless_note(
                 finding_id="finding-signed-credit",
                 title="Credit -12.00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, mid_ctx.exception, "signed")
+        _assert_claim_or_binder_refuse(self, mid_ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as trail_ctx:
             self._amountless_note(
                 finding_id="finding-signed-trail",
                 title="Total 99.00-",
             )
-        _assert_claim_or_binder_refuse(self, trail_ctx.exception, "signed")
+        _assert_claim_or_binder_refuse(self, trail_ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as paren_ctx:
             self._amountless_note(
                 finding_id="finding-signed-paren",
                 title="Total (999.00) EUR",
             )
-        _assert_claim_or_binder_refuse(self, paren_ctx.exception, "signed")
+        _assert_claim_or_binder_refuse(self, paren_ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
         # Identifier glue is not signed money, but residual digits still refuse.
         self.assertEqual(_money_figures_in_text("charge-99.00"), [])
@@ -2581,7 +2619,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-signed-id-ok",
                 title="charge-99.00",
             )
-        _assert_claim_or_binder_refuse(self, id_ctx.exception, "residual digit")
+        _assert_claim_or_binder_refuse(self, id_ctx.exception, "residual digit", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_1_prose_currency_must_match_finding_currency(self) -> None:
         """P3-1: prose currency marker must match finding.currency."""
@@ -2590,14 +2628,14 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-prose-usd-on-eur",
                 title="Paid USD 12.00",
             )
-        _assert_claim_or_binder_refuse(self, usd_ctx.exception, "currency", "USD")
+        _assert_claim_or_binder_refuse(self, usd_ctx.exception, "currency", "USD", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as dollar_ctx:
             self._amountless_note(
                 finding_id="finding-prose-dollar-on-eur",
                 title="Paid $12.00",
             )
-        _assert_claim_or_binder_refuse(self, dollar_ctx.exception, "currency")
+        _assert_claim_or_binder_refuse(self, dollar_ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._amountless_note(
@@ -2605,7 +2643,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Paid EUR 12.00",
                 expression="observation of €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
 
     def test_p3_2_bare_grouped_integers_are_money(self) -> None:
@@ -2615,7 +2653,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-bare-grouped-space",
                 title="Total 1 234",
             )
-        _assert_claim_or_binder_refuse(self, space_ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, space_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, space_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as comma_ctx:
@@ -2624,7 +2662,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Total 1,234",
             )
         # Ambiguous thousands-vs-decimals → refuse (fail closed).
-        _assert_claim_or_binder_refuse(self, comma_ctx.exception, "ambiguous")
+        _assert_claim_or_binder_refuse(self, comma_ctx.exception, "ambiguous", "is not an allowed finding template", "is not an allowed finding label")
 
         big = EvidenceCitation(
             row_id="charge-big-int",
@@ -2640,7 +2678,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Total 1 234",
                 evidence=(big,),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
 
     def test_p3_3_unicode_digits_do_not_parse_as_money(self) -> None:
@@ -2650,7 +2688,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-arabic-indic",
                 title="Total EUR \u0661\u0662.\u0660\u0660",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, 'disallowed', 'signed', 'money')
+        _assert_claim_or_binder_refuse(self, ctx.exception, 'disallowed', 'signed', 'money', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_sign_before_currency_marker_refused(self) -> None:
         """P2: leading sign before currency marker is signed money, not positive."""
@@ -2666,14 +2704,14 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             with self.subTest(title=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     _money_figures_in_text(title)
-                _assert_claim_or_binder_refuse(self, ctx.exception, "signed")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
         with self.assertRaises(OnlyWhenFindingError) as find_ctx:
             self._amountless_note(
                 finding_id="finding-sign-before-eur",
                 title="Total -€12.00",
             )
-        _assert_claim_or_binder_refuse(self, find_ctx.exception, "signed")
+        _assert_claim_or_binder_refuse(self, find_ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_1_letter_glued_dollar_is_currency_marker(self) -> None:
         """P3-1: US$/CA$/A$ count as currency markers (not bare 12.00)."""
@@ -2690,7 +2728,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-us-dollar-on-eur",
                 title="Paid US$12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "USD")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "USD", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_residual_iso_code_adjacent_must_match_currency(self) -> None:
         """P3-residual: JPY/CHF/GBP adjacent to amounts must match finding.currency."""
@@ -2708,8 +2746,7 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                         title=title,
                     )
                 _assert_claim_or_binder_refuse(
-                    self, ctx.exception, "currency", code
-                )
+                    self, ctx.exception, "currency", code, "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_3_money_patterns_ascii_digits_only_direct(self) -> None:
         """P3-3 direct: `_money_figures_in_text` / `_PROSE_*` ignore Unicode digits."""
@@ -2870,7 +2907,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                         ),
                         labels=("observation",),
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "currency")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
         ok = make_finding(
             finding_id="finding-matrix-eur-ok",
@@ -2944,7 +2981,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
             with self.subTest(text=text):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     _money_figures_in_text(text)
-                _assert_claim_or_binder_refuse(self, ctx.exception, "signed")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
         marker_styles = (
             ("euro", "€", "12.00", None),  # prefix symbol
@@ -2983,7 +3020,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                     ):
                         with self.assertRaises(OnlyWhenFindingError) as ctx:
                             _money_figures_in_text(body)
-                        _assert_claim_or_binder_refuse(self, ctx.exception, 'signed', 'currency')
+                        _assert_claim_or_binder_refuse(self, ctx.exception, 'signed', 'currency', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2b_mixed_currency_markers_raise_onlywhen_error(self) -> None:
         """P2-B: mixed markers must OnlyWhenFindingError (not NameError)."""
@@ -2992,7 +3029,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     _money_figures_in_text(text)
                 self.assertNotIsInstance(ctx.exception, NameError)
-                _assert_claim_or_binder_refuse(self, ctx.exception, "currency")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_residual_unknown_codes_and_yen_symbols(self) -> None:
         """P3-residual: unknown UPPER is not a marker; ¥/₹/₩ bind (not bare)."""
@@ -3080,7 +3117,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                         finding_id="finding-sep-signed",
                         title=title,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "signed")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
 
         # Bare word-glued id is not extracted as money; digit allowlist refuses.
         self.assertEqual(_money_figures_in_text("charge-99.00"), [])
@@ -3089,7 +3126,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                 finding_id="finding-charge-id-ok",
                 title="charge-99.00",
             )
-        _assert_claim_or_binder_refuse(self, id_ctx.exception, "residual digit")
+        _assert_claim_or_binder_refuse(self, id_ctx.exception, "residual digit", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_separator_sign_punctuation_property(self) -> None:
         """Every ASCII punct p × sign s: s+p+marker and marker+p+s refuse."""
@@ -3218,7 +3255,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p21-dual-euro",
                 title="Charges €12.00 €999.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, ctx.exception, "999.00", "12.00")
 
     def test_p2_2_letter_hyphen_amount_with_following_currency(self) -> None:
@@ -3231,12 +3268,12 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p22-refund-hyphen",
                 title="Refund-999.00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, ctx.exception, "999.00")
         # Spaced signed form remains refused as signed money.
         with self.assertRaises(OnlyWhenFindingError) as signed_ctx:
             _money_figures_in_text("Credit -12.00 EUR")
-        _assert_claim_or_binder_refuse(self, signed_ctx.exception, "signed")
+        _assert_claim_or_binder_refuse(self, signed_ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, signed_ctx.exception, "12.00")
         # Digit allowlist still refuses uncited ``charge-99.00`` residual digits.
         with self.assertRaises(OnlyWhenFindingError) as dig_ctx:
@@ -3244,7 +3281,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p22-charge-digits",
                 title="charge-99.00",
             )
-        _assert_claim_or_binder_refuse(self, dig_ctx.exception, "residual digit")
+        _assert_claim_or_binder_refuse(self, dig_ctx.exception, "residual digit", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_3_sentence_terminator_after_money_shaped_number(self) -> None:
         """P2-3: trailing ``.`` after ``999.00`` is a sentence end, not an id tail."""
@@ -3255,7 +3292,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p23-sentence-dot",
                 title="The total was 999.00.",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, ctx.exception, "999.00")
 
     def test_p2_4_single_decimal_never_truncated(self) -> None:
@@ -3267,7 +3304,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p24-single-decimal",
                 title="Paid €12.5",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, ctx.exception, "12.50", "12.5")
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
@@ -3286,7 +3323,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 ),
                 result_amount=Decimal("12.50"),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_5_whitespace_grouping_must_not_cross_date(self) -> None:
@@ -3298,7 +3335,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p25-date-amount",
                 title="2026-11-12 999.00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, ctx.exception, "999.00")
 
         # Residual glued / adjacent forms that previously ACCEPTED empty.
@@ -3316,19 +3353,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 self.assertEqual(_money_figures_in_text(title), expected)
                 with self.assertRaises(OnlyWhenFindingError) as glue_ctx:
                     self._solo(finding_id=finding_id, title=title)
-                _assert_claim_or_binder_refuse(self, glue_ctx.exception, "money figure")
+                _assert_claim_or_binder_refuse(self, glue_ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
                 _assert_exc_amount_free(self, glue_ctx.exception, "999.00")
 
         # Sentence-final / matching-cite dates: free-text titles now refuse.
         with self.assertRaises(OnlyWhenFindingError) as eos_ctx:
             self._solo(finding_id="finding-p25-date-eos", title="on 2026-11-12.")
-        _assert_claim_or_binder_refuse(self, eos_ctx.exception)
+        _assert_claim_or_binder_refuse(self, eos_ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError) as paid_ctx:
             self._solo(
                 finding_id="finding-p25-paid-on-date",
                 title="Paid EUR 12.00 on 2026-11-12.",
             )
-        _assert_claim_or_binder_refuse(self, paid_ctx.exception)
+        _assert_claim_or_binder_refuse(self, paid_ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         self._solo(finding_id="finding-p25-date-template-ok")
 
     def test_p2_5_date_separator_amount_property(self) -> None:
@@ -3369,7 +3406,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                                 title=text,
                             )
                         # Never ACCEPT with empty figures against a 12.00 finding.
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure")
+                        _assert_claim_or_binder_refuse(self, ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
                         _assert_exc_amount_free(
                             self, ctx.exception, "999.00", "999,00"
                         )
@@ -3386,7 +3423,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 self.assertIn(Decimal("999.00"), {fig for fig, _ in figs})
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(finding_id="finding-p2a-prefix", title=title)
-                _assert_claim_or_binder_refuse(self, ctx.exception, "money figure")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "money figure", "is not an allowed finding template", "is not an allowed finding label")
                 _assert_exc_amount_free(self, ctx.exception, "999.00")
 
     def test_p2a_seeded_fuzz_no_accept_empty_when_999_present(self) -> None:
@@ -3472,7 +3509,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(title=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(finding_id="finding-p2b-ok", title=title)
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 figs = _money_figures_in_text(title)
                 self.assertEqual(figs, [(Decimal("12.00"), "EUR")])
         # E4 report: ``Counts: 2 services, amount €12.00`` REFUSEs on the
@@ -3483,7 +3520,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p2b-counts-mismatch",
                 title="Counts: 2 services, amount €12.00",
             )
-        _assert_claim_or_binder_refuse(self, counts_ctx.exception, "count")
+        _assert_claim_or_binder_refuse(self, counts_ctx.exception, "count", "is not an allowed finding template", "is not an allowed finding label")
 
         # Spec change: uncited invoice/order numbers refuse (cite the row id).
         for title in (
@@ -3528,7 +3565,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         title=title,
                         evidence=(cited,),
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
 
         # Identifier-hyphen money with following currency remains money.
@@ -3539,7 +3576,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p2b-refund",
                 title="Refund-999.00 USD",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, 'money figure', 'currency')
+        _assert_claim_or_binder_refuse(self, ctx.exception, 'money figure', 'currency', "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, ctx.exception, "999.00")
 
     def test_p2_digit_allowlist_spaced_and_split_999_shapes(self) -> None:
@@ -3557,7 +3594,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(title=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(finding_id="finding-p2-digit-shape", title=title)
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'residual digit', 'money figure', 'equation', 'gap')
+                _assert_claim_or_binder_refuse(self, ctx.exception, 'residual digit', 'money figure', 'equation', 'gap', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_digit_allowlist_exemption_holes_refuse(self) -> None:
         """P2: former id/date/currency-left blanking holes refuse."""
@@ -3580,7 +3617,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(title=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(finding_id="finding-p2-hole", title=title)
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'residual digit', 'money figure', 'equation', 'operator')
+                _assert_claim_or_binder_refuse(self, ctx.exception, 'residual digit', 'money figure', 'equation', 'operator', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_digit_allowlist_seeded_fuzz_independent_generator(self) -> None:
         """P2: independent fuzz (≥5000, seed 0x52E42026) never ACCEPTS with 999."""
@@ -3788,24 +3825,24 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             _map_prose_currency_marker("XYZ")
         msg = str(ctx.exception)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "unrecognized prose currency marker")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "unrecognized prose currency marker", "is not an allowed finding template", "is not an allowed finding label")
         self.assertNotIn("XYZ", msg)
 
     def test_p3_parse_and_mixed_marker_messages_are_amount_free(self) -> None:
         """P3: ambiguous / invalid / mixed-marker refusals must not echo figures."""
         with self.assertRaises(OnlyWhenFindingError) as amb_ctx:
             self._solo(finding_id="finding-p3-amb", title="Total EUR 1,234")
-        _assert_claim_or_binder_refuse(self, amb_ctx.exception, "ambiguous")
+        _assert_claim_or_binder_refuse(self, amb_ctx.exception, "ambiguous", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, amb_ctx.exception, "1,234", "1234", "1.234")
 
         with self.assertRaises(OnlyWhenFindingError) as mix_ctx:
             _money_figures_in_text("€12.00$")
-        _assert_claim_or_binder_refuse(self, mix_ctx.exception, "mixes currency")
+        _assert_claim_or_binder_refuse(self, mix_ctx.exception, "mixes currency", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, mix_ctx.exception, "12.00", "€12.00$")
 
         with self.assertRaises(OnlyWhenFindingError) as mix2_ctx:
             _money_figures_in_text("EUR12.00USD")
-        _assert_claim_or_binder_refuse(self, mix2_ctx.exception, "mixes currency")
+        _assert_claim_or_binder_refuse(self, mix2_ctx.exception, "mixes currency", "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, mix2_ctx.exception, "12.00", "EUR12.00USD")
 
     def test_p2_6_note_step_amount_must_be_allowed_or_none(self) -> None:
@@ -3837,7 +3874,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     ),
                 ),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "note amount")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "note amount", "is not an allowed finding template", "is not an allowed finding label")
         ok = self._solo(
             finding_id="finding-p26-note-ok",
             steps=(
@@ -3870,7 +3907,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 date="2026-11-31",
                 source_relpath=self.source,
             )
-        _assert_claim_or_binder_refuse(self, day_ctx.exception, "calendar")
+        _assert_claim_or_binder_refuse(self, day_ctx.exception, "calendar", "is not an allowed finding template", "is not an allowed finding label")
 
         mixed = (
             ChargeRow(
@@ -3986,7 +4023,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 ),
                 labels=labels,
             )
-        _assert_claim_or_binder_refuse(self, max_lab_ctx.exception, "label")
+        _assert_claim_or_binder_refuse(self, max_lab_ctx.exception, "label", "is not an allowed finding template", "is not an allowed finding label")
         self.assertLess(
             time.perf_counter() - t0,
             2.0,
@@ -4090,7 +4127,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         raw["labels"] = [None]
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             finding_from_dict(raw)
-        _assert_claim_or_binder_refuse(self, ctx.exception, "label")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "label", "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError):
             make_finding(
                 finding_id="finding-p3-label-int",
@@ -4157,7 +4194,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p2-leading-frac",
                 title="Paid .12 EUR",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, 'money figure', 'residual digit')
+        _assert_claim_or_binder_refuse(self, ctx.exception, 'money figure', 'residual digit', "is not an allowed finding template", "is not an allowed finding label")
         _assert_exc_amount_free(self, ctx.exception, "0.12", ".12")
 
     def test_p2_date_after_currency_keeps_marker(self) -> None:
@@ -4169,13 +4206,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p2-date-keeps-usd",
                 title="Paid 12.00 USD 2026-11-12",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "USD")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "currency", "USD", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_id_hyphen_clears_prefix_only(self) -> None:
         """P2: ``Refund-12.00 EUR-`` stays signed (trailing hyphen)."""
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             _money_figures_in_text("Refund-12.00 EUR-")
-        _assert_claim_or_binder_refuse(self, ctx.exception, "signed")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "signed", "is not an allowed finding template", "is not an allowed finding label")
         # Prefix-only id hyphen still extracts unsigned money.
         self.assertEqual(
             _money_figures_in_text("Refund-12.00 EUR"),
@@ -4191,14 +4228,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         finding_id="finding-p2-short-id",
                         title=title,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "residual digit")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "residual digit", "is not an allowed finding template", "is not an allowed finding label")
         # Owner digit rule unchanged: small counts still accept.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-short-id-ok",
                 title="Summary: 1 merchant, €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_suffix_currency_infix_plus_is_arithmetic(self) -> None:
@@ -4249,7 +4286,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     ),
                 ),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_displayed_equation_must_match_trace(self) -> None:
@@ -4321,8 +4358,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 steps=steps,
             )
         _assert_claim_or_binder_refuse(
-            self, bad_sum.exception, "equation", "sum"
-        )
+            self, bad_sum.exception, "equation", "sum", "is not an allowed finding template", "is not an allowed finding label")
 
         # Arithmetically true using a validated sub-sum token, but the left
         # multiset is not a sub-multiset of the addend amounts.
@@ -4336,7 +4372,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        _assert_claim_or_binder_refuse(self, bad_trace.exception, "trace")
+        _assert_claim_or_binder_refuse(self, bad_trace.exception, "trace", "is not an allowed finding template", "is not an allowed finding label")
 
         ok = self._solo(
             finding_id="finding-p2-eq-ok",
@@ -4437,7 +4473,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'trace', 'repeat', 'support')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'trace', 'repeat', 'support', "is not an allowed finding template", "is not an allowed finding label")
 
         for title in (
             "€12.00 + €18.00 + €9.00 = €39.00",
@@ -4456,7 +4492,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_id_keyword_colon_separator_refuses(self) -> None:
@@ -4478,13 +4514,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         finding_id="finding-p2-id-colon",
                         title=title,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "residual digit")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "residual digit", "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-id-colon-ok",
                 title="Summary: 1 merchant, €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_chained_equality_must_agree(self) -> None:
@@ -4505,7 +4541,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "equation")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "equation", "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2a-chain-ok",
@@ -4516,7 +4552,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_mixed_domain_equation_chains_refuse(self) -> None:
@@ -4550,7 +4586,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     if field == "summary":
                         self.assertIn("template", msg)
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "equation")
+                        _assert_claim_or_binder_refuse(self, ctx.exception, "equation", "is not an allowed finding template", "is not an allowed finding label")
         for title in (
             "€12.00 + €18.00 + €9.00 = €39.00",
             "(€12.00 + €18.00 + €9.00 = €39.00)",
@@ -4570,14 +4606,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-mixed-summary-solo",
                 title="Summary: 1 merchant, €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_i1_unconsumed_equality_markers_refuse(self) -> None:
@@ -4605,7 +4641,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'equality', 'digit')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'equality', 'digit', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_i2_unclassified_gap_after_equation_refuses(self) -> None:
         """I2: punct gap after a completed equation never silently breaks."""
@@ -4634,7 +4670,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'gap', 'digit', 'equality')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'gap', 'digit', 'equality', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_i3_small_int_requires_letter_word_separation(self) -> None:
         """I3/A1: beside money, bare ints need an allowlisted count noun."""
@@ -4655,14 +4691,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-i3-summary-solo",
                 title="Summary: 1 merchant, €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
         # Punctuation / whitespace alone next to money must refuse.
         # A letter word that is not a count noun also refuses (A1).
@@ -4716,7 +4752,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'sum', 'trace', 'agree')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'sum', 'trace', 'agree', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_d1_soft_equality_synonyms_and_boundary_refuse(self) -> None:
         """D1/D2: synonym fillers and sentence-boundary gaps refuse."""
@@ -4747,7 +4783,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'adjacent', 'equation', 'agree', 'connector', 'list')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'adjacent', 'equation', 'agree', 'connector', 'list', "is not an allowed finding template", "is not an allowed finding label")
         # D1 keep-accepts (E4: count N + totalling sum bound to evidence).
         for title in (
             "3 charges totalling €39.00",
@@ -4768,7 +4804,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         # Summary: 1 merchant keeps accepting on solo (1 merchant) evidence.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -4776,7 +4812,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-d1-summary-solo",
                 title="Summary: 1 merchant, €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_c1_fragmented_lexicon_stems_refuse(self) -> None:
@@ -4806,7 +4842,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'agree', 'trace', 'sum')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'agree', 'trace', 'sum', "is not an allowed finding template", "is not an allowed finding label")
         # Keep-accepts that must survive C1.
         for title in (
             "3 charges totalling €39.00",
@@ -4827,14 +4863,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-c1-summary-solo",
                 title="Summary: 1 merchant, €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_b1_count_noun_prefix_cannot_smuggle_equality(self) -> None:
@@ -4863,7 +4899,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'agree', 'trace', 'sum')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'agree', 'trace', 'sum', "is not an allowed finding template", "is not an allowed finding label")
         # Count→money keep-accept: bare int is a count, not an equation operand.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
@@ -4875,7 +4911,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_a1_count_noun_allowlist_and_soft_eq_outside_lexicon(self) -> None:
@@ -4912,7 +4948,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'agree', 'trace', 'digit', 'sum')
+                    _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'agree', 'trace', 'digit', 'sum', "is not an allowed finding template", "is not an allowed finding label")
         # A1 positive: allowlisted count nouns still accept when N matches.
         for title in (
             "3 merchants observed for €12.00",
@@ -4932,14 +4968,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-a1-summary-solo",
                 title="Summary: 1 merchant, €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_a2_safe_connector_allowlist_keeps_listings(self) -> None:
@@ -4961,7 +4997,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         # E5: from/to accepts only when both amounts share a merchant.
         price_cites = (
@@ -5030,7 +5066,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=price_steps,
             )
-        _assert_claim_or_binder_refuse(self, from_ctx.exception)
+        _assert_claim_or_binder_refuse(self, from_ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # Non-safe short letter gap must refuse when sides disagree (A2).
         for text in (
             "€12.00 becomes 18",
@@ -5074,7 +5110,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'subtraction', 'signed')
+                _assert_claim_or_binder_refuse(self, ctx.exception, 'subtraction', 'signed', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_bare_integer_equations_refuse(self) -> None:
         """P2-C: bare small-int equations refuse when inconsistent."""
@@ -5095,7 +5131,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'sum', 'trace')
+                _assert_claim_or_binder_refuse(self, ctx.exception, 'equation', 'sum', 'trace', "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_figures_covered_length_mismatch_refuses(self) -> None:
         """P3: figures/covered length mismatch refuses (3.9-safe, no silent zip)."""
@@ -5190,10 +5226,10 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         base = self._solo(finding_id="finding-codex-base")
         with self.assertRaises(OnlyWhenFindingError) as long_ctx:
             dataclasses.replace(base, summary=("x" * 16385) + " 999.00 EUR")
-        _assert_claim_or_binder_refuse(self, long_ctx.exception, "max length")
+        _assert_claim_or_binder_refuse(self, long_ctx.exception, "max length", "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError) as none_ctx:
             dataclasses.replace(base, summary=None)  # type: ignore[arg-type]
-        _assert_claim_or_binder_refuse(self, none_ctx.exception, "non-empty string")
+        _assert_claim_or_binder_refuse(self, none_ctx.exception, "non-empty string", "is not an allowed finding template", "is not an allowed finding label")
         # P3-3: oversized figure must not leak through chained errors.
         with self.assertRaises(OnlyWhenFindingError) as huge_ctx:
             self._solo(
@@ -5354,7 +5390,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     if field == "summary":
                         self.assertIn("template", msg)
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "total")
+                        _assert_claim_or_binder_refuse(self, ctx.exception, "total", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_total_label_colon_still_binds(self) -> None:
         """P2/P3: ``Total:`` / ``Total::`` / ``Total [€12]`` still bind."""
@@ -5381,7 +5417,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "total")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "total", "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-colon-ok",
@@ -5392,7 +5428,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_postfix_soft_break_independent_short_fragments(self) -> None:
@@ -5418,7 +5454,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             finding_id="finding-p2-soft-ok-solo",
                             title=text,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception)
+                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                     # former ACCEPT: free-text claim fields now template-gated
                 else:
                     with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -5431,7 +5467,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             result_amount=Decimal("39.00"),
                             steps=steps,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception)
+                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                     # former ACCEPT: free-text claim fields now template-gated
         refuse = (
             "€12.00. in total",
@@ -5535,7 +5571,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                                 finding_id="finding-corpus-solo",
                                 title=text,
                             )
-                        _assert_claim_or_binder_refuse(self, ctx.exception)
+                        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                         # former ACCEPT: free-text claim fields now template-gated
                     else:
                         with self.assertRaises(OnlyWhenFindingError):
@@ -5555,7 +5591,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             result_amount=Decimal("39.00"),
                             steps=steps,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception)
+                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                     # former ACCEPT: free-text claim fields now template-gated
                 else:
                     with self.assertRaises(OnlyWhenFindingError):
@@ -5605,7 +5641,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
         # Stopword merchant alias ``a`` must not suppress ``a total``.
         stop_cites = (
@@ -5697,7 +5733,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     ),
                 ),
             )
-        _assert_claim_or_binder_refuse(self, foods_ctx.exception)
+        _assert_claim_or_binder_refuse(self, foods_ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         solo_foods = self._solo(
             finding_id="finding-corpus-foods-template-ok",
             amount=Decimal("12.00"),
@@ -5791,7 +5827,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             result_amount=Decimal("39.00"),
                             steps=steps,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception)
+                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p3_solo_merchant_named_total_accepts_matching_cite(self) -> None:
         """P3 coverage: genuine solo merchant ``Total`` + €12 cite can ACCEPT.
@@ -5833,7 +5869,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("12.00"),
                         steps=(solo_step,),
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         # Multi-cite mismatch: €12 prose vs evidence sum 39.
         multi_cites, multi_steps = self._november_trace()
@@ -6359,13 +6395,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(refuse_title=text):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     serialize_finding(dataclasses.replace(november, title=text))
-                _assert_claim_or_binder_refuse(self, ctx.exception, "template")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "template", "is not an allowed finding template", "is not an allowed finding label")
             with self.subTest(refuse_labels=text):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     serialize_finding(
                         dataclasses.replace(november, labels=(text,))
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "label")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "label", "is not an allowed finding template", "is not an allowed finding label")
             with self.subTest(refuse_expression=text):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     serialize_finding(
@@ -6376,7 +6412,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             ),
                         )
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "template")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "template", "is not an allowed finding template", "is not an allowed finding label")
             with self.subTest(refuse_step_label=text):
                 bad_steps = (
                     dataclasses.replace(november.calculation.steps[0], label=text),
@@ -6390,7 +6426,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             ),
                         )
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "template")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "template", "is not an allowed finding template", "is not an allowed finding label")
 
         # ACCEPT each closed title / expression / step-label template.
         for title in sorted(allowed_finding_titles(november)):
@@ -6538,8 +6574,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 msg = str(ctx.exception).lower()
                 self.assertNotIn(alias.casefold(), msg)
                 _assert_claim_or_binder_refuse(
-                    self, ctx.exception, "merchant alias"
-                )
+                    self, ctx.exception, "merchant alias", "is not an allowed finding template", "is not an allowed finding label")
 
         # n=1 grammar for cited_rows_note.
         one = (november.evidence[0],)
@@ -6682,7 +6717,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_postfix_total_intent_binds_evidence(self) -> None:
@@ -6722,7 +6757,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     if field == "summary":
                         self.assertIn("template", msg)
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "total")
+                        _assert_claim_or_binder_refuse(self, ctx.exception, "total", "is not an allowed finding template", "is not an allowed finding label")
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-postfix-ok",
@@ -6733,7 +6768,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
         # Single-row charged line: free-text titles now refuse at template gate.
         with self.assertRaises(OnlyWhenFindingError) as solo_ctx:
@@ -6741,7 +6776,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-p2-postfix-solo",
                 title="Cafe Alba charged €12.00",
             )
-        _assert_claim_or_binder_refuse(self, solo_ctx.exception)
+        _assert_claim_or_binder_refuse(self, solo_ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         solo = self._solo(finding_id="finding-p2-postfix-template-ok")
         self.assertEqual(solo.amount, Decimal("12.00"))
 
@@ -6765,7 +6800,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "total")
+                _assert_claim_or_binder_refuse(self, ctx.exception, "total", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_p2_claimed_total_structural_binder_keep_accepts(self) -> None:
         """P2: structural binder keep-accepts + non-money ordinary prose."""
@@ -6789,7 +6824,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         # Ordinary prose: total-intent lemmas without a money figure.
         for text in (
@@ -6799,7 +6834,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             with self.subTest(ordinary=text):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(finding_id="finding-p2-struct-ordinary", title=text)
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # E3 merchant mask still wins over total*.
         foods = (
             EvidenceCitation(
@@ -6837,7 +6872,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
@@ -7387,7 +7422,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
 
     def test_c1_fragmented_stem_separator_seeded_fuzz(self) -> None:
@@ -7663,7 +7698,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
 
     def _cafe_pair_cites_and_steps(self) -> tuple[
@@ -7753,7 +7788,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         steps=steps,
                         **kwargs,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         with self.subTest(refuse_summary=ok_text):
             with self.assertRaises(OnlyWhenFindingError) as ctx:
                 self._solo(
@@ -7786,7 +7821,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         steps=steps,
                         **kwargs,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         with self.subTest(refuse_summary=text):
             with self.assertRaises(OnlyWhenFindingError) as ctx:
                 self._solo(
@@ -7845,7 +7880,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         steps=steps,
                         **kwargs,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # Unmatched digit-bearing merchant still refuses.
         with self.assertRaises(OnlyWhenFindingError):
             self._solo(
@@ -7886,7 +7921,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     if field == "summary":
                         self.assertIn("template", msg)
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "count")
+                        _assert_claim_or_binder_refuse(self, ctx.exception, "count", "is not an allowed finding template", "is not an allowed finding label")
         for text in (
             "3 charges totalling €39.00",
             "Total €39.00 across 3 charges",
@@ -7902,7 +7937,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         # Report: Counts: 2 services also refuses on the solo (1-cite) fixture.
         with self.assertRaises(OnlyWhenFindingError) as solo_ctx:
@@ -7910,7 +7945,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 finding_id="finding-e4-counts-solo",
                 title="Counts: 2 services, amount €12.00",
             )
-        _assert_claim_or_binder_refuse(self, solo_ctx.exception, "count")
+        _assert_claim_or_binder_refuse(self, solo_ctx.exception, "count", "is not an allowed finding template", "is not an allowed finding label")
 
     def test_e5_from_to_requires_same_merchant_amounts(self) -> None:
         """E5: drop per/then; from/to only for same-merchant cited amounts."""
@@ -7947,7 +7982,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 # former ACCEPT: free-text claim fields now template-gated
         price_cites = (
             EvidenceCitation(
@@ -8015,7 +8050,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 result_amount=Decimal("39.00"),
                 steps=price_steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception)
+        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_e1_cited_pair_permutation_fuzz(self) -> None:
@@ -8053,7 +8088,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
+                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template", "is not an allowed finding label")
                 refuse += 1
         # Mismatched merchant/amount pairings must never ACCEPT.
         for _ in range(80):
