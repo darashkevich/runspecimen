@@ -1,0 +1,2387 @@
+"""OnlyWhen OW-M1-07 — bind budget proposal to existing approve lifecycle.
+
+Dry integration: generate a pinned RunSpecimen contract for the handoff typed
+budget patch, surface the exact ``runspecimen approve …`` command, document the
+human TTY step, and automate **only** ``preflight`` → ``run`` → ``postflight``
+(then a leased promote of validated applied bytes onto live ``budget.json``)
+after a human-created approval.
+
+``prepare_budget_approve_binding`` is **non-destructive** to the live
+``budget.json``: it copies before-state into a pinned input capture, never
+moves or unlinks the live file, and finishes digest / financial validation
+before writing binding artifacts. The engine writes a separate pinned applied
+output; ``run_budget_patch_after_approval`` runs ``postflight`` then promotes
+that output onto the live target under the workspace lease via dirfd (M1-03
+pattern) only after a human-created approval. Promote reads applied bytes once
+under the lease (``O_NOFOLLOW`` + fstat), validates them against the expected
+after-state and the bound proposal/contract/before digests **before** any
+replace, then writes those exact validated bytes (write-loop + fsync + parent
+dir fsync). Every promote path re-checks ``approval_is_valid`` (TTL / chain) and
+pins ``confirm_channel`` to the prepare-recorded local TTY method
+(``local_tty_approve`` / threat-model **T1**): ``remote_human_confirm``
+cannot satisfy this path even when the engine would accept it (**T8**
+planted/cross-channel refusal). Promote itself is the leased at-most-once
+live replace (**T14**).
+Run and resume re-bind the caller proposal to an **approval-bound** seal:
+prepare writes ``onlywhen/bindings/proposal-seal.v1.json`` under contract
+source roots (``operation``, ``target`` path+sha256, money digest) so TTY
+approval's ``source_hash`` covers it. Authorize reads those seal bytes
+exactly once and derives both the field assert and the audit
+``proposal_seal_sha256`` (bytes digest) from that read. Under the promote
+lease, after revalidating approval/``source_hash``, the seal is reloaded
+and re-asserted against the proposal and the authorize-time bytes digest;
+``promote_started`` / ``promote_completed`` and applied-bind record the
+lease-verified bytes digest (closes swap-restore TOCTOU).
+``dataclasses.replace`` on the binding cannot forge past the disk seal.
+Amount-free refusals; raise outside ``except``. Promote is **at most once**
+per authorization with the hash-chained event log as the trust anchor
+(same model as approvals): under the lease, after validation, append a
+durable ``promote_started`` event **before** any live mutation; then rename
++ fsyncs; then append ``promote_completed``. A receipt file is only a
+derived convenience and never authorizes anything. If ``promote_started``
+exists without ``promote_completed`` and live already equals the bound
+after-state, recovery appends ``promote_completed`` only (no mutation). If
+live is still before (or anything else) after ``promote_started``, refuse
+and require a fresh human approval — never re-apply.
+``promote_authorized_budget_patch`` is the promote-only resume seam after
+``run`` reaches ``completed`` / ``postflighted`` (no new approval document;
+still requires a non-expired approval).
+
+Production approve still requires an interactive TTY and the exact phrase
+``APPROVE``. This module never types or pipes ``APPROVE``, never adds a web /
+API approve path, and never auto-approves. Tests must use the documented
+``tests.helpers.approve`` seam (``skip_tty_check`` + PhraseReader) — not a
+weakened production gate.
+
+Agents must never type ``APPROVE`` and must never pass ``--human-invoked``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import stat
+import sys
+import warnings
+from dataclasses import dataclass
+from pathlib import PurePosixPath, Path
+from typing import Any, Mapping
+
+from runspecimen.approve import (
+    CONFIRM_PHRASE,
+    PLANTED_OR_EDITED_APPROVAL,
+    approval_is_valid,
+    approval_matches_latest_event,
+    latest_approval_event,
+    load_approval,
+)
+from runspecimen.atomic import atomic_write_bytes_via_dir_fd
+from runspecimen.contract import Contract, load_contract
+from runspecimen.errors import (
+    ApprovalError,
+    LeaseError,
+    PathEscapeError,
+    PostflightError,
+    PreflightError,
+    RunSpecimenError,
+)
+from runspecimen.events import EventLog
+from runspecimen.hashutil import canonical_json_bytes, hash_source, sha256_bytes
+from runspecimen.lease import hold_workspace_lease
+from runspecimen.onlywhen_budget import (
+    DEFAULT_BUDGET_AFTER_RELPATH,
+    DEFAULT_BUDGET_BEFORE_RELPATH,
+    APPROVAL_METHOD_LOCAL_TTY,
+    OnlyWhenBudgetError,
+    TypedBudgetPatch,
+    apply_typed_budget_patch,
+    assert_proposal_matches_patch,
+    budget_documents_financially_equal,
+    handoff_subscriptions_limit_patch,
+    load_budget_document_nofollow,
+    parse_budget_document,
+    patch_from_proposal,
+)
+from runspecimen.onlywhen_policy import (
+    DECISION_PROPOSE_ONLY,
+    FIRST_POLICY_PACK_ID,
+    FIRST_POLICY_PACK_REVISION,
+    RESOURCE_KIND_BUDGET_FILE,
+    OnlyWhenPolicyError,
+    PolicyResource,
+    decision_is_propose_only,
+    evaluate_operation,
+)
+from runspecimen.onlywhen_schemas import (
+    CURRENT_CONTRACT_VERSION,
+    CURRENT_ONLYWHEN_SCHEMA_VERSION,
+    AuthorizationReference,
+    Proposal,
+    OnlyWhenSchemaError,
+    authorization_reference_valid,
+    parse_proposal,
+    validate_onlywhen_relpath,
+)
+from runspecimen.onlywhen_snapshots import (
+    DEFAULT_PER_FILE_BYTE_LIMIT,
+    OnlyWhenSnapshotError,
+    assert_proposal_target_path_safe,
+    read_workspace_relpath_bytes,
+)
+import runspecimen.onlywhen_snapshots as _snaps
+from runspecimen.paths import resolve_workspace, run_state_dir
+from runspecimen.postflight import postflight
+from runspecimen.preflight import preflight
+from runspecimen.run import run_contract
+from runspecimen.state import load_state
+
+CURRENT_APPROVE_BIND_SCHEMA_VERSION = 1
+SUPPORTED_APPROVE_BIND_SCHEMA_VERSIONS = frozenset({1})
+
+SCHEMA_KIND_APPROVE_BINDING = "onlywhen.budget_approve_binding"
+
+# Pinned first-pack paths — callers cannot choose destinations.
+DEFAULT_BINDING_DIR_RELPATH = "onlywhen/bindings"
+DEFAULT_CONTRACT_RELPATH = "onlywhen/bindings/budget-limit-patch.contract.json"
+DEFAULT_PATCH_RELPATH = "onlywhen/bindings/typed-budget-patch.json"
+DEFAULT_EXECUTOR_RELPATH = "onlywhen/bindings/apply_typed_budget_patch.py"
+# Immutable before-state input (hashed in contract source). Copied from the
+# live budget; prepare never moves/unlinks the live file.
+DEFAULT_LIVE_INPUT_RELPATH = "onlywhen/bindings/live-budget-input.json"
+# Approval-bound proposal seal (under contract source roots → covered by
+# approval.source_hash). Digests only — never raw money amounts.
+DEFAULT_PROPOSAL_SEAL_RELPATH = "onlywhen/bindings/proposal-seal.v1.json"
+SCHEMA_KIND_PROPOSAL_SEAL = "onlywhen.proposal_seal.v1"
+CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION = 1
+# Engine asserted output (outside source roots). Promoted to live after run.
+DEFAULT_APPLIED_OUTPUT_RELPATH = "onlywhen/applied/budget-applied.json"
+DEFAULT_APPLIED_DIGEST_RELPATH = "onlywhen/applied/budget-applied.bound-sha256"
+DEFAULT_LIVE_BUDGET_RELPATH = "budget.json"
+
+_PROMOTE_TEMP_LEAF = ".budget.json.onlywhen-promote"
+_APPLIED_DIGEST_LEAF = "budget-applied.bound-sha256"
+_APPLIED_OUTPUT_LEAF = "budget-applied.json"
+_APPLIED_DIR_PARTS: tuple[str, ...] = ("onlywhen", "applied")
+PROMOTE_RECEIPT_FILENAME = "budget-promote.receipt.json"
+PROMOTE_STARTED_EVENT = "promote_started"
+PROMOTE_COMPLETED_EVENT = "promote_completed"
+# Legacy single-shot event from earlier M1-07 revisions (still refuse if present).
+PROMOTE_LEGACY_EVENT = "onlywhen_budget_promoted"
+SCHEMA_KIND_PROMOTE_RECEIPT = "onlywhen.budget_promote_receipt"
+
+EXECUTOR_IDENTITY = "onlywhen.typed-budget-patch.v1"
+DEFAULT_CAMPAIGN_ID = "onlywhen-budget"
+DEFAULT_RUN_ID = "budget-patch-r1"
+
+# Fixed human-step prose (not agent-authored). Display only — does not settle.
+HUMAN_APPROVE_STEPS: tuple[str, ...] = (
+    "Open a real Terminal or PTY on this Mac (not a pipe, script, or agent).",
+    "Run the exact command shown on the proposal / binding card.",
+    f"When prompted, type {CONFIRM_PHRASE} exactly. Agents must never type or "
+    f"pipe {CONFIRM_PHRASE} and must never pass --human-invoked.",
+    "After approval settles, OnlyWhen may automate preflight → run → "
+    "postflight for this contract, then promote validated applied bytes onto "
+    "live budget.json under lease. The dashboard stays read-only and cannot "
+    "approve through the app.",
+)
+
+# Prepare-time disk writers only (never the live budget target).
+_PINNED_PREPARE_WRITE_RELPATHS: frozenset[str] = frozenset(
+    {
+        DEFAULT_CONTRACT_RELPATH,
+        DEFAULT_PATCH_RELPATH,
+        DEFAULT_EXECUTOR_RELPATH,
+        DEFAULT_LIVE_INPUT_RELPATH,
+        DEFAULT_PROPOSAL_SEAL_RELPATH,
+    }
+)
+
+_PROTECTED_READ_ONLY_RELPATHS: frozenset[str] = frozenset(
+    {
+        DEFAULT_BUDGET_BEFORE_RELPATH,
+        DEFAULT_BUDGET_AFTER_RELPATH,
+    }
+)
+
+# Reviewed executor template. Writes the pinned applied output (not live).
+# Atomic write uses held parent dir fds (O_DIRECTORY|O_NOFOLLOW) + exclusive
+# temp leaf + os.replace with dir_fds — no path-based tempfile writer.
+_REVIEWED_EXECUTOR_SOURCE = '''\
+"""Reviewed OnlyWhen typed-budget-patch executor (OW-M1-07).
+
+Reads the immutable patch + live-budget input under onlywhen/bindings/ and
+writes the pinned applied output under onlywhen/applied/. Does not touch
+budget.json (promotion is post-approval under lease). Not an approve path.
+"""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import stat
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+PATCH_RELPATH = "onlywhen/bindings/typed-budget-patch.json"
+INPUT_RELPATH = "onlywhen/bindings/live-budget-input.json"
+APPLIED_RELPATH = "onlywhen/applied/budget-applied.json"
+HANDOFF_LIMIT_BEFORE = Decimal("35.00")
+HANDOFF_LIMIT_AFTER = Decimal("40.00")
+HANDOFF_ANNUAL_BEFORE = Decimal("1200.00")
+HANDOFF_ANNUAL_AFTER = Decimal("1205.00")
+
+
+def _money(value: object, label: str) -> Decimal:
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise SystemExit(f"{label} is not a decimal money amount") from exc
+    if amount != amount.quantize(Decimal("0.01")):
+        raise SystemExit(f"{label} must have at most two decimal places")
+    return amount
+
+
+def _require_dir_fd_support() -> None:
+    """Fail closed unless POSIX dir_fd + O_DIRECTORY + O_NOFOLLOW exist."""
+    if os.name != "posix":
+        raise SystemExit("reviewed executor requires POSIX dir_fd path walks")
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise SystemExit(
+            "reviewed executor requires O_DIRECTORY and O_NOFOLLOW"
+        )
+
+
+def _cloexec(flags: int) -> int:
+    if hasattr(os, "O_CLOEXEC"):
+        return flags | os.O_CLOEXEC
+    return flags
+
+
+def _open_dir_nofollow(parent_fd: int | None, name: str) -> int:
+    _require_dir_fd_support()
+    flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if parent_fd is None:
+            return os.open(name, flags)
+        return os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+            raise SystemExit(f"refusing symlink directory: {name}") from exc
+        raise
+
+
+def _mkdir_dir_nofollow(parent_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        if getattr(exc, "errno", None) not in {errno.EEXIST}:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink directory: {name}") from exc
+            raise
+    return _open_dir_nofollow(parent_fd, name)
+
+
+def _walk_dir_parts_nofollow(
+    dir_parts: tuple[str, ...], *, create: bool
+) -> tuple[list[int], int]:
+    """Open ``.`` then each dir component with O_DIRECTORY|O_NOFOLLOW.
+
+    Returns ``(owned_fds, leaf_parent_fd)``. Caller must close every fd in
+    ``owned_fds`` (leaf parent is included).
+    """
+    root_fd = _open_dir_nofollow(None, ".")
+    owned = [root_fd]
+    current = root_fd
+    try:
+        for name in dir_parts:
+            child = (
+                _mkdir_dir_nofollow(current, name)
+                if create
+                else _open_dir_nofollow(current, name)
+            )
+            owned.append(child)
+            current = child
+    except Exception:
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return owned, current
+
+
+def _read_bytes_via_dirfd(relpath: str) -> bytes:
+    """Read a regular leaf via held parent dir fds + O_NOFOLLOW (no path read)."""
+    parts = Path(relpath).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise SystemExit(f"refusing path: {relpath!r}")
+    *dir_parts, leaf = parts
+    owned, current = _walk_dir_parts_nofollow(tuple(dir_parts), create=False)
+    try:
+        try:
+            existing = os.stat(leaf, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise SystemExit(f"immutable input missing: {relpath}") from exc
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            raise
+        if stat.S_ISLNK(existing.st_mode):
+            raise SystemExit(f"refusing symlink leaf: {leaf}")
+        if not stat.S_ISREG(existing.st_mode):
+            raise SystemExit(f"refusing non-regular leaf: {leaf}")
+        _require_dir_fd_support()
+        flags = _cloexec(os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(leaf, flags, dir_fd=current)
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            raise
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or stat.S_ISLNK(opened.st_mode):
+                raise SystemExit(f"refusing non-regular leaf: {leaf}")
+            chunks: list[bytes] = []
+            while True:
+                block = os.read(fd, 1024 * 1024)
+                if not block:
+                    break
+                chunks.append(block)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _assert_absent_via_dirfd(relpath: str) -> None:
+    """Refuse if leaf exists (including as a symlink) via nofollow dirfd walk.
+
+    Missing parent directories mean the leaf is absent (OK). A symlink as a
+    parent component is still refused (fail closed).
+    """
+    parts = Path(relpath).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise SystemExit(f"refusing applied path: {relpath!r}")
+    *dir_parts, leaf = parts
+    root_fd = _open_dir_nofollow(None, ".")
+    owned = [root_fd]
+    try:
+        current = root_fd
+        for name in dir_parts:
+            try:
+                child = _open_dir_nofollow(current, name)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ENOENT:
+                    return
+                raise
+            owned.append(child)
+            current = child
+        try:
+            os.stat(leaf, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            if getattr(exc, "errno", None) == errno.ENOENT:
+                return
+            raise
+        raise SystemExit(
+            "applied output already exists; engine refuses overwrite"
+        )
+    finally:
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_write_json_via_dirfd(relpath: str, payload: dict) -> None:
+    text = json.dumps(payload, indent=2, sort_keys=False) + "\\n"
+    data = text.encode("utf-8")
+    parts = Path(relpath).parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        raise SystemExit(f"refusing applied path: {relpath!r}")
+    *dir_parts, leaf = parts
+    owned, current = _walk_dir_parts_nofollow(tuple(dir_parts), create=True)
+    try:
+        try:
+            existing = os.stat(leaf, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                raise SystemExit(f"refusing symlink leaf: {leaf}") from exc
+            raise
+        else:
+            if stat.S_ISLNK(existing.st_mode):
+                raise SystemExit(f"refusing symlink leaf: {leaf}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise SystemExit(f"refusing non-regular leaf: {leaf}")
+        _require_dir_fd_support()
+        flags = _cloexec(os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
+        tmp_name = None
+        fd = -1
+        try:
+            for _ in range(128):
+                candidate = f".{leaf}.{os.urandom(8).hex()}.tmp"
+                try:
+                    fd = os.open(candidate, flags, 0o644, dir_fd=current)
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if getattr(exc, "errno", None) in {errno.ELOOP, errno.EPERM}:
+                        raise SystemExit(
+                            f"refusing symlink temp leaf: {candidate}"
+                        ) from exc
+                    raise
+                tmp_name = candidate
+                break
+            if tmp_name is None or fd < 0:
+                raise SystemExit("could not create exclusive temp leaf via dir_fd")
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write during atomic dir_fd write")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+                fd = -1
+            os.replace(tmp_name, leaf, src_dir_fd=current, dst_dir_fd=current)
+            tmp_name = None
+            os.fsync(current)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=current)
+                except OSError:
+                    pass
+            raise
+    finally:
+        for fd in reversed(owned):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def main() -> None:
+    _require_dir_fd_support()
+    _assert_absent_via_dirfd(APPLIED_RELPATH)
+
+    patch = json.loads(_read_bytes_via_dirfd(PATCH_RELPATH).decode("utf-8"))
+    if patch.get("schema_kind") != "onlywhen.typed_budget_patch":
+        raise SystemExit("patch schema_kind mismatch")
+    if patch.get("category_id") != "subscriptions":
+        raise SystemExit("patch category_id must be subscriptions")
+    if patch.get("currency") != "EUR":
+        raise SystemExit("patch currency must be EUR")
+    if _money(patch.get("limit_eur_before"), "limit_eur_before") != HANDOFF_LIMIT_BEFORE:
+        raise SystemExit("patch limit_eur_before mismatch")
+    if _money(patch.get("limit_eur_after"), "limit_eur_after") != HANDOFF_LIMIT_AFTER:
+        raise SystemExit("patch limit_eur_after mismatch")
+    if (
+        _money(patch.get("planned_annual_total_eur_before"), "annual_before")
+        != HANDOFF_ANNUAL_BEFORE
+    ):
+        raise SystemExit("patch planned_annual_total_eur_before mismatch")
+    if (
+        _money(patch.get("planned_annual_total_eur_after"), "annual_after")
+        != HANDOFF_ANNUAL_AFTER
+    ):
+        raise SystemExit("patch planned_annual_total_eur_after mismatch")
+
+    doc = json.loads(_read_bytes_via_dirfd(INPUT_RELPATH).decode("utf-8"))
+    if doc.get("currency") != "EUR":
+        raise SystemExit("budget currency must be EUR")
+    if _money(doc.get("planned_annual_total_eur"), "planned_annual") != HANDOFF_ANNUAL_BEFORE:
+        raise SystemExit("budget planned_annual_total_eur before-value mismatch")
+
+    categories = doc.get("categories")
+    if not isinstance(categories, list):
+        raise SystemExit("budget categories must be a list")
+    found = False
+    updated_categories = []
+    for entry in categories:
+        if not isinstance(entry, dict):
+            raise SystemExit("budget category entry must be an object")
+        item = dict(entry)
+        if item.get("id") == "subscriptions":
+            if _money(item.get("limit_eur"), "subscriptions.limit_eur") != HANDOFF_LIMIT_BEFORE:
+                raise SystemExit("subscriptions.limit_eur before-value mismatch")
+            item["limit_eur"] = f"{HANDOFF_LIMIT_AFTER:.2f}"
+            found = True
+        updated_categories.append(item)
+    if not found:
+        raise SystemExit("subscriptions category missing")
+
+    doc["categories"] = updated_categories
+    doc["planned_annual_total_eur"] = f"{HANDOFF_ANNUAL_AFTER:.2f}"
+    _atomic_write_json_via_dirfd(APPLIED_RELPATH, doc)
+    print("onlywhen.typed-budget-patch.v1 applied")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+class OnlyWhenApproveError(RunSpecimenError):
+    """OnlyWhen approve-binding input or gate failed (fail closed)."""
+
+
+@dataclass(frozen=True)
+class BudgetApproveBinding:
+    """Contract + exact TTY approve command for one proposal revision.
+
+    Displaying this object or its command does **not** settle approval and does
+    **not** mark Activity verified. Sealed ``operation``, ``target_*``, and
+    ``canonical_arguments_sha256`` bind run/resume to the approved proposal
+    (money / target / operation) without storing raw amounts in errors.
+    """
+
+    schema_version: int
+    proposal_id: str
+    proposal_revision: int
+    contract_relpath: str
+    contract_hash: str
+    tty_approve_command: str
+    approval_method: str
+    human_steps: tuple[str, ...]
+    expires_at_unix: int
+    executor_identity: str
+    live_budget_relpath: str
+    live_input_sha256: str
+    authorization_reference: AuthorizationReference
+    contract_version: int
+    operation: str
+    target_path: str
+    target_sha256: str
+    canonical_arguments_sha256: str
+    proposal_seal_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_kind": SCHEMA_KIND_APPROVE_BINDING,
+            "schema_version": self.schema_version,
+            "proposal_id": self.proposal_id,
+            "proposal_revision": self.proposal_revision,
+            "contract_relpath": self.contract_relpath,
+            "contract_hash": self.contract_hash,
+            "tty_approve_command": self.tty_approve_command,
+            "approval_method": self.approval_method,
+            "human_steps": list(self.human_steps),
+            "expires_at_unix": self.expires_at_unix,
+            "executor_identity": self.executor_identity,
+            "live_budget_relpath": self.live_budget_relpath,
+            "live_input_sha256": self.live_input_sha256,
+            "authorization_reference": self.authorization_reference.to_dict(),
+            "contract_version": self.contract_version,
+            "operation": self.operation,
+            "target_path": self.target_path,
+            "target_sha256": self.target_sha256,
+            "canonical_arguments_sha256": self.canonical_arguments_sha256,
+            "proposal_seal_sha256": self.proposal_seal_sha256,
+            # Explicit non-claims for UX / threat-model honesty.
+            "settles_approval": False,
+            "marks_activity_verified": False,
+            "agents_must_not_type_approve": True,
+            "prepare_mutates_live_budget": False,
+        }
+
+
+@dataclass(frozen=True)
+class AuthorizedRunResult:
+    """Result of post-approval preflight → run → postflight → promote."""
+
+    schema_version: int
+    proposal_id: str
+    contract_hash: str
+    live_budget_relpath: str
+    matches_expected_after: bool
+    preflight_ok: bool
+    run_ok: bool
+    promoted: bool
+    contract_version: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "proposal_id": self.proposal_id,
+            "contract_hash": self.contract_hash,
+            "live_budget_relpath": self.live_budget_relpath,
+            "matches_expected_after": self.matches_expected_after,
+            "preflight_ok": self.preflight_ok,
+            "run_ok": self.run_ok,
+            "promoted": self.promoted,
+            "contract_version": self.contract_version,
+            "marks_activity_verified": False,
+        }
+
+
+__all__ = [
+    "APPROVAL_METHOD_LOCAL_TTY",
+    "AuthorizedRunResult",
+    "BudgetApproveBinding",
+    "CONFIRM_PHRASE",
+    "CURRENT_APPROVE_BIND_SCHEMA_VERSION",
+    "DEFAULT_APPLIED_DIGEST_RELPATH",
+    "DEFAULT_APPLIED_OUTPUT_RELPATH",
+    "DEFAULT_BINDING_DIR_RELPATH",
+    "DEFAULT_CAMPAIGN_ID",
+    "DEFAULT_CONTRACT_RELPATH",
+    "DEFAULT_EXECUTOR_RELPATH",
+    "DEFAULT_LIVE_BUDGET_RELPATH",
+    "DEFAULT_LIVE_INPUT_RELPATH",
+    "DEFAULT_PATCH_RELPATH",
+    "DEFAULT_PROPOSAL_SEAL_RELPATH",
+    "DEFAULT_RUN_ID",
+    "EXECUTOR_IDENTITY",
+    "HUMAN_APPROVE_STEPS",
+    "OnlyWhenApproveError",
+    "PLANTED_OR_EDITED_APPROVAL",
+    "PROMOTE_COMPLETED_EVENT",
+    "PROMOTE_RECEIPT_FILENAME",
+    "PROMOTE_STARTED_EVENT",
+    "SCHEMA_KIND_APPROVE_BINDING",
+    "SCHEMA_KIND_PROMOTE_RECEIPT",
+    "SCHEMA_KIND_PROPOSAL_SEAL",
+    "format_tty_approve_command",
+    "prepare_budget_approve_binding",
+    "promote_authorized_budget_patch",
+    "proposal_seal_document",
+    "proposal_seal_sha256",
+    "run_budget_patch_after_approval",
+]
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _require_unix_clock(value: Any, label: str = "now_unix") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OnlyWhenApproveError(f"{label} must be a JSON integer")
+    if value < 0:
+        raise OnlyWhenApproveError(f"{label} must be >= 0")
+    return value
+
+
+def _assert_pinned_relpath(relpath: str, expected: str, *, label: str) -> str:
+    cleaned = validate_onlywhen_relpath(relpath)
+    if cleaned != expected:
+        raise OnlyWhenApproveError(
+            f"{label} is pinned to {expected!r}; caller-chosen paths refused"
+        )
+    return cleaned
+
+
+def _assert_prepare_write_relpath_allowed(relpath: str) -> None:
+    """Refuse prepare writes except to the pinned binding/input/executor paths."""
+    if relpath not in _PINNED_PREPARE_WRITE_RELPATHS:
+        raise OnlyWhenApproveError(
+            f"disk writer destination {relpath!r} is not a pinned prepare path"
+        )
+    if relpath in _PROTECTED_READ_ONLY_RELPATHS:
+        raise OnlyWhenApproveError(
+            f"refusing to write protected read-only fixture path {relpath!r}"
+        )
+    if relpath == DEFAULT_LIVE_BUDGET_RELPATH:
+        raise OnlyWhenApproveError(
+            "prepare must not write the live budget target"
+        )
+
+
+def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Path:
+    """Refuse prepare-time writes that alias protected before/after fixtures."""
+    _assert_prepare_write_relpath_allowed(relpath)
+    dest = workspace / relpath
+    try:
+        assert_proposal_target_path_safe(workspace, relpath, must_exist=False)
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+
+    resolved = dest.resolve()
+    for protected in _PROTECTED_READ_ONLY_RELPATHS:
+        protected_path = workspace / protected
+        if not protected_path.exists():
+            continue
+        try:
+            if resolved.samefile(protected_path):
+                raise OnlyWhenApproveError(
+                    f"write destination {relpath!r} aliases protected path "
+                    f"{protected!r} (realpath/inode/hardlink)"
+                )
+        except OSError:
+            continue
+    return resolved
+
+
+def _atomic_write_pinned_bytes(workspace: Path, relpath: str, data: bytes) -> Path:
+    """Atomically write a pinned prepare leaf via held parent dir fd.
+
+    Mirrors OW-M1-06 rehearsal writes: ``_held_dir_walk`` (create parents)
+    + ``atomic_write_bytes_via_dir_fd`` so a parent-component symlink swap
+    cannot redirect the write outside the workspace.
+
+    Full destination-safe alias checks (not only the relpath allowlist) run
+    **before** any leaf byte is written — after parent dirs are held/created —
+    and again after the write (TOCTOU).
+    """
+    _assert_prepare_write_relpath_allowed(relpath)
+    parts = PurePosixPath(relpath).parts
+    *dir_parts, leaf = parts
+    try:
+        with _snaps._held_dir_walk(
+            workspace, dir_parts, create=True, label=relpath
+        ) as (parent_fd, _parent_path):
+            # Parents exist under the held walk; refuse unsafe destinations
+            # before atomic_write_bytes_via_dir_fd mutates any leaf.
+            _assert_prepare_write_destination_safe(workspace, relpath)
+            try:
+                atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
+            except PathEscapeError as exc:
+                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
+            except OSError as exc:
+                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"pinned write path refused: {exc}") from exc
+    # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
+    return _assert_prepare_write_destination_safe(workspace, relpath)
+
+
+def _atomic_write_pinned_json(
+    workspace: Path, relpath: str, payload: Mapping[str, Any]
+) -> Path:
+    text = json.dumps(dict(payload), indent=2, sort_keys=False) + "\n"
+    return _atomic_write_pinned_bytes(workspace, relpath, text.encode("utf-8"))
+
+
+def format_tty_approve_command(
+    *,
+    workspace: Path | str,
+    contract_relpath: str = DEFAULT_CONTRACT_RELPATH,
+) -> str:
+    """Return the exact Terminal command for Community TTY approve.
+
+    Display only — does not settle approval. Agents must not run this in a way
+    that types or pipes ``APPROVE``.
+    """
+    _assert_pinned_relpath(
+        contract_relpath, DEFAULT_CONTRACT_RELPATH, label="contract_relpath"
+    )
+    ws = resolve_workspace(workspace)
+    contract_abs = (ws / DEFAULT_CONTRACT_RELPATH).resolve()
+    try:
+        contract_abs.relative_to(ws)
+    except ValueError as exc:
+        raise OnlyWhenApproveError("contract path escapes workspace") from exc
+    return (
+        "runspecimen approve"
+        f" --workspace {shlex.quote(str(ws))}"
+        f" --contract {shlex.quote(str(contract_abs))}"
+    )
+
+
+def _capture_live_input_copy(
+    workspace: Path,
+    live_bytes: bytes,
+    *,
+    byte_limit: int,
+) -> None:
+    """Copy ``live_bytes`` into the pinned input path (never move/unlink live).
+
+    Idempotent: an existing capture with identical bytes is accepted. An
+    existing capture whose bytes differ is refused (never overwritten).
+    """
+    input_rel = DEFAULT_LIVE_INPUT_RELPATH
+    input_path = workspace / input_rel
+    if input_path.is_symlink():
+        raise OnlyWhenApproveError(
+            f"{input_rel!r} must not be a symlink"
+        )
+    if input_path.exists():
+        try:
+            existing = read_workspace_relpath_bytes(
+                workspace, input_rel, byte_limit=byte_limit
+            )
+        except OnlyWhenSnapshotError as exc:
+            raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+        if existing != live_bytes:
+            raise OnlyWhenApproveError(
+                "live-budget input capture already exists with different bytes; "
+                "refusing overwrite (rebind with a fresh capture path / review)"
+            )
+        return
+    _atomic_write_pinned_bytes(workspace, input_rel, live_bytes)
+
+
+def _build_contract_document(
+    *,
+    python_executable: str,
+    ttl_sec: int,
+) -> dict[str, Any]:
+    return {
+        "version": CURRENT_CONTRACT_VERSION,
+        "campaign_id": DEFAULT_CAMPAIGN_ID,
+        "run_id": DEFAULT_RUN_ID,
+        "argv": [python_executable, DEFAULT_EXECUTOR_RELPATH],
+        "cwd": ".",
+        "source": {
+            "roots": [DEFAULT_BINDING_DIR_RELPATH],
+            "excludes": ["*.pyc", "__pycache__"],
+        },
+        "outputs": {"required": [DEFAULT_APPLIED_OUTPUT_RELPATH]},
+        "caps": {
+            "wall_timeout_sec": 30,
+            "stdout_max_bytes": 65536,
+            "stderr_max_bytes": 65536,
+        },
+        "approval": {"ttl_sec": ttl_sec},
+        "predecessor": None,
+        "postflight": {
+            "exit_code": 0,
+            "require_outputs": True,
+            "output_sha256": {},
+            "json_equals": [
+                {
+                    "path": DEFAULT_APPLIED_OUTPUT_RELPATH,
+                    "field": "planned_annual_total_eur",
+                    "equals": "1205.00",
+                },
+                {
+                    "path": DEFAULT_APPLIED_OUTPUT_RELPATH,
+                    "field": "currency",
+                    "equals": "EUR",
+                },
+            ],
+            "source_unchanged": True,
+        },
+    }
+
+
+def _dirfd_unlink_temp_if_present(parent_fd: int, leaf_name: str) -> None:
+    """Remove a leftover promote temp leaf via dirfd (never path-based unlink)."""
+    try:
+        info = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise OnlyWhenApproveError(
+            f"cannot inspect promote temp leaf {leaf_name!r}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise OnlyWhenApproveError(
+            f"refusing symlink promote temp leaf {leaf_name!r}"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise OnlyWhenApproveError(
+            f"refusing non-regular promote temp leaf {leaf_name!r}"
+        )
+    try:
+        _snaps._unlink_verified_via_dirfd(
+            parent_fd,
+            leaf_name,
+            info.st_dev,
+            info.st_ino,
+            label=leaf_name,
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"promote temp cleanup refused: {exc}") from exc
+
+
+def _write_all_fsync(fd: int, data: bytes) -> None:
+    """Write every byte (loop on partial writes) and fsync the file."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OnlyWhenApproveError("promote write made no progress")
+        view = view[written:]
+    os.fsync(fd)
+
+
+def _read_leaf_bytes_dirfd(
+    workspace: Path,
+    dir_parts: tuple[str, ...],
+    leaf_name: str,
+    *,
+    byte_limit: int,
+    label: str,
+) -> bytes:
+    """Read a regular leaf via dirfd ``O_NOFOLLOW`` + fstat (caller holds lease)."""
+    path_label = workspace.joinpath(*dir_parts, leaf_name)
+    try:
+        with _snaps._held_dir_walk(
+            workspace, dir_parts, create=False, label=label
+        ) as (parent_fd, _parent_path):
+            try:
+                fd = _snaps._open_leaf_readonly(
+                    parent_fd, leaf_name, path_label=path_label
+                )
+            except OnlyWhenSnapshotError as exc:
+                raise OnlyWhenApproveError(
+                    f"{label} unreadable: {exc}"
+                ) from exc
+            try:
+                _snaps._assert_regular_fd_safe(
+                    fd, path_label, allow_hardlink=False
+                )
+                return _snaps._read_fd_bounded(
+                    fd, byte_limit=byte_limit, path_label=path_label
+                )
+            finally:
+                _snaps._close_quiet(fd)
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"{label} path refused: {exc}") from exc
+
+
+def _validate_applied_bytes(
+    applied_bytes: bytes,
+    *,
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    byte_limit: int,
+) -> None:
+    """Validate applied payload before any live replace (fail closed)."""
+    applied_parse_failure: OnlyWhenApproveError | None = None
+    try:
+        applied_doc = parse_budget_document(
+            json.loads(applied_bytes.decode("utf-8"))
+        )
+        after_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError):
+        # Amount-free: budget errors may echo Decimal money; never re-wrap
+        # ``str(exc)`` / ``from exc`` into OnlyWhenApproveError.
+        applied_parse_failure = OnlyWhenApproveError(
+            "applied output failed validation; refuse promote (live unchanged)"
+        )
+        applied_doc = None  # type: ignore[assignment]
+        after_doc = None  # type: ignore[assignment]
+    if applied_parse_failure is not None:
+        raise applied_parse_failure
+    if not budget_documents_financially_equal(applied_doc, after_doc):
+        raise OnlyWhenApproveError(
+            "applied output does not financially match expected after-state; "
+            "refuse promote (live unchanged)"
+        )
+    # Bind to authorized before digest: applied must be the handoff patch of that before.
+    input_parse_failure: OnlyWhenApproveError | None = None
+    try:
+        input_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_LIVE_INPUT_RELPATH, byte_limit=byte_limit
+        )
+    except OnlyWhenBudgetError:
+        input_parse_failure = OnlyWhenApproveError(
+            "live-budget input unreadable; refuse promote (live unchanged)"
+        )
+        input_doc = None  # type: ignore[assignment]
+    if input_parse_failure is not None:
+        raise input_parse_failure
+    patched = apply_typed_budget_patch(
+        input_doc, handoff_subscriptions_limit_patch()
+    )
+    if not budget_documents_financially_equal(applied_doc, patched):
+        raise OnlyWhenApproveError(
+            "applied output is not the handoff patch of the authorized before "
+            "capture; refuse promote (live unchanged)"
+        )
+    if binding.live_input_sha256.lower() != _sha256_hex(
+        read_workspace_relpath_bytes(
+            workspace, DEFAULT_LIVE_INPUT_RELPATH, byte_limit=byte_limit
+        )
+    ):
+        raise OnlyWhenApproveError(
+            "authorized before capture digest mismatch; refuse promote"
+        )
+
+
+def _applied_bind_payload(
+    applied_bytes: bytes,
+    binding: BudgetApproveBinding,
+    *,
+    verified_seal_bytes_sha256: str,
+) -> dict[str, Any]:
+    """Canonical bind record: applied digest + proposal/contract/before digests.
+
+    ``proposal_seal_sha256`` is the digest of the seal *file bytes* verified
+    for this authorization (not a caller-supplied binding claim alone).
+    """
+    return {
+        "schema_kind": "onlywhen.budget_applied_bind",
+        "schema_version": 1,
+        "applied_sha256": _sha256_hex(applied_bytes),
+        "contract_hash": binding.contract_hash.lower(),
+        "proposal_id": binding.proposal_id,
+        "proposal_revision": binding.proposal_revision,
+        "live_input_sha256": binding.live_input_sha256.lower(),
+        "proposal_seal_sha256": verified_seal_bytes_sha256.lower(),
+    }
+
+
+def _bind_or_verify_applied_digest(
+    applied_parent_fd: int,
+    applied_bytes: bytes,
+    *,
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    verified_seal_bytes_sha256: str,
+) -> str:
+    """Bind applied digest under the applied dirfd, or verify an existing bind."""
+    expected = _applied_bind_payload(
+        applied_bytes,
+        binding,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
+    digest = expected["applied_sha256"]
+    digest_label = workspace.joinpath(*_APPLIED_DIR_PARTS, _APPLIED_DIGEST_LEAF)
+    try:
+        existing_info = os.stat(
+            _APPLIED_DIGEST_LEAF, dir_fd=applied_parent_fd, follow_symlinks=False
+        )
+    except FileNotFoundError:
+        existing_info = None
+    except OSError as exc:
+        raise OnlyWhenApproveError(
+            f"cannot inspect applied digest bind: {exc}"
+        ) from exc
+
+    if existing_info is not None:
+        if stat.S_ISLNK(existing_info.st_mode) or not stat.S_ISREG(
+            existing_info.st_mode
+        ):
+            raise OnlyWhenApproveError(
+                "applied digest bind is not a regular file; refuse promote"
+            )
+        fd = _snaps._open_leaf_readonly(
+            applied_parent_fd, _APPLIED_DIGEST_LEAF, path_label=digest_label
+        )
+        try:
+            _snaps._assert_regular_fd_safe(
+                fd, digest_label, allow_hardlink=False
+            )
+            raw = _snaps._read_fd_bounded(
+                fd, byte_limit=4096, path_label=digest_label
+            )
+        finally:
+            _snaps._close_quiet(fd)
+        try:
+            bound = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OnlyWhenApproveError(
+                f"applied digest bind is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(bound, dict):
+            raise OnlyWhenApproveError(
+                "applied digest bind must be a JSON object; refuse promote"
+            )
+        for key, value in expected.items():
+            if bound.get(key) != value:
+                raise OnlyWhenApproveError(
+                    "applied output bytes do not match the bound digest / "
+                    "proposal/contract/before binding; refuse promote "
+                    "(live unchanged)"
+                )
+        return digest
+
+    payload = (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    try:
+        fd = _snaps._create_leaf_exclusive(
+            applied_parent_fd, _APPLIED_DIGEST_LEAF, path_label=digest_label
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(
+            f"cannot bind applied digest: {exc}"
+        ) from exc
+    try:
+        _write_all_fsync(fd, payload)
+    finally:
+        _snaps._close_quiet(fd)
+    return digest
+
+
+def _promote_receipt_path(state_dir: Path) -> Path:
+    return state_dir / PROMOTE_RECEIPT_FILENAME
+
+
+def _promote_auth_body(
+    *,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    approval_event_hash: str,
+    before_digest: str,
+    after_digest: str,
+    verified_seal_bytes_sha256: str,
+) -> dict[str, Any]:
+    """Fields that bind a promote event to one authorization.
+
+    ``proposal_seal_sha256`` is the digest of seal file bytes verified under
+    the promote lease (audit identity), not a forgeable binding claim alone.
+    """
+    return {
+        "campaign_id": contract.campaign_id,
+        "run_id": contract.run_id,
+        "approval_event_hash": approval_event_hash,
+        "proposal_id": binding.proposal_id,
+        "proposal_revision": binding.proposal_revision,
+        "contract_hash": binding.contract_hash.lower(),
+        "proposal_seal_sha256": verified_seal_bytes_sha256.lower(),
+        "before_digest": before_digest.lower(),
+        "after_digest": after_digest.lower(),
+    }
+
+
+def _promote_body_matches_auth(
+    body: Mapping[str, Any],
+    *,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    approval_event_hash: str,
+    verified_seal_bytes_sha256: str,
+) -> bool:
+    return (
+        body.get("campaign_id") == contract.campaign_id
+        and body.get("run_id") == contract.run_id
+        and body.get("approval_event_hash") == approval_event_hash
+        and body.get("proposal_id") == binding.proposal_id
+        and body.get("proposal_revision") == binding.proposal_revision
+        and str(body.get("contract_hash", "")).lower()
+        == binding.contract_hash.lower()
+        and str(body.get("proposal_seal_sha256", "")).lower()
+        == verified_seal_bytes_sha256.lower()
+    )
+
+
+def _verified_event_log(state_dir: Path) -> EventLog:
+    log = EventLog.for_state_dir(state_dir)
+    if log.path.exists():
+        ok, msg = log.verify_chain()
+        if not ok:
+            raise OnlyWhenApproveError(
+                f"event log chain invalid before promote: {msg}"
+            )
+    return log
+
+
+_LEGACY_PROMOTE_IDENTITY_KEYS: tuple[str, ...] = (
+    "approval_event_hash",
+    "proposal_id",
+    "proposal_revision",
+    "contract_hash",
+    "campaign_id",
+)
+
+
+def _legacy_promote_body_has_bind_identity(body: Mapping[str, Any]) -> bool:
+    """True when a legacy promote body carries approval/bind identity fields."""
+    return any(body.get(key) not in (None, "") for key in _LEGACY_PROMOTE_IDENTITY_KEYS)
+
+
+def _find_promote_events_for_auth(
+    state_dir: Path,
+    *,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    approval_event_hash: str,
+    verified_seal_bytes_sha256: str,
+) -> tuple[Any | None, Any | None]:
+    """Return (promote_started, promote_completed) for this authorization.
+
+    Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
+    identity fields must match those fields. Bodies that only record ``run_id``
+    (pre-identity schema) still match on ``run_id`` alone — a documented residual
+    that cannot be tightened further without rewriting historical event bodies.
+    """
+    log = _verified_event_log(state_dir)
+    if not log.path.exists():
+        return None, None
+    started = None
+    completed = None
+    for rec in log.read_all():
+        if rec.type == PROMOTE_LEGACY_EVENT:
+            body = rec.body if isinstance(rec.body, dict) else {}
+            if _legacy_promote_body_has_bind_identity(body):
+                if _promote_body_matches_auth(
+                    body,
+                    binding=binding,
+                    contract=contract,
+                    approval_event_hash=approval_event_hash,
+                    verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+                ):
+                    # Legacy single-shot event counts as both started and completed.
+                    return rec, rec
+            elif body.get("run_id") == contract.run_id:
+                # Residual: run_id-only legacy bodies have no bind identity to check.
+                return rec, rec
+            continue
+        if not isinstance(rec.body, dict):
+            continue
+        if not _promote_body_matches_auth(
+            rec.body,
+            binding=binding,
+            contract=contract,
+            approval_event_hash=approval_event_hash,
+            verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+        ):
+            continue
+        if rec.type == PROMOTE_STARTED_EVENT and started is None:
+            started = rec
+        elif rec.type == PROMOTE_COMPLETED_EVENT:
+            completed = rec
+    return started, completed
+
+
+def _write_derived_promote_receipt(
+    workspace: Path,
+    state_dir: Path,
+    body: Mapping[str, Any],
+) -> None:
+    """Optional convenience mirror of the completed promote. Never authoritative.
+
+    Opens every ``state_dir`` component under ``workspace`` via
+    ``_held_dir_walk`` (``O_DIRECTORY|O_NOFOLLOW``) before
+    ``atomic_write_bytes_via_dir_fd``. Path ``os.open`` on the final
+    directory alone is insufficient: an intermediate symlink would still
+    redirect the write.
+    """
+    try:
+        rel = state_dir.relative_to(workspace)
+    except ValueError as exc:
+        raise OnlyWhenApproveError(
+            "promote receipt state_dir escapes workspace"
+        ) from exc
+    dir_parts = PurePosixPath(rel.as_posix()).parts
+    if not dir_parts or any(p in {"", ".", ".."} for p in dir_parts):
+        raise OnlyWhenApproveError(
+            f"invalid promote receipt state_dir relative path: {rel.as_posix()!r}"
+        )
+    receipt = {
+        "schema_kind": SCHEMA_KIND_PROMOTE_RECEIPT,
+        "schema_version": CURRENT_APPROVE_BIND_SCHEMA_VERSION,
+        **dict(body),
+        "live_budget_relpath": DEFAULT_LIVE_BUDGET_RELPATH,
+        "applied_output_relpath": DEFAULT_APPLIED_OUTPUT_RELPATH,
+        "derived_only": True,
+        "authoritative": False,
+    }
+    data = (
+        json.dumps(receipt, indent=2, sort_keys=True, separators=(",", ": "))
+        + "\n"
+    ).encode("utf-8")
+    try:
+        with _snaps._held_dir_walk(
+            workspace, dir_parts, create=True, label="promote-receipt"
+        ) as (dir_fd, _dir_path):
+            atomic_write_bytes_via_dir_fd(dir_fd, PROMOTE_RECEIPT_FILENAME, data)
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(
+            f"promote receipt path refused: {exc}"
+        ) from exc
+    except PathEscapeError as exc:
+        raise OnlyWhenApproveError(
+            f"promote receipt write refused: {exc}"
+        ) from exc
+
+
+def _append_promote_completed(
+    workspace: Path,
+    state_dir: Path,
+    body: Mapping[str, Any],
+) -> None:
+    """Append durable ``promote_completed``; derived receipt is best-effort only."""
+    log = EventLog.for_state_dir(state_dir)
+    log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+    # Receipts are non-authoritative; I/O failure must not undo a completed promote.
+    try:
+        _write_derived_promote_receipt(workspace, state_dir, body)
+    except (OSError, OnlyWhenApproveError, PathEscapeError) as exc:
+        warnings.warn(
+            f"derived promote receipt write failed (non-authoritative; "
+            f"promote_completed already durable): {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
+def _recover_or_refuse_started_promote(
+    workspace: Path,
+    state_dir: Path,
+    started_body: Mapping[str, Any],
+    *,
+    byte_limit: int,
+) -> str:
+    """Recovery when ``promote_started`` exists without ``promote_completed``.
+
+    If live equals the bound after digest, append ``promote_completed`` only.
+    Otherwise refuse — never re-apply; require a fresh human approval.
+    """
+    after_digest = str(started_body.get("after_digest", "")).lower()
+    before_digest = str(started_body.get("before_digest", "")).lower()
+    live_now = read_workspace_relpath_bytes(
+        workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    live_digest = _sha256_hex(live_now)
+    if after_digest and live_digest == after_digest:
+        _append_promote_completed(workspace, state_dir, started_body)
+        return after_digest
+    if before_digest and live_digest == before_digest:
+        raise OnlyWhenApproveError(
+            "promote_started already recorded for this authorization but "
+            "live file still equals the before-state; refuse re-apply "
+            "(fresh human approval required; live unchanged)"
+        )
+    raise OnlyWhenApproveError(
+        "promote_started already recorded for this authorization but live "
+        "file does not match the bound after-state; refuse re-apply "
+        "(fresh human approval required; live unchanged)"
+    )
+
+
+def _reassert_seal_under_promote_lease(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    proposal: Proposal,
+    *,
+    expected_seal_bytes_sha256: str,
+) -> str:
+    """Reload seal under lease; re-assert; return verified bytes digest.
+
+    Closes the authorize-time TOCTOU window: a swap-restore between
+    ``source_hash`` validation and the authorize seal read cannot survive
+    into applied-bind / promote events.
+    """
+    _raw, seal_doc, lease_seal_bytes_sha256 = _read_approval_bound_proposal_seal(
+        workspace
+    )
+    _assert_proposal_matches_approval_bound_seal(
+        proposal, binding, seal_doc=seal_doc
+    )
+    if lease_seal_bytes_sha256 != expected_seal_bytes_sha256.lower():
+        raise OnlyWhenApproveError(
+            "proposal seal changed under promote lease "
+            "(authorize-time digest mismatch); refuse promote"
+        )
+    return lease_seal_bytes_sha256
+
+
+def _promote_under_lease(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    proposal: Proposal,
+    *,
+    now_unix: int,
+    byte_limit: int,
+    expected_seal_bytes_sha256: str,
+) -> str:
+    """Validate, consume via ``promote_started``, mutate, then ``promote_completed``.
+
+    The hash-chained event log is the single source of truth. Receipt files are
+    derived only and never authorize. On failure before ``promote_started``,
+    live remains at the authorized before-state. When ``promote_completed``
+    already exists and live matches the recorded after-state digest, return
+    that digest as an idempotent success acknowledgement. Under the lease,
+    revalidates approval via ``approval_is_valid`` (TTL / chain) and the
+    prepare-recorded local-TTY ``confirm_channel`` pin, then reloads seal file
+    bytes; promote events record that lease-verified bytes digest.
+    """
+    try:
+        with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
+            state_dir = run_state_dir(
+                workspace, contract.campaign_id, contract.run_id
+            )
+            # Re-check approval TTL / chain / local-TTY channel under lease.
+            _require_valid_approval(
+                workspace,
+                contract,
+                now_unix=now_unix,
+                expected_confirm_channel=binding.approval_method,
+            )
+            # Immediately re-read seal under the same lease critical section.
+            verified_seal_bytes_sha256 = _reassert_seal_under_promote_lease(
+                workspace,
+                binding,
+                proposal,
+                expected_seal_bytes_sha256=expected_seal_bytes_sha256,
+            )
+            approval_rec = latest_approval_event(state_dir)
+            if approval_rec is None:
+                raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+            approval_event_hash = str(approval_rec.event_hash)
+
+            started, completed = _find_promote_events_for_auth(
+                state_dir,
+                binding=binding,
+                contract=contract,
+                approval_event_hash=approval_event_hash,
+                verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+            )
+            # Receipt presence/absence never authorizes (ignore orphan receipts).
+
+            if completed is not None:
+                body = completed.body if isinstance(completed.body, dict) else {}
+                after_digest = str(body.get("after_digest", "")).lower()
+                live_now = read_workspace_relpath_bytes(
+                    workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+                )
+                live_digest = _sha256_hex(live_now)
+                if after_digest and live_digest == after_digest:
+                    # Idempotent ack: promote already durable and live matches.
+                    return after_digest
+                raise OnlyWhenApproveError(
+                    "promote already completed for this authorization "
+                    "(chained promote_completed present); refuse replay "
+                    "(live does not match recorded after-state)"
+                )
+
+            if started is not None:
+                body = started.body if isinstance(started.body, dict) else {}
+                return _recover_or_refuse_started_promote(
+                    workspace,
+                    state_dir,
+                    body,
+                    byte_limit=byte_limit,
+                )
+
+            try:
+                assert_proposal_target_path_safe(
+                    workspace, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
+                )
+            except OnlyWhenSnapshotError as exc:
+                raise OnlyWhenApproveError(
+                    f"live budget missing or unsafe at promote: {exc}"
+                ) from exc
+            live_now = read_workspace_relpath_bytes(
+                workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+            )
+            live_digest = _sha256_hex(live_now)
+            promote_parse_failure: OnlyWhenApproveError | None = None
+            try:
+                live_doc = parse_budget_document(
+                    json.loads(live_now.decode("utf-8"))
+                )
+                after_doc = load_budget_document_nofollow(
+                    workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+                )
+            except (
+                OnlyWhenBudgetError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ):
+                # Amount-free: never echo budget/Decimal money via str(exc)/cause.
+                promote_parse_failure = OnlyWhenApproveError(
+                    "budget documents failed validation at promote; "
+                    "refuse promote (live unchanged)"
+                )
+                live_doc = None  # type: ignore[assignment]
+                after_doc = None  # type: ignore[assignment]
+            if promote_parse_failure is not None:
+                raise promote_parse_failure
+
+            # Defense in depth when no promote_started yet.
+            if budget_documents_financially_equal(live_doc, after_doc):
+                raise OnlyWhenApproveError(
+                    "live budget already matches after-state; "
+                    "refuse double promote"
+                )
+            if live_digest != binding.live_input_sha256.lower():
+                raise OnlyWhenApproveError(
+                    "live budget changed since authorize binding; refuse promote"
+                )
+
+            # Read applied once via dirfd O_NOFOLLOW + fstat under this lease.
+            applied_bytes = _read_leaf_bytes_dirfd(
+                workspace,
+                _APPLIED_DIR_PARTS,
+                _APPLIED_OUTPUT_LEAF,
+                byte_limit=byte_limit,
+                label="applied-output",
+            )
+            _validate_applied_bytes(
+                applied_bytes,
+                workspace=workspace,
+                binding=binding,
+                byte_limit=byte_limit,
+            )
+
+            with _snaps._held_dir_walk(
+                workspace,
+                _APPLIED_DIR_PARTS,
+                create=False,
+                label="onlywhen-bind-applied-digest",
+            ) as (applied_fd, _applied_path):
+                # Bind/verify records lease-verified seal bytes digest; an
+                # existing applied-bind with a different seal digest refuses.
+                bound_digest = _bind_or_verify_applied_digest(
+                    applied_fd,
+                    applied_bytes,
+                    workspace=workspace,
+                    binding=binding,
+                    verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+                )
+
+            after_digest = _sha256_hex(applied_bytes)
+            auth_body = _promote_auth_body(
+                binding=binding,
+                contract=contract,
+                approval_event_hash=approval_event_hash,
+                before_digest=binding.live_input_sha256.lower(),
+                after_digest=after_digest,
+                verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+            )
+
+            # Consume BEFORE mutate: durable chained promote_started (fsync'd).
+            EventLog.for_state_dir(state_dir).append(
+                PROMOTE_STARTED_EVENT, dict(auth_body)
+            )
+
+            # Write exactly the validated in-memory bytes (no re-read path).
+            with _snaps._held_dir_walk(
+                workspace,
+                (),
+                create=False,
+                label="onlywhen-promote-live",
+            ) as (root_fd, _root_path):
+                _dirfd_unlink_temp_if_present(root_fd, _PROMOTE_TEMP_LEAF)
+                tmp_label = workspace / _PROMOTE_TEMP_LEAF
+                try:
+                    tmp_fd = _snaps._create_leaf_exclusive(
+                        root_fd, _PROMOTE_TEMP_LEAF, path_label=tmp_label
+                    )
+                except OnlyWhenSnapshotError as exc:
+                    raise OnlyWhenApproveError(
+                        f"cannot create promote temp leaf: {exc}"
+                    ) from exc
+                try:
+                    _write_all_fsync(tmp_fd, applied_bytes)
+                finally:
+                    _snaps._close_quiet(tmp_fd)
+                try:
+                    os.rename(
+                        _PROMOTE_TEMP_LEAF,
+                        DEFAULT_LIVE_BUDGET_RELPATH,
+                        src_dir_fd=root_fd,
+                        dst_dir_fd=root_fd,
+                    )
+                except TypeError as exc:
+                    raise OnlyWhenApproveError(
+                        "dir_fd rename unsupported on this platform (fail closed)"
+                    ) from exc
+                except OSError as exc:
+                    try:
+                        _dirfd_unlink_temp_if_present(root_fd, _PROMOTE_TEMP_LEAF)
+                    except OnlyWhenApproveError:
+                        pass
+                    raise OnlyWhenApproveError(
+                        f"promote rename failed: {exc}"
+                    ) from exc
+                try:
+                    os.fsync(root_fd)
+                except OSError as exc:
+                    raise OnlyWhenApproveError(
+                        f"promote parent-directory fsync failed: {exc}"
+                    ) from exc
+
+            live_after = read_workspace_relpath_bytes(
+                workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+            )
+            if live_after != applied_bytes:
+                raise OnlyWhenApproveError(
+                    "post-promote live bytes differ from validated applied bytes"
+                )
+
+            _append_promote_completed(workspace, state_dir, auth_body)
+            return bound_digest
+    except LeaseError as exc:
+        raise OnlyWhenApproveError(str(exc)) from exc
+
+
+def prepare_budget_approve_binding(
+    workspace: Path | str,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+    patch: TypedBudgetPatch | None = None,
+    contract_relpath: str = DEFAULT_CONTRACT_RELPATH,
+    live_budget_relpath: str = DEFAULT_LIVE_BUDGET_RELPATH,
+    python_executable: str | None = None,
+) -> BudgetApproveBinding:
+    """Write pinned contract + patch + reviewed executor; return approve binding.
+
+    Non-destructive to the live ``budget.json``: copies before-state into the
+    pinned input capture only after digest and financial checks succeed. Never
+    moves, unlinks, or replaces the live target. Does **not** call approve and
+    does **not** mark Activity verified.
+    """
+    _assert_pinned_relpath(
+        contract_relpath, DEFAULT_CONTRACT_RELPATH, label="contract_relpath"
+    )
+    _assert_pinned_relpath(
+        live_budget_relpath, DEFAULT_LIVE_BUDGET_RELPATH, label="live_budget_relpath"
+    )
+    clock = _require_unix_clock(now_unix)
+
+    if isinstance(proposal, Mapping):
+        prepare_parse_failure: OnlyWhenApproveError | None = None
+        try:
+            parsed = parse_proposal(proposal)
+        except OnlyWhenSchemaError:
+            prepare_parse_failure = OnlyWhenApproveError("invalid proposal")
+        if prepare_parse_failure is not None:
+            raise prepare_parse_failure
+    elif isinstance(proposal, Proposal):
+        parsed = proposal
+    else:
+        raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
+
+    if clock > parsed.expires_at_unix:
+        raise OnlyWhenApproveError(
+            "proposal expired; refuse approve binding (fresh review required)"
+        )
+
+    if parsed.target.path != DEFAULT_LIVE_BUDGET_RELPATH:
+        raise OnlyWhenApproveError(
+            f"proposal target.path is pinned to {DEFAULT_LIVE_BUDGET_RELPATH!r} "
+            f"for first-pack dry integration; got {parsed.target.path!r}"
+        )
+
+    handoff = handoff_subscriptions_limit_patch()
+    patch_mismatch: OnlyWhenApproveError | None = None
+    try:
+        typed = patch if patch is not None else patch_from_proposal(parsed)
+    except OnlyWhenBudgetError:
+        patch_mismatch = OnlyWhenApproveError(
+            "proposal money fields are not a valid typed budget patch"
+        )
+        typed = None  # type: ignore[assignment]
+    if patch_mismatch is not None:
+        raise patch_mismatch
+    if not isinstance(typed, TypedBudgetPatch):
+        raise OnlyWhenApproveError("patch must be a TypedBudgetPatch")
+    if typed != handoff:
+        raise OnlyWhenApproveError(
+            "approve binding is pinned to the handoff subscriptions patch; "
+            "arbitrary TypedBudgetPatch refused"
+        )
+    money_mismatch: OnlyWhenApproveError | None = None
+    try:
+        assert_proposal_matches_patch(parsed, typed)
+    except OnlyWhenBudgetError:
+        money_mismatch = OnlyWhenApproveError(
+            "proposal money fields do not match sealed handoff patch"
+        )
+    if money_mismatch is not None:
+        raise money_mismatch
+
+    try:
+        decision = evaluate_operation(
+            "budget_limit_patch",
+            PolicyResource(
+                resource_id="budget-json",
+                kind=RESOURCE_KIND_BUDGET_FILE,
+            ),
+        )
+    except OnlyWhenPolicyError as exc:
+        raise OnlyWhenApproveError(f"policy evaluation failed: {exc}") from exc
+    if not decision_is_propose_only(decision):
+        raise OnlyWhenApproveError(
+            "budget_limit_patch must remain propose_only until TTY APPROVE"
+        )
+    if decision.decision != DECISION_PROPOSE_ONLY:
+        raise OnlyWhenApproveError(
+            f"budget_limit_patch must be propose_only; got {decision.decision!r}"
+        )
+
+    ws = resolve_workspace(workspace)
+    live_out = ws / DEFAULT_LIVE_BUDGET_RELPATH
+    if live_out.is_symlink():
+        raise OnlyWhenApproveError(
+            f"{DEFAULT_LIVE_BUDGET_RELPATH!r} must not be a symlink"
+        )
+    if not live_out.exists():
+        raise OnlyWhenApproveError(
+            f"live budget {DEFAULT_LIVE_BUDGET_RELPATH!r} must exist before "
+            "prepare (copy from before fixture); prepare never creates it by "
+            "moving/unlinking another file"
+        )
+
+    try:
+        assert_proposal_target_path_safe(
+            ws, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+
+    live_bytes = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    live_digest = _sha256_hex(live_bytes)
+
+    # Finish digest + financial validation BEFORE any capture / binding writes.
+    if live_digest != parsed.target.sha256.lower():
+        raise OnlyWhenApproveError(
+            "proposal.target.sha256 does not match live budget bytes; "
+            "rebind the proposal before generating an approve contract"
+        )
+    budget_parse_failure: OnlyWhenApproveError | None = None
+    try:
+        live_doc = parse_budget_document(json.loads(live_bytes.decode("utf-8")))
+        before_doc = load_budget_document_nofollow(
+            ws, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
+        )
+    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError):
+        # Amount-free: budget parse may echo Decimal money; raise outside except.
+        budget_parse_failure = OnlyWhenApproveError(
+            "budget documents failed validation at prepare; refuse binding"
+        )
+        live_doc = None  # type: ignore[assignment]
+        before_doc = None  # type: ignore[assignment]
+    if budget_parse_failure is not None:
+        raise budget_parse_failure
+    if not budget_documents_financially_equal(live_doc, before_doc):
+        raise OnlyWhenApproveError(
+            "live budget must financially match the before fixture before "
+            "authorization (refuse applying a second time without fresh review)"
+        )
+
+    remaining = parsed.expires_at_unix - clock
+    if remaining < 1:
+        raise OnlyWhenApproveError("proposal expires immediately; refuse binding")
+    ttl_sec = min(3600, remaining)
+
+    python_bin = python_executable or sys.executable
+    if not isinstance(python_bin, str) or not python_bin:
+        raise OnlyWhenApproveError("python_executable must be a non-empty string")
+
+    # Capture is copy-only and idempotent (refuse differing existing capture).
+    _capture_live_input_copy(ws, live_bytes, byte_limit=byte_limit)
+
+    # Re-assert live untouched after capture.
+    after_capture = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    if after_capture != live_bytes:
+        raise OnlyWhenApproveError(
+            "live budget changed during prepare capture (fail closed)"
+        )
+
+    # Write immutable patch + reviewed executor + approval-bound seal + contract.
+    # Seal is under source.roots so TTY approval's source_hash covers it.
+    seal_doc = proposal_seal_document(parsed)
+    seal_digest = proposal_seal_sha256(parsed)
+    seal_doc["proposal_seal_sha256"] = seal_digest
+    _atomic_write_pinned_json(ws, DEFAULT_PATCH_RELPATH, typed.to_dict())
+    _atomic_write_pinned_bytes(
+        ws, DEFAULT_EXECUTOR_RELPATH, _REVIEWED_EXECUTOR_SOURCE.encode("utf-8")
+    )
+    _atomic_write_pinned_json(ws, DEFAULT_PROPOSAL_SEAL_RELPATH, seal_doc)
+    contract_doc = _build_contract_document(
+        python_executable=python_bin,
+        ttl_sec=ttl_sec,
+    )
+    contract_path = _atomic_write_pinned_json(
+        ws, DEFAULT_CONTRACT_RELPATH, contract_doc
+    )
+    contract = load_contract(contract_path)
+
+    # Final integrity: live still present and byte-identical.
+    final_live = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    if final_live != live_bytes:
+        raise OnlyWhenApproveError(
+            "live budget changed during prepare binding writes (fail closed)"
+        )
+
+    auth = AuthorizationReference(
+        schema_version=CURRENT_ONLYWHEN_SCHEMA_VERSION,
+        proposal_id=parsed.proposal_id,
+        proposal_revision=parsed.revision,
+        contract_hash=contract.contract_hash,
+        policy_revision=f"{FIRST_POLICY_PACK_ID}:{FIRST_POLICY_PACK_REVISION}",
+        executor_identity=EXECUTOR_IDENTITY,
+        resource_ids=("budget-json",),
+        expires_at_unix=parsed.expires_at_unix,
+        approval_artifact="approval.json",
+        contract_version=CURRENT_CONTRACT_VERSION,
+    )
+    if not authorization_reference_valid(
+        auth,
+        parsed,
+        contract_hash=contract.contract_hash,
+        now_unix=clock,
+    ):
+        raise OnlyWhenApproveError(
+            "authorization reference failed validity checks at bind time"
+        )
+
+    command = format_tty_approve_command(workspace=ws)
+
+    return BudgetApproveBinding(
+        schema_version=CURRENT_APPROVE_BIND_SCHEMA_VERSION,
+        proposal_id=parsed.proposal_id,
+        proposal_revision=parsed.revision,
+        contract_relpath=DEFAULT_CONTRACT_RELPATH,
+        contract_hash=contract.contract_hash,
+        tty_approve_command=command,
+        approval_method=APPROVAL_METHOD_LOCAL_TTY,
+        human_steps=HUMAN_APPROVE_STEPS,
+        expires_at_unix=parsed.expires_at_unix,
+        executor_identity=EXECUTOR_IDENTITY,
+        live_budget_relpath=DEFAULT_LIVE_BUDGET_RELPATH,
+        live_input_sha256=live_digest,
+        authorization_reference=auth,
+        contract_version=CURRENT_CONTRACT_VERSION,
+        operation=parsed.operation,
+        target_path=parsed.target.path,
+        target_sha256=parsed.target.sha256.lower(),
+        canonical_arguments_sha256=_canonical_arguments_sha256(
+            parsed.canonical_arguments
+        ),
+        proposal_seal_sha256=seal_digest,
+    )
+
+
+def _assert_approval_matches_prepare_channel(
+    approval: Mapping[str, Any],
+    *,
+    expected_confirm_channel: str,
+) -> None:
+    """Fail closed unless settled ``confirm_channel`` equals prepare method.
+
+    OnlyWhen budget run/promote requires interactive local TTY approve
+    (``APPROVAL_METHOD_LOCAL_TTY``). Engine ``approval_is_valid`` also accepts
+    ``remote_human_confirm``; that channel must not authorize this path.
+    Amount-free: refusal text never echoes monetary amounts.
+    """
+    if expected_confirm_channel != APPROVAL_METHOD_LOCAL_TTY:
+        raise OnlyWhenApproveError(
+            "prepare-recorded approval_method is not local TTY; refuse"
+        )
+    channel = approval.get("confirm_channel")
+    if not isinstance(channel, str) or not channel.strip():
+        raise OnlyWhenApproveError(
+            "approval confirm_channel missing; "
+            "OnlyWhen budget path requires local TTY approve"
+        )
+    if channel != expected_confirm_channel:
+        raise OnlyWhenApproveError(
+            "approval confirm_channel does not match prepare-recorded "
+            "local TTY method; OnlyWhen budget path refuses non-TTY approve"
+        )
+
+
+def _require_valid_approval(
+    workspace: Path,
+    contract: Contract,
+    *,
+    now_unix: int,
+    expected_confirm_channel: str,
+) -> dict[str, Any]:
+    """Require a chained, non-expired local-TTY approval for OnlyWhen promote.
+
+    Uses engine ``approval_is_valid`` for TTL/chain/provenance, then pins
+    ``confirm_channel`` to the prepare-recorded local TTY method. Fail-closed:
+    after TTL expiry a human must re-approve. Planted ``approval.json`` without
+    a matching chained event cannot promote. ``remote_human_confirm`` cannot
+    authorize this path.
+    """
+    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    approval = load_approval(state_dir)
+    if approval is None:
+        raise OnlyWhenApproveError(
+            "no approval.json present; human must complete TTY APPROVE first"
+        )
+    # Preserve planted-approval sentence when the chain alone is wrong.
+    ok_chain, chain_reason = approval_matches_latest_event(approval, state_dir)
+    if not ok_chain:
+        raise OnlyWhenApproveError(chain_reason)
+    source_hash, _ = hash_source(
+        workspace, list(contract.source.roots), list(contract.source.excludes)
+    )
+    ok, reason = approval_is_valid(
+        approval,
+        contract,
+        source_hash,
+        now=float(now_unix),
+        state_dir=state_dir,
+    )
+    if not ok:
+        raise OnlyWhenApproveError(reason)
+    _assert_approval_matches_prepare_channel(
+        approval, expected_confirm_channel=expected_confirm_channel
+    )
+    return approval
+
+
+def _parse_proposal_arg(
+    proposal: Proposal | Mapping[str, Any],
+) -> Proposal:
+    if isinstance(proposal, Mapping):
+        parse_failure: OnlyWhenApproveError | None = None
+        try:
+            return parse_proposal(proposal)
+        except OnlyWhenSchemaError:
+            # Amount-free: schema errors may echo money literals.
+            parse_failure = OnlyWhenApproveError("invalid proposal")
+        if parse_failure is not None:
+            raise parse_failure
+    if isinstance(proposal, Proposal):
+        return proposal
+    raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
+
+
+def _canonical_arguments_sha256(args: Mapping[str, str]) -> str:
+    """Digest of sealed proposal money/category/currency map (no raw amounts)."""
+    return sha256_bytes(canonical_json_bytes(dict(args)))
+
+
+def proposal_seal_document(proposal: Proposal) -> dict[str, Any]:
+    """Approval-bound seal fields for one proposal revision (amount-free).
+
+    Digests only — never embeds raw monetary amounts. Written under contract
+    source roots at prepare so TTY approval's ``source_hash`` covers it.
+    """
+    if not isinstance(proposal, Proposal):
+        raise OnlyWhenApproveError("proposal must be a Proposal")
+    args_digest = _canonical_arguments_sha256(proposal.canonical_arguments)
+    return {
+        "schema_kind": SCHEMA_KIND_PROPOSAL_SEAL,
+        "schema_version": CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION,
+        "proposal_id": proposal.proposal_id,
+        "proposal_revision": proposal.revision,
+        "contract_version": proposal.contract_version,
+        "operation": proposal.operation,
+        "target_path": proposal.target.path,
+        "target_sha256": proposal.target.sha256.lower(),
+        "canonical_arguments_sha256": args_digest,
+    }
+
+
+def proposal_seal_sha256(proposal: Proposal) -> str:
+    """Canonical digest of ``proposal_seal_document`` (approval-bound)."""
+    return sha256_bytes(canonical_json_bytes(proposal_seal_document(proposal)))
+
+
+def _read_approval_bound_proposal_seal(
+    workspace: Path,
+) -> tuple[bytes, dict[str, Any], str]:
+    """Read seal bytes once; return ``(raw, doc, sha256(raw))``.
+
+    Assert and audit digests must both derive from this single read so a
+    swap-restore between parse and record cannot diverge.
+    """
+    try:
+        raw = read_workspace_relpath_bytes(
+            workspace,
+            DEFAULT_PROPOSAL_SEAL_RELPATH,
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenApproveError(
+            f"approval-bound proposal seal unreadable: {exc}"
+        ) from exc
+    bytes_digest = _sha256_hex(raw)
+    load_failure: OnlyWhenApproveError | None = None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        load_failure = OnlyWhenApproveError(
+            "approval-bound proposal seal is not valid JSON"
+        )
+        doc = None
+    if load_failure is not None:
+        raise load_failure
+    if not isinstance(doc, dict):
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal must be a JSON object"
+        )
+    if doc.get("schema_kind") != SCHEMA_KIND_PROPOSAL_SEAL:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal schema_kind mismatch"
+        )
+    if doc.get("schema_version") != CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal schema_version mismatch"
+        )
+    return raw, doc, bytes_digest
+
+
+def _assert_proposal_matches_approval_bound_seal(
+    parsed: Proposal,
+    binding: BudgetApproveBinding,
+    *,
+    seal_doc: Mapping[str, Any],
+) -> str:
+    """Compare caller proposal to the approval-bound seal (amount-free).
+
+    The seal document derived from the single read of seal *bytes* (under
+    contract source roots, covered by approval ``source_hash``) is
+    authoritative — not the caller-supplied ``BudgetApproveBinding`` fields
+    alone. Returns the embedded canonical ``proposal_seal_sha256`` field from
+    ``seal_doc`` after checks. Failures never echo money literals and never
+    set ``__cause__`` / ``__context__``.
+    """
+    if binding.proposal_id != parsed.proposal_id:
+        raise OnlyWhenApproveError("binding proposal_id mismatch")
+    if binding.proposal_revision != parsed.revision:
+        raise OnlyWhenApproveError(
+            "binding proposal_revision mismatch; revision bump requires fresh review"
+        )
+
+    expected = proposal_seal_document(parsed)
+    seal_digest = proposal_seal_sha256(parsed)
+    disk_digest = str(seal_doc.get("proposal_seal_sha256", "")).lower()
+    if not disk_digest:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal missing proposal_seal_sha256"
+        )
+
+    # Field-level checks against the approval-bound disk seal (not binding).
+    if expected["proposal_id"] != seal_doc.get("proposal_id"):
+        raise OnlyWhenApproveError(
+            "proposal_id does not match sealed approved proposal"
+        )
+    if expected["proposal_revision"] != seal_doc.get("proposal_revision"):
+        raise OnlyWhenApproveError(
+            "proposal_revision does not match sealed approved proposal"
+        )
+    if expected["contract_version"] != seal_doc.get("contract_version"):
+        raise OnlyWhenApproveError(
+            "proposal contract_version does not match sealed approved proposal"
+        )
+    if expected["operation"] != seal_doc.get("operation"):
+        raise OnlyWhenApproveError(
+            "proposal operation does not match sealed approved proposal"
+        )
+    if expected["target_path"] != seal_doc.get("target_path"):
+        raise OnlyWhenApproveError(
+            "proposal target.path does not match sealed approved proposal"
+        )
+    if expected["target_sha256"] != str(seal_doc.get("target_sha256", "")).lower():
+        raise OnlyWhenApproveError(
+            "proposal target.sha256 does not match sealed approved proposal"
+        )
+    if expected["canonical_arguments_sha256"] != str(
+        seal_doc.get("canonical_arguments_sha256", "")
+    ).lower():
+        raise OnlyWhenApproveError(
+            "proposal money fields do not match sealed approved proposal"
+        )
+
+    # Full digest must match disk (covers combined rewrites).
+    if seal_digest != disk_digest:
+        raise OnlyWhenApproveError(
+            "proposal does not match approval-bound proposal seal; refuse execution"
+        )
+
+    # Binding seal claim must also equal the approval-bound digest (forge refuse).
+    if binding.proposal_seal_sha256.lower() != disk_digest:
+        raise OnlyWhenApproveError(
+            "binding proposal seal does not match approval-bound seal; "
+            "refuse forged binding"
+        )
+    return disk_digest
+
+
+def _authorize_binding_context(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+) -> tuple[Path, Contract, Path, Proposal, int, str]:
+    """Shared auth gate for run and promote-only resume (no new approval).
+
+    Requires a chained, non-expired approval whose ``confirm_channel`` matches
+    the prepare-recorded local TTY method (engine ``approval_is_valid`` plus
+    ``_assert_approval_matches_prepare_channel``). Returns
+    ``verified_seal_bytes_sha256`` — digest of the seal file bytes read exactly
+    once for this authorization (assert + audit identity).
+    """
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
+    clock = _require_unix_clock(now_unix)
+    parsed = _parse_proposal_arg(proposal)
+
+    if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
+        raise OnlyWhenApproveError("proposal/binding expired; refuse execution")
+
+    if not authorization_reference_valid(
+        binding.authorization_reference,
+        parsed,
+        contract_hash=binding.contract_hash,
+        now_unix=clock,
+    ):
+        raise OnlyWhenApproveError(
+            "authorization reference no longer valid for this proposal/contract"
+        )
+
+    ws = resolve_workspace(workspace)
+    contract_path = ws / DEFAULT_CONTRACT_RELPATH
+    if not contract_path.is_file():
+        raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
+    contract = load_contract(contract_path)
+    if contract.contract_hash != binding.contract_hash:
+        raise OnlyWhenApproveError(
+            "contract hash changed since binding; refuse stale authorization"
+        )
+    # Approval binds contract_hash + source_hash; seal lives under source roots.
+    # Pin confirm_channel to prepare-recorded local TTY (not remote confirm).
+    _require_valid_approval(
+        ws,
+        contract,
+        now_unix=clock,
+        expected_confirm_channel=binding.approval_method,
+    )
+    # Single read: assert + recorded audit digest both come from these bytes.
+    _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
+        _read_approval_bound_proposal_seal(ws)
+    )
+    _assert_proposal_matches_approval_bound_seal(
+        parsed, binding, seal_doc=seal_doc
+    )
+    return ws, contract, contract_path, parsed, clock, verified_seal_bytes_sha256
+
+
+def _ensure_contract_postflight(
+    workspace: Path,
+    contract: Contract,
+    contract_path: Path,
+) -> None:
+    """Run contract postflight when phase is completed; honor postflighted."""
+    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    state = load_state(state_dir)
+    phase = state.get("phase")
+    if phase == "postflighted":
+        return
+    if phase != "completed":
+        raise OnlyWhenApproveError(
+            f"promote requires completed or postflighted run; phase={phase!r}"
+        )
+    try:
+        postflight(contract_path=contract_path, workspace=workspace)
+    except PostflightError as exc:
+        raise OnlyWhenApproveError(f"contract postflight refused: {exc}") from exc
+
+
+def _assert_before_fixture_untouched(
+    workspace: Path, *, byte_limit: int
+) -> None:
+    before_path = workspace / DEFAULT_BUDGET_BEFORE_RELPATH
+    if not before_path.is_file():
+        return
+    before_doc = load_budget_document_nofollow(
+        workspace, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
+    )
+    if (
+        before_doc.planned_annual_total_eur
+        != handoff_subscriptions_limit_patch().planned_annual_total_eur_before
+    ):
+        raise OnlyWhenApproveError(
+            "before fixture mutated during authorized run (fail closed)"
+        )
+
+
+def _finalize_promoted_result(
+    *,
+    parsed: Proposal,
+    binding: BudgetApproveBinding,
+    workspace: Path,
+    byte_limit: int,
+    preflight_ok: bool,
+    run_ok: bool,
+) -> AuthorizedRunResult:
+    finalize_parse_failure: OnlyWhenApproveError | None = None
+    try:
+        live_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+        )
+        after_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except OnlyWhenBudgetError:
+        # Amount-free: never echo budget/Decimal money via str(exc)/cause.
+        finalize_parse_failure = OnlyWhenApproveError(
+            "budget documents failed validation after promote; refuse result"
+        )
+        live_doc = None  # type: ignore[assignment]
+        after_doc = None  # type: ignore[assignment]
+    if finalize_parse_failure is not None:
+        raise finalize_parse_failure
+    if not budget_documents_financially_equal(live_doc, after_doc):
+        raise OnlyWhenApproveError(
+            "authorized promote completed but live budget does not financially "
+            "match expected after document"
+        )
+    _assert_before_fixture_untouched(workspace, byte_limit=byte_limit)
+    return AuthorizedRunResult(
+        schema_version=CURRENT_APPROVE_BIND_SCHEMA_VERSION,
+        proposal_id=parsed.proposal_id,
+        contract_hash=binding.contract_hash,
+        live_budget_relpath=DEFAULT_LIVE_BUDGET_RELPATH,
+        matches_expected_after=True,
+        preflight_ok=preflight_ok,
+        run_ok=run_ok,
+        promoted=True,
+        contract_version=CURRENT_CONTRACT_VERSION,
+    )
+
+
+def run_budget_patch_after_approval(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> AuthorizedRunResult:
+    """Run ``preflight`` → ``run`` → ``postflight``, then promote under lease.
+
+    Never calls ``approve``. Never types ``APPROVE``. Planted ``approval.json``
+    without a matching chained event cannot launch. Settled approval must also
+    pass the local-TTY ``confirm_channel`` pin (``remote_human_confirm``
+    cannot authorize). Live ``budget.json`` is replaced only after postflight
+    and under-lease validation of the exact applied bytes (no re-read path).
+    """
+    (
+        ws,
+        contract,
+        contract_path,
+        parsed,
+        clock,
+        verified_seal_bytes_sha256,
+    ) = _authorize_binding_context(
+        workspace, binding, proposal, now_unix=now_unix
+    )
+
+    # Live must still be the authorized before-state before run/promote.
+    live_before_run = read_workspace_relpath_bytes(
+        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+    )
+    if _sha256_hex(live_before_run) != binding.live_input_sha256.lower():
+        raise OnlyWhenApproveError(
+            "live budget no longer matches authorized input digest; refuse run"
+        )
+
+    try:
+        preflight(contract_path=contract_path, workspace=ws, now=float(clock))
+        run_contract(contract_path=contract_path, workspace=ws, now=float(clock))
+    except (PreflightError, ApprovalError) as exc:
+        raise OnlyWhenApproveError(str(exc)) from exc
+
+    # Contract postflight (json_equals / source_unchanged) before any live replace.
+    _ensure_contract_postflight(ws, contract, contract_path)
+
+    # Promote: dirfd read → validate → bind → write exact validated bytes.
+    _promote_under_lease(
+        ws,
+        binding,
+        contract,
+        parsed,
+        now_unix=clock,
+        byte_limit=byte_limit,
+        expected_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
+
+    return _finalize_promoted_result(
+        parsed=parsed,
+        binding=binding,
+        workspace=ws,
+        byte_limit=byte_limit,
+        preflight_ok=True,
+        run_ok=True,
+    )
+
+
+def promote_authorized_budget_patch(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    proposal: Proposal | Mapping[str, Any],
+    *,
+    now_unix: int,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
+) -> AuthorizedRunResult:
+    """Promote-only resume after ``run`` reached ``completed`` / ``postflighted``.
+
+    Needs no new approval document, but the existing approval must still pass
+    ``approval_is_valid`` (TTL / chain) and the local-TTY ``confirm_channel``
+    pin (``_assert_approval_matches_prepare_channel`` under lease via
+    ``_require_valid_approval``). Consume-once is event-log gated: refuses
+    when a chained ``promote_completed`` already exists and live diverges from
+    the recorded after-state (including after a live-file revert). When live
+    already matches that after-state digest, resume is an idempotent success.
+    Re-verifies under lease that the approved run completed, the applied bytes
+    match the bound digest, and the live file still equals the authorized
+    before digest when a fresh promote is still required.
+    """
+    (
+        ws,
+        contract,
+        contract_path,
+        parsed,
+        clock,
+        verified_seal_bytes_sha256,
+    ) = _authorize_binding_context(
+        workspace, binding, proposal, now_unix=now_unix
+    )
+
+    state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    state = load_state(state_dir)
+    phase = state.get("phase")
+    if phase not in {"completed", "postflighted"}:
+        raise OnlyWhenApproveError(
+            f"promote resume requires completed or postflighted run; "
+            f"phase={phase!r}"
+        )
+
+    # Honor or run contract postflight before promote.
+    _ensure_contract_postflight(ws, contract, contract_path)
+
+    # Under lease: TTL/chain + local-TTY channel + consume-once + validate + write.
+    _promote_under_lease(
+        ws,
+        binding,
+        contract,
+        parsed,
+        now_unix=clock,
+        byte_limit=byte_limit,
+        expected_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
+
+    return _finalize_promoted_result(
+        parsed=parsed,
+        binding=binding,
+        workspace=ws,
+        byte_limit=byte_limit,
+        preflight_ok=True,
+        run_ok=True,
+    )
