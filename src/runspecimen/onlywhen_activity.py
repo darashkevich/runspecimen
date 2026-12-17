@@ -18,6 +18,10 @@ No model calls. No network. Never types ``APPROVE`` or passes
 ``--human-invoked``. Does not weaken TTY approve, the read-only dashboard, or
 protected-mode coverage refusals. Disk writers (if any) stay pinned under the
 run state dir; this module does not mutate the live budget.
+
+Amount-free refusals: when wrapping budget / schema / approve parse failures,
+raise outside ``except`` with fixed messages — never ``str(exc)`` / ``from exc``
+so Decimal money and proposal literals cannot re-echo via ``__cause__``.
 """
 
 from __future__ import annotations
@@ -244,10 +248,14 @@ __all__ = [
 
 def _parse_proposal_arg(proposal: Proposal | Mapping[str, Any]) -> Proposal:
     if isinstance(proposal, Mapping):
+        parse_failure: OnlyWhenActivityError | None = None
         try:
             return parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            raise OnlyWhenActivityError(f"invalid proposal: {exc}") from exc
+        except OnlyWhenSchemaError:
+            # Amount-free: schema errors may echo money literals.
+            parse_failure = OnlyWhenActivityError("invalid proposal")
+        if parse_failure is not None:
+            raise parse_failure
     if isinstance(proposal, Proposal):
         return proposal
     raise OnlyWhenActivityError("proposal must be a Proposal or mapping")
@@ -308,8 +316,9 @@ def _base_view(
         raise OnlyWhenActivityError(
             "verified Activity can only be minted by verify_and_seal_budget_activity"
         )
+    view_failure: OnlyWhenActivityError | None = None
     try:
-        return ActivityView(
+        view = ActivityView(
             schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
             proposal_id=proposal_id,
             state=state,
@@ -321,8 +330,15 @@ def _base_view(
             campaign_id=campaign_id,
             run_id=run_id,
         )
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenActivityError(str(exc)) from exc
+    except OnlyWhenBudgetError:
+        # Amount-free: ActivityView / budget invariants may echo Decimal money.
+        view_failure = OnlyWhenActivityError(
+            "Activity view construction refused"
+        )
+        view = None  # type: ignore[assignment]
+    if view_failure is not None:
+        raise view_failure
+    return view
 
 
 def activity_proposed(
@@ -443,6 +459,7 @@ def activity_executed(
         run_id=DEFAULT_RUN_ID,
     )
     # Attach promote hash via replace-safe construction fields.
+    executed_failure: OnlyWhenActivityError | None = None
     try:
         view = ActivityView(
             schema_version=view.schema_version,
@@ -457,8 +474,14 @@ def activity_executed(
             run_id=view.run_id,
             promote_completed_event_hash=promote_completed_event_hash.lower(),
         )
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenActivityError(str(exc)) from exc
+    except OnlyWhenBudgetError:
+        # Amount-free: never echo budget/Decimal money via str(exc)/cause.
+        executed_failure = OnlyWhenActivityError(
+            "executed Activity view construction refused"
+        )
+        view = None  # type: ignore[assignment]
+    if executed_failure is not None:
+        raise executed_failure
     if previous is not None:
         transition_record(previous, view)
     return view
@@ -534,6 +557,7 @@ def _load_pinned_contract_nofollow(
     dir_parts = parts[:-1]
     leaf = parts[-1]
     limit = min(byte_limit, MAX_CONTRACT_BYTES)
+    read_failure: OnlyWhenActivityError | None = None
     try:
         payload = _approve._read_leaf_bytes_dirfd(
             workspace,
@@ -542,26 +566,46 @@ def _load_pinned_contract_nofollow(
             byte_limit=limit,
             label="outcome-check-contract",
         )
-    except OnlyWhenApproveError as exc:
-        raise OnlyWhenActivityError(f"pinned contract unreadable: {exc}") from exc
+    except OnlyWhenApproveError:
+        # Amount-free: never echo nested approve/budget text via cause.
+        read_failure = OnlyWhenActivityError(
+            "pinned contract missing or unreadable; prepare binding first"
+        )
+        payload = b""
+    if read_failure is not None:
+        raise read_failure
     if len(payload) > MAX_CONTRACT_BYTES:
         raise OnlyWhenActivityError(
             f"pinned contract exceeds max size {MAX_CONTRACT_BYTES} bytes"
         )
+    json_failure: OnlyWhenActivityError | None = None
     try:
         text = payload.decode("utf-8")
         data = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise OnlyWhenActivityError(f"pinned contract JSON invalid: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        json_failure = OnlyWhenActivityError(
+            "pinned contract JSON invalid; refuse Outcome Check"
+        )
+        data = None  # type: ignore[assignment]
+    if json_failure is not None:
+        raise json_failure
     if not isinstance(data, dict):
         raise OnlyWhenActivityError("pinned contract must be a JSON object")
     contract_path = workspace.joinpath(*parts)
+    parse_failure: OnlyWhenActivityError | None = None
     try:
-        return parse_contract(
+        parsed_contract = parse_contract(
             data, path=contract_path, contract_hash=sha256_bytes(payload)
         )
-    except ContractError as exc:
-        raise OnlyWhenActivityError(f"pinned contract refused: {exc}") from exc
+    except ContractError:
+        # Amount-free: contract errors may echo expected_effects money.
+        parse_failure = OnlyWhenActivityError(
+            "pinned contract refused; refuse Outcome Check"
+        )
+        parsed_contract = None  # type: ignore[assignment]
+    if parse_failure is not None:
+        raise parse_failure
+    return parsed_contract
 
 
 def _live_matches_promote_after(
@@ -746,13 +790,14 @@ def _recheck_live_after_under_lease(
                 json.JSONDecodeError,
                 UnicodeDecodeError,
                 OnlyWhenApproveError,
-            ) as exc:
-                return False, f"live re-check parse failed: {exc}"
+            ):
+                # Amount-free: reason strings must not echo Decimal money.
+                return False, "live re-check parse failed; refuse Outcome Check"
             if not budget_documents_financially_equal(live_doc, after_doc):
                 return False, "live no longer financially equals after fixture"
             return True, None
-    except (LeaseError, OnlyWhenApproveError, OnlyWhenSnapshotError) as exc:
-        return False, str(exc)
+    except (LeaseError, OnlyWhenApproveError, OnlyWhenSnapshotError):
+        return False, "Outcome Check live re-check refused"
 
 
 def verify_and_seal_budget_activity(
@@ -794,23 +839,37 @@ def verify_and_seal_budget_activity(
         )
 
     ws = resolve_workspace(workspace)
+    contract_failure: OnlyWhenActivityError | None = None
     try:
         contract = _load_pinned_contract_nofollow(ws, byte_limit=byte_limit)
-    except OnlyWhenActivityError as exc:
-        raise OnlyWhenActivityError(
+    except OnlyWhenActivityError:
+        # Amount-free: raise outside except (loader messages are fixed too).
+        contract_failure = OnlyWhenActivityError(
             "pinned contract missing or unreadable; prepare binding first"
-        ) from exc
+        )
+        contract = None  # type: ignore[assignment]
+    if contract_failure is not None:
+        raise contract_failure
     if contract.contract_hash != binding.contract_hash:
         raise OnlyWhenActivityError(
             "contract hash changed since binding; refuse Outcome Check"
         )
 
+    lookup_failure: OnlyWhenActivityError | None = None
     try:
         started, completed = lookup_promote_events_for_binding(
             ws, binding, now_unix=now_unix
         )
-    except OnlyWhenApproveError as exc:
-        raise OnlyWhenActivityError(str(exc)) from exc
+    except OnlyWhenApproveError:
+        # Amount-free: approve refusals may echo nested budget/Decimal money.
+        lookup_failure = OnlyWhenActivityError(
+            "Outcome Check approval/promote lookup refused; "
+            "require local tty approval and promote trail"
+        )
+        started = None  # type: ignore[assignment]
+        completed = None  # type: ignore[assignment]
+    if lookup_failure is not None:
+        raise lookup_failure
 
     if started is None and completed is None:
         raise OnlyWhenActivityError(
@@ -851,12 +910,19 @@ def verify_and_seal_budget_activity(
     # Re-read seal bytes and require promote trail matches that digest (same
     # lease-verified identity promote recorded). Closes a mid-verify seal swap
     # between lookup and mint; never seals verified on mismatch.
+    seal_failure: OnlyWhenActivityError | None = None
     try:
         _seal_raw, _seal_doc, seal_bytes_sha256 = (
             _approve._read_approval_bound_proposal_seal(ws)
         )
-    except OnlyWhenApproveError as exc:
-        raise OnlyWhenActivityError(str(exc)) from exc
+    except OnlyWhenApproveError:
+        # Amount-free: seal/approve errors must not re-echo via cause.
+        seal_failure = OnlyWhenActivityError(
+            "proposal seal unreadable at Outcome Check; refuse verify"
+        )
+        seal_bytes_sha256 = ""
+    if seal_failure is not None:
+        raise seal_failure
     for label, body in (
         ("promote_started", started_body),
         ("promote_completed", completed_body),
@@ -869,6 +935,7 @@ def verify_and_seal_budget_activity(
             )
 
     # Live after-state must match the expected fixture (executed side effect).
+    budget_failure: OnlyWhenActivityError | None = None
     try:
         live_doc = load_budget_document_nofollow(
             ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
@@ -876,8 +943,15 @@ def verify_and_seal_budget_activity(
         after_doc = load_budget_document_nofollow(
             ws, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
         )
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenActivityError(str(exc)) from exc
+    except OnlyWhenBudgetError:
+        # Amount-free: never echo budget/Decimal money via str(exc)/cause.
+        budget_failure = OnlyWhenActivityError(
+            "budget documents failed validation at Outcome Check; refuse verify"
+        )
+        live_doc = None  # type: ignore[assignment]
+        after_doc = None  # type: ignore[assignment]
+    if budget_failure is not None:
+        raise budget_failure
     if not budget_documents_financially_equal(live_doc, after_doc):
         return activity_executed(
             binding,
@@ -947,10 +1021,17 @@ def verify_and_seal_budget_activity(
         run_id=contract.run_id,
         contract_version=binding.contract_version,
     )
+    seal_view_failure: OnlyWhenActivityError | None = None
     try:
         sealed = _activity_view_from_live_outcome_check(live_success)
-    except OnlyWhenBudgetError as exc:
-        raise OnlyWhenActivityError(str(exc)) from exc
+    except OnlyWhenBudgetError:
+        # Amount-free: never echo budget/Decimal money via str(exc)/cause.
+        seal_view_failure = OnlyWhenActivityError(
+            "live Outcome Check succeeded but Activity failed to seal verified"
+        )
+        sealed = None  # type: ignore[assignment]
+    if seal_view_failure is not None:
+        raise seal_view_failure
 
     if not activity_state_is_verified(sealed):
         raise OnlyWhenActivityError(
