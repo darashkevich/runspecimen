@@ -29,6 +29,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -93,7 +94,9 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     _assert_approval_matches_prepare_channel,
     _atomic_write_pinned_bytes,
     _canonical_arguments_sha256,
+    _finalize_promoted_result,
     _find_promote_events_for_auth,
+    _validate_applied_bytes,
     _write_derived_promote_receipt,
     format_tty_approve_command,
     lookup_promote_events_for_binding,
@@ -208,11 +211,59 @@ class _OnlyWhenApproveWorkspace(unittest.TestCase):
         for amount in leak_amounts:
             self.assertNotIn(amount, "".join(traceback.format_exception_only(type(exc), exc)))
 
+    def _assert_no_input_digit_runs(
+        self, exc: BaseException, *markers: str
+    ) -> None:
+        """Fail if any digit run from *markers* appears in the exception chain."""
+        texts: list[str] = []
+        stack: list[BaseException | None] = [exc]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur is None or id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            texts.append(str(cur))
+            texts.append(repr(cur))
+            stack.append(cur.__cause__)
+            stack.append(cur.__context__)
+        blob = "\n".join(texts)
+        for marker in markers:
+            self.assertNotIn(marker, blob)
+            for run in re.findall(r"\d+", marker):
+                if len(run) < 3:
+                    continue
+                self.assertNotIn(
+                    run,
+                    blob,
+                    msg=f"digit run {run!r} from marker {marker!r} leaked",
+                )
+
+    def _write_subcent_budget_fixture(self, relpath: str, marker: str) -> None:
+        """Overwrite a workspace budget fixture with a sub-cent annual total."""
+        path = self.ws / relpath
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["planned_annual_total_eur"] = marker
+        path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
     def _unique_live_bytes(self) -> bytes:
         """Financially equal to before, with a unique notes marker."""
         doc = json.loads(self.live_bytes.decode("utf-8"))
         doc["notes"] = "UNIQUE_MARKER_OW_M1_07_DO_NOT_LOSE"
         return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+
+    def _approve_run_stop_before_promote(self, binding, proposal):
+        """Approve + preflight + run only (phase=completed; live still before)."""
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        self.assertTrue((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).is_file())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
 
 class OnlyWhenApproveCommandTests(_OnlyWhenApproveWorkspace):
@@ -1078,19 +1129,6 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
 
 
 class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
-    def _approve_run_stop_before_promote(self, binding, proposal):
-        """Approve + preflight + run only (phase=completed; live still before)."""
-        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
-        approve(self.ws, contract_path, now=float(NOW_UNIX))
-        preflight(
-            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
-        )
-        run_contract(
-            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
-        )
-        self.assertTrue((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).is_file())
-        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
-
     def test_live_edited_between_approval_and_promote_refused(self) -> None:
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
@@ -1783,6 +1821,105 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
         finally:
             if not hasattr(os, "O_NOFOLLOW"):
                 os.O_NOFOLLOW = saved  # type: ignore[attr-defined]
+
+
+class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
+    """Budget-parse wraps must not re-echo Decimal money (P2 / #134)."""
+
+    SUBCENT_MARKER = "1205.001"
+
+    def test_prepare_refuses_subcent_before_amount_free(self) -> None:
+        self._write_subcent_budget_fixture(
+            DEFAULT_BUDGET_BEFORE_RELPATH, self.SUBCENT_MARKER
+        )
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=NOW_UNIX
+            )
+        self.assertIn("validation at prepare", str(ctx.exception).lower())
+        self._assert_no_input_digit_runs(ctx.exception, self.SUBCENT_MARKER)
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_validate_applied_refuses_subcent_after_amount_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._write_subcent_budget_fixture(
+            DEFAULT_BUDGET_AFTER_RELPATH, self.SUBCENT_MARKER
+        )
+        applied = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            _validate_applied_bytes(
+                applied, workspace=self.ws, binding=binding, byte_limit=1_000_000
+            )
+        self.assertIn("applied output failed validation", str(ctx.exception).lower())
+        self._assert_no_input_digit_runs(ctx.exception, self.SUBCENT_MARKER)
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_promote_refuses_subcent_after_amount_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        self._write_subcent_budget_fixture(
+            DEFAULT_BUDGET_AFTER_RELPATH, self.SUBCENT_MARKER
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("validation at promote", str(ctx.exception).lower())
+        self._assert_no_input_digit_runs(ctx.exception, self.SUBCENT_MARKER)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_finalize_refuses_subcent_after_amount_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self._write_subcent_budget_fixture(
+            DEFAULT_BUDGET_AFTER_RELPATH, self.SUBCENT_MARKER
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            _finalize_promoted_result(
+                parsed=proposal,
+                binding=binding,
+                workspace=self.ws,
+                byte_limit=1_000_000,
+                preflight_ok=True,
+                run_ok=True,
+            )
+        self.assertIn("validation after promote", str(ctx.exception).lower())
+        self._assert_no_input_digit_runs(ctx.exception, self.SUBCENT_MARKER)
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_run_refuses_subcent_after_amount_free(self) -> None:
+        """End-to-end: sub-cent after fixture must not leak via run/promote wrap."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        self._write_subcent_budget_fixture(
+            DEFAULT_BUDGET_AFTER_RELPATH, self.SUBCENT_MARKER
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_no_input_digit_runs(ctx.exception, self.SUBCENT_MARKER)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
 
 if __name__ == "__main__":

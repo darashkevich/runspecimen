@@ -23,6 +23,7 @@ import json
 import shutil
 import sys
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -119,6 +120,19 @@ def _sha256_file(path: Path) -> str:
 
 
 class _OnlyWhenActivityWorkspace(unittest.TestCase):
+    def _assert_amount_free_exception(self, exc: BaseException) -> None:
+        """Refuse amount-bearing exception text / cause / context (#134 pattern)."""
+        leak_amounts = ("99.00", "35.00", "40.00", "1200.00", "1205.00", "12.00")
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        for amount in leak_amounts:
+            self.assertNotIn(amount, str(exc))
+        for amount in leak_amounts:
+            self.assertNotIn(
+                amount,
+                "".join(traceback.format_exception_only(type(exc), exc)),
+            )
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -288,9 +302,30 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
                 run_id=DEFAULT_RUN_ID,
             )
         self.assertIn("live", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
         self.assertNotIn("OutcomeCheckSuccess", budget_mod.__all__)
         self.assertNotIn(
             "activity_view_from_outcome_check_success", budget_mod.__all__
+        )
+
+    def test_verify_budget_parse_refuse_is_amount_free(self) -> None:
+        """Corrupt live budget after promote: Outcome Check refuse stays amount-free."""
+        proposal, binding = self._prepare_approve_and_promote()
+        # Plant amount-bearing invalid JSON that budget parse would echo if re-wrapped.
+        self.live_path.write_text(
+            '{"schema_kind":"onlywhen.budget","schema_version":1,'
+            '"currency":"EUR","notes":"leak 99.00 and 35.00",'
+            '"categories":[]}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"budget|outcome check|refuse|validation",
         )
 
     def test_derive_executed_after_promote_without_verify(self) -> None:
@@ -369,6 +404,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             str(ctx.exception).lower(),
             r"approval|promote|outcome check",
         )
+        self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_verify_orphan_promote_completed_is_outcome_unknown(self) -> None:
@@ -577,6 +613,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             str(ctx.exception).lower(),
             r"promote_started|promote_completed|outcome check",
         )
+        self._assert_amount_free_exception(ctx.exception)
         self.assertFalse(
             activity_state_is_verified(
                 activity_executed(binding, promote_completed_event_hash="a" * 64)
