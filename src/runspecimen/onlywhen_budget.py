@@ -21,6 +21,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
@@ -45,6 +46,9 @@ from runspecimen.onlywhen_findings import (
     serialize_finding,
 )
 from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
+    _ALIAS_CURRENCY_CODE_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE,
+    _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE,
+    _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
     _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
     _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
 )
@@ -271,6 +275,44 @@ class OnlyWhenBudgetError(RunSpecimenError):
     """Budget proposal / rehearsal refused (fail closed)."""
 
 
+def _budget_visible_text_has_money_surface(text: str) -> bool:
+    """True when *text* carries an explicit / currency-adjacent money surface.
+
+    Uses the same bounded (≤3 non-alnum separator) adjacency rules as merchant
+    aliases. Does **not** join space-separated digit groups without a currency
+    marker, so ``Q4 2026 planning`` is not treated as money. Findings-prose
+    money extraction is intentionally not used here (it space-groups).
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    return (
+        _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc) is not None
+    )
+
+
+def _assert_budget_visible_text(text: Any, label: str) -> str:
+    """Fail-closed gate for rehearsal document notes / category labels.
+
+    Reuses finding user-visible allowlist + claim-skeleton checks. Budget
+    documents have no evidence index, so currency-adjacent / explicit money
+    surfaces are refused (cannot be bound). Space-separated digit groups
+    without a currency marker (``Q4 2026 planning``) are not money. Plain
+    labels such as ``Groceries`` / ``Cafés (Lisboa)`` remain accepted.
+    """
+    value = _require_str(text, label)
+    try:
+        cleaned = assert_user_visible_finding_text(value, label=label)
+    except OnlyWhenFindingError:
+        # Amount-free wrapper: Finding messages may name money figures.
+        raise OnlyWhenBudgetError(
+            f"{label} failed user-visible text validation"
+        ) from None
+    if _budget_visible_text_has_money_surface(cleaned):
+        raise OnlyWhenBudgetError(f"{label} must not contain money figures")
+    return cleaned
+
+
 @dataclass(frozen=True)
 class BudgetCategory:
     """One budget category row (id + label + limit).
@@ -283,6 +325,11 @@ class BudgetCategory:
     limit_eur: Decimal
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "label",
+            _assert_budget_visible_text(self.label, "label"),
+        )
         object.__setattr__(
             self,
             "limit_eur",
@@ -318,6 +365,11 @@ class BudgetDocument:
             _require_limit_or_total_money(
                 self.planned_annual_total_eur, "planned_annual_total_eur"
             ),
+        )
+        object.__setattr__(
+            self,
+            "notes",
+            _assert_budget_visible_text(self.notes, "notes"),
         )
         if not isinstance(self.categories, tuple):
             raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
@@ -1537,7 +1589,9 @@ def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocu
         categories.append(
             BudgetCategory(
                 category_id=cat_id,
-                label=_require_str(item.get("label"), f"categories[{index}].label"),
+                label=_assert_budget_visible_text(
+                    item.get("label"), f"categories[{index}].label"
+                ),
                 limit_eur=_require_money(
                     item.get("limit_eur"), f"categories[{index}].limit_eur"
                 ),
@@ -1550,7 +1604,7 @@ def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocu
             raw.get("planned_annual_total_eur"), "planned_annual_total_eur"
         ),
         categories=tuple(categories),
-        notes=_require_str(raw.get("notes"), "notes"),
+        notes=_assert_budget_visible_text(raw.get("notes"), "notes"),
     )
 
 

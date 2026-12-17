@@ -68,7 +68,14 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     finding_prose_display_lines,
     findings_from_fixture_pack,
     make_finding,
+    render_addend_step_label,
+    render_finding_expression,
+    render_finding_summary,
+    render_finding_title,
+    render_sum_step_label,
     serialize_finding,
+    SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+    TITLE_TEMPLATE_MONTHLY_OBSERVED,
 )
 from runspecimen.onlywhen_schemas import (  # noqa: E402
     CURRENT_CONTRACT_VERSION,
@@ -231,6 +238,115 @@ class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
             parse_budget_document(doc)
         doc = json.loads(BEFORE.read_text(encoding="utf-8"))
         doc["categories"][0]["limit_eur"] = "-35.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_budget_document(doc)
+
+    def test_budget_notes_and_category_labels_user_visible_gates(self) -> None:
+        # P3: rehearsal document notes / category labels are user-visible text.
+        # Plain labels / period notes stay accepted (no space-group money join).
+        # Claim phrases, controls, and currency-adjacent / explicit money refuse.
+        for index, label in enumerate(
+            (
+                "Groceries",
+                "Streaming",
+                "Gym & Fitness",
+                "Cafés (Lisboa)",
+                "Subscriptions",
+                "Kids 2-5 activities",
+                "Room 12 rent split",
+            )
+        ):
+            cat = budget_mod.BudgetCategory(
+                category_id=f"cat-{index}",
+                label=label,
+                limit_eur=Decimal("10.00"),
+            )
+            self.assertEqual(cat.label, label)
+
+        for notes in (
+            "Q4 2026 planning",
+            "Budget for 2027",
+            "Kids 2-5 activities",
+            "Room 12 rent split",
+        ):
+            doc_ok = budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes=notes,
+            )
+            self.assertEqual(doc_ok.notes, notes)
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_claim:
+            budget_mod.BudgetCategory(
+                category_id="bad-claim",
+                label="verified savings",
+                limit_eur=Decimal("10.00"),
+            )
+        self.assertRegex(
+            str(ctx_claim.exception).lower(),
+            r"user-visible text validation|forbidden claim",
+        )
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_nl:
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="line one\nline two",
+            )
+        self.assertRegex(
+            str(ctx_nl.exception).lower(),
+            r"user-visible text validation|disallowed",
+        )
+
+        for money_notes in (
+            "Planned spend €12.00 this month",
+            "saved €12",
+            "€1 200",
+            "1 200 EUR",
+            "12.00 EUR",
+        ):
+            with self.assertRaises(OnlyWhenBudgetError) as ctx_money:
+                budget_mod.BudgetDocument(
+                    schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                    currency="EUR",
+                    planned_annual_total_eur=Decimal("1200.00"),
+                    categories=(
+                        budget_mod.BudgetCategory(
+                            category_id="subscriptions",
+                            label="Subscriptions",
+                            limit_eur=Decimal("35.00"),
+                        ),
+                    ),
+                    notes=money_notes,
+                )
+            self.assertRegex(str(ctx_money.exception).lower(), r"money figure")
+
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["notes"] = "verified savings in notes"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_parse:
+            parse_budget_document(doc)
+        self.assertRegex(
+            str(ctx_parse.exception).lower(),
+            r"user-visible text validation|forbidden claim",
+        )
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["categories"][0]["label"] = "verified savings"
         with self.assertRaises(OnlyWhenBudgetError):
             parse_budget_document(doc)
 
@@ -780,26 +896,71 @@ class OnlyWhenBudgetP1SymlinkSwapTests(unittest.TestCase):
 
 
 class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
-    def _finding_with_last_step(
+    def _renderer_finding(
         self,
         base,
         *,
         finding_id: str,
-        title: str,
-        last_label: str,
-        summary: str = "Observation only.",
+        title: str | None = None,
+        summary: str | None = None,
+        last_label: str | None = None,
+        expression: str | None = None,
     ):
+        """Build a finding; claim fields default to evidence-derived renderers."""
+        title_v = (
+            title
+            if title is not None
+            else render_finding_title(TITLE_TEMPLATE_MONTHLY_OBSERVED, base.evidence)
+        )
+        summary_v = (
+            summary
+            if summary is not None
+            else render_finding_summary(
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, base.evidence
+            )
+        )
         steps = list(base.calculation.steps)
-        last = steps[-1]
-        steps[-1] = CalculationStep(
-            op=last.op,
-            label=last_label,
-            amount=last.amount,
-            currency=last.currency,
-            row_ids=last.row_ids,
+        if last_label is not None:
+            last = steps[-1]
+            steps[-1] = CalculationStep(
+                op=last.op,
+                label=last_label,
+                amount=last.amount,
+                currency=last.currency,
+                row_ids=last.row_ids,
+            )
+        else:
+            # Rebuild step labels through renderers (template-only).
+            rebuilt: list[CalculationStep] = []
+            for step in steps:
+                if step.op == "addend" and len(step.row_ids) == 1:
+                    cite = next(
+                        c for c in base.evidence if c.row_id == step.row_ids[0]
+                    )
+                    label = render_addend_step_label(cite)
+                elif step.op == "sum":
+                    label = render_sum_step_label(base.evidence)
+                else:
+                    label = step.label
+                rebuilt.append(
+                    CalculationStep(
+                        op=step.op,
+                        label=label,
+                        amount=step.amount,
+                        currency=step.currency,
+                        row_ids=step.row_ids,
+                    )
+                )
+            steps = rebuilt
+        expr = (
+            expression
+            if expression is not None
+            else render_finding_expression(
+                base.evidence, amount=base.calculation.result_amount
+            )
         )
         calc = CalculationTrace(
-            expression=base.calculation.expression,
+            expression=expr,
             result_amount=base.calculation.result_amount,
             result_currency=base.calculation.result_currency,
             steps=tuple(steps),
@@ -808,8 +969,8 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             finding_id=finding_id,
             kind=base.kind,
             certainty=base.certainty,
-            title=title,
-            summary=summary,
+            title=title_v,
+            summary=summary_v,
             currency="EUR",
             amount=base.amount,
             evidence=base.evidence,
@@ -817,41 +978,57 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             labels=(LABEL_OBSERVATION,),
         )
 
-    def _plain_finding(
-        self,
-        base,
-        *,
-        finding_id: str,
-        title: str,
-        summary: str = "Observation only.",
-    ):
-        return make_finding(
-            finding_id=finding_id,
-            kind=base.kind,
-            certainty=base.certainty,
-            title=title,
-            summary=summary,
-            currency="EUR",
-            amount=base.amount,
-            evidence=base.evidence,
-            calculation=base.calculation,
-            labels=(LABEL_OBSERVATION,),
+    def test_cross_finding_free_text_step_label_refused(self) -> None:
+        # Template-only: free-text step labels refuse with the exact template gate.
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding(
+                base,
+                finding_id="finding-a-step",
+                last_label="Verified",
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"calculation\.steps\[\d+\]\.label is not an allowed finding template",
+        )
+
+    def test_cross_finding_free_text_title_refused(self) -> None:
+        # Template-only: free-text titles refuse with the exact template gate.
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding(
+                base,
+                finding_id="fb-x",
+                title="savings",
+            )
+        self.assertEqual(
+            str(ctx.exception).lower(),
+            "title is not an allowed finding template",
+        )
+
+    def test_cross_finding_free_text_summary_refused(self) -> None:
+        # Template-only: free-text summary refuses with the exact template gate.
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding(
+                base,
+                finding_id="other-id",
+                summary="savings",
+            )
+        self.assertEqual(
+            str(ctx.exception).lower(),
+            "summary is not an allowed finding template",
         )
 
     def test_cross_finding_verified_savings_refused(self) -> None:
+        # Live surface: finding_id ordered-pair straddle verified→savings
+        # must refuse at build_proposal_card (renderer-built claim fields).
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._finding_with_last_step(
-            base,
-            finding_id="finding-a-step",
-            title="Observation A",
-            last_label="Verified",
-        )
-        finding_b = self._plain_finding(
-            base, finding_id="savings", title="Observation B"
-        )
+        finding_a = self._renderer_finding(base, finding_id="verified")
+        finding_b = self._renderer_finding(base, finding_id="savings")
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
                 proposal, findings=(finding_a, finding_b), workspace=ROOT
@@ -862,23 +1039,19 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
         )
 
     def test_cross_finding_ordered_pair_with_intervening_id_refused(self) -> None:
-        # P2: contiguous windows miss Verified … fb-x … savings; ordered pairs must refuse.
+        # Contiguous windows miss verified … fb-x … savings; ordered pairs refuse.
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._finding_with_last_step(
-            base,
-            finding_id="finding-a-step",
-            title="Observation A",
-            last_label="Verified",
-        )
-        finding_b = self._plain_finding(
-            base, finding_id="fb-x", title="savings"
-        )
+        finding_a = self._renderer_finding(base, finding_id="verified")
+        finding_mid = self._renderer_finding(base, finding_id="fb-x")
+        finding_b = self._renderer_finding(base, finding_id="savings")
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
-                proposal, findings=(finding_a, finding_b), workspace=ROOT
+                proposal,
+                findings=(finding_a, finding_mid, finding_b),
+                workspace=ROOT,
             )
         self.assertRegex(
             str(ctx.exception).lower(),
@@ -886,24 +1059,64 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
         )
 
     def test_cross_finding_ordered_pair_intervening_summary_refused(self) -> None:
-        # Variant: intervening alphanumeric is B's finding_id + title sit after
-        # A's Verified with B summary unused — use title=savings and id intervening.
+        # Distinct from intervening_id: a third finding whose rendered summary
+        # sits between the straddling finding_ids in T13 order still refuses.
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._finding_with_last_step(
-            base,
-            finding_id="finding-a-step",
-            title="Observation A",
-            last_label="Verified",
+        finding_a = self._renderer_finding(base, finding_id="verified")
+        finding_mid = self._renderer_finding(base, finding_id="bridge-obs")
+        finding_b = self._renderer_finding(base, finding_id="savings")
+        mid_summary = finding_mid.summary
+        self.assertTrue(mid_summary)
+        # Prove the mid finding's summary (after bridge-obs id) straddles.
+        sequence = (
+            finding_prose_display_lines(finding_a)
+            + finding_prose_display_lines(finding_mid)
+            + finding_prose_display_lines(finding_b)
         )
-        finding_b = self._plain_finding(
-            base,
-            finding_id="other-id",
-            title="Observation B",
-            summary="savings",
+        texts = [text for _field, text in sequence]
+        verified_idx = texts.index("verified")
+        savings_idx = texts.index("savings")
+        bridge_id_idx = next(
+            i
+            for i, (_field, text) in enumerate(sequence)
+            if _field == "finding_id" and text == "bridge-obs"
         )
+        mid_summary_idx = next(
+            i
+            for i, (_field, text) in enumerate(sequence)
+            if (
+                _field == "summary"
+                and text == mid_summary
+                and i > bridge_id_idx
+                and i < savings_idx
+            )
+        )
+        self.assertLess(verified_idx, bridge_id_idx)
+        self.assertLess(bridge_id_idx, mid_summary_idx)
+        self.assertLess(mid_summary_idx, savings_idx)
+        self.assertNotEqual(finding_mid.finding_id, "fb-x")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal,
+                findings=(finding_a, finding_mid, finding_b),
+                workspace=ROOT,
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"ordered pair|verified savings|forbidden claim",
+        )
+
+    def test_cross_finding_reverse_order_ordered_pairs_refused(self) -> None:
+        # Both-direction ordered pairs: savings then later verified.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._renderer_finding(base, finding_id="savings")
+        finding_b = self._renderer_finding(base, finding_id="verified")
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
                 proposal, findings=(finding_a, finding_b), workspace=ROOT
@@ -913,30 +1126,32 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             r"ordered pair|verified savings|forbidden claim",
         )
 
-    def test_cross_finding_reverse_order_ordered_pairs_refused(self) -> None:
-        # OW-M1-05 both-direction ordered pairs: savings then later Verified
-        # must refuse (same helper as findings; card must not weaken it).
+    def test_cross_finding_card_joint_skeleton_still_refuses(self) -> None:
+        # Card joint skeleton remains fail-closed on split claim lines even
+        # though Finding claim fields are template-only at construction.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Verified"), ("summary", "savings"))
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"forbidden claim|verified savings|joint|ordered pair",
+        )
+
+    def test_renderer_findings_build_proposal_card(self) -> None:
+        # Happy path: two renderer-built findings still open on a card.
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._plain_finding(
-            base, finding_id="finding-a", title="savings"
+        finding_a = self._renderer_finding(base, finding_id="finding-a")
+        finding_b = self._renderer_finding(base, finding_id="finding-b")
+        card = build_proposal_card(
+            proposal, findings=(finding_a, finding_b), workspace=ROOT
         )
-        finding_b = self._finding_with_last_step(
-            base,
-            finding_id="finding-b-step",
-            title="Observation B",
-            last_label="Verified",
-        )
-        with self.assertRaises(OnlyWhenBudgetError) as ctx:
-            build_proposal_card(
-                proposal, findings=(finding_a, finding_b), workspace=ROOT
-            )
-        self.assertRegex(
-            str(ctx.exception).lower(),
-            r"ordered pair|verified savings|forbidden claim",
-        )
+        self.assertEqual(len(card.findings), 2)
+        opened = open_proposal_card(card, now_unix=1)
+        self.assertEqual(opened.state, ACTIVITY_STATE_CARD_OPENED)
 
     def test_reconstruction_refuses_fabricated_citation(self) -> None:
         proposal = parse_proposal(
