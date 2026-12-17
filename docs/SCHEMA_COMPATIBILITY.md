@@ -70,6 +70,22 @@ New certificates always set `"schema_version": 2` and bind that value into
 `certificate_id`. Verification still parses schema `1` and legacy certificates
 without the field. Legacy receipts without a bound approval fail verify.
 
+After the matching `certificate_issued` event, `verify_run_receipt` /
+`_verify_issuance_ordering` accept **only** this trailing shape:
+
+1. **zero** further events (plain engine receipts; final event remains
+   `certificate_issued`), or
+2. exactly one `promote_started`, or
+3. exactly `promote_started` followed by `promote_completed`.
+
+Each promote event must bind `run_id`, the chained approval event hash,
+proposal id/revision, contract digest, and before/after digests (exact key
+allowlist). `promote_completed` must hash-chain-reference its
+`promote_started` with identical bindings. Refuse extras/duplicates,
+reordered trails, legacy `onlywhen_budget_promoted`, foreign bindings,
+unknown fields, or any other event type. Plain receipts without a promote
+trail verify exactly as before.
+
 ### Migration rules
 
 1. **Verify old receipts:** keep the workspace, outputs, and contract bytes that

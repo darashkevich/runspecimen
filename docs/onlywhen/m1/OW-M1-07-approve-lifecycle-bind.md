@@ -22,7 +22,7 @@ documented `tests.helpers.approve` seam only. Settled approvals must keep
 `confirm_channel=local_tty_approve` matching prepare; `remote_human_confirm`
 is refused on run and promote even when the engine would accept it (**T8**).
 
-Does not replace live Outcome Check sealing (OW-M1-08). Does not weaken
+Live Outcome Check sealing is OW-M1-08 (`onlywhen_activity`). Does not weaken
 protected-mode coverage refusals or the read-only dashboard.
 
 ## Acceptance (handoff / ticket)
@@ -119,7 +119,8 @@ Pinned writers (no caller-chosen destinations):
 - On any promote failure before `promote_started`, live stays byte-identical
   to the authorized before-state.
 - Asserts live `budget.json` financially equals `budget-after.json`.
-- Does not mint verified Activity (OW-M1-08 / Outcome Check).
+- Does not mint verified Activity (OW-M1-08
+  `verify_and_seal_budget_activity` / Outcome Check).
 
 `promote_authorized_budget_patch` (promote-only resume):
 
@@ -150,8 +151,9 @@ Pinned writers (no caller-chosen destinations):
 
 ## Non-goals (this ticket)
 
-- Full Activity authorize → execute → verify machine (OW-M1-08)
-- Replacing public `OutcomeCheckSuccess` mint with live verify wiring (OW-M1-08)
+- Full Activity authorize → execute → verify machine (done in OW-M1-08)
+- Replacing public `OutcomeCheckSuccess` mint with live verify wiring
+  (done in OW-M1-08)
 - Stop / revoke session (OW-M1-09)
 - Private Answers minimization (OW-M1-10)
 - Native non-TTY approve redesign

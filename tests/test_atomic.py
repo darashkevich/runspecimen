@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -373,12 +374,21 @@ def _posix_dir_fd_open_supported() -> bool:
 class TestAtomicWriteBytesViaDirFd(unittest.TestCase):
     """P3: temp mode 0o600 under umask 0; tmp_prefix leaf validation."""
 
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "dir_fd open + POSIX file modes are not available on Windows",
+    )
     def test_temp_created_mode_0600_under_umask_0(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             old_umask = os.umask(0)
             try:
-                dir_fd = os.open(str(td_path), os.O_RDONLY)
+                # Match production open: O_RDONLY|O_DIRECTORY (bare O_RDONLY
+                # fails on Windows; this test is already win32-skipped).
+                flags = os.O_RDONLY
+                if hasattr(os, "O_DIRECTORY"):
+                    flags |= os.O_DIRECTORY
+                dir_fd = os.open(str(td_path), flags)
                 try:
                     atomic_write_bytes_via_dir_fd(dir_fd, "leaf.bin", b"secret")
                 finally:
@@ -389,20 +399,16 @@ class TestAtomicWriteBytesViaDirFd(unittest.TestCase):
                 os.umask(old_umask)
 
     def test_tmp_prefix_refuses_slash_and_dotdot(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            dir_fd = os.open(str(td_path), os.O_RDONLY)
-            try:
-                with self.assertRaises(PathEscapeError):
-                    atomic_write_bytes_via_dir_fd(
-                        dir_fd, "leaf.bin", b"x", tmp_prefix="../escape."
-                    )
-                with self.assertRaises(PathEscapeError):
-                    atomic_write_bytes_via_dir_fd(
-                        dir_fd, "leaf.bin", b"x", tmp_prefix="sub/dir."
-                    )
-            finally:
-                os.close(dir_fd)
+        # Prefix validation runs before any dir_fd I/O, so a placeholder fd
+        # is enough (avoids Windows PermissionError on directory os.open).
+        with self.assertRaises(PathEscapeError):
+            atomic_write_bytes_via_dir_fd(
+                0, "leaf.bin", b"x", tmp_prefix="../escape."
+            )
+        with self.assertRaises(PathEscapeError):
+            atomic_write_bytes_via_dir_fd(
+                0, "leaf.bin", b"x", tmp_prefix="sub/dir."
+            )
 
     def test_p3_close_raising_does_not_double_close(self) -> None:
         # On 38740ee: if os.close raised after the write finally released the

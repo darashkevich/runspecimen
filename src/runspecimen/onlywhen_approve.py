@@ -670,6 +670,7 @@ __all__ = [
     "SCHEMA_KIND_PROMOTE_RECEIPT",
     "SCHEMA_KIND_PROPOSAL_SEAL",
     "format_tty_approve_command",
+    "lookup_promote_events_for_binding",
     "prepare_budget_approve_binding",
     "promote_authorized_budget_patch",
     "proposal_seal_document",
@@ -1256,6 +1257,69 @@ def _find_promote_events_for_auth(
         elif rec.type == PROMOTE_COMPLETED_EVENT:
             completed = rec
     return started, completed
+
+
+def lookup_promote_events_for_binding(
+    workspace: Path | str,
+    binding: BudgetApproveBinding,
+    *,
+    now_unix: int,
+) -> tuple[Any | None, Any | None]:
+    """Public read of chained promote_started / promote_completed for a binding.
+
+    Does not mutate disk. Requires a still-valid local-TTY approval (TTL /
+    chain / prepare-recorded ``confirm_channel``). Used by OW-M1-08 Outcome
+    Check wiring to bind verified Activity to the promote events from M1-07.
+
+    Promote bodies record the lease-verified seal *file bytes* digest. This
+    lookup re-reads the seal once, refuses a forged binding claim against the
+    approval-bound seal field, and matches ``proposal_seal_sha256`` on promote
+    events to that bytes digest (same identity promote recorded under lease).
+    """
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
+    clock = _require_unix_clock(now_unix)
+    ws = resolve_workspace(workspace)
+    contract_path = ws / DEFAULT_CONTRACT_RELPATH
+    if not contract_path.is_file():
+        raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
+    contract = load_contract(contract_path)
+    if contract.contract_hash != binding.contract_hash:
+        raise OnlyWhenApproveError(
+            "contract hash changed since binding; refuse stale promote lookup"
+        )
+    # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
+    _require_valid_approval(
+        ws,
+        contract,
+        now_unix=clock,
+        expected_confirm_channel=binding.approval_method,
+    )
+    # Single seal read: field claim check + bytes digest for promote matching.
+    _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
+        _read_approval_bound_proposal_seal(ws)
+    )
+    disk_field = str(seal_doc.get("proposal_seal_sha256", "")).lower()
+    if not disk_field:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal missing proposal_seal_sha256"
+        )
+    if binding.proposal_seal_sha256.lower() != disk_field:
+        raise OnlyWhenApproveError(
+            "binding proposal seal does not match approval-bound seal; "
+            "refuse forged binding"
+        )
+    state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    approval_rec = latest_approval_event(state_dir)
+    if approval_rec is None:
+        raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+    return _find_promote_events_for_auth(
+        state_dir,
+        binding=binding,
+        contract=contract,
+        approval_event_hash=str(approval_rec.event_hash),
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
 
 
 def _write_derived_promote_receipt(
