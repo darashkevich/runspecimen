@@ -34,6 +34,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+import typing
 import unittest
 import warnings
 from dataclasses import replace
@@ -93,6 +94,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     _REVIEWED_EXECUTOR_SOURCE,
     _assert_approval_matches_prepare_channel,
     _atomic_write_pinned_bytes,
+    _budget_document_from_utf8_bytes,
     _canonical_arguments_sha256,
     _finalize_promoted_result,
     _find_promote_events_for_auth,
@@ -1822,6 +1824,116 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
             if not hasattr(os, "O_NOFOLLOW"):
                 os.O_NOFOLLOW = saved  # type: ignore[attr-defined]
 
+    def test_reviewed_executor_live_input_uses_loads_budget_json_gates(
+        self,
+    ) -> None:
+        """Live-budget-input parse matches ``_loads_budget_json`` (not bare loads).
+
+        Bare ``json.loads`` would accept signed-zero ``-0`` and duplicate keys;
+        the reviewed executor must refuse both with amount-free SystemExit.
+        """
+        proposal = self._proposal_for_live_budget()
+        prepare_budget_approve_binding(self.ws, proposal, now_unix=NOW_UNIX)
+        input_path = self.ws / DEFAULT_LIVE_INPUT_RELPATH
+        self.assertTrue(input_path.is_file())
+        exe = self._load_reviewed_executor_module()
+
+        # Signed zero: bare json.loads → 0; gated loader must refuse.
+        signed = (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            '      "limit_eur": -0\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "signed-zero-probe"\n'
+            "}\n"
+        )
+        input_path.write_text(signed, encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx_z:
+            exe.main()
+        self.assertIn("parse failed", str(ctx_z.exception).lower())
+        self.assertIsNone(ctx_z.exception.__cause__)
+        self.assertIsNone(ctx_z.exception.__context__)
+        self.assertNotIn("-0", str(ctx_z.exception))
+
+        # Duplicate keys (same values): bare json.loads last-wins; gate refuses.
+        dup = (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            '      "limit_eur": "35.00"\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "dup-key-probe",\n'
+            '  "notes": "dup-key-probe"\n'
+            "}\n"
+        )
+        input_path.write_text(dup, encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx_d:
+            exe.main()
+        self.assertIn("parse failed", str(ctx_d.exception).lower())
+        self.assertIsNone(ctx_d.exception.__cause__)
+        self.assertIsNone(ctx_d.exception.__context__)
+
+        # Oversized JSON int: digit-limit before int(); amount-free refuse.
+        huge = "1" * 5000
+        huge_doc = (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            f'      "limit_eur": {huge}\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "huge-int-probe"\n'
+            "}\n"
+        )
+        input_path.write_text(huge_doc, encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx_h:
+            exe.main()
+        self.assertIn("parse failed", str(ctx_h.exception).lower())
+        blob = f"{ctx_h.exception!s}\n{ctx_h.exception!r}"
+        self.assertNotIn(huge[:32], blob)
+        self.assertIsNone(ctx_h.exception.__cause__)
+        self.assertIsNone(ctx_h.exception.__context__)
+
+
+class OnlyWhenApprovePy39TypeHintsTests(unittest.TestCase):
+    """Public approve APIs must support ``typing.get_type_hints`` on Python 3.9."""
+
+    def test_public_approve_apis_get_type_hints(self) -> None:
+        import runspecimen.onlywhen_approve as approve_mod
+
+        public_callables = [
+            approve_mod.format_tty_approve_command,
+            approve_mod.prepare_budget_approve_binding,
+            approve_mod.run_budget_patch_after_approval,
+            approve_mod.promote_authorized_budget_patch,
+            approve_mod.proposal_seal_document,
+            approve_mod.proposal_seal_sha256,
+            approve_mod.BudgetApproveBinding,
+            approve_mod.AuthorizedRunResult,
+        ]
+        for obj in public_callables:
+            with self.subTest(api=getattr(obj, "__name__", repr(obj))):
+                hints = typing.get_type_hints(obj)
+                self.assertIsInstance(hints, dict)
+
 
 class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
     """Budget-parse wraps must not re-echo Decimal money (P2 / #134)."""
@@ -1920,6 +2032,186 @@ class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
         self._assert_no_input_digit_runs(ctx.exception, self.SUBCENT_MARKER)
         self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+
+class OnlyWhenApproveBudgetJsonGateTests(_OnlyWhenApproveWorkspace):
+    """Approve paths must use ``_loads_budget_json`` (#133 digit/-0/dup gates)."""
+
+    HUGE_INT = "1" * 5000
+
+    def _budget_shell_with_limit_token(self, limit_token: str) -> str:
+        """Budget JSON text with a raw JSON number token as limit_eur."""
+        return (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            f'      "limit_eur": {limit_token}\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "json-gate-probe"\n'
+            "}\n"
+        )
+
+    def _budget_shell_with_duplicate_notes(self) -> str:
+        """Duplicate keys with same values — bare ``json.loads`` would accept."""
+        return (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            '      "limit_eur": "35.00"\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "dup-key-probe",\n'
+            '  "notes": "dup-key-probe"\n'
+            "}\n"
+        )
+
+    def _assert_approve_json_gate_refused(self, exc: BaseException) -> None:
+        self.assertIsInstance(exc, OnlyWhenApproveError)
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        blob = f"{exc!s}\n{exc!r}"
+        self.assertNotIn(self.HUGE_INT[:32], blob)
+        self.assertNotIn("Exceeds the limit", blob)
+
+    def test_helper_refuses_5000_digit_int_signed_zero_and_duplicate_keys(
+        self,
+    ) -> None:
+        """Direct shared helper: fails on bare json.loads tip; passes on head."""
+        from runspecimen.onlywhen_budget import OnlyWhenBudgetError as BudgetErr
+
+        huge = self._budget_shell_with_limit_token(self.HUGE_INT).encode("utf-8")
+        with self.assertRaises(BudgetErr) as ctx_h:
+            _budget_document_from_utf8_bytes(huge)
+        self.assertRegex(
+            str(ctx_h.exception).lower(), r"json integer|conversion limits|parse"
+        )
+        self.assertNotIn(self.HUGE_INT[:32], str(ctx_h.exception))
+
+        signed = self._budget_shell_with_limit_token("-0").encode("utf-8")
+        with self.assertRaises(BudgetErr) as ctx_z:
+            _budget_document_from_utf8_bytes(signed)
+        self.assertIn("signed zero", str(ctx_z.exception).lower())
+
+        dup = self._budget_shell_with_duplicate_notes().encode("utf-8")
+        with self.assertRaises(BudgetErr) as ctx_d:
+            _budget_document_from_utf8_bytes(dup)
+        self.assertIn("duplicate", str(ctx_d.exception).lower())
+        # a9e25888 bare json.loads + parse_budget_document would accept this.
+
+    def test_prepare_refuses_5000_digit_json_int(self) -> None:
+        self.live_path.write_text(
+            self._budget_shell_with_limit_token(self.HUGE_INT), encoding="utf-8"
+        )
+        self.live_bytes = self.live_path.read_bytes()
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=NOW_UNIX
+            )
+        self.assertIn("validation at prepare", str(ctx.exception).lower())
+        self._assert_approve_json_gate_refused(ctx.exception)
+
+    def test_prepare_refuses_signed_zero_json_number(self) -> None:
+        self.live_path.write_text(
+            self._budget_shell_with_limit_token("-0"), encoding="utf-8"
+        )
+        self.live_bytes = self.live_path.read_bytes()
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=NOW_UNIX
+            )
+        self.assertIn("validation at prepare", str(ctx.exception).lower())
+        self._assert_approve_json_gate_refused(ctx.exception)
+
+    def test_prepare_refuses_duplicate_json_keys(self) -> None:
+        self.live_path.write_text(
+            self._budget_shell_with_duplicate_notes(), encoding="utf-8"
+        )
+        self.live_bytes = self.live_path.read_bytes()
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=NOW_UNIX
+            )
+        self.assertIn("validation at prepare", str(ctx.exception).lower())
+        self._assert_approve_json_gate_refused(ctx.exception)
+
+    def test_validate_applied_refuses_5000_digit_json_int(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        applied = self._budget_shell_with_limit_token(self.HUGE_INT).encode(
+            "utf-8"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            _validate_applied_bytes(
+                applied, workspace=self.ws, binding=binding, byte_limit=1_000_000
+            )
+        self.assertIn("applied output failed validation", str(ctx.exception).lower())
+        self._assert_approve_json_gate_refused(ctx.exception)
+
+    def test_promote_refuses_signed_zero_on_live(self) -> None:
+        """Live parse under lease uses ``_loads_budget_json`` (before digest check)."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        # Corrupt live after run: parse runs before digest compare under lease.
+        self.live_path.write_text(
+            self._budget_shell_with_limit_token("-0"), encoding="utf-8"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("validation at promote", str(ctx.exception).lower())
+        self._assert_approve_json_gate_refused(ctx.exception)
+
+    def test_promote_refuses_duplicate_keys_on_live(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        self.live_path.write_text(
+            self._budget_shell_with_duplicate_notes(), encoding="utf-8"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("validation at promote", str(ctx.exception).lower())
+        self._assert_approve_json_gate_refused(ctx.exception)
+
+    def test_promote_refuses_5000_digit_json_int_on_live(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        self.live_path.write_text(
+            self._budget_shell_with_limit_token(self.HUGE_INT), encoding="utf-8"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("validation at promote", str(ctx.exception).lower())
+        self._assert_approve_json_gate_refused(ctx.exception)
 
 
 if __name__ == "__main__":

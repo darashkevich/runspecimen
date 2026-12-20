@@ -316,11 +316,11 @@ def _install_outcome_check_auth() -> tuple[
         *,
         proposal_id: str,
         contract_version: int,
-        verify_receipt_sha256: str | None,
-        promote_completed_event_hash: str | None,
-        contract_hash: str | None,
-        campaign_id: str | None,
-        run_id: str | None,
+        verify_receipt_sha256: Optional[str],
+        promote_completed_event_hash: Optional[str],
+        contract_hash: Optional[str],
+        campaign_id: Optional[str],
+        run_id: Optional[str],
         require_live: bool = True,
     ) -> bool:
         if seal is None or not isinstance(seal, _OutcomeCheckSeal):
@@ -925,12 +925,12 @@ class ActivityView:
     contract_version: int
     # OW-M1-08 Outcome Check fields (keep #136; parent ActivityView is minimal).
     needs_reconciliation: bool = False
-    contract_hash: str | None = None
-    campaign_id: str | None = None
-    run_id: str | None = None
-    verify_receipt_sha256: str | None = None
-    promote_completed_event_hash: str | None = None
-    _outcome_seal: object | None = field(default=None, repr=False, compare=False)
+    contract_hash: Optional[str] = None
+    campaign_id: Optional[str] = None
+    run_id: Optional[str] = None
+    verify_receipt_sha256: Optional[str] = None
+    promote_completed_event_hash: Optional[str] = None
+    _outcome_seal: Optional[object] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
