@@ -95,9 +95,10 @@ stored or accepted as raw split fields (`proposal_card_from_dict` refuses
 check over the **full rendered line sequence across findings** (T13
 cross-finding: contiguous windows **and** ordered pairs, same helper as
 OW-M1-05). Reconstruction requires card `evidence` digests to match
-attached findings and `assert_evidence_bound` via `evidence_index` or
-`workspace` CSV loads. When both `patch` and `before_after` are present they
-must agree. Policy `budget_limit_patch` remains `propose_only`.
+attached findings and `assert_evidence_bound` against sealed `workspace`
+CSV loads (an `evidence_index` alone is refused — digests cannot be
+verified without workspace bytes). When both `patch` and `before_after` are
+present they must agree. Policy `budget_limit_patch` remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 

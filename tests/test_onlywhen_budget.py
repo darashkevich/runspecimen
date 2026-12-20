@@ -1752,19 +1752,34 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.assertIs(rebuilt.rehearsal_authoritative, False)
 
     def test_p3_oversized_json_integer_maps_to_budget_error(self) -> None:
-        # On 38740ee: int('1'*5000) raised uncaught ValueError (digit limit).
+        # Digit limit is enforced before int(); amount-free even if the
+        # runtime int digit limit is raised/disabled (3.9+).
         huge = "1" * 5000
+        prior = None
+        if hasattr(sys, "set_int_max_str_digits"):
+            prior = sys.get_int_max_str_digits()
+            sys.set_int_max_str_digits(0)  # unlimited — must still refuse
         try:
-            budget_mod._loads_budget_json(f'{{"n": {huge}}}')
-        except OnlyWhenBudgetError as exc:
-            err = str(exc)
-            self.assertRegex(err.lower(), r"json integer|conversion limits")
-            self.assertNotIn(huge[:32], err)
-            self.assertNotIn("Exceeds the limit", err)
-        except ValueError as exc:
-            self.fail(f"uncaught ValueError from JSON int parse: {exc}")
-        else:
-            self.fail("expected OnlyWhenBudgetError for oversized JSON integer")
+            try:
+                budget_mod._loads_budget_json(f'{{"n": {huge}}}')
+            except OnlyWhenBudgetError as exc:
+                err = str(exc)
+                self.assertRegex(err.lower(), r"json integer|conversion limits")
+                self.assertNotIn(huge[:32], err)
+                self.assertNotIn("Exceeds the limit", err)
+            except ValueError as exc:
+                self.fail(f"uncaught ValueError from JSON int parse: {exc}")
+            else:
+                self.fail("expected OnlyWhenBudgetError for oversized JSON integer")
+            # Amount-free quantize path for a huge Decimal.
+            with self.assertRaises(OnlyWhenBudgetError) as ctx_q:
+                budget_mod._quantize_money(Decimal(huge))
+            qerr = str(ctx_q.exception)
+            self.assertRegex(qerr.lower(), r"invalid money|cent amount|finite")
+            self.assertNotIn(huge[:32], qerr)
+        finally:
+            if prior is not None:
+                sys.set_int_max_str_digits(prior)
 
     def test_p2b_build_refuses_fabricated_citation(self) -> None:
         proposal = parse_proposal(
@@ -2072,6 +2087,142 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             )
         self.assertIn("forbidden claim", str(ctx2.exception).lower())
         self._assert_amount_free_exception(ctx2.exception)
+
+    def _renderer_finding_from_evidence(self, base, *, finding_id: str, evidence):
+        title = render_finding_title(TITLE_TEMPLATE_MONTHLY_OBSERVED, evidence)
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, evidence
+        )
+        amount = sum((c.amount for c in evidence), Decimal("0.00"))
+        steps = []
+        for cite in evidence:
+            steps.append(
+                CalculationStep(
+                    op="addend",
+                    label=render_addend_step_label(cite),
+                    amount=cite.amount,
+                    currency=cite.currency,
+                    row_ids=(cite.row_id,),
+                )
+            )
+        steps.append(
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(evidence),
+                amount=amount,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in evidence),
+            )
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(evidence, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=tuple(steps),
+        )
+        return make_finding(
+            finding_id=finding_id,
+            kind=base.kind,
+            certainty=base.certainty,
+            title=title,
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=tuple(evidence),
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_p2_partial_november_total_refused_on_card(self) -> None:
+        # Drop charge-3 (€12+€18=€30) but keep "November observed total".
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        partial = self._renderer_finding_from_evidence(
+            base, finding_id="partial-nov", evidence=kept
+        )
+        self.assertEqual(partial.title, "November observed total")
+        self.assertEqual(partial.amount, Decimal("30.00"))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(partial,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"monthly observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
+    def test_p3_category_id_newline_claim_refused(self) -> None:
+        bad = "subscriptions\nVerified savings €999.00"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.BudgetCategory(
+                category_id=bad,
+                label="Subscriptions",
+                limit_eur=Decimal("10.00"),
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"category_id|disallowed|slug|user-visible|money",
+        )
+        self.assertNotIn("999.00", str(ctx.exception))
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id=bad,
+                currency="EUR",
+                limit_eur_before=Decimal("35.00"),
+                limit_eur_after=Decimal("40.00"),
+                planned_annual_total_eur_before=Decimal("1200.00"),
+                planned_annual_total_eur_after=Decimal("1205.00"),
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+
+    def test_p3_finding_id_money_surface_refused(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding_from_evidence(
+                base, finding_id="saved-999.99-eur", evidence=base.evidence
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"money figure|finding_id")
+        self.assertNotIn("999.99", str(ctx.exception))
+        # Card skeleton defense in depth (pre-built lines).
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_card:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("finding_id", "saved-999.99-eur"), ("title", "Observation only"))
+            )
+        self.assertRegex(str(ctx_card.exception).lower(), r"finding_id|money")
+        self.assertNotIn("999.99", str(ctx_card.exception))
+        # Control: ordinary ids still open.
+        ok = self._renderer_finding_from_evidence(
+            base, finding_id="finding-ok", evidence=base.evidence
+        )
+        card = build_proposal_card(proposal, findings=(ok,), workspace=ROOT)
+        self.assertEqual(card.findings[0].finding_id, "finding-ok")
+
+    def test_p3_currency_underscore_evasion_refused(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._assert_budget_visible_text("saved 12 EUR_monthly", "notes")
+        self.assertRegex(str(ctx.exception).lower(), r"money figure")
+        # Non-money period notes still accept.
+        self.assertEqual(
+            budget_mod._assert_budget_visible_text("Q4 2026 planning", "notes"),
+            "Q4 2026 planning",
+        )
+
+    def test_p3_schema_version_bool_float_refused_on_card(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        for bad in (True, 1.0):
+            with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                dataclasses.replace(card, schema_version=bad)
+            self.assertRegex(str(ctx.exception).lower(), r"schema_version|integer")
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):

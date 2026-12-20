@@ -6542,12 +6542,23 @@ def _require_currency_code(obj: Any, label: str = "currency") -> str:
 
 
 def _require_finding_id(obj: Any, label: str = "finding_id") -> str:
-    """Require a path-safe lowercase finding id (length-capped)."""
+    """Require a path-safe lowercase finding id (length-capped).
+
+    Explicit money surfaces (``\\d+[.,]\\d{2}``) and currency-adjacent digit
+    forms are refused so ids such as ``saved-999.99-eur`` cannot render as
+    card prose money claims.
+    """
     value = _require_id(obj, label)
     if not _FINDING_ID_RE.fullmatch(value):
         raise OnlyWhenFindingError(
-            f"{label} must match {_FINDING_ID_RE.pattern} (got {value!r})"
+            f"{label} must match {_FINDING_ID_RE.pattern}"
         )
+    if (
+        _ALIAS_MONEY_AMOUNT_RE.search(value) is not None
+        or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(value) is not None
+        or _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(value) is not None
+    ):
+        raise OnlyWhenFindingError(f"{label} must not contain money figures")
     return value
 
 
