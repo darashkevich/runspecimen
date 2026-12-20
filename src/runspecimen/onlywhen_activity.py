@@ -838,7 +838,7 @@ def _bound_promote_is_engine_trailing_trail(
     if not ok:
         return False
     records = log.read_all()
-    issued_idx: int | None = None
+    issued_idx: Optional[int] = None
     for i, rec in enumerate(records):
         body = rec.body if isinstance(rec.body, dict) else {}
         if (
