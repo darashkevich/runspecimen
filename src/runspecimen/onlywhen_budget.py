@@ -28,7 +28,15 @@ import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Mapping,
+    Optional,
+    Sequence,
+    Union,
+)
 
 from runspecimen.atomic import atomic_write_bytes_via_dir_fd
 from runspecimen.errors import PathEscapeError, RunSpecimenError
@@ -49,8 +57,9 @@ from runspecimen.onlywhen_findings import (
     serialize_finding,
 )
 from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
-    _ALIAS_CURRENCY_CODE_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE,
-    _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE,
+    _ALIAS_CURRENCY_CODES_ALT as _BUDGET_ALIAS_CURRENCY_CODES_ALT,
+    _ALIAS_CURRENCY_SEP as _BUDGET_ALIAS_CURRENCY_SEP,
+    _ALIAS_CURRENCY_SYMBOL_CLASS as _BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS,
     _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
     _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
     _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
@@ -85,6 +94,27 @@ from runspecimen.paths import resolve_workspace
 
 CURRENT_BUDGET_SCHEMA_VERSION = 1
 SUPPORTED_BUDGET_SCHEMA_VERSIONS = frozenset({1})
+
+# Match CPython's default int-string digit limit; enforce *before* int().
+_MAX_JSON_INT_DIGITS = 4300
+# Budget category ids are lowercase slugs (no controls / money / claim prose).
+_CATEGORY_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+# Budget-visible currency adjacency: same ≤3 non-alnum sep as merchant aliases,
+# but trailing/leading bounds use ``(?![A-Za-z0-9])`` / ``(?<![A-Za-z0-9])`` so
+# ``12 EUR_monthly`` still counts as money (``\b`` does not, because ``_`` is
+# a word character).
+_BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
+    rf"(?:(?<![A-Za-z0-9]){_BUDGET_ALIAS_CURRENCY_CODES_ALT}"
+    rf"{_BUDGET_ALIAS_CURRENCY_SEP}\d|"
+    rf"\d+(?:[.,]\d+)*{_BUDGET_ALIAS_CURRENCY_SEP}"
+    rf"{_BUDGET_ALIAS_CURRENCY_CODES_ALT}(?![A-Za-z0-9]))",
+    re.IGNORECASE,
+)
+_BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
+    rf"(?:[{_BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS}]{_BUDGET_ALIAS_CURRENCY_SEP}\d|"
+    rf"\d+(?:[.,]\d+)*{_BUDGET_ALIAS_CURRENCY_SEP}"
+    rf"[{_BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS}])"
+)
 
 SCHEMA_KIND_BUDGET_DOCUMENT = "onlywhen.budget.fixture.v1"
 SCHEMA_KIND_TYPED_BUDGET_PATCH = "onlywhen.typed_budget_patch"
@@ -407,9 +437,10 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
     """True when *text* carries an explicit / currency-adjacent money surface.
 
     Uses the same bounded (≤3 non-alnum separator) adjacency rules as merchant
-    aliases. Does **not** join space-separated digit groups without a currency
-    marker, so ``Q4 2026 planning`` is not treated as money. Findings-prose
-    money extraction is intentionally not used here (it space-groups).
+    aliases, with identifier-safe code bounds so ``12 EUR_monthly`` refuses.
+    Does **not** join space-separated digit groups without a currency marker,
+    so ``Q4 2026 planning`` is not treated as money. Findings-prose money
+    extraction is intentionally not used here (it space-groups).
     """
     nfkc = unicodedata.normalize("NFKC", text)
     return (
@@ -453,6 +484,11 @@ class BudgetCategory:
     limit_eur: Decimal
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "category_id",
+            _require_category_id(self.category_id, "category_id"),
+        )
         object.__setattr__(
             self,
             "label",
@@ -559,7 +595,7 @@ class TypedBudgetPatch:
         object.__setattr__(
             self,
             "category_id",
-            _require_str(self.category_id, "category_id"),
+            _require_category_id(self.category_id, "category_id"),
         )
         contract_version = _require_int(self.contract_version, "contract_version")
         if contract_version != CURRENT_CONTRACT_VERSION:
@@ -647,7 +683,7 @@ class ProposalCardEvidence:
     """Evidence link on a proposal card (finding id + optional digest)."""
 
     finding_id: str
-    content_sha256: str | None = None
+    content_sha256: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"finding_id": self.finding_id}
@@ -680,10 +716,11 @@ class ProposalCard:
     findings: tuple[Finding, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
-            raise OnlyWhenBudgetError(
-                f"unsupported proposal-card schema_version: {self.schema_version}"
-            )
+        object.__setattr__(
+            self,
+            "schema_version",
+            _require_schema_version(self.schema_version),
+        )
         proposal_id = _require_str(self.proposal_id, "proposal_id")
         revision = _require_int(self.proposal_revision, "proposal_revision")
         if revision < 1:
@@ -736,7 +773,7 @@ class ProposalCard:
 
         rebuilt: list[Finding] = []
         # Raise outside except so amount-bearing Finding errors are not chained.
-        rebuild_failure: OnlyWhenBudgetError | None = None
+        rebuild_failure: Optional[OnlyWhenBudgetError] = None
         for index, finding in enumerate(self.findings):
             if not isinstance(finding, Finding):
                 raise OnlyWhenBudgetError(
@@ -761,7 +798,7 @@ class ProposalCard:
         # Cross-finding T13: joint skeleton over the card's rendered line
         # sequence (adjacent findings can otherwise form banned claims).
         card_lines: list[tuple[str, str]] = []
-        prose_failure: OnlyWhenBudgetError | None = None
+        prose_failure: Optional[OnlyWhenBudgetError] = None
         for finding in rebuilt:
             try:
                 card_lines.extend(_finding_prose_display_lines(finding))
@@ -799,7 +836,7 @@ class ProposalCard:
     def finding_prose_display_lines(self) -> tuple[tuple[str, str], ...]:
         """T13 display lines derived from attached Findings (never stored)."""
         lines: list[tuple[str, str]] = []
-        prose_failure: OnlyWhenBudgetError | None = None
+        prose_failure: Optional[OnlyWhenBudgetError] = None
         for finding in self.findings:
             try:
                 lines.extend(_finding_prose_display_lines(finding))
@@ -886,6 +923,7 @@ class ActivityView:
     verified: bool
     card_opened: bool
     contract_version: int
+    # OW-M1-08 Outcome Check fields (keep #136; parent ActivityView is minimal).
     needs_reconciliation: bool = False
     contract_hash: str | None = None
     campaign_id: str | None = None
@@ -895,10 +933,11 @@ class ActivityView:
     _outcome_seal: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.schema_version not in SUPPORTED_BUDGET_SCHEMA_VERSIONS:
-            raise OnlyWhenBudgetError(
-                f"unsupported activity-view schema_version: {self.schema_version}"
-            )
+        object.__setattr__(
+            self,
+            "schema_version",
+            _require_schema_version(self.schema_version),
+        )
         proposal_id = _require_str(self.proposal_id, "proposal_id")
         state = _require_str(self.state, "state")
         if state not in ACTIVITY_STATES:
@@ -1169,6 +1208,28 @@ def _require_str(obj: Any, label: str) -> str:
     return obj
 
 
+def _require_category_id(obj: Any, label: str = "category_id") -> str:
+    """Fail-closed slug for budget category ids (no controls / money / claims)."""
+    value = _require_str(obj, label)
+    for ch in value:
+        if unicodedata.category(ch).startswith("C"):
+            raise OnlyWhenBudgetError(f"{label} contains disallowed characters")
+    if not _CATEGORY_ID_RE.fullmatch(value):
+        raise OnlyWhenBudgetError(
+            f"{label} must be a lowercase slug "
+            r"[a-z][a-z0-9_-]{0,63}"
+        )
+    if _budget_visible_text_has_money_surface(value):
+        raise OnlyWhenBudgetError(f"{label} must not contain money figures")
+    try:
+        assert_user_visible_finding_text(value, label=label)
+    except OnlyWhenFindingError:
+        raise OnlyWhenBudgetError(
+            f"{label} failed user-visible text validation"
+        ) from None
+    return value
+
+
 def _require_int(obj: Any, label: str) -> int:
     if isinstance(obj, bool) or not isinstance(obj, int):
         raise OnlyWhenBudgetError(f"{label} must be a JSON integer")
@@ -1242,14 +1303,15 @@ def _quantize_money(value: Decimal) -> Decimal:
     try:
         quantized = value.quantize(Decimal("0.01"))
     except (InvalidOperation, AttributeError) as exc:
-        raise OnlyWhenBudgetError(f"invalid money value: {value!r}") from exc
+        # Amount-free: do not echo the refused Decimal (may be huge).
+        raise OnlyWhenBudgetError("invalid money value") from exc
     # Defense in depth: quantize must not reintroduce non-finites.
     quantized = _assert_finite_money(quantized, "money")
     # Exact-cent gate: refuse sub-cent inputs that would otherwise round
     # (e.g. 40.004 displaying as 40.00 while applying a different value).
     if value != quantized:
         raise OnlyWhenBudgetError(
-            f"money must be an exact cent amount (sub-cent refused): {value!r}"
+            "money must be an exact cent amount (sub-cent refused)"
         )
     return quantized
 
@@ -1354,11 +1416,20 @@ def _assert_card_rendered_claim_skeleton(
     **and** ordered pairs in **both concat directions**, so an intervening
     alphanumeric field cannot bypass the gate (e.g. step label \"Verified\" +
     later title \"savings\" with ``fb-x`` between them, or the reverse order).
+
+    ``finding_id`` lines additionally refuse currency-adjacent / explicit money
+    surfaces (``saved-999.99-eur``) — claim templates may contain bound money,
+    but ids must not.
     """
     texts = [text for _field, text in lines]
     # Per-line allowlist / length / claim (amount-free mapped errors).
-    line_failure: OnlyWhenBudgetError | None = None
-    for text in texts:
+    line_failure: Optional[OnlyWhenBudgetError] = None
+    for field, text in lines:
+        if field == "finding_id" and _budget_visible_text_has_money_surface(text):
+            line_failure = OnlyWhenBudgetError(
+                "card finding_id must not contain money figures"
+            )
+            break
         try:
             assert_user_visible_finding_text(text, label="card.finding_prose")
         except OnlyWhenFindingError as exc:
@@ -1516,14 +1587,21 @@ def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, An
 
 
 def _json_parse_int_refuse_signed_zero(token: str) -> int:
-    """``json.loads`` parse_int hook: refuse the JSON ``-0`` number token."""
+    """``json.loads`` parse_int hook: refuse ``-0`` and oversized integers.
+
+    Digit length is checked **before** ``int()`` so raised
+    ``sys.set_int_max_str_digits`` / unlimited conversion cannot accept a
+    multi-thousand-digit token. Errors are amount-free (token not echoed).
+    """
     if token == "-0":
         raise OnlyWhenBudgetError("JSON number must not be signed zero")
+    body = token[1:] if token.startswith("-") else token
+    if not body.isdigit() or len(body) > _MAX_JSON_INT_DIGITS:
+        raise OnlyWhenBudgetError("JSON integer exceeds conversion limits")
     try:
         return int(token)
     except ValueError as exc:
-        # CPython refuses integers beyond the digit limit (~4300); map to an
-        # amount-free budget error (do not echo the oversized token).
+        # Defense in depth if the runtime still refuses conversion.
         raise OnlyWhenBudgetError("JSON integer exceeds conversion limits") from exc
 
 
@@ -1602,18 +1680,85 @@ def _assert_finding_sources_operator_selected(
     for index, finding in enumerate(findings):
         for cite in finding.evidence:
             if cite.source_relpath not in allowed:
+                # Amount-free: cite identity only (path), never money fields.
                 raise OnlyWhenBudgetError(
                     f"findings[{index}] evidence source "
                     f"{cite.source_relpath!r} is not operator-selected"
                 )
 
 
+def _evidence_year_month(date_str: str) -> Optional[str]:
+    """Return ``YYYY-MM`` when *date_str* is an ISO calendar date, else None."""
+    text = str(date_str)
+    if len(text) < 7 or text[4] != "-":
+        return None
+    year = text[0:4]
+    month = text[5:7]
+    if not (year.isdigit() and month.isdigit()):
+        return None
+    return f"{year}-{month}"
+
+
+def _assert_monthly_observed_total_cites_complete_month(
+    finding: Finding,
+    evidence_index: Mapping[str, Any],
+    *,
+    finding_index: int,
+) -> None:
+    """Refuse ``{Month} observed total`` that omits same-month index rows.
+
+    A title claiming the month's observed total must cite every bound evidence
+    row that shares that calendar month and an operator-selected source used
+    by the finding. Partial subsets (e.g. drop ``charge-3`` while keeping
+    ``November observed total``) fail closed.
+    """
+    title = str(getattr(finding, "title", "") or "")
+    if not title.endswith(" observed total"):
+        return
+    # Non-monthly "Observed total" is a different template; only "{Month} …".
+    if title == "Observed total":
+        return
+    cited_months: set[str] = set()
+    cited_sources: set[str] = set()
+    cited_ids: set[str] = set()
+    for cite in finding.evidence:
+        month = _evidence_year_month(cite.date)
+        if month is None:
+            raise OnlyWhenBudgetError(
+                f"findings[{finding_index}] monthly observed total requires "
+                "ISO calendar evidence dates"
+            )
+        cited_months.add(month)
+        cited_sources.add(cite.source_relpath)
+        cited_ids.add(cite.row_id)
+    if len(cited_months) != 1:
+        raise OnlyWhenBudgetError(
+            f"findings[{finding_index}] monthly observed total requires one "
+            "shared evidence year-month"
+        )
+    month = next(iter(cited_months))
+    expected_ids: set[str] = set()
+    for row_id, raw in evidence_index.items():
+        date = getattr(raw, "date", None)
+        source = getattr(raw, "source_relpath", None)
+        if source not in cited_sources:
+            continue
+        if _evidence_year_month(str(date) if date is not None else "") != month:
+            continue
+        expected_ids.add(str(row_id))
+    if cited_ids != expected_ids:
+        raise OnlyWhenBudgetError(
+            f"findings[{finding_index}] monthly observed total must cite every "
+            "evidence row for that month"
+        )
+
+
 def _load_evidence_index_for_sources(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     sources: Collection[str],
     *,
     byte_limit: int,
-    evidence_bindings: Mapping[str, str] | None = None,
+    evidence_bindings: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """Load CSV evidence indexes for operator-selected sources only.
 
@@ -1668,11 +1813,11 @@ def _load_evidence_index_for_sources(
 def _bind_card_findings(
     findings: Sequence[Finding],
     *,
-    evidence_index: Mapping[str, Any] | None,
-    workspace: Path | str | None,
+    evidence_index: Optional[Mapping[str, Any]],
+    workspace: Optional[Union[Path, str]],
     byte_limit: int,
     allowed_sources: Collection[str],
-    evidence_bindings: Mapping[str, str] | None = None,
+    evidence_bindings: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Require onlywhen_findings evidence binding for card findings.
 
@@ -1711,7 +1856,7 @@ def _bind_card_findings(
     index: Mapping[str, Any] = derived
     # Raise outside the except body so sanitized bind failures do not retain
     # amount-bearing Finding errors on __cause__ / __context__ (P2-A).
-    bind_failure: OnlyWhenBudgetError | None = None
+    bind_failure: Optional[OnlyWhenBudgetError] = None
     for index_i, finding in enumerate(findings):
         try:
             assert_evidence_bound(finding, index)
@@ -1721,6 +1866,13 @@ def _bind_card_findings(
                 f"{index_i}] evidence binding failed: "
                 f"{_sanitize_evidence_bind_error(str(exc))}"
             )
+            break
+        try:
+            _assert_monthly_observed_total_cites_complete_month(
+                finding, index, finding_index=index_i
+            )
+        except OnlyWhenBudgetError as exc:
+            bind_failure = exc
             break
     if bind_failure is not None:
         raise bind_failure
@@ -1772,7 +1924,7 @@ def _assert_card_matches_sealed_proposal(
     # Same strict canonical-string check as build_proposal_card /
     # assert_proposal_matches_patch — Decimal equality would accept '4E1'
     # against '40.00' while construction refuses.
-    match_failure: OnlyWhenBudgetError | None = None
+    match_failure: Optional[OnlyWhenBudgetError] = None
     try:
         assert_proposal_matches_patch(proposal, typed)
     except OnlyWhenBudgetError:
@@ -1806,7 +1958,7 @@ def handoff_subscriptions_limit_patch() -> TypedBudgetPatch:
     )
 
 
-def parse_typed_budget_patch(raw: Mapping[str, Any] | dict[str, Any]) -> TypedBudgetPatch:
+def parse_typed_budget_patch(raw: Mapping[str, Any]) -> TypedBudgetPatch:
     """Parse a typed budget patch; unknown fields fail closed."""
     if not isinstance(raw, Mapping):
         raise OnlyWhenBudgetError("typed budget patch must be an object")
@@ -1844,7 +1996,7 @@ def parse_typed_budget_patch(raw: Mapping[str, Any] | dict[str, Any]) -> TypedBu
         schema_version=_require_schema_version(
             _require_int(raw.get("schema_version"), "schema_version")
         ),
-        category_id=_require_str(raw.get("category_id"), "category_id"),
+        category_id=_require_category_id(raw.get("category_id"), "category_id"),
         currency=currency,
         limit_eur_before=limit_before,
         limit_eur_after=limit_after,
@@ -1854,7 +2006,7 @@ def parse_typed_budget_patch(raw: Mapping[str, Any] | dict[str, Any]) -> TypedBu
     )
 
 
-def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocument:
+def parse_budget_document(raw: Mapping[str, Any]) -> BudgetDocument:
     """Parse a budget fixture document; unknown fields fail closed."""
     if not isinstance(raw, Mapping):
         raise OnlyWhenBudgetError("budget document must be an object")
@@ -1880,7 +2032,9 @@ def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocu
         if not isinstance(item, Mapping):
             raise OnlyWhenBudgetError(f"categories[{index}] must be an object")
         _reject_unknown(item, _CATEGORY_FIELDS, f"categories[{index}]")
-        cat_id = _require_str(item.get("id"), f"categories[{index}].id")
+        cat_id = _require_category_id(
+            item.get("id"), f"categories[{index}].id"
+        )
         if cat_id in seen_ids:
             raise OnlyWhenBudgetError(f"duplicate budget category id: {cat_id!r}")
         seen_ids.add(cat_id)
@@ -1907,7 +2061,7 @@ def parse_budget_document(raw: Mapping[str, Any] | dict[str, Any]) -> BudgetDocu
 
 
 def load_budget_document_nofollow(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     relpath: str,
     *,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
@@ -2061,13 +2215,13 @@ def assert_proposal_matches_patch(proposal: Proposal, patch: TypedBudgetPatch) -
 
 
 def build_proposal_card(
-    proposal: Proposal | Mapping[str, Any],
-    patch: TypedBudgetPatch | None = None,
+    proposal: Union[Proposal, Mapping[str, Any]],
+    patch: Optional[TypedBudgetPatch] = None,
     *,
     findings: Sequence[Finding] = (),
     approval_method: str = APPROVAL_METHOD_LOCAL_TTY,
-    evidence_index: Mapping[str, Any] | None = None,
-    workspace: Path | str | None = None,
+    evidence_index: Optional[Mapping[str, Any]] = None,
+    workspace: Optional[Union[Path, str]] = None,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> ProposalCard:
     """Build an exact proposal card; findings go through findings validators."""
@@ -2115,7 +2269,7 @@ def build_proposal_card(
             f"findings exceeds max {_MAX_CARD_FINDINGS}"
         )
     validated_findings: list[Finding] = []
-    validate_failure: OnlyWhenBudgetError | None = None
+    validate_failure: Optional[OnlyWhenBudgetError] = None
     for finding in findings:
         if not isinstance(finding, Finding):
             raise OnlyWhenBudgetError("findings must be Finding objects")
@@ -2159,11 +2313,11 @@ def build_proposal_card(
 
 
 def proposal_card_from_dict(
-    raw: Mapping[str, Any] | dict[str, Any],
+    raw: Mapping[str, Any],
     *,
-    proposal: Proposal | Mapping[str, Any] | None = None,
-    evidence_index: Mapping[str, Any] | None = None,
-    workspace: Path | str | None = None,
+    proposal: Optional[Union[Proposal, Mapping[str, Any]]] = None,
+    evidence_index: Optional[Mapping[str, Any]] = None,
+    workspace: Optional[Union[Path, str]] = None,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> ProposalCard:
     """Rebuild a proposal card; raw ``finding_prose`` input is refused.
@@ -2275,7 +2429,7 @@ def proposal_card_from_dict(
             f"findings exceeds max {_MAX_CARD_FINDINGS}"
         )
     findings: list[Finding] = []
-    findings_failure: OnlyWhenBudgetError | None = None
+    findings_failure: Optional[OnlyWhenBudgetError] = None
     for index, item in enumerate(findings_raw):
         if not isinstance(item, Mapping):
             raise OnlyWhenBudgetError(f"findings[{index}] must be an object")
@@ -2337,7 +2491,7 @@ def proposal_card_from_dict(
 def open_proposal_card(
     card: ProposalCard,
     *,
-    now_unix: int | None = None,
+    now_unix: Optional[int] = None,
 ) -> ActivityView:
     """Open a proposal card for review.
 
@@ -2353,7 +2507,7 @@ def open_proposal_card(
     # Defence in depth: dataclasses.replace cannot inject finding_prose, but
     # re-run findings round-trip + T13 derive/compare on open.
     rebuilt: list[Finding] = []
-    open_rebuild_failure: OnlyWhenBudgetError | None = None
+    open_rebuild_failure: Optional[OnlyWhenBudgetError] = None
     for index, finding in enumerate(card.findings):
         try:
             payload = serialize_finding(finding)
@@ -2370,7 +2524,7 @@ def open_proposal_card(
             f"findings exceeds max {_MAX_CARD_FINDINGS}"
         )
     derived_lines: list[tuple[str, str]] = []
-    open_prose_failure: OnlyWhenBudgetError | None = None
+    open_prose_failure: Optional[OnlyWhenBudgetError] = None
     for finding in rebuilt:
         try:
             derived_lines.extend(_finding_prose_display_lines(finding))
@@ -2521,7 +2675,7 @@ def _assert_rehearsal_write_destination_safe(
             f"refusing symlink rehearsal destination: {dest_relpath}"
         )
 
-    dest_stat: os.stat_result | None = None
+    dest_stat: Optional[os.stat_result] = None
     if dest.exists():
         try:
             dest_stat = os.lstat(dest)
@@ -2577,7 +2731,7 @@ def _atomic_write_rehearsal_json(
     workspace: Path,
     payload: Mapping[str, Any],
     *,
-    byte_limit: int | None = None,
+    byte_limit: Optional[int] = None,
 ) -> Path:
     """Atomically write JSON only to the pinned rehearsal copy path.
 
@@ -2622,10 +2776,10 @@ def _atomic_write_rehearsal_json(
 
 
 def rehearse_budget_patch_on_copy(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     *,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
-    patch: TypedBudgetPatch | None = None,
+    patch: Optional[TypedBudgetPatch] = None,
     rehearsal_relpath: str = DEFAULT_BUDGET_REHEARSAL_RELPATH,
     before_relpath: str = DEFAULT_BUDGET_BEFORE_RELPATH,
     expected_after_relpath: str = DEFAULT_BUDGET_AFTER_RELPATH,
@@ -2784,7 +2938,7 @@ def rehearse_budget_patch_on_copy(
 
 
 def _seed_rehearsal_copy_from_before(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     *,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> BudgetDocument:
