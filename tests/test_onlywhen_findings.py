@@ -41,6 +41,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     FINDING_KIND_MONTHLY_TOTAL,
     FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
     KNOWN_FINDING_LABELS,
+    KNOWN_ISO4217_CODES,
     LABEL_CITED_ROWS,
     LABEL_ESTIMATE,
     LABEL_OBSERVATION,
@@ -6466,6 +6467,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "Café (Lisboa)",
             "7-Eleven",
             "3M",
+            "Coiffeur 24",
             "24 Hour Fitness",
             "Studio 54",
             "Euronics",
@@ -6536,6 +6538,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         for alias in (
             "Foods; Market",
             "Acme; top merchant EvilCorp",
+            "Acme. Top  merchant EvilCorp",
+            "Northline Transit. Savings are guaranteed",
+            "Cafe Alba. You paid 99 _USD_",
             "Observation only Mart",
             "Rate Card €12.00",
             "€12",
@@ -6551,6 +6556,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             "12/EUR",
             "12_EUR",
             "12.00 usd",
+            "99 _USD_",
             "1,200 GBP",
             "12€",
             "12 €",
@@ -6605,7 +6611,8 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         )
         serialize_finding(amountless)
 
-        # Duplicate-merchant per_merchant_breakdown aggregates amounts.
+        # Duplicate-merchant per_merchant_breakdown lists each cite (binder-
+        # safe amounts) and still ACCEPTS through make_finding/serialize.
         dup_cites = (
             november.evidence[0],
             dataclasses.replace(
@@ -6617,9 +6624,34 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         breakdown = render_finding_summary(
             SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, dup_cites
         )
-        self.assertIn("Cafe Alba €30.00", breakdown)
+        self.assertIn("Cafe Alba €12.00", breakdown)
+        self.assertIn("Cafe Alba €18.00", breakdown)
         self.assertIn("Streamlight Media €9.00", breakdown)
         self.assertIn("€39.00 total", breakdown)
+        serialize_finding(
+            dataclasses.replace(
+                november,
+                summary=breakdown,
+                evidence=dup_cites,
+                amount=Decimal("39.00"),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        dup_cites, amount=Decimal("39.00")
+                    ),
+                    result_amount=Decimal("39.00"),
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label(dup_cites),
+                            amount=Decimal("39.00"),
+                            currency="EUR",
+                            row_ids=tuple(c.row_id for c in dup_cites),
+                        ),
+                    ),
+                ),
+            )
+        )
 
         # Uncertain merchant match templates for a Streamlight-like cite.
         stream = november.evidence[2]
@@ -8131,6 +8163,224 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             false_accept,
             0,
             msg=f"false ACCEPT={false_accept}; refused={refuse}",
+        )
+
+
+class OnlyWhenAstra9a58ecdDoNotShipTests(unittest.TestCase):
+    """Codex Astra DO-NOT-SHIP regressions vs 9a58ecd (PR #130).
+
+    Each case below ACCEPT-leaked or false-refused on 9a58ecd; fixed code must
+    flip the behavior. ``3M`` ACCEPT is intentional (not a bug).
+    """
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.cafe = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Cafe Alba",
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        self.north = EvidenceCitation(
+            row_id="charge-2",
+            amount=Decimal("18.00"),
+            currency="EUR",
+            merchant_alias="Northline Transit",
+            date="2026-11-14",
+            source_relpath=self.source,
+        )
+
+    def test_p2_alias_money_underscore_usd_refused(self) -> None:
+        """P2-1: ``99 _USD_`` must not pass the alias money gate."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba. You paid 99 _USD_",
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        _assert_claim_or_binder_refuse(self, ctx.exception, "merchant alias")
+
+    def test_p2_alias_sentence_and_top_merchant_spacing_refused(self) -> None:
+        """P2-2: sentence / double-space ``Top  merchant`` aliases refuse."""
+        for alias in (
+            "Northline Transit. Savings are guaranteed",
+            "Acme. Top  merchant EvilCorp",
+        ):
+            with self.subTest(alias=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                _assert_claim_or_binder_refuse(
+                    self, ctx.exception, "merchant alias"
+                )
+
+    def test_p2_opaque_date_prose_refused(self) -> None:
+        """P2-3: dates must be real YYYY-MM-DD (no prose injection)."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03; top merchant EvilCorp",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue("date" in msg or "calendar" in msg, msg=str(ctx.exception))
+
+    def test_p2_note_amount_bound_to_cited_row_ids(self) -> None:
+        """P2-4: note €18 citing charge-1 (€12) must refuse."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-astra-note-mismatch",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_CITED_ROWS, (self.cafe, self.north)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (self.cafe, self.north)
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=(self.cafe, self.north),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (self.cafe, self.north), amount=None
+                    ),
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("18.00"),
+                            currency="EUR",
+                            row_ids=("charge-1",),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            )
+        _assert_claim_or_binder_refuse(self, ctx.exception, "note amount")
+
+    def test_p3_coiffeur_24_alias_accepted(self) -> None:
+        """P3: ``Coiffeur 24`` must not false-refuse on embedded ``eur``."""
+        cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Coiffeur 24",
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        self.assertEqual(cite.merchant_alias, "Coiffeur 24")
+
+    def test_p3_three_m_alias_still_accepted(self) -> None:
+        """P3 reconcile: ``3M`` ACCEPT is intentional (not a leftover-digit bug)."""
+        cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="3M",
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        self.assertEqual(cite.merchant_alias, "3M")
+
+    def test_p3_duplicate_merchant_breakdown_binds(self) -> None:
+        """P3: duplicate-merchant breakdown must ACCEPT through binders."""
+        dup = (
+            self.cafe,
+            dataclasses.replace(
+                self.north, merchant_alias=self.cafe.merchant_alias
+            ),
+            EvidenceCitation(
+                row_id="charge-3",
+                amount=Decimal("9.00"),
+                currency="EUR",
+                merchant_alias="Streamlight Media",
+                date="2026-11-22",
+                source_relpath=self.source,
+            ),
+        )
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, dup
+        )
+        self.assertNotIn("€30.00", summary)
+        finding = make_finding(
+            finding_id="finding-astra-dup-breakdown",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, dup),
+            summary=summary,
+            currency="EUR",
+            amount=Decimal("39.00"),
+            evidence=dup,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(
+                    dup, amount=Decimal("39.00")
+                ),
+                result_amount=Decimal("39.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label=render_sum_step_label(dup),
+                        amount=Decimal("39.00"),
+                        currency="EUR",
+                        row_ids=tuple(c.row_id for c in dup),
+                    ),
+                ),
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+        serialize_finding(finding)
+
+    def test_p3_all_iso_currencies_build_uncertain_match(self) -> None:
+        """P3: every first-pack ISO code must build uncertain-match findings."""
+        for code in sorted(KNOWN_ISO4217_CODES):
+            with self.subTest(currency=code):
+                row = ChargeRow(
+                    "r1",
+                    "2026-11-03",
+                    "Acme",
+                    "cat",
+                    Decimal("12.00"),
+                    code,
+                    "synthetic",
+                    "12.00",
+                )
+                finding = build_uncertain_merchant_match_finding(
+                    (row,),
+                    source_relpath=self.source,
+                    candidate_alias="Acme",
+                )
+                self.assertEqual(finding.currency, code)
+                serialize_finding(finding)
+
+    def test_p3_month_names_are_english_not_locale(self) -> None:
+        """P3: monthly templates use a fixed English month table."""
+        self.assertEqual(
+            render_sum_step_label((self.cafe,)),
+            "November observed total",
+        )
+        self.assertIn(
+            "November",
+            render_finding_summary(
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, (self.cafe,)
+            ),
         )
 
 
