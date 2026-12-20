@@ -94,8 +94,10 @@ from runspecimen.onlywhen_budget import (
     DEFAULT_BUDGET_AFTER_RELPATH,
     DEFAULT_BUDGET_BEFORE_RELPATH,
     APPROVAL_METHOD_LOCAL_TTY,
+    BudgetDocument,
     OnlyWhenBudgetError,
     TypedBudgetPatch,
+    _loads_budget_json,
     apply_typed_budget_patch,
     assert_proposal_matches_patch,
     budget_documents_financially_equal,
@@ -959,6 +961,28 @@ def _read_leaf_bytes_dirfd(
         raise OnlyWhenApproveError(f"{label} path refused: {exc}") from exc
 
 
+def _budget_document_from_utf8_bytes(raw: bytes) -> BudgetDocument:
+    """Parse budget UTF-8 bytes via ``_loads_budget_json`` (fail closed).
+
+    Uses the shared budget JSON loader so digit-limit, signed-zero, and
+    duplicate-key refusals apply on approve prepare/promote/applied paths —
+    never bare ``json.loads``.
+    """
+    text = raw.decode("utf-8")
+    try:
+        payload = _loads_budget_json(text)
+    except json.JSONDecodeError as exc:
+        raise OnlyWhenBudgetError("budget JSON parse failed") from exc
+    except OnlyWhenBudgetError:
+        raise
+    except ValueError as exc:
+        # Defense: runtime int-digit conversion may still raise ValueError.
+        raise OnlyWhenBudgetError("budget JSON parse failed") from exc
+    if not isinstance(payload, dict):
+        raise OnlyWhenBudgetError("budget document must be a JSON object")
+    return parse_budget_document(payload)
+
+
 def _validate_applied_bytes(
     applied_bytes: bytes,
     *,
@@ -969,13 +993,16 @@ def _validate_applied_bytes(
     """Validate applied payload before any live replace (fail closed)."""
     applied_parse_failure: OnlyWhenApproveError | None = None
     try:
-        applied_doc = parse_budget_document(
-            json.loads(applied_bytes.decode("utf-8"))
-        )
+        applied_doc = _budget_document_from_utf8_bytes(applied_bytes)
         after_doc = load_budget_document_nofollow(
             workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
         )
-    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError):
+    except (
+        OnlyWhenBudgetError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+    ):
         # Amount-free: budget errors may echo Decimal money; never re-wrap
         # ``str(exc)`` / ``from exc`` into OnlyWhenApproveError.
         applied_parse_failure = OnlyWhenApproveError(
@@ -1484,9 +1511,7 @@ def _promote_under_lease(
             live_digest = _sha256_hex(live_now)
             promote_parse_failure: OnlyWhenApproveError | None = None
             try:
-                live_doc = parse_budget_document(
-                    json.loads(live_now.decode("utf-8"))
-                )
+                live_doc = _budget_document_from_utf8_bytes(live_now)
                 after_doc = load_budget_document_nofollow(
                     workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
                 )
@@ -1494,6 +1519,7 @@ def _promote_under_lease(
                 OnlyWhenBudgetError,
                 json.JSONDecodeError,
                 UnicodeDecodeError,
+                ValueError,
             ):
                 # Amount-free: never echo budget/Decimal money via str(exc)/cause.
                 promote_parse_failure = OnlyWhenApproveError(
@@ -1753,11 +1779,16 @@ def prepare_budget_approve_binding(
         )
     budget_parse_failure: OnlyWhenApproveError | None = None
     try:
-        live_doc = parse_budget_document(json.loads(live_bytes.decode("utf-8")))
+        live_doc = _budget_document_from_utf8_bytes(live_bytes)
         before_doc = load_budget_document_nofollow(
             ws, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=byte_limit
         )
-    except (OnlyWhenBudgetError, json.JSONDecodeError, UnicodeDecodeError):
+    except (
+        OnlyWhenBudgetError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+    ):
         # Amount-free: budget parse may echo Decimal money; raise outside except.
         budget_parse_failure = OnlyWhenApproveError(
             "budget documents failed validation at prepare; refuse binding"

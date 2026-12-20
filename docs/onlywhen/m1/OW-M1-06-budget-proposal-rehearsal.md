@@ -98,8 +98,12 @@ cross-finding: contiguous windows **and** ordered pairs, same helper as
 OW-M1-05). Reconstruction requires card `evidence` digests to match
 attached findings and `assert_evidence_bound` against sealed `workspace`
 CSV loads (an `evidence_index` alone is refused — digests cannot be
-verified without workspace bytes). When both `patch` and `before_after` are
-present they must agree. Policy `budget_limit_patch` remains `propose_only`.
+verified without workspace bytes). Monthly observed-total citation
+completeness and money-free `finding_id` surfaces are **card-path gates**
+(findings + `build_proposal_card` / `proposal_card_from_dict`); they are
+not preconditions of OW-M1-07 prepare/promote. When both `patch` and
+`before_after` are present they must agree. Policy `budget_limit_patch`
+remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 

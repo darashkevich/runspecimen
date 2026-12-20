@@ -25,6 +25,14 @@ is refused on run and promote even when the engine would accept it (**T8**).
 Does not replace live Outcome Check sealing (OW-M1-08). Does not weaken
 protected-mode coverage refusals or the read-only dashboard.
 
+**Card-path only (not promote preconditions):** monthly-total citation
+completeness, money-free `finding_id` surfaces, and sealed `workspace`
+evidence binding (refuse index-only reconstruction) are enforced on the
+OW-M1-06 proposal-card / findings path. Prepare → approve → run → promote
+does **not** require those card gates; promote preconditions remain
+approval TTL/chain + local-TTY `confirm_channel`, approval-bound seal,
+applied/after financial validation, and the leased at-most-once event log.
+
 ## Acceptance (handoff / ticket)
 
 | Check | Expected |
