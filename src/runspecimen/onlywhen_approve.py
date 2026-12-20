@@ -67,7 +67,7 @@ import sys
 import warnings
 from dataclasses import dataclass
 from pathlib import PurePosixPath, Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional, Tuple, Union
 
 from runspecimen.approve import (
     CONFIRM_PHRASE,
@@ -216,6 +216,12 @@ _REVIEWED_EXECUTOR_SOURCE = '''\
 Reads the immutable patch + live-budget input under onlywhen/bindings/ and
 writes the pinned applied output under onlywhen/applied/. Does not touch
 budget.json (promotion is post-approval under lease). Not an approve path.
+
+Live-budget JSON uses the same fail-closed gates as
+``onlywhen_budget._loads_budget_json`` / approve
+``_budget_document_from_utf8_bytes`` (digit limit, signed-zero, duplicate
+keys). Helpers are inlined because the contract job env does not inherit
+``PYTHONPATH`` and must stay import-free of ``runspecimen``.
 """
 from __future__ import annotations
 
@@ -225,6 +231,7 @@ import os
 import stat
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 PATCH_RELPATH = "onlywhen/bindings/typed-budget-patch.json"
 INPUT_RELPATH = "onlywhen/bindings/live-budget-input.json"
@@ -233,6 +240,12 @@ HANDOFF_LIMIT_BEFORE = Decimal("35.00")
 HANDOFF_LIMIT_AFTER = Decimal("40.00")
 HANDOFF_ANNUAL_BEFORE = Decimal("1200.00")
 HANDOFF_ANNUAL_AFTER = Decimal("1205.00")
+# Match onlywhen_budget._MAX_JSON_INT_DIGITS (approve / #133 JSON gates).
+_MAX_JSON_INT_DIGITS = 4300
+
+
+class _BudgetJsonGateError(Exception):
+    """Internal JSON gate refusal (amount-free; never echoed via str(exc))."""
 
 
 def _money(value: object, label: str) -> Decimal:
@@ -243,6 +256,70 @@ def _money(value: object, label: str) -> Decimal:
     if amount != amount.quantize(Decimal("0.01")):
         raise SystemExit(f"{label} must have at most two decimal places")
     return amount
+
+
+def _object_without_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """``object_pairs_hook`` that refuses duplicate JSON object keys."""
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _BudgetJsonGateError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _json_parse_int_refuse_signed_zero(token: str) -> int:
+    """``parse_int`` hook: refuse ``-0`` and oversized integers (pre-int)."""
+    if token == "-0":
+        raise _BudgetJsonGateError("JSON number must not be signed zero")
+    body = token[1:] if token.startswith("-") else token
+    if not body.isdigit() or len(body) > _MAX_JSON_INT_DIGITS:
+        raise _BudgetJsonGateError("JSON integer exceeds conversion limits")
+    try:
+        return int(token)
+    except ValueError as exc:
+        raise _BudgetJsonGateError("JSON integer exceeds conversion limits") from exc
+
+
+def _json_parse_float_refuse_signed_zero(token: str) -> float:
+    """``parse_float`` hook: refuse signed-zero float tokens."""
+    try:
+        value = Decimal(token)
+    except (InvalidOperation, ValueError) as exc:
+        raise _BudgetJsonGateError("invalid JSON number token") from exc
+    if value == 0 and (token.startswith("-") or value.is_signed()):
+        raise _BudgetJsonGateError("JSON number must not be signed zero")
+    return float(token)
+
+
+def _loads_budget_json(text: str) -> Any:
+    """Parse budget JSON; refuse duplicate keys and signed-zero number tokens.
+
+    Same contract as ``runspecimen.onlywhen_budget._loads_budget_json``.
+    """
+    return json.loads(
+        text,
+        object_pairs_hook=_object_without_duplicate_keys,
+        parse_int=_json_parse_int_refuse_signed_zero,
+        parse_float=_json_parse_float_refuse_signed_zero,
+    )
+
+
+def _load_live_budget_input_dict(raw: bytes) -> Dict[str, Any]:
+    """Decode + ``_loads_budget_json`` with amount-free SystemExit wrapping."""
+    parse_failure = False
+    payload: Any = None
+    try:
+        text = raw.decode("utf-8")
+        payload = _loads_budget_json(text)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, _BudgetJsonGateError):
+        # Amount-free: never echo token / ``str(exc)`` / cause chain.
+        parse_failure = True
+    if parse_failure:
+        raise SystemExit("live-budget input JSON parse failed")
+    if not isinstance(payload, dict):
+        raise SystemExit("budget document must be a JSON object")
+    return payload
 
 
 def _require_dir_fd_support() -> None:
@@ -261,7 +338,7 @@ def _cloexec(flags: int) -> int:
     return flags
 
 
-def _open_dir_nofollow(parent_fd: int | None, name: str) -> int:
+def _open_dir_nofollow(parent_fd: Optional[int], name: str) -> int:
     _require_dir_fd_support()
     flags = _cloexec(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -516,7 +593,7 @@ def main() -> None:
     ):
         raise SystemExit("patch planned_annual_total_eur_after mismatch")
 
-    doc = json.loads(_read_bytes_via_dirfd(INPUT_RELPATH).decode("utf-8"))
+    doc = _load_live_budget_input_dict(_read_bytes_via_dirfd(INPUT_RELPATH))
     if doc.get("currency") != "EUR":
         raise SystemExit("budget currency must be EUR")
     if _money(doc.get("planned_annual_total_eur"), "planned_annual") != HANDOFF_ANNUAL_BEFORE:
@@ -784,7 +861,7 @@ def _atomic_write_pinned_json(
 
 def format_tty_approve_command(
     *,
-    workspace: Path | str,
+    workspace: Union[Path, str],
     contract_relpath: str = DEFAULT_CONTRACT_RELPATH,
 ) -> str:
     """Return the exact Terminal command for Community TTY approve.
@@ -991,7 +1068,7 @@ def _validate_applied_bytes(
     byte_limit: int,
 ) -> None:
     """Validate applied payload before any live replace (fail closed)."""
-    applied_parse_failure: OnlyWhenApproveError | None = None
+    applied_parse_failure: Optional[OnlyWhenApproveError] = None
     try:
         applied_doc = _budget_document_from_utf8_bytes(applied_bytes)
         after_doc = load_budget_document_nofollow(
@@ -1018,7 +1095,7 @@ def _validate_applied_bytes(
             "refuse promote (live unchanged)"
         )
     # Bind to authorized before digest: applied must be the handoff patch of that before.
-    input_parse_failure: OnlyWhenApproveError | None = None
+    input_parse_failure: Optional[OnlyWhenApproveError] = None
     try:
         input_doc = load_budget_document_nofollow(
             workspace, DEFAULT_LIVE_INPUT_RELPATH, byte_limit=byte_limit
@@ -1238,7 +1315,7 @@ def _find_promote_events_for_auth(
     contract: Contract,
     approval_event_hash: str,
     verified_seal_bytes_sha256: str,
-) -> tuple[Any | None, Any | None]:
+) -> Tuple[Optional[Any], Optional[Any]]:
     """Return (promote_started, promote_completed) for this authorization.
 
     Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
@@ -1509,7 +1586,7 @@ def _promote_under_lease(
                 workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
             )
             live_digest = _sha256_hex(live_now)
-            promote_parse_failure: OnlyWhenApproveError | None = None
+            promote_parse_failure: Optional[OnlyWhenApproveError] = None
             try:
                 live_doc = _budget_document_from_utf8_bytes(live_now)
                 after_doc = load_budget_document_nofollow(
@@ -1650,15 +1727,15 @@ def _promote_under_lease(
 
 
 def prepare_budget_approve_binding(
-    workspace: Path | str,
-    proposal: Proposal | Mapping[str, Any],
+    workspace: Union[Path, str],
+    proposal: Union[Proposal, Mapping[str, Any]],
     *,
     now_unix: int,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
-    patch: TypedBudgetPatch | None = None,
+    patch: Optional[TypedBudgetPatch] = None,
     contract_relpath: str = DEFAULT_CONTRACT_RELPATH,
     live_budget_relpath: str = DEFAULT_LIVE_BUDGET_RELPATH,
-    python_executable: str | None = None,
+    python_executable: Optional[str] = None,
 ) -> BudgetApproveBinding:
     """Write pinned contract + patch + reviewed executor; return approve binding.
 
@@ -1676,7 +1753,7 @@ def prepare_budget_approve_binding(
     clock = _require_unix_clock(now_unix)
 
     if isinstance(proposal, Mapping):
-        prepare_parse_failure: OnlyWhenApproveError | None = None
+        prepare_parse_failure: Optional[OnlyWhenApproveError] = None
         try:
             parsed = parse_proposal(proposal)
         except OnlyWhenSchemaError:
@@ -1700,7 +1777,7 @@ def prepare_budget_approve_binding(
         )
 
     handoff = handoff_subscriptions_limit_patch()
-    patch_mismatch: OnlyWhenApproveError | None = None
+    patch_mismatch: Optional[OnlyWhenApproveError] = None
     try:
         typed = patch if patch is not None else patch_from_proposal(parsed)
     except OnlyWhenBudgetError:
@@ -1717,7 +1794,7 @@ def prepare_budget_approve_binding(
             "approve binding is pinned to the handoff subscriptions patch; "
             "arbitrary TypedBudgetPatch refused"
         )
-    money_mismatch: OnlyWhenApproveError | None = None
+    money_mismatch: Optional[OnlyWhenApproveError] = None
     try:
         assert_proposal_matches_patch(parsed, typed)
     except OnlyWhenBudgetError:
@@ -1777,7 +1854,7 @@ def prepare_budget_approve_binding(
             "proposal.target.sha256 does not match live budget bytes; "
             "rebind the proposal before generating an approve contract"
         )
-    budget_parse_failure: OnlyWhenApproveError | None = None
+    budget_parse_failure: Optional[OnlyWhenApproveError] = None
     try:
         live_doc = _budget_document_from_utf8_bytes(live_bytes)
         before_doc = load_budget_document_nofollow(
@@ -1974,10 +2051,10 @@ def _require_valid_approval(
 
 
 def _parse_proposal_arg(
-    proposal: Proposal | Mapping[str, Any],
+    proposal: Union[Proposal, Mapping[str, Any]],
 ) -> Proposal:
     if isinstance(proposal, Mapping):
-        parse_failure: OnlyWhenApproveError | None = None
+        parse_failure: Optional[OnlyWhenApproveError] = None
         try:
             return parse_proposal(proposal)
         except OnlyWhenSchemaError:
@@ -2041,7 +2118,7 @@ def _read_approval_bound_proposal_seal(
             f"approval-bound proposal seal unreadable: {exc}"
         ) from exc
     bytes_digest = _sha256_hex(raw)
-    load_failure: OnlyWhenApproveError | None = None
+    load_failure: Optional[OnlyWhenApproveError] = None
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -2144,9 +2221,9 @@ def _assert_proposal_matches_approval_bound_seal(
 
 
 def _authorize_binding_context(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     binding: BudgetApproveBinding,
-    proposal: Proposal | Mapping[str, Any],
+    proposal: Union[Proposal, Mapping[str, Any]],
     *,
     now_unix: int,
 ) -> tuple[Path, Contract, Path, Proposal, int, str]:
@@ -2251,7 +2328,7 @@ def _finalize_promoted_result(
     preflight_ok: bool,
     run_ok: bool,
 ) -> AuthorizedRunResult:
-    finalize_parse_failure: OnlyWhenApproveError | None = None
+    finalize_parse_failure: Optional[OnlyWhenApproveError] = None
     try:
         live_doc = load_budget_document_nofollow(
             workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
@@ -2288,9 +2365,9 @@ def _finalize_promoted_result(
 
 
 def run_budget_patch_after_approval(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     binding: BudgetApproveBinding,
-    proposal: Proposal | Mapping[str, Any],
+    proposal: Union[Proposal, Mapping[str, Any]],
     *,
     now_unix: int,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
@@ -2354,9 +2431,9 @@ def run_budget_patch_after_approval(
 
 
 def promote_authorized_budget_patch(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     binding: BudgetApproveBinding,
-    proposal: Proposal | Mapping[str, Any],
+    proposal: Union[Proposal, Mapping[str, Any]],
     *,
     now_unix: int,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,

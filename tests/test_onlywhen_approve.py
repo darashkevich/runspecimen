@@ -34,6 +34,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+import typing
 import unittest
 import warnings
 from dataclasses import replace
@@ -1701,6 +1702,116 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
         finally:
             if not hasattr(os, "O_NOFOLLOW"):
                 os.O_NOFOLLOW = saved  # type: ignore[attr-defined]
+
+    def test_reviewed_executor_live_input_uses_loads_budget_json_gates(
+        self,
+    ) -> None:
+        """Live-budget-input parse matches ``_loads_budget_json`` (not bare loads).
+
+        Bare ``json.loads`` would accept signed-zero ``-0`` and duplicate keys;
+        the reviewed executor must refuse both with amount-free SystemExit.
+        """
+        proposal = self._proposal_for_live_budget()
+        prepare_budget_approve_binding(self.ws, proposal, now_unix=NOW_UNIX)
+        input_path = self.ws / DEFAULT_LIVE_INPUT_RELPATH
+        self.assertTrue(input_path.is_file())
+        exe = self._load_reviewed_executor_module()
+
+        # Signed zero: bare json.loads → 0; gated loader must refuse.
+        signed = (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            '      "limit_eur": -0\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "signed-zero-probe"\n'
+            "}\n"
+        )
+        input_path.write_text(signed, encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx_z:
+            exe.main()
+        self.assertIn("parse failed", str(ctx_z.exception).lower())
+        self.assertIsNone(ctx_z.exception.__cause__)
+        self.assertIsNone(ctx_z.exception.__context__)
+        self.assertNotIn("-0", str(ctx_z.exception))
+
+        # Duplicate keys (same values): bare json.loads last-wins; gate refuses.
+        dup = (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            '      "limit_eur": "35.00"\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "dup-key-probe",\n'
+            '  "notes": "dup-key-probe"\n'
+            "}\n"
+        )
+        input_path.write_text(dup, encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx_d:
+            exe.main()
+        self.assertIn("parse failed", str(ctx_d.exception).lower())
+        self.assertIsNone(ctx_d.exception.__cause__)
+        self.assertIsNone(ctx_d.exception.__context__)
+
+        # Oversized JSON int: digit-limit before int(); amount-free refuse.
+        huge = "1" * 5000
+        huge_doc = (
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            f'      "limit_eur": {huge}\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "huge-int-probe"\n'
+            "}\n"
+        )
+        input_path.write_text(huge_doc, encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx_h:
+            exe.main()
+        self.assertIn("parse failed", str(ctx_h.exception).lower())
+        blob = f"{ctx_h.exception!s}\n{ctx_h.exception!r}"
+        self.assertNotIn(huge[:32], blob)
+        self.assertIsNone(ctx_h.exception.__cause__)
+        self.assertIsNone(ctx_h.exception.__context__)
+
+
+class OnlyWhenApprovePy39TypeHintsTests(unittest.TestCase):
+    """Public approve APIs must support ``typing.get_type_hints`` on Python 3.9."""
+
+    def test_public_approve_apis_get_type_hints(self) -> None:
+        import runspecimen.onlywhen_approve as approve_mod
+
+        public_callables = [
+            approve_mod.format_tty_approve_command,
+            approve_mod.prepare_budget_approve_binding,
+            approve_mod.run_budget_patch_after_approval,
+            approve_mod.promote_authorized_budget_patch,
+            approve_mod.proposal_seal_document,
+            approve_mod.proposal_seal_sha256,
+            approve_mod.BudgetApproveBinding,
+            approve_mod.AuthorizedRunResult,
+        ]
+        for obj in public_callables:
+            with self.subTest(api=getattr(obj, "__name__", repr(obj))):
+                hints = typing.get_type_hints(obj)
+                self.assertIsInstance(hints, dict)
 
 
 class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
