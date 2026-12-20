@@ -128,7 +128,6 @@ incomplete parses refuse.
 from __future__ import annotations
 
 import bisect
-import calendar
 import json
 import re
 import unicodedata
@@ -206,14 +205,29 @@ _SUMMARY_COUNT_WORDS: dict[int, str] = {
     11: "eleven",
     12: "twelve",
 }
+# Claim-template money symbols must stay inside the free-text prose allowlist
+# (€ / $ / £). Other ISO codes render as bare decimals; currency lives in
+# structured fields (``Finding.currency`` / citation currency).
 _SUMMARY_CURRENCY_CODE_TO_SYMBOL: dict[str, str] = {
     "EUR": "€",
     "USD": "$",
     "GBP": "£",
-    "JPY": "¥",
-    "INR": "₹",
-    "KRW": "₩",
 }
+_ENGLISH_MONTH_NAMES: tuple[str, ...] = (
+    "",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
 
 # Visible certainty labels (F06: estimates and uncertain merchant matches
 # must be labeled; arithmetic from cited rows is "observed").
@@ -258,12 +272,19 @@ _ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
 # Separator: up to 3 non-alphanumerics (spaces, NBSP, ``-/_:.``, etc.) so
 # ``12-EUR`` / ``EUR/12`` refuse like ``12 EUR`` / ``EUR 12``. Digit body uses
 # ``\d+(?:[.,]\d+)*`` so it does not share chars with the sep class.
-# Code word-boundary keeps ``Euronics``, ``1 Euro Shop``, ``USD Cafe``.
+# Non-alnum edges (not ``\b``) so ``_USD_`` / ``99 _USD_`` refuse while
+# ``Euronics``, ``1 Euro Shop``, and ``USD Cafe`` stay intact. Suffix arm
+# omits a leading lookbehind so ``12EUR`` (empty sep after a digit) still
+# matches; prefix arm needs the lookbehind to avoid ``Coiffeur 24``.
 _ALIAS_CURRENCY_CODES_ALT = r"(?:usd|eur|gbp|jpy|inr|krw)"
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
-    rf"(?:{_ALIAS_CURRENCY_CODES_ALT}{_ALIAS_CURRENCY_SEP}\d|"
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}{_ALIAS_CURRENCY_CODES_ALT}\b)",
+    rf"(?:"
+    rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
+    rf"{_ALIAS_CURRENCY_SEP}\d|"
+    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}"
+    rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
+    rf")",
     re.IGNORECASE,
 )
 # Digit↔symbol with the same bounded sep (covers ``12-€``, ``€-12``, ``£/12``).
@@ -423,7 +444,7 @@ _CURRENCY_MINOR_QUANTUM = Decimal("0.01")
 _HANDOFF_NOVEMBER_MONTH = 11
 _HANDOFF_NOVEMBER_YEAR = 2026
 _HANDOFF_NOVEMBER_CURRENCY = "EUR"
-# ISO calendar dates (YYYY-MM-DD) on citations; other date shapes stay opaque.
+# Citation dates are strict real calendar YYYY-MM-DD only (no opaque prose).
 _ISO_CALENDAR_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 # ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
@@ -942,8 +963,9 @@ def _assert_finding_arithmetic_invariant(
                     "not present in evidence"
                 )
 
-    # Note-step amounts must be None or an allowed cited / result / finding
-    # amount (cannot smuggle an unbound figure past arithmetic binding).
+    # Note-step amounts must be None, or equal the sum of the note's own
+    # cited row amounts when row_ids are present. Notes without row_ids may
+    # still carry finding.amount / result_amount / any cited amount.
     allowed_note_amounts = set(amounts)
     if finding.amount is not None:
         allowed_note_amounts.add(finding.amount)
@@ -953,6 +975,17 @@ def _assert_finding_arithmetic_invariant(
         if step.op != _CALC_OP_NOTE:
             continue
         if step.amount is None:
+            continue
+        if step.row_ids:
+            note_sum = sum(
+                (evidence_by_id[rid][1] for rid in step.row_ids),
+                Decimal("0.00"),
+            )
+            if step.amount != _quantize_money(note_sum):
+                raise OnlyWhenFindingError(
+                    f"calculation.steps[{index}] note amount must equal the "
+                    "sum of its cited row amounts"
+                )
             continue
         if step.amount not in allowed_note_amounts:
             raise OnlyWhenFindingError(
@@ -6408,13 +6441,16 @@ def _parse_iso_calendar_date(value: str) -> calendar_date | None:
 
 
 def _require_citation_date(value: str, label: str) -> str:
-    """Opaque non-empty date, or a real calendar day when ISO-shaped."""
-    if _ISO_CALENDAR_DATE_RE.fullmatch(value):
-        parsed = _parse_iso_calendar_date(value)
-        if parsed is None:
-            raise OnlyWhenFindingError(
-                f"{label} is not a real calendar date: {value!r}"
-            )
+    """Require a real calendar ``YYYY-MM-DD`` (no opaque / prose dates)."""
+    if not _ISO_CALENDAR_DATE_RE.fullmatch(value):
+        raise OnlyWhenFindingError(
+            f"{label} must be a real calendar YYYY-MM-DD date"
+        )
+    parsed = _parse_iso_calendar_date(value)
+    if parsed is None:
+        raise OnlyWhenFindingError(
+            f"{label} is not a real calendar date: {value!r}"
+        )
     return value
 
 
@@ -7211,7 +7247,9 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
     tokens safe as merchant text (owner-decided ACCEPTs include
     ``Total Foods`` / ``A+ Cleaners`` / ``Café (Lisboa)``). ``;`` remains
     banned because summary templates use it as a clause separator
-    (``…; top merchant {alias}``).
+    (``…; top merchant {alias}``). Under template-only claims, aliases also
+    refuse sentence boundaries (``. ``), collapsed forbidden phrases, and
+    banned claim skeletons so they cannot carry independent prose claims.
     """
     if not isinstance(alias, str) or not alias:
         raise OnlyWhenFindingError("merchant alias is invalid")
@@ -7226,12 +7264,21 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
                 "merchant alias contains disallowed characters"
             )
     nfkc = unicodedata.normalize("NFKC", alias)
+    if re.search(r"\.\s", nfkc) is not None:
+        raise OnlyWhenFindingError(
+            "merchant alias contains disallowed sentence text"
+        )
     folded = nfkc.casefold()
+    collapsed = re.sub(r"\s+", " ", folded).strip()
     for phrase in _ALIAS_FORBIDDEN_PHRASES:
-        if phrase in folded:
+        if phrase in collapsed:
             raise OnlyWhenFindingError(
                 "merchant alias contains disallowed template text"
             )
+    if _text_has_forbidden_phrase(nfkc) is not None:
+        raise OnlyWhenFindingError(
+            "merchant alias contains disallowed claim text"
+        )
     if (
         _ALIAS_MONEY_AMOUNT_RE.search(nfkc)
         or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc)
@@ -7244,13 +7291,14 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
 
 
 def _format_summary_money(amount: Decimal, currency: str) -> str:
-    """Canonical money surface for claim templates (symbol when known)."""
+    """Canonical money surface for claim templates (allowlisted symbol)."""
     code = currency.upper()
     body = _decimal_str(_quantize_money(amount))
     symbol = _SUMMARY_CURRENCY_CODE_TO_SYMBOL.get(code)
     if symbol is not None:
         return f"{symbol}{body}"
-    return f"{code} {body}"
+    # Bare decimal keeps ISO codes / ¥₹₩ out of allowlisted claim prose.
+    return body
 
 
 def _summary_evidence_currency(evidence: Sequence[EvidenceCitation]) -> str:
@@ -7313,7 +7361,7 @@ def _summary_shared_month_name(evidence: Sequence[EvidenceCitation]) -> str:
         raise OnlyWhenFindingError(
             "monthly templates require one shared evidence year-month"
         )
-    return calendar.month_name[months[0][1]]
+    return _ENGLISH_MONTH_NAMES[months[0][1]]
 
 
 def _summary_observation_suffix() -> str:
@@ -7334,29 +7382,14 @@ def _require_evidence_sequence(
     return cites
 
 
-def _aggregate_merchant_amounts(
-    evidence: Sequence[EvidenceCitation],
-) -> list[tuple[str, Decimal]]:
-    """Sum per merchant alias; order by first citation appearance."""
-    totals: dict[str, Decimal] = {}
-    order: list[str] = []
-    for cite in evidence:
-        alias = cite.merchant_alias
-        amount = _quantize_money(cite.amount)
-        if alias not in totals:
-            totals[alias] = amount
-            order.append(alias)
-        else:
-            totals[alias] = _quantize_money(totals[alias] + amount)
-    return [(alias, totals[alias]) for alias in order]
-
-
 def _render_per_merchant_breakdown(
     evidence: Sequence[EvidenceCitation], *, currency: str, total: Decimal
 ) -> str:
+    # One line-item per citation (not aggregated) so binder-allowed amounts
+    # and the merchant↔money list template stay consistent under duplicates.
     parts = [
-        f"{alias} {_format_summary_money(amount, currency)}"
-        for alias, amount in _aggregate_merchant_amounts(evidence)
+        f"{cite.merchant_alias} {_format_summary_money(cite.amount, currency)}"
+        for cite in evidence
     ]
     total_money = _format_summary_money(total, currency)
     suffix = _summary_observation_suffix()
@@ -7383,7 +7416,7 @@ def render_finding_summary(
       ``Observed total {money} across {n} {charge|charges}. Observation only - not a savings claim.``
     * ``total_with_count_and_top``:
       ``Observed total {money} across {n} {charge|charges}; top merchant {alias}. Observation only - not a savings claim.``
-    * ``per_merchant_breakdown`` (aggregated per alias, first-cite order):
+    * ``per_merchant_breakdown`` (one line-item per citation, cite order):
       ``{alias} {money}, … and {alias} {money}, {total} total. Observation only - not a savings claim.``
     * ``monthly_total_equation``:
       ``Observed {Month} total from {one cited statement row|{word} cited statement rows} ({m1} + … = {total}). Observation only - not a savings claim.``

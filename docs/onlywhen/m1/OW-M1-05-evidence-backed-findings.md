@@ -217,14 +217,20 @@ Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 ``validate_onlywhen_relpath`` (string traversal fail-closed) at
 ``EvidenceCitation`` construction.
 
-## Prose / serializer language gate
+## Claim fields (template-only) + serializer language gate
 
-Free-text prose fields (`title`, `summary`, `labels`, calculation
-`expression` / step `labels`) are gated structurally (not a confusable arms
-race):
+`title`, `summary`, calculation `expression`, and each step `label` are
+**not** free text. Each must equal (after NFKC + whitespace normalization) a
+surface from the closed evidence-derived renderer for that field.
+`labels` is a closed enum vocabulary (no money / merchant text). Builders
+must emit claim fields through the renderers. Merchant aliases are gated at
+citation construction so they cannot inject template punctuation, sentence
+claims, or money surfaces into those templates.
 
-1. **Allowlist (after NFKC):** only ASCII printable, the euro sign (`€`), and
-   **letters** from Latin-1 Supplement / Latin Extended-A. Anything else
+Defense-in-depth prose / serializer gates still apply on top of templates:
+
+1. **Allowlist (after NFKC):** only ASCII printable, the euro / pound signs,
+   and **letters** from Latin-1 Supplement / Latin Extended-A. Anything else
    (small caps, IPA, Armenian, Cyrillic, Greek, math alphanumerics, bidi /
    format controls, etc.) fails closed.
 2. **Skeleton check (on top):** NFKD → drop `Mn`/`Me` → Latin-1/Ext-A base
@@ -245,9 +251,7 @@ race):
       directions** (so payload-walk order cannot hide `verified`+`savings`
       across labels vs step labels).
    Renderers / dashboards **must** display prose fields in that canonical
-   order. Splits such as `title='verifi'` + `summary='ed'` +
-   `expression='savings = 12.00'`, `title`/`summary`/`labels`, and
-   `finding_id`/`title`/`summary` refuse.
+   order.
 4. **Accepted residual:** reassembly across **3+ non-adjacent,
    out-of-render-order** fields is not required to refuse.
 5. **Payload walk:** serialize/deserialize share the same joint surface as
@@ -265,21 +269,20 @@ Every currency field (`Finding.currency`, `CalculationTrace.result_currency`,
 ISO 4217 alphabetic code (`^[A-Z]{3}$`) from the known first-pack set including
 `EUR`. `kind` / `certainty` are closed enums on every construction path.
 `finding_id` must match `^[a-z0-9][a-z0-9._-]{0,63}$` (and the path-safe id
-rules).
+rules). Citation `date` values must be real calendar `YYYY-MM-DD`.
 
 Evidence-derived citation strings (merchant names, dates, row ids, source
 paths, amounts — and evidence currency after ISO validation) are **exempt from
 the allowlist and payload skeleton walk** because they are bound to source CSV
-rows and must not be treated as free prose.
+rows; merchant aliases still fail closed on template-injection shapes.
 
 ### Intentional fail-closed mentions
 
 Findings must **never** mention the banned claim phrases at all. Mentions such
 as “Not verified savings” or “Unverified savings tip” are **refused on
-purpose** (their skeletons still contain the banned substring). Benign text
-that does not form the contiguous banned skeleton — e.g. merchant names,
-amounts, and “We verified the savings account” (words separated by other
-letters) — still passes.
+purpose** (their skeletons still contain the banned substring). Template-only
+claim fields cannot carry free-form “verified the savings account” prose;
+banned skeletons remain refused wherever they appear in gated surfaces.
 
 ### Known non-goal
 
