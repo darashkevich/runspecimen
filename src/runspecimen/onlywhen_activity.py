@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional, Tuple, Union
 
 import hashlib
 import json
@@ -246,9 +246,9 @@ __all__ = [
 ]
 
 
-def _parse_proposal_arg(proposal: Proposal | Mapping[str, Any]) -> Proposal:
+def _parse_proposal_arg(proposal: Union[Proposal, Mapping[str, Any]]) -> Proposal:
     if isinstance(proposal, Mapping):
-        parse_failure: OnlyWhenActivityError | None = None
+        parse_failure: Optional[OnlyWhenActivityError] = None
         try:
             return parse_proposal(proposal)
         except OnlyWhenSchemaError:
@@ -275,7 +275,7 @@ def assert_activity_transition_allowed(from_state: str, to_state: str) -> None:
 
 
 def transition_record(
-    previous: ActivityView | None,
+    previous: Optional[ActivityView],
     nxt: ActivityView,
 ) -> ActivityTransition:
     """Build a transition record; refuses illegal jumps when previous is set."""
@@ -308,15 +308,15 @@ def _base_view(
     card_opened: bool,
     contract_version: int = CURRENT_CONTRACT_VERSION,
     needs_reconciliation: bool = False,
-    contract_hash: str | None = None,
-    campaign_id: str | None = None,
-    run_id: str | None = None,
+    contract_hash: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> ActivityView:
     if state == ACTIVITY_STATE_VERIFIED:
         raise OnlyWhenActivityError(
             "verified Activity can only be minted by verify_and_seal_budget_activity"
         )
-    view_failure: OnlyWhenActivityError | None = None
+    view_failure: Optional[OnlyWhenActivityError] = None
     try:
         view = ActivityView(
             schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
@@ -342,7 +342,7 @@ def _base_view(
 
 
 def activity_proposed(
-    proposal: Proposal | Mapping[str, Any] | ProposalCard,
+    proposal: Union[Proposal, Mapping[str, Any], ProposalCard],
 ) -> ActivityView:
     """Initial proposed Activity (not verified)."""
     if isinstance(proposal, ProposalCard):
@@ -364,7 +364,7 @@ def activity_proposed(
 def activity_awaiting_auth(
     binding: BudgetApproveBinding,
     *,
-    previous: ActivityView | None = None,
+    previous: Optional[ActivityView] = None,
     card_opened: bool = True,
 ) -> ActivityView:
     """Authorize phase: binding prepared; human TTY approve not yet settled."""
@@ -387,7 +387,7 @@ def activity_awaiting_auth(
 def activity_authorized(
     binding: BudgetApproveBinding,
     *,
-    previous: ActivityView | None = None,
+    previous: Optional[ActivityView] = None,
     card_opened: bool = True,
 ) -> ActivityView:
     """Authorize phase settled (human APPROVE already happened elsewhere)."""
@@ -410,7 +410,7 @@ def activity_authorized(
 def activity_executing(
     binding: BudgetApproveBinding,
     *,
-    previous: ActivityView | None = None,
+    previous: Optional[ActivityView] = None,
     card_opened: bool = True,
 ) -> ActivityView:
     """Execute phase in flight (preflight/run/promote not yet completed)."""
@@ -434,7 +434,7 @@ def activity_executed(
     binding: BudgetApproveBinding,
     *,
     promote_completed_event_hash: str,
-    previous: ActivityView | None = None,
+    previous: Optional[ActivityView] = None,
     card_opened: bool = True,
     needs_reconciliation: bool = False,
 ) -> ActivityView:
@@ -459,7 +459,7 @@ def activity_executed(
         run_id=DEFAULT_RUN_ID,
     )
     # Attach promote hash via replace-safe construction fields.
-    executed_failure: OnlyWhenActivityError | None = None
+    executed_failure: Optional[OnlyWhenActivityError] = None
     try:
         view = ActivityView(
             schema_version=view.schema_version,
@@ -490,12 +490,12 @@ def activity_executed(
 def activity_failed(
     proposal_id: str,
     *,
-    previous: ActivityView | None = None,
+    previous: Optional[ActivityView] = None,
     card_opened: bool = True,
     contract_version: int = CURRENT_CONTRACT_VERSION,
-    contract_hash: str | None = None,
-    campaign_id: str | None = None,
-    run_id: str | None = None,
+    contract_hash: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> ActivityView:
     """Terminal failure (executed side effect may or may not exist)."""
     view = _base_view(
@@ -516,12 +516,12 @@ def activity_failed(
 def activity_outcome_unknown(
     proposal_id: str,
     *,
-    previous: ActivityView | None = None,
+    previous: Optional[ActivityView] = None,
     card_opened: bool = True,
     contract_version: int = CURRENT_CONTRACT_VERSION,
-    contract_hash: str | None = None,
-    campaign_id: str | None = None,
-    run_id: str | None = None,
+    contract_hash: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> ActivityView:
     """Unknown outcome — always requires reconciliation (acceptance A6)."""
     view = _base_view(
@@ -557,7 +557,7 @@ def _load_pinned_contract_nofollow(
     dir_parts = parts[:-1]
     leaf = parts[-1]
     limit = min(byte_limit, MAX_CONTRACT_BYTES)
-    read_failure: OnlyWhenActivityError | None = None
+    read_failure: Optional[OnlyWhenActivityError] = None
     try:
         payload = _approve._read_leaf_bytes_dirfd(
             workspace,
@@ -578,7 +578,7 @@ def _load_pinned_contract_nofollow(
         raise OnlyWhenActivityError(
             f"pinned contract exceeds max size {MAX_CONTRACT_BYTES} bytes"
         )
-    json_failure: OnlyWhenActivityError | None = None
+    json_failure: Optional[OnlyWhenActivityError] = None
     try:
         text = payload.decode("utf-8")
         data = json.loads(text)
@@ -592,7 +592,7 @@ def _load_pinned_contract_nofollow(
     if not isinstance(data, dict):
         raise OnlyWhenActivityError("pinned contract must be a JSON object")
     contract_path = workspace.joinpath(*parts)
-    parse_failure: OnlyWhenActivityError | None = None
+    parse_failure: Optional[OnlyWhenActivityError] = None
     try:
         parsed_contract = parse_contract(
             data, path=contract_path, contract_hash=sha256_bytes(payload)
@@ -649,9 +649,9 @@ def _live_matches_promote_after(
 
 
 def derive_budget_activity_state(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     binding: BudgetApproveBinding,
-    proposal: Proposal | Mapping[str, Any],
+    proposal: Union[Proposal, Mapping[str, Any]],
     *,
     now_unix: int,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
@@ -758,7 +758,7 @@ def _recheck_live_after_under_lease(
     *,
     completed_body: Mapping[str, Any],
     byte_limit: int,
-) -> tuple[bool, str | None]:
+) -> Tuple[bool, Optional[str]]:
     """Re-read live budget via dirfd + fstat under lease; check after binding.
 
     Returns ``(ok, reason)``. On failure the caller must not mint verified.
@@ -801,9 +801,9 @@ def _recheck_live_after_under_lease(
 
 
 def verify_and_seal_budget_activity(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     binding: BudgetApproveBinding,
-    proposal: Proposal | Mapping[str, Any],
+    proposal: Union[Proposal, Mapping[str, Any]],
     *,
     now_unix: int,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
@@ -839,7 +839,7 @@ def verify_and_seal_budget_activity(
         )
 
     ws = resolve_workspace(workspace)
-    contract_failure: OnlyWhenActivityError | None = None
+    contract_failure: Optional[OnlyWhenActivityError] = None
     try:
         contract = _load_pinned_contract_nofollow(ws, byte_limit=byte_limit)
     except OnlyWhenActivityError:
@@ -855,7 +855,7 @@ def verify_and_seal_budget_activity(
             "contract hash changed since binding; refuse Outcome Check"
         )
 
-    lookup_failure: OnlyWhenActivityError | None = None
+    lookup_failure: Optional[OnlyWhenActivityError] = None
     try:
         started, completed = lookup_promote_events_for_binding(
             ws, binding, now_unix=now_unix
@@ -910,7 +910,7 @@ def verify_and_seal_budget_activity(
     # Re-read seal bytes and require promote trail matches that digest (same
     # lease-verified identity promote recorded). Closes a mid-verify seal swap
     # between lookup and mint; never seals verified on mismatch.
-    seal_failure: OnlyWhenActivityError | None = None
+    seal_failure: Optional[OnlyWhenActivityError] = None
     try:
         _seal_raw, _seal_doc, seal_bytes_sha256 = (
             _approve._read_approval_bound_proposal_seal(ws)
@@ -935,7 +935,7 @@ def verify_and_seal_budget_activity(
             )
 
     # Live after-state must match the expected fixture (executed side effect).
-    budget_failure: OnlyWhenActivityError | None = None
+    budget_failure: Optional[OnlyWhenActivityError] = None
     try:
         live_doc = load_budget_document_nofollow(
             ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
@@ -1021,7 +1021,7 @@ def verify_and_seal_budget_activity(
         run_id=contract.run_id,
         contract_version=binding.contract_version,
     )
-    seal_view_failure: OnlyWhenActivityError | None = None
+    seal_view_failure: Optional[OnlyWhenActivityError] = None
     try:
         sealed = _activity_view_from_live_outcome_check(live_success)
     except OnlyWhenBudgetError:

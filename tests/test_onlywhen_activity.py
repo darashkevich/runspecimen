@@ -24,6 +24,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+import typing
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -708,6 +709,49 @@ class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):
 
         self.assertIn("APPROVE", mod.__doc__ or "")
         self.assertIn("never", (mod.__doc__ or "").lower())
+
+
+class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):
+    """Public activity APIs must support ``typing.get_type_hints`` on Python 3.9.
+
+    Closes delta-QA ``bc-0eac1cd4``: PEP 604 ``X | Y`` annotations break
+    ``get_type_hints`` under 3.9 even with ``from __future__ import annotations``.
+    """
+
+    def test_activity_view_and_public_apis_get_type_hints(self) -> None:
+        import runspecimen.onlywhen_activity as activity_mod
+        import runspecimen.onlywhen_budget as budget_mod
+
+        hints = typing.get_type_hints(budget_mod.ActivityView)
+        self.assertIsInstance(hints, dict)
+        self.assertIn("needs_reconciliation", hints)
+        self.assertIn("_outcome_seal", hints)
+
+        # Nested seal_matches (closure) must also resolve on 3.9.
+        seal_hints = typing.get_type_hints(budget_mod._outcome_seal_matches)
+        self.assertIsInstance(seal_hints, dict)
+        self.assertIn("verify_receipt_sha256", seal_hints)
+
+        public_callables = [
+            activity_mod.ActivityTransition,
+            activity_mod.ActivityView,
+            activity_mod.activity_proposed,
+            activity_mod.activity_awaiting_auth,
+            activity_mod.activity_authorized,
+            activity_mod.activity_executing,
+            activity_mod.activity_executed,
+            activity_mod.activity_failed,
+            activity_mod.activity_outcome_unknown,
+            activity_mod.activity_state_is_verified,
+            activity_mod.assert_activity_transition_allowed,
+            activity_mod.derive_budget_activity_state,
+            activity_mod.transition_record,
+            activity_mod.verify_and_seal_budget_activity,
+        ]
+        for obj in public_callables:
+            with self.subTest(api=getattr(obj, "__name__", repr(obj))):
+                api_hints = typing.get_type_hints(obj)
+                self.assertIsInstance(api_hints, dict)
 
 
 if __name__ == "__main__":
