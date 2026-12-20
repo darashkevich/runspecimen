@@ -712,10 +712,13 @@ class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):
 
 
 class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):
-    """Public activity APIs must support ``typing.get_type_hints`` on Python 3.9.
+    """Every public activity callable/class must support ``get_type_hints`` on 3.9.
 
-    Closes delta-QA ``bc-0eac1cd4``: PEP 604 ``X | Y`` annotations break
-    ``get_type_hints`` under 3.9 even with ``from __future__ import annotations``.
+    Closes delta-QA ``bc-0eac1cd4`` / ``bc-5b3fd5b3``: PEP 604 ``X | Y``
+    annotations break ``get_type_hints`` under 3.9 even with
+    ``from __future__ import annotations``. Iterates
+    ``onlywhen_activity.__all__`` so no public symbol can be omitted (P3).
+    Skips non-callable constants (state strings, frozensets, ints).
     """
 
     def test_activity_view_and_public_apis_get_type_hints(self) -> None:
@@ -732,26 +735,20 @@ class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):
         self.assertIsInstance(seal_hints, dict)
         self.assertIn("verify_receipt_sha256", seal_hints)
 
-        public_callables = [
-            activity_mod.ActivityTransition,
-            activity_mod.ActivityView,
-            activity_mod.activity_proposed,
-            activity_mod.activity_awaiting_auth,
-            activity_mod.activity_authorized,
-            activity_mod.activity_executing,
-            activity_mod.activity_executed,
-            activity_mod.activity_failed,
-            activity_mod.activity_outcome_unknown,
-            activity_mod.activity_state_is_verified,
-            activity_mod.assert_activity_transition_allowed,
-            activity_mod.derive_budget_activity_state,
-            activity_mod.transition_record,
-            activity_mod.verify_and_seal_budget_activity,
-        ]
-        for obj in public_callables:
-            with self.subTest(api=getattr(obj, "__name__", repr(obj))):
+        covered = 0
+        for name in activity_mod.__all__:
+            obj = getattr(activity_mod, name)
+            if not (isinstance(obj, type) or callable(obj)):
+                continue
+            covered += 1
+            with self.subTest(api=name):
                 api_hints = typing.get_type_hints(obj)
                 self.assertIsInstance(api_hints, dict)
+        self.assertGreater(
+            covered,
+            0,
+            msg="expected at least one callable/class in onlywhen_activity.__all__",
+        )
 
 
 if __name__ == "__main__":

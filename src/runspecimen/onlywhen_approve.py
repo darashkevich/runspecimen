@@ -1364,11 +1364,11 @@ def _find_promote_events_for_auth(
 
 
 def lookup_promote_events_for_binding(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     binding: BudgetApproveBinding,
     *,
     now_unix: int,
-) -> tuple[Any | None, Any | None]:
+) -> Tuple[Optional[Any], Optional[Any]]:
     """Public read of chained promote_started / promote_completed for a binding.
 
     Does not mutate disk. Requires a still-valid local-TTY approval (TTL /
