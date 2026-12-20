@@ -1914,25 +1914,29 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
 
 
 class OnlyWhenApprovePy39TypeHintsTests(unittest.TestCase):
-    """Public approve APIs must support ``typing.get_type_hints`` on Python 3.9."""
+    """Every public approve callable/class must support ``get_type_hints`` on 3.9.
+
+    Iterates ``onlywhen_approve.__all__`` so no public symbol can be omitted
+    (QA ``bc-5b3fd5b3`` P3). Skips non-callable constants (paths, ints, strings).
+    """
 
     def test_public_approve_apis_get_type_hints(self) -> None:
         import runspecimen.onlywhen_approve as approve_mod
 
-        public_callables = [
-            approve_mod.format_tty_approve_command,
-            approve_mod.prepare_budget_approve_binding,
-            approve_mod.run_budget_patch_after_approval,
-            approve_mod.promote_authorized_budget_patch,
-            approve_mod.proposal_seal_document,
-            approve_mod.proposal_seal_sha256,
-            approve_mod.BudgetApproveBinding,
-            approve_mod.AuthorizedRunResult,
-        ]
-        for obj in public_callables:
-            with self.subTest(api=getattr(obj, "__name__", repr(obj))):
+        covered = 0
+        for name in approve_mod.__all__:
+            obj = getattr(approve_mod, name)
+            if not (isinstance(obj, type) or callable(obj)):
+                continue
+            covered += 1
+            with self.subTest(api=name):
                 hints = typing.get_type_hints(obj)
                 self.assertIsInstance(hints, dict)
+        self.assertGreater(
+            covered,
+            0,
+            msg="expected at least one callable/class in onlywhen_approve.__all__",
+        )
 
 
 class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
