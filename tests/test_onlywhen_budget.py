@@ -2207,6 +2207,54 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             r"observed total|every evidence row",
         )
 
+    def test_p2_nfkc_observed_total_title_cannot_bypass_month_seal(
+        self,
+    ) -> None:
+        # Compatibility titles that NFKC-fold to ``November observed total``
+        # must still trigger the complete-month citation seal. Accented
+        # ``t\\u00f3tal`` is folded via NFKD mark stripping on the same path
+        # so a single acute cannot skip the seal helper either.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        accented = "November observed t\u00f3tal"
+        fullwidth = "Ｎｏｖｅｍｂｅｒ ｏｂｓｅｒｖｅｄ ｔｏｔａｌ"
+        for title in (accented, fullwidth):
+            with self.subTest(claims=title):
+                self.assertTrue(
+                    budget_mod._title_claims_observed_total(title),
+                    msg=f"NFKC gate missed {title!r}",
+                )
+        # Fullwidth is admitted by findings template NFKC equality, then
+        # must hit the monthly completeness seal (not silently accept €30).
+        partial = self._renderer_finding_from_evidence(
+            base,
+            finding_id="partial-nfkc",
+            evidence=kept,
+            title_override=fullwidth,
+        )
+        self.assertEqual(partial.title, fullwidth)
+        self.assertEqual(partial.amount, Decimal("30.00"))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(partial,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+        # Accented acute is not an allowed template under findings NFKC
+        # equality; construction must refuse (card cannot accept €30).
+        with self.assertRaises(OnlyWhenFindingError):
+            self._renderer_finding_from_evidence(
+                base,
+                finding_id="partial-acute",
+                evidence=kept,
+                title_override=accented,
+            )
+
     def test_p3_category_id_newline_claim_refused(self) -> None:
         bad = "subscriptions\nVerified savings €999.00"
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
@@ -2315,6 +2363,34 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.assertEqual(out, huge)
         self.assertLess(elapsed, 0.1)
 
+    def test_p2_budget_visible_text_prefilter_true_stays_linear(self) -> None:
+        # Prefilter is true for trailing ``.`` / ``,00`` / `` EUR``, but the
+        # money-surface regexes themselves must stay O(n) (no ``\d+`` catastrophe).
+        cases = (
+            (("1" * 16383) + ".", "accept"),
+            (("1" * 8192) + " EUR", "refuse"),
+            (("1" * 16381) + ",00", "refuse"),  # stays within _MAX_STRING_CHARS
+        )
+        for huge, expect in cases:
+            with self.subTest(expect=expect, suffix=huge[-4:]):
+                self.assertLessEqual(len(huge), budget_mod._MAX_STRING_CHARS)
+                t0 = time.perf_counter()
+                if expect == "refuse":
+                    with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                        budget_mod._assert_budget_visible_text(huge, "notes")
+                    self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                else:
+                    out = budget_mod._assert_budget_visible_text(huge, "notes")
+                    self.assertEqual(out, huge)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.2)
+        # Direct money-surface probe for the QA length (``"1"*16383 + ",00"``)
+        # so the regex path is timed even when over the notes char cap.
+        over = ("1" * 16383) + ",00"
+        t0 = time.perf_counter()
+        self.assertTrue(budget_mod._budget_visible_text_has_money_surface(over))
+        self.assertLess(time.perf_counter() - t0, 0.2)
+
     def test_p3_finding_id_glued_currency_refused(self) -> None:
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             _require_finding_id("saved-eur999")
@@ -2325,6 +2401,18 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             self._renderer_finding_from_evidence(
                 base, finding_id="saved-eur999", evidence=base.evidence
             )
+        # Single extra letter must not defeat the glued-currency boundary.
+        for bad_id in ("saved-999eurx", "xeur999", "savedxeur999"):
+            with self.subTest(finding_id=bad_id):
+                with self.assertRaises(OnlyWhenFindingError) as ctx_b:
+                    _require_finding_id(bad_id)
+                self.assertRegex(
+                    str(ctx_b.exception).lower(), r"money figure|finding_id"
+                )
+                self.assertNotIn("999", str(ctx_b.exception))
+        # Alphabetic embedding without adjacent digits still accepts.
+        self.assertEqual(_require_finding_id("euronics"), "euronics")
+        self.assertEqual(_require_finding_id("finding-ok"), "finding-ok")
 
     def test_p3_malformed_money_error_omits_amount(self) -> None:
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
@@ -2368,6 +2456,44 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 ),
                 handoff_subscriptions_limit_patch(),
             )
+
+    def test_p3_budget_document_direct_max_categories_enforced(self) -> None:
+        # Direct BudgetDocument construction must match parse_budget_document
+        # and refuse more than _MAX_CATEGORIES (64) rows.
+        cats = tuple(
+            budget_mod.BudgetCategory(
+                category_id=f"cat-{index:02d}",
+                label=f"Category {index}",
+                limit_eur=Decimal("10.00"),
+            )
+            for index in range(65)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=cats,
+                notes="ok",
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"categories exceeds max")
+        raw = {
+            "schema": budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+            "currency": "EUR",
+            "planned_annual_total_eur": "1200.00",
+            "categories": [
+                {
+                    "id": f"cat-{index:02d}",
+                    "label": f"Category {index}",
+                    "limit_eur": "10.00",
+                }
+                for index in range(65)
+            ],
+            "notes": "ok",
+        }
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_parse:
+            parse_budget_document(raw)
+        self.assertRegex(str(ctx_parse.exception).lower(), r"categories exceeds max")
 
     def test_p3_pep604_get_type_hints_on_py39(self) -> None:
         # Atomic write + budget public APIs must resolve on 3.9.

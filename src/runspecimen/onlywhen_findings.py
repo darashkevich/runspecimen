@@ -267,7 +267,10 @@ _ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "top merchant",
     "observation only",
 )
-_ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
+# Explicit ``digits + .|, + two fraction digits``. Anchor on the separator
+# (``(?<=\d)[.,]\d{2}``) so unanchored search stays O(n) — the prior
+# ``\d+[.,]\d{2}`` form is quadratic on ``"1"*n + "."`` under ``.search``.
+_ALIAS_MONEY_AMOUNT_RE = re.compile(r"(?<=\d)[.,]\d{2}")
 # ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
 # Defined before the alias money gate so the code↔amount regex covers every
 # known code (not a hardcoded subset that leaves CAD/AUD/… ungated).
@@ -308,14 +311,16 @@ KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
 )
 # Money+ISO-code adjacency after NFKC (linear; bounded sep, no nested overlap).
 # Separator: up to 3 non-alphanumerics (spaces, NBSP, ``-/_:.``, etc.) so
-# ``12-EUR`` / ``EUR/12`` refuse like ``12 EUR`` / ``EUR 12``. Digit body uses
-# ``\d+(?:[.,]\d+)*`` so it does not share chars with the sep class.
-# Non-alnum edges (not ``\b``) so ``_USD_`` / ``99 _USD_`` refuse while
-# ``Euronics``, ``1 Euro Shop``, and ``USD Cafe`` stay intact. Prefix arm
-# also matches glued ``EUR30`` / ``Paid EUR30`` (code then digit) without
-# allowing ``Euronics``. Suffix arm omits a leading lookbehind so ``12EUR``
-# (empty sep after a digit) still matches. Built from ALL known ISO codes
-# (sorted + escaped; ``re.IGNORECASE``) so CAD/AUD/CHF/… match like EUR/USD.
+# ``12-EUR`` / ``EUR/12`` refuse like ``12 EUR`` / ``EUR 12``. Suffix digit
+# body is ``(?<=\d)(?:[.,]\d+)?`` (at most one fractional group) so it does
+# not share chars with the sep class and cannot quadratic-backtrack on
+# ``"1"*n + "."`` / ``"1"*n + " EUR"``. Non-alnum edges (not ``\b``) so
+# ``_USD_`` / ``99 _USD_`` refuse while ``Euronics``, ``1 Euro Shop``, and
+# ``USD Cafe`` stay intact. Prefix arm also matches glued ``EUR30`` /
+# ``Paid EUR30`` (code then digit) without allowing ``Euronics``. Suffix
+# arm uses ``(?<=\d)`` so ``12EUR`` (empty sep after a digit) still matches.
+# Built from ALL known ISO codes (sorted + escaped; ``re.IGNORECASE``) so
+# CAD/AUD/CHF/… match like EUR/USD.
 _ALIAS_CURRENCY_CODES_ALT = "(?:{})".format(
     "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
 )
@@ -324,7 +329,7 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
     rf"(?:\d|{_ALIAS_CURRENCY_SEP}\d)|"
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}"
+    rf"(?<=\d)(?:[.,]\d+)?{_ALIAS_CURRENCY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
     rf")",
     re.IGNORECASE,
@@ -333,7 +338,7 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
 _ALIAS_CURRENCY_SYMBOL_CLASS = r"€$£¥₹₩"
 _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
     rf"(?:[{_ALIAS_CURRENCY_SYMBOL_CLASS}]{_ALIAS_CURRENCY_SEP}\d|"
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}[{_ALIAS_CURRENCY_SYMBOL_CLASS}])"
+    rf"(?<=\d)(?:[.,]\d+)?{_ALIAS_CURRENCY_SEP}[{_ALIAS_CURRENCY_SYMBOL_CLASS}])"
 )
 _ALIAS_CURRENCY_SYMBOLS = frozenset("€$£¥₹₩")
 
@@ -6729,12 +6734,13 @@ def _require_currency_code(obj: Any, label: str = "currency") -> str:
     return value
 
 
-# Finding ids also refuse currency codes glued to digits (``saved-eur999`` /
-# ``eur12``), which the merchant-alias adjacency regex intentionally misses
-# (``(?![a-zA-Z0-9])`` after the code) so merchants like ``Euronics`` stay.
+# Finding ids refuse currency codes glued to digits even inside a longer
+# alnum token (``saved-999eurx`` / ``xeur999`` / ``savedxeur999``). Merchant
+# aliases keep non-alnum edges so ``Euronics`` stays; finding ids are
+# stricter because a single extra letter must not defeat the boundary.
+# Alphabetic embeddings without adjacent digits (``euronics``) still pass.
 _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE = re.compile(
-    rf"(?:(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}\d|"
-    rf"\d{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9]))",
+    rf"(?:{_ALIAS_CURRENCY_CODES_ALT}\d|\d{_ALIAS_CURRENCY_CODES_ALT})",
     re.IGNORECASE,
 )
 

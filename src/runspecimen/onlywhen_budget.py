@@ -100,16 +100,19 @@ _CATEGORY_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 # but trailing/leading bounds use ``(?![A-Za-z0-9])`` / ``(?<![A-Za-z0-9])`` so
 # ``12 EUR_monthly`` still counts as money (``\b`` does not, because ``_`` is
 # a word character).
+# Linear-time digit↔currency adjacency (no unanchored ``\d+(?:[.,]\d+)*``).
+# Suffix arm anchors on ``(?<=\d)`` then at most one fractional group so
+# ``"1"*n + "."`` / ``"1"*n + " EUR"`` stay O(n).
 _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9]){_BUDGET_ALIAS_CURRENCY_CODES_ALT}"
     rf"{_BUDGET_ALIAS_CURRENCY_SEP}\d|"
-    rf"\d+(?:[.,]\d+)*{_BUDGET_ALIAS_CURRENCY_SEP}"
+    rf"(?<=\d)(?:[.,]\d+)?{_BUDGET_ALIAS_CURRENCY_SEP}"
     rf"{_BUDGET_ALIAS_CURRENCY_CODES_ALT}(?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
     rf"(?:[{_BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS}]{_BUDGET_ALIAS_CURRENCY_SEP}\d|"
-    rf"\d+(?:[.,]\d+)*{_BUDGET_ALIAS_CURRENCY_SEP}"
+    rf"(?<=\d)(?:[.,]\d+)?{_BUDGET_ALIAS_CURRENCY_SEP}"
     rf"[{_BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS}])"
 )
 
@@ -454,6 +457,8 @@ class BudgetDocument:
             raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
         if not self.categories:
             raise OnlyWhenBudgetError("budget.categories must be a non-empty array")
+        if len(self.categories) > _MAX_CATEGORIES:
+            raise OnlyWhenBudgetError("budget.categories exceeds max length")
         seen_ids: set[str] = set()
         for index, cat in enumerate(self.categories):
             if not isinstance(cat, BudgetCategory):
@@ -1448,12 +1453,27 @@ def _evidence_year_month(date_str: str) -> Optional[str]:
 
 
 def _collapse_title_whitespace(title: str) -> str:
-    """Normalize title whitespace the same way claim surfaces collapse spaces."""
-    return " ".join(str(title).split())
+    """NFKC + combining-mark fold + whitespace collapse for seal matching.
+
+    Starts from the same NFKC surface as
+    ``onlywhen_findings._normalize_claim_template_surface`` (so fullwidth
+    Latin matches), then strips Mn/Me marks after NFKD so acute / accent
+    evasions such as ``t\\u00f3tal`` still compare as ``total``.
+    """
+    nfkc = unicodedata.normalize("NFKC", str(title))
+    nfkd = unicodedata.normalize("NFKD", nfkc)
+    folded = "".join(
+        ch for ch in nfkd if unicodedata.category(ch) not in {"Mn", "Me"}
+    )
+    return " ".join(folded.split())
 
 
 def _title_claims_observed_total(title: str) -> bool:
-    """True for ``Observed total`` / ``{Month} observed total`` (whitespace-safe)."""
+    """True for ``Observed total`` / ``{Month} observed total`` (NFKC-safe).
+
+    Compatibility titles (``t\\u00f3tal``, fullwidth Latin) must not skip the
+    monthly completeness seal after findings template admission.
+    """
     collapsed = _collapse_title_whitespace(title)
     if not collapsed:
         return False
