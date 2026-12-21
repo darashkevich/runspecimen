@@ -622,8 +622,9 @@ def _live_matches_promote_after(
     Prefers the promote event's ``after_digest`` via dirfd nofollow read of
     live ``budget.json``, then financial equality vs the after fixture.
     """
-    after_digest = str(completed_body.get("after_digest", "")).lower()
-    if not after_digest or len(after_digest) != 64:
+    after_digest = str(completed_body.get("after_digest", ""))
+    # Strip only to classify blank input; comparison stays exact.
+    if not after_digest.strip() or len(after_digest) != 64:
         return False
     try:
         live_bytes = _approve._read_leaf_bytes_dirfd(
@@ -778,8 +779,10 @@ def _recheck_live_after_under_lease(
             )
             live_digest = hashlib.sha256(live_bytes).hexdigest()
             raw_after = completed_body.get("after_digest", "")
-            after_digest = str(raw_after or "").strip().lower()
-            if not after_digest:
+            after_digest = str(raw_after or "")
+            # Strip only to classify blank/whitespace input; comparison stays exact
+            # (whitespace-padded digests must not soft-match the live digest).
+            if not after_digest.strip():
                 return False, "promote after_digest missing or empty; refuse Outcome Check"
             if live_digest != after_digest:
                 return False, "live digest does not match promote after_digest"

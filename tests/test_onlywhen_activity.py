@@ -691,6 +691,16 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertTrue(ok_good)
         self.assertIsNone(reason_good)
 
+        # Whitespace-padded digests must not soft-match (strip is blank-only).
+        ok_pad, reason_pad = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": f" {after_digest} "},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_pad)
+        self.assertIsNotNone(reason_pad)
+        self.assertIn("digest", (reason_pad or "").lower())
+
     def test_transition_record_tracks_authorize_execute_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
         awaiting = activity_awaiting_auth(binding)
