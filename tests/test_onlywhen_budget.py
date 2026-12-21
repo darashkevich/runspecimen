@@ -11,9 +11,11 @@ import sys
 import tempfile
 import time
 import traceback
+import typing
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from typing import Optional
 
 from tests.helpers import ROOT, SRC
 
@@ -76,6 +78,8 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     serialize_finding,
     SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
     TITLE_TEMPLATE_MONTHLY_OBSERVED,
+    TITLE_TEMPLATE_OBSERVED_TOTAL,
+    _require_finding_id,
 )
 from runspecimen.onlywhen_schemas import (  # noqa: E402
     CURRENT_CONTRACT_VERSION,
@@ -901,10 +905,10 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
         base,
         *,
         finding_id: str,
-        title: str | None = None,
-        summary: str | None = None,
-        last_label: str | None = None,
-        expression: str | None = None,
+        title: Optional[str] = None,
+        summary: Optional[str] = None,
+        last_label: Optional[str] = None,
+        expression: Optional[str] = None,
     ):
         """Build a finding; claim fields default to evidence-derived renderers."""
         title_v = (
@@ -2088,8 +2092,20 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.assertIn("forbidden claim", str(ctx2.exception).lower())
         self._assert_amount_free_exception(ctx2.exception)
 
-    def _renderer_finding_from_evidence(self, base, *, finding_id: str, evidence):
-        title = render_finding_title(TITLE_TEMPLATE_MONTHLY_OBSERVED, evidence)
+    def _renderer_finding_from_evidence(
+        self,
+        base,
+        *,
+        finding_id: str,
+        evidence,
+        title_template: str = TITLE_TEMPLATE_MONTHLY_OBSERVED,
+        title_override: Optional[str] = None,
+    ):
+        title = (
+            title_override
+            if title_override is not None
+            else render_finding_title(title_template, evidence)
+        )
         summary = render_finding_summary(
             SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, evidence
         )
@@ -2150,9 +2166,46 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             build_proposal_card(proposal, findings=(partial,), workspace=ROOT)
         self.assertRegex(
             str(ctx.exception).lower(),
-            r"monthly observed total|every evidence row|complete",
+            r"observed total|every evidence row|complete",
         )
         self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
+    def test_p2_partial_total_trailing_space_and_observed_total_refused(
+        self,
+    ) -> None:
+        # Whitespace-normalized monthly title and generic Observed total
+        # must not bypass complete-month citation.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        spaced = self._renderer_finding_from_evidence(
+            base,
+            finding_id="partial-space",
+            evidence=kept,
+            title_override="November observed total ",
+        )
+        self.assertEqual(spaced.title, "November observed total ")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_space:
+            build_proposal_card(proposal, findings=(spaced,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx_space.exception).lower(),
+            r"observed total|every evidence row",
+        )
+        observed = self._renderer_finding_from_evidence(
+            base,
+            finding_id="partial-observed",
+            evidence=kept,
+            title_template=TITLE_TEMPLATE_OBSERVED_TOTAL,
+        )
+        self.assertEqual(observed.title, "Observed total")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_obs:
+            build_proposal_card(proposal, findings=(observed,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx_obs.exception).lower(),
+            r"observed total|every evidence row",
+        )
 
     def test_p3_category_id_newline_claim_refused(self) -> None:
         bad = "subscriptions\nVerified savings €999.00"
@@ -2223,6 +2276,107 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             with self.assertRaises(OnlyWhenBudgetError) as ctx:
                 dataclasses.replace(card, schema_version=bad)
             self.assertRegex(str(ctx.exception).lower(), r"schema_version|integer")
+
+    def test_p2_dropped_csv_row_refuses_card_binding(self) -> None:
+        # Unsupported amount form drops a row; sealed bytes still hash-match,
+        # but card must refuse rather than treat €39 as a complete month.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        extra = (
+            csv_text.rstrip("\n")
+            + "\n2026-11-27,Extra,transit,EUR 5.00,EUR,synthetic\n"
+        )
+        extra_bytes = extra.encode("utf-8")
+        (stmt / "november-charges.csv").write_bytes(extra_bytes)
+        raw_proposal = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw_proposal["evidence_hashes"] = {
+            "november-charges.csv": hashlib.sha256(extra_bytes).hexdigest()
+        }
+        proposal = parse_proposal(raw_proposal)
+        finding = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding,), workspace=ws)
+        msg = str(ctx.exception).lower()
+        self.assertRegex(msg, r"dropped|unparsed|incomplete")
+        self.assertNotIn("5.00", str(ctx.exception))
+        self.assertNotIn("EUR 5.00", str(ctx.exception))
+
+    def test_p2_budget_visible_text_validation_is_linear(self) -> None:
+        # Digit-only notes must stay near-linear (no quadratic money regex).
+        huge = "1" * 16384
+        t0 = time.perf_counter()
+        out = budget_mod._assert_budget_visible_text(huge, "notes")
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(out, huge)
+        self.assertLess(elapsed, 0.1)
+
+    def test_p3_finding_id_glued_currency_refused(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _require_finding_id("saved-eur999")
+        self.assertRegex(str(ctx.exception).lower(), r"money figure|finding_id")
+        self.assertNotIn("999", str(ctx.exception))
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError):
+            self._renderer_finding_from_evidence(
+                base, finding_id="saved-eur999", evidence=base.evidence
+            )
+
+    def test_p3_malformed_money_error_omits_amount(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._require_money("955.49 EUR", "limit_eur_after")
+        err = str(ctx.exception)
+        self.assertRegex(err.lower(), r"invalid limit_eur_after")
+        self.assertNotIn("955.49", err)
+        self.assertNotIn("EUR", err)
+
+    def test_p3_budget_document_direct_schema_enforced(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.BudgetDocument(
+                schema="unsupported",
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="ok",
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"schema|budget")
+        # Direct construction refuses before patch application can proceed.
+        with self.assertRaises(OnlyWhenBudgetError):
+            apply_typed_budget_patch(
+                budget_mod.BudgetDocument(
+                    schema="unsupported",
+                    currency="EUR",
+                    planned_annual_total_eur=Decimal("1200.00"),
+                    categories=(
+                        budget_mod.BudgetCategory(
+                            category_id="subscriptions",
+                            label="Subscriptions",
+                            limit_eur=Decimal("35.00"),
+                        ),
+                    ),
+                    notes="ok",
+                ),
+                handoff_subscriptions_limit_patch(),
+            )
+
+    def test_p3_pep604_get_type_hints_on_py39(self) -> None:
+        # Atomic write + budget public APIs must resolve on 3.9.
+        from runspecimen.atomic import atomic_write_bytes_via_dir_fd
+
+        typing.get_type_hints(atomic_write_bytes_via_dir_fd)
+        typing.get_type_hints(budget_mod.build_proposal_card)
+        typing.get_type_hints(budget_mod.proposal_card_from_dict)
+        typing.get_type_hints(budget_mod._assert_budget_visible_text)
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):

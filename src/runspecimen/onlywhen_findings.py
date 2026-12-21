@@ -6577,12 +6577,22 @@ def _require_currency_code(obj: Any, label: str = "currency") -> str:
     return value
 
 
+# Finding ids also refuse currency codes glued to digits (``saved-eur999`` /
+# ``eur12``), which the merchant-alias adjacency regex intentionally misses
+# (``(?![a-zA-Z0-9])`` after the code) so merchants like ``Euronics`` stay.
+_FINDING_ID_GLUED_CURRENCY_AMOUNT_RE = re.compile(
+    rf"(?:(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}\d|"
+    rf"\d{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9]))",
+    re.IGNORECASE,
+)
+
+
 def _require_finding_id(obj: Any, label: str = "finding_id") -> str:
     """Require a path-safe lowercase finding id (length-capped).
 
-    Explicit money surfaces (``\\d+[.,]\\d{2}``) and currency-adjacent digit
-    forms are refused so ids such as ``saved-999.99-eur`` cannot render as
-    card prose money claims.
+    Explicit money surfaces (``\\d+[.,]\\d{2}``), currency-adjacent digit forms,
+    and currency codes glued to digits (``saved-eur999``) are refused so ids
+    cannot render as card prose money claims.
     """
     value = _require_id(obj, label)
     if not _FINDING_ID_RE.fullmatch(value):
@@ -6593,6 +6603,7 @@ def _require_finding_id(obj: Any, label: str = "finding_id") -> str:
         _ALIAS_MONEY_AMOUNT_RE.search(value) is not None
         or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(value) is not None
         or _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(value) is not None
+        or _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE.search(value) is not None
     ):
         raise OnlyWhenFindingError(f"{label} must not contain money figures")
     return value

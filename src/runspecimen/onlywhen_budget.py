@@ -305,6 +305,29 @@ class OnlyWhenBudgetError(RunSpecimenError):
     """Budget proposal / rehearsal refused (fail closed)."""
 
 
+_BUDGET_CURRENCY_CODE_HINTS = ("usd", "eur", "gbp", "jpy", "inr", "krw")
+_BUDGET_CURRENCY_SYMBOL_HINTS = frozenset("€$£¥₹₩")
+
+
+def _budget_text_may_contain_money(text: str) -> bool:
+    """O(n) prefilter: True only when a money regex could possibly match.
+
+    Digit-only / plain-label strings (``\"1\"*n``, ``Groceries``) return False
+    without running backtracking currency regexes.
+    """
+    if any(ch in _BUDGET_CURRENCY_SYMBOL_HINTS for ch in text):
+        return True
+    if "." in text or "," in text:
+        # Decimal money form ``\\d+[.,]\\d{2}`` needs a separator.
+        if any(ch.isdigit() for ch in text):
+            return True
+    lowered = text.casefold()
+    for code in _BUDGET_CURRENCY_CODE_HINTS:
+        if code in lowered:
+            return True
+    return False
+
+
 def _budget_visible_text_has_money_surface(text: str) -> bool:
     """True when *text* carries an explicit / currency-adjacent money surface.
 
@@ -313,8 +336,12 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
     Does **not** join space-separated digit groups without a currency marker,
     so ``Q4 2026 planning`` is not treated as money. Findings-prose money
     extraction is intentionally not used here (it space-groups).
+
+    Prefilter is linear-time so large digit-only notes stay O(n).
     """
     nfkc = unicodedata.normalize("NFKC", text)
+    if not _budget_text_may_contain_money(nfkc):
+        return False
     return (
         _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(nfkc) is not None
         or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc) is not None
@@ -395,6 +422,22 @@ class BudgetDocument:
     notes: str
 
     def __post_init__(self) -> None:
+        # Same schema/currency gates as parse_budget_document: direct
+        # construction must not skip the fixture schema kind check.
+        schema = _require_str(self.schema, "schema")
+        if schema != SCHEMA_KIND_BUDGET_DOCUMENT:
+            raise OnlyWhenBudgetError(
+                f"budget.schema must be {SCHEMA_KIND_BUDGET_DOCUMENT!r}; "
+                f"got {schema!r}"
+            )
+        object.__setattr__(self, "schema", schema)
+        currency = _require_str(self.currency, "currency").upper()
+        if currency != HANDOFF_CURRENCY:
+            raise OnlyWhenBudgetError(
+                f"first-pack budget currency must be {HANDOFF_CURRENCY!r}; "
+                f"got {currency!r}"
+            )
+        object.__setattr__(self, "currency", currency)
         object.__setattr__(
             self,
             "planned_annual_total_eur",
@@ -409,6 +452,8 @@ class BudgetDocument:
         )
         if not isinstance(self.categories, tuple):
             raise OnlyWhenBudgetError("categories must be a tuple of BudgetCategory")
+        if not self.categories:
+            raise OnlyWhenBudgetError("budget.categories must be a non-empty array")
         seen_ids: set[str] = set()
         for index, cat in enumerate(self.categories):
             if not isinstance(cat, BudgetCategory):
@@ -1051,7 +1096,8 @@ def _require_money(
                 # Preserve exact-cent / non-finite messages (do not wrap).
                 raise
             except InvalidOperation as exc:
-                raise OnlyWhenBudgetError(f"invalid {label}: {text!r}") from exc
+                # Amount-free: do not echo the refused money token.
+                raise OnlyWhenBudgetError(f"invalid {label}") from exc
         else:
             raise OnlyWhenBudgetError(f"{label} must be a decimal money string")
     except OnlyWhenBudgetError:
@@ -1311,7 +1357,8 @@ def _json_parse_float_refuse_signed_zero(token: str) -> float:
     try:
         value = Decimal(token)
     except (InvalidOperation, ValueError) as exc:
-        raise OnlyWhenBudgetError(f"invalid JSON number token: {token!r}") from exc
+        # Amount-free: do not echo the refused numeric token.
+        raise OnlyWhenBudgetError("invalid JSON number token") from exc
     if value == 0 and (token.startswith("-") or value.is_signed()):
         raise OnlyWhenBudgetError("JSON number must not be signed zero")
     return float(token)
@@ -1400,24 +1447,36 @@ def _evidence_year_month(date_str: str) -> Optional[str]:
     return f"{year}-{month}"
 
 
+def _collapse_title_whitespace(title: str) -> str:
+    """Normalize title whitespace the same way claim surfaces collapse spaces."""
+    return " ".join(str(title).split())
+
+
+def _title_claims_observed_total(title: str) -> bool:
+    """True for ``Observed total`` / ``{Month} observed total`` (whitespace-safe)."""
+    collapsed = _collapse_title_whitespace(title)
+    if not collapsed:
+        return False
+    if collapsed == "Observed total":
+        return True
+    return collapsed.endswith(" observed total")
+
+
 def _assert_monthly_observed_total_cites_complete_month(
     finding: Finding,
     evidence_index: Mapping[str, Any],
     *,
     finding_index: int,
 ) -> None:
-    """Refuse ``{Month} observed total`` that omits same-month index rows.
+    """Refuse observed-total titles that omit same-month index rows.
 
-    A title claiming the month's observed total must cite every bound evidence
-    row that shares that calendar month and an operator-selected source used
-    by the finding. Partial subsets (e.g. drop ``charge-3`` while keeping
-    ``November observed total``) fail closed.
+    Applies to both ``{Month} observed total`` and generic ``Observed total``,
+    after collapsing whitespace so a trailing space cannot bypass the gate.
+    Partial subsets (e.g. drop ``charge-3`` while keeping a November / Observed
+    total title) fail closed.
     """
     title = str(getattr(finding, "title", "") or "")
-    if not title.endswith(" observed total"):
-        return
-    # Non-monthly "Observed total" is a different template; only "{Month} …".
-    if title == "Observed total":
+    if not _title_claims_observed_total(title):
         return
     cited_months: set[str] = set()
     cited_sources: set[str] = set()
@@ -1426,7 +1485,7 @@ def _assert_monthly_observed_total_cites_complete_month(
         month = _evidence_year_month(cite.date)
         if month is None:
             raise OnlyWhenBudgetError(
-                f"findings[{finding_index}] monthly observed total requires "
+                f"findings[{finding_index}] observed total requires "
                 "ISO calendar evidence dates"
             )
         cited_months.add(month)
@@ -1434,7 +1493,7 @@ def _assert_monthly_observed_total_cites_complete_month(
         cited_ids.add(cite.row_id)
     if len(cited_months) != 1:
         raise OnlyWhenBudgetError(
-            f"findings[{finding_index}] monthly observed total requires one "
+            f"findings[{finding_index}] observed total requires one "
             "shared evidence year-month"
         )
     month = next(iter(cited_months))
@@ -1449,7 +1508,7 @@ def _assert_monthly_observed_total_cites_complete_month(
         expected_ids.add(str(row_id))
     if cited_ids != expected_ids:
         raise OnlyWhenBudgetError(
-            f"findings[{finding_index}] monthly observed total must cite every "
+            f"findings[{finding_index}] observed total must cite every "
             "evidence row for that month"
         )
 
@@ -1499,6 +1558,13 @@ def _load_evidence_index_for_sources(
                 f"evidence source read refused for {source!r}: {exc}"
             ) from exc
         analysis = analyze_charges_csv_text(text)
+        # Dropped / unparsed rows (e.g. unsupported_amount_form) must not let a
+        # partial CSV look like a complete month total. Amount-free: do not echo
+        # warning payloads (they may name refused money tokens).
+        if analysis.warnings:
+            raise OnlyWhenBudgetError(
+                f"evidence source {source!r} has dropped or unparsed charge rows"
+            )
         index = evidence_index_from_charge_rows(
             analysis.rows, source_relpath=source
         )
