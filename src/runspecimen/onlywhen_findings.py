@@ -266,6 +266,44 @@ _ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "observation only",
 )
 _ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
+# ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
+# Defined before the alias money gate so the code↔amount regex covers every
+# known code (not a hardcoded subset that leaves CAD/AUD/… ungated).
+_ISO4217_CODE_RE = re.compile(r"^[A-Z]{3}$")
+KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
+    {
+        "EUR",
+        "USD",
+        "GBP",
+        "CHF",
+        "JPY",
+        "CAD",
+        "AUD",
+        "NZD",
+        "SEK",
+        "NOK",
+        "DKK",
+        "PLN",
+        "CZK",
+        "HUF",
+        "RON",
+        "BGN",
+        "ISK",
+        "TRY",
+        "CNY",
+        "HKD",
+        "SGD",
+        "KRW",
+        "INR",
+        "BRL",
+        "MXN",
+        "ZAR",
+        "AED",
+        "SAR",
+        "ILS",
+        "THB",
+    }
+)
 # Money+ISO-code adjacency after NFKC (linear; bounded sep, no nested overlap).
 # Separator: up to 3 non-alphanumerics (spaces, NBSP, ``-/_:.``, etc.) so
 # ``12-EUR`` / ``EUR/12`` refuse like ``12 EUR`` / ``EUR 12``. Digit body uses
@@ -274,8 +312,11 @@ _ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
 # ``Euronics``, ``1 Euro Shop``, and ``USD Cafe`` stay intact. Prefix arm
 # also matches glued ``EUR30`` / ``Paid EUR30`` (code then digit) without
 # allowing ``Euronics``. Suffix arm omits a leading lookbehind so ``12EUR``
-# (empty sep after a digit) still matches.
-_ALIAS_CURRENCY_CODES_ALT = r"(?:usd|eur|gbp|jpy|inr|krw)"
+# (empty sep after a digit) still matches. Built from ALL known ISO codes
+# (sorted + escaped; ``re.IGNORECASE``) so CAD/AUD/CHF/… match like EUR/USD.
+_ALIAS_CURRENCY_CODES_ALT = "(?:{})".format(
+    "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
+)
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
@@ -454,43 +495,6 @@ _HANDOFF_NOVEMBER_YEAR = 2026
 _HANDOFF_NOVEMBER_CURRENCY = "EUR"
 # Citation dates are strict real calendar YYYY-MM-DD only (no opaque prose).
 _ISO_CALENDAR_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-
-# ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
-_ISO4217_CODE_RE = re.compile(r"^[A-Z]{3}$")
-KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
-    {
-        "EUR",
-        "USD",
-        "GBP",
-        "CHF",
-        "JPY",
-        "CAD",
-        "AUD",
-        "NZD",
-        "SEK",
-        "NOK",
-        "DKK",
-        "PLN",
-        "CZK",
-        "HUF",
-        "RON",
-        "BGN",
-        "ISK",
-        "TRY",
-        "CNY",
-        "HKD",
-        "SGD",
-        "KRW",
-        "INR",
-        "BRL",
-        "MXN",
-        "ZAR",
-        "AED",
-        "SAR",
-        "ILS",
-        "THB",
-    }
-)
 
 # Evidence citation string keys exempt from payload-wide skeleton walks /
 # cross-field concat (bound to source CSV rows; not free prose).

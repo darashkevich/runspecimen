@@ -8378,6 +8378,55 @@ class OnlyWhenAstraD0696e0DoNotShipTests(unittest.TestCase):
                     self, ctx.exception, "merchant alias"
                 )
 
+    def test_p2_alias_all_known_iso_codes_gated(self) -> None:
+        """P2 residual: every KNOWN_ISO4217 code (not just EUR/USD/…) gates aliases.
+
+        ``Paid CAD12`` previously ACCEPTed because ``_ALIAS_CURRENCY_CODES_ALT``
+        hard-coded a 6-code subset, then reached ``render_addend_step_label`` as
+        ``Paid CAD12 on 2026-11-03``. Spaced / suffix forms must refuse too.
+        """
+        refuse_aliases = (
+            "Paid CAD12",
+            "AUD12",
+            "CHF12",
+            "MXN12",
+            "SEK12",
+            "CAD 12",
+            "12CAD",
+        )
+        for alias in refuse_aliases:
+            currency = "CAD"
+            for code in ("CAD", "AUD", "CHF", "MXN", "SEK"):
+                if code in alias.upper():
+                    currency = code
+                    break
+            with self.subTest(alias=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency=currency,
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+        for alias in ("3M", "Coiffeur 24", "Café (Lisboa)", "7-Eleven"):
+            with self.subTest(accept=alias):
+                cite = EvidenceCitation(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-03",
+                    source_relpath=self.source,
+                )
+                self.assertEqual(cite.merchant_alias, alias)
+
     def test_p2_duplicate_note_row_ids_refused(self) -> None:
         """P2-3: repeated note row_ids cannot inflate the note amount."""
         with self.assertRaises(OnlyWhenFindingError) as ctx:
