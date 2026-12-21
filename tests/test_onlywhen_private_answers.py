@@ -31,6 +31,7 @@ from runspecimen.coverage_status import (  # noqa: E402
 )
 from runspecimen.onlywhen_csv import (  # noqa: E402
     HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR,
+    ChargeRow,
     analyze_charges_csv_text,
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
@@ -51,6 +52,7 @@ from runspecimen.onlywhen_private_answers import (  # noqa: E402
     KEPT_LOCAL_INVENTORY,
     SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW,
     TRANSMISSION_STATE_PREVIEW,
+    CloudDisclosure,
     MinimizedDisclosureItem,
     OnlyWhenPrivateAnswersError,
     PrivateAnswerPreview,
@@ -769,7 +771,9 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
     def test_model_destination_rejects_webhook_kind_at_construction(self) -> None:
         with self.assertRaises(OnlyWhenSchemaError) as ctx:
             ModelDestination(kind="webhook", label="hook.example")
-        self.assertIn("webhook", str(ctx.exception))
+        # Refusal must not echo the rejected kind (Astra P3).
+        self.assertNotIn("webhook", str(ctx.exception))
+        self.assertIn("value refused", str(ctx.exception))
         for kind in sorted(MODEL_DESTINATION_KINDS):
             dest = ModelDestination(kind=kind, label="ok")
             self.assertEqual(dest.kind, kind)
@@ -891,16 +895,28 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         self.assertNotIn("alice@example.com", str(ctx.exception))
         self.assertIsNone(ctx.exception.__context__)
 
-        # Local destination still accepts free text (account-scanned only).
+        # Local destination still accepts merchant free text (account-scanned);
+        # emails are refused by the account-id detector on every surface.
+        local_label = "Cafe Alba local desk"
         local = build_local_preview(
             charges,
             preview_id="pa-local-merchant-label",
             period_label="2026-11",
             model_destination=ModelDestination(
-                kind="local", label=merchant_label
+                kind="local", label=local_label
             ),
         )
-        self.assertEqual(local.model_destination.label, merchant_label)
+        self.assertEqual(local.model_destination.label, local_label)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_email:
+            build_local_preview(
+                charges,
+                preview_id="pa-local-email-label",
+                period_label="2026-11",
+                model_destination=ModelDestination(
+                    kind="local", label="alice@example.com"
+                ),
+            )
+        self.assertNotIn("alice@example.com", str(ctx_email.exception))
 
         # Cloud disclosure refuses the same free-text label.
         preview = build_november_recurring_preview(charges)
@@ -981,30 +997,44 @@ class PrivateAnswersExactKeyTests(unittest.TestCase):
 
 class PrivateAnswersCloudDisclosureTests(unittest.TestCase):
     def test_cloud_mode_requires_destination_and_fields(self) -> None:
+        full = sorted(DISCLOSABLE_ITEM_FIELDS)
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             assert_cloud_mode_disclosed(
-                destination=None, disclosed_fields=["amount"]
+                destination=None, disclosed_fields=full
             )
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             assert_cloud_mode_disclosed(
                 destination=ModelDestination(kind="local", label="Mac"),
-                disclosed_fields=["amount"],
+                disclosed_fields=full,
             )
+        cloud = ModelDestination(kind="cloud", label="Provider X")
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             assert_cloud_mode_disclosed(
-                destination=ModelDestination(kind="cloud", label="Provider X"),
+                destination=cloud,
                 disclosed_fields=None,
             )
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             assert_cloud_mode_disclosed(
-                destination=ModelDestination(kind="cloud", label="Provider X"),
+                destination=cloud,
                 disclosed_fields=[],
             )
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             assert_cloud_mode_disclosed(
-                destination=ModelDestination(kind="cloud", label="Provider X"),
+                destination=cloud,
                 disclosed_fields=["merchant_names"],
             )
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            assert_cloud_mode_disclosed(
+                destination=cloud,
+                disclosed_fields=["amount"],
+            )
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            assert_cloud_mode_disclosed(
+                destination=cloud,
+                disclosed_fields=["amount", "amount"],
+            )
+        ok = assert_cloud_mode_disclosed(destination=cloud, disclosed_fields=full)
+        self.assertEqual(ok.kind, "cloud")
 
     def test_cloud_disclosure_keeps_transmitted_false(self) -> None:
         preview = build_november_recurring_preview(_november_charges())
@@ -1063,8 +1093,218 @@ class PrivateAnswersCloudDisclosureTests(unittest.TestCase):
                 destination=ModelDestination(
                     kind="cloud", label="Example Cloud Model"
                 ),
+                disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
             )
         self.assertIn("Finding", str(ctx2.exception))
+
+
+class PrivateAnswersAstraQaRegressionTests(unittest.TestCase):
+    """Codex Astra QA DO-NOT-SHIP closures on OW-M1-10 (P2/P3)."""
+
+    def test_p2_1_cloud_disclosure_rejects_none_underdeclare_duplicates(self) -> None:
+        preview = build_november_recurring_preview(_november_charges())
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        for fields in (None, ["amount"], ["amount", "amount"]):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                build_cloud_disclosure(
+                    preview, destination=dest, disclosed_fields=fields
+                )
+            msg = str(ctx.exception)
+            self.assertIn("value refused", msg)
+        ok = build_cloud_disclosure(
+            preview,
+            destination=dest,
+            disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
+        )
+        self.assertEqual(set(ok.disclosed_fields), set(DISCLOSABLE_ITEM_FIELDS))
+
+    def test_p2_2_email_preview_id_and_invalid_finding_id_refused(self) -> None:
+        charges = _november_charges()
+        email = "user@example.org"
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id=email,
+                period_label="2026-11",
+            )
+        self.assertNotIn(email, str(ctx.exception))
+        self.assertNotIn(email, repr(ctx.exception))
+
+        raw = _base_preview_dict()
+        raw["finding"] = {"finding_id": "Cafe Alba"}
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            preview_from_dict(raw)
+        self.assertNotIn("Cafe Alba", str(ctx2.exception))
+        self.assertIn("value refused", str(ctx2.exception))
+
+        # Wire finding_id must not ride into cloud disclosure.
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        local = build_november_recurring_preview(charges, finding=finding)
+        wire = local.to_dict()
+        restored = preview_from_dict(wire)
+        self.assertEqual(restored.finding_id, finding.finding_id)
+        self.assertIsNone(restored.finding)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx3:
+            build_cloud_disclosure(
+                restored,
+                destination=ModelDestination(
+                    kind="cloud", label="Example Cloud Model"
+                ),
+                disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
+            )
+        self.assertIn("finding_id", str(ctx3.exception).casefold())
+
+    def test_p2_3_prefixed_iban_detected_in_query_and_preview_id(self) -> None:
+        prefixed = "IBAN RO77AAAAAB12CD34EF56GH78"
+        self.assertTrue(text_looks_like_account_identifier(prefixed))
+        charges = _november_charges()
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id=prefixed,
+                period_label="2026-11",
+            )
+        self.assertNotIn("RO77", str(ctx.exception))
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            build_local_preview(
+                charges,
+                preview_id="pa-iban-query",
+                period_label="2026-11",
+                query=f"Show {prefixed}",
+            )
+        self.assertNotIn("RO77", str(ctx2.exception))
+
+    def test_p2_4_november_preview_excludes_unrelated_purchases(self) -> None:
+        charges = _november_charges()
+        gift = ChargeRow(
+            row_id="charge-gift",
+            date="2026-12-24",
+            merchant_alias="Gift shop",
+            category="one-off",
+            amount=Decimal("87.00"),
+            currency="EUR",
+            note="",
+            raw_amount="87.00",
+        )
+        mixed = list(charges.rows) + [gift]
+        preview = build_november_recurring_preview(mixed)
+        self.assertEqual(len(preview.items), 3)
+        amounts = [item.amount for item in preview.items]
+        self.assertNotIn(Decimal("87.00"), amounts)
+        self.assertIn("unrelated_purchases", preview.kept_local)
+        blob = json.dumps(preview.to_dict())
+        self.assertNotIn("87.00", blob)
+        self.assertNotIn("Gift shop", blob)
+
+    def test_p3_merchant_aliases_stable_by_identity(self) -> None:
+        charges = _november_charges()
+        cafe_again = ChargeRow(
+            row_id="charge-cafe-2",
+            date="2026-11-10",
+            merchant_alias="Cafe Alba",
+            category="dining",
+            amount=Decimal("5.00"),
+            currency="EUR",
+            note="",
+            raw_amount="5.00",
+        )
+        rows = list(charges.rows) + [cafe_again]
+        preview = build_local_preview(
+            rows, preview_id="pa-alias-stable", period_label="2026-11"
+        )
+        # First and fourth rows are both Cafe Alba → same Merchant A.
+        self.assertEqual(preview.items[0].disclosure_alias, "Merchant A")
+        self.assertEqual(preview.items[3].disclosure_alias, "Merchant A")
+        self.assertEqual(
+            [item.disclosure_alias for item in preview.items],
+            ["Merchant A", "Merchant B", "Merchant C", "Merchant A"],
+        )
+
+    def test_p3_refusal_messages_do_not_echo_schema_or_email_destination(self) -> None:
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            PrivateAnswerPreview(
+                schema_version=999999999,
+                preview_id="pa-schema",
+                query=DEFAULT_RECURRING_QUERY,
+                period_label="2026-11",
+                transmission_state=TRANSMISSION_STATE_PREVIEW,
+                transmitted=False,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                kept_local=DEFAULT_KEPT_LOCAL,
+                items=(),
+                model_destination=None,
+            )
+        self.assertNotIn("999999999", str(ctx.exception))
+        self.assertIn("value refused", str(ctx.exception))
+
+        email = "leaky@example.com"
+        with self.assertRaises(OnlyWhenSchemaError) as ctx2:
+            ModelDestination(kind="webhook", label=email)
+        self.assertNotIn("webhook", str(ctx2.exception))
+        self.assertNotIn(email, str(ctx2.exception))
+
+        raw = _base_preview_dict()
+        raw["schema_version"] = 42
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx3:
+            preview_from_dict(raw)
+        self.assertNotIn("42", str(ctx3.exception))
+
+    def test_p3_construction_matches_parse_for_schema_and_label_limits(self) -> None:
+        # bool / float must fail closed on construction (same as parse).
+        for bad in (True, False, 1.0):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                PrivateAnswerPreview(
+                    schema_version=bad,  # type: ignore[arg-type]
+                    preview_id="pa-schema-type",
+                    query=DEFAULT_RECURRING_QUERY,
+                    period_label="2026-11",
+                    transmission_state=TRANSMISSION_STATE_PREVIEW,
+                    transmitted=False,
+                    disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                    kept_local=DEFAULT_KEPT_LOCAL,
+                    items=(),
+                    model_destination=None,
+                )
+            self.assertIn("JSON integer", str(ctx.exception))
+            self.assertNotIn("True", str(ctx.exception))
+            self.assertNotIn("1.0", str(ctx.exception))
+
+        raw = _base_preview_dict()
+        raw["schema_version"] = True
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+        raw["schema_version"] = 1.0
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(raw)
+
+        too_long = "x" * (16 * 1024 + 1)
+        with self.assertRaises(OnlyWhenSchemaError) as ctx2:
+            ModelDestination(kind="local", label=too_long)
+        self.assertIn("max length", str(ctx2.exception))
+        # Parse path also refuses oversized labels.
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(
+                {
+                    **_base_preview_dict(),
+                    "model_destination": {"kind": "local", "label": too_long},
+                }
+            )
+
+    def test_get_type_hints_resolves_on_python39(self) -> None:
+        """Annotations must not use runtime PEP 604 unions (3.9 get_type_hints)."""
+        import typing
+
+        for cls in (
+            MinimizedDisclosureItem,
+            PrivateAnswerPreview,
+            CloudDisclosure,
+        ):
+            hints = typing.get_type_hints(cls)
+            self.assertIsInstance(hints, dict)
+            self.assertGreater(len(hints), 0)
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
