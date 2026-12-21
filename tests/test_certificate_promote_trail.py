@@ -11,8 +11,11 @@ before+after digests; ``promote_completed`` must reference its started event.
 
 from __future__ import annotations
 
+from typing import Optional, Tuple, get_type_hints
+
 import json
 import sys
+import typing
 import unittest
 from pathlib import Path
 
@@ -45,9 +48,9 @@ def _promote_body(
     contract_hash: str,
     proposal_id: str = "prop-budget-subs-limit",
     proposal_revision: int = 1,
-    proposal_seal_sha256: str | None = None,
-    before_digest: str | None = None,
-    after_digest: str | None = None,
+    proposal_seal_sha256: Optional[str] = None,
+    before_digest: Optional[str] = None,
+    after_digest: Optional[str] = None,
 ) -> dict:
     return {
         "campaign_id": campaign_id,
@@ -75,8 +78,8 @@ class TestCertificatePromoteTrail(RunSpecimenTestCase):
         self,
         *,
         started_only: bool = False,
-        mutate_body: dict | None = None,
-        extra_event: tuple[str, dict] | None = None,
+        mutate_body: Optional[dict] = None,
+        extra_event: Optional[Tuple[str, dict]] = None,
         reorder: bool = False,
         duplicate_started: bool = False,
         legacy: bool = False,
@@ -323,6 +326,24 @@ class TestCertificatePromoteTrail(RunSpecimenTestCase):
             str(ctx.exception).lower(),
             r"only after certificate_issued|exact bound trailing promote|trailing",
         )
+
+
+class TestCertificatePromoteTrailPy39TypeHints(unittest.TestCase):
+    """PEP 604 unions break ``get_type_hints`` on 3.9; promote trail must use Optional."""
+
+    def test_promote_trail_helpers_get_type_hints(self) -> None:
+        import runspecimen.certificate as cert_mod
+
+        hints = typing.get_type_hints(cert_mod.verify_run_receipt)
+        self.assertIn("contract", hints)
+        # Module-level helpers used by promote trail tests.
+        body_hints = get_type_hints(_promote_body)
+        self.assertIn("proposal_seal_sha256", body_hints)
+        append_hints = get_type_hints(
+            TestCertificatePromoteTrail._append_bound_promote
+        )
+        self.assertIn("mutate_body", append_hints)
+        self.assertIn("extra_event", append_hints)
 
 
 if __name__ == "__main__":

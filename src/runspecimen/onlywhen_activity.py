@@ -77,14 +77,15 @@ from runspecimen.onlywhen_budget import (
     DEFAULT_BUDGET_AFTER_RELPATH,
     ActivityView,
     OnlyWhenBudgetError,
+    OutcomeCheckSuccess,
     ProposalCard,
     activity_state_is_verified,
     budget_documents_financially_equal,
     load_budget_document_nofollow,
     open_proposal_card,
     parse_budget_document,
-    _activity_view_from_live_outcome_check,
-    _mint_live_outcome_check_success,
+    _mint_live_outcome_token,
+    _seal_outcome_check_success,
 )
 from runspecimen.onlywhen_schemas import (
     CURRENT_CONTRACT_VERSION,
@@ -259,6 +260,85 @@ def _parse_proposal_arg(proposal: Union[Proposal, Mapping[str, Any]]) -> Proposa
     if isinstance(proposal, Proposal):
         return proposal
     raise OnlyWhenActivityError("proposal must be a Proposal or mapping")
+
+
+def _require_proposal_matches_approval_bound_seal(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    parsed: Proposal,
+) -> Tuple[Mapping[str, Any], str]:
+    """Bind caller proposal to the approval-bound seal (amount-free).
+
+    Same gate as ``onlywhen_approve._assert_proposal_matches_approval_bound_seal``
+    so changed money / operation / target cannot mint verified under the
+    original authorization (Astra P1).
+    """
+    seal_failure: Optional[OnlyWhenActivityError] = None
+    seal_doc: Optional[Mapping[str, Any]] = None
+    seal_bytes_sha256 = ""
+    try:
+        _raw, seal_doc, seal_bytes_sha256 = (
+            _approve._read_approval_bound_proposal_seal(workspace)
+        )
+        _approve._assert_proposal_matches_approval_bound_seal(
+            parsed, binding, seal_doc=seal_doc
+        )
+    except OnlyWhenApproveError:
+        # Amount-free: seal/proposal asserts may echo money via str(exc)/cause.
+        seal_failure = OnlyWhenActivityError(
+            "proposal does not match approval-bound seal; refuse Outcome Check"
+        )
+    if seal_failure is not None:
+        raise seal_failure
+    assert seal_doc is not None
+    return seal_doc, seal_bytes_sha256
+
+
+def _mint_live_outcome_check_success(
+    *,
+    proposal_id: str,
+    verify_receipt_sha256: str,
+    promote_completed_event_hash: str,
+    contract_hash: str,
+    campaign_id: str,
+    run_id: str,
+    contract_version: int = CURRENT_CONTRACT_VERSION,
+) -> OutcomeCheckSuccess:
+    """Private to this module: mint only from ``verify_and_seal_budget_activity``."""
+    return OutcomeCheckSuccess(
+        proposal_id=proposal_id,
+        verify_receipt_sha256=verify_receipt_sha256,
+        promote_completed_event_hash=promote_completed_event_hash,
+        contract_hash=contract_hash,
+        campaign_id=campaign_id,
+        run_id=run_id,
+        contract_version=contract_version,
+        _live_token=_mint_live_outcome_token(),
+    )
+
+
+def _activity_view_from_live_outcome_check(
+    result: OutcomeCheckSuccess,
+    *,
+    card_opened: bool = True,
+) -> ActivityView:
+    """Private to this module: seal verified Activity after live mint only."""
+    seal = _seal_outcome_check_success(result)
+    return ActivityView(
+        schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+        proposal_id=result.proposal_id,
+        state=ACTIVITY_STATE_VERIFIED,
+        verified=True,
+        card_opened=card_opened,
+        needs_reconciliation=False,
+        contract_version=result.contract_version,
+        contract_hash=result.contract_hash,
+        campaign_id=result.campaign_id,
+        run_id=result.run_id,
+        verify_receipt_sha256=result.verify_receipt_sha256,
+        promote_completed_event_hash=result.promote_completed_event_hash,
+        _outcome_seal=seal,
+    )
 
 
 def assert_activity_transition_allowed(from_state: str, to_state: str) -> None:
@@ -681,13 +761,42 @@ def derive_budget_activity_state(
     except OnlyWhenActivityError:
         return activity_awaiting_auth(binding)
 
+    # Bind money/operation/target to the approval-bound seal (Astra P1).
     try:
-        started, completed = lookup_promote_events_for_binding(
-            ws, binding, now_unix=now_unix
+        _require_proposal_matches_approval_bound_seal(ws, binding, parsed)
+    except OnlyWhenActivityError:
+        # Changed proposal under same id/revision — not authorized for this bind.
+        return activity_awaiting_auth(binding)
+
+    # Approval TTL must not hide promote honesty (Astra P2): read the trail
+    # even when lookup's approval gate would refuse.
+    approval_ok = True
+    try:
+        _approve._require_valid_approval(
+            ws,
+            contract,
+            now_unix=now_unix,
+            expected_confirm_channel=binding.approval_method,
         )
     except OnlyWhenApproveError:
-        # Approval not settled / planted — still awaiting auth.
-        return activity_awaiting_auth(binding)
+        approval_ok = False
+
+    started = None
+    completed = None
+    trail_invalid = False
+    try:
+        started, completed = _approve._promote_events_from_seal_and_log(
+            ws, binding, contract
+        )
+    except OnlyWhenApproveError as exc:
+        if "promote trail ordering invalid" in str(exc).lower():
+            trail_invalid = True
+        elif not approval_ok:
+            # No seal/log trail readable and approval expired/planted.
+            started, completed = None, None
+        else:
+            # Seal/forged binding under valid approval — still awaiting.
+            return activity_awaiting_auth(binding)
 
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
     try:
@@ -702,16 +811,41 @@ def derive_budget_activity_state(
             run_id=contract.run_id,
         )
 
+    if trail_invalid:
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
+
     if started is not None and completed is not None:
         completed_body = completed.body if isinstance(completed.body, dict) else {}
-        if _live_matches_promote_after(
-            ws, completed_body=completed_body, byte_limit=byte_limit
-        ):
+        started_body = started.body if isinstance(started.body, dict) else {}
+        expected_before = binding.live_input_sha256.lower()
+        before_ok = (
+            str(started_body.get("before_digest", "")).lower() == expected_before
+            and str(completed_body.get("before_digest", "")).lower()
+            == expected_before
+        )
+        if not before_ok:
             return activity_executed(
                 binding,
                 promote_completed_event_hash=str(completed.event_hash),
                 card_opened=True,
-                needs_reconciliation=False,
+                needs_reconciliation=True,
+            )
+        if _live_matches_promote_after(
+            ws, completed_body=completed_body, byte_limit=byte_limit
+        ):
+            # Expired approval still shows executed; mark reconciliation when
+            # the approval gate is no longer valid.
+            return activity_executed(
+                binding,
+                promote_completed_event_hash=str(completed.event_hash),
+                card_opened=True,
+                needs_reconciliation=not approval_ok,
             )
         # Both promote events exist but live no longer matches after — same
         # honesty as verify_and_seal_budget_activity on live mismatch.
@@ -742,12 +876,21 @@ def derive_budget_activity_state(
             run_id=contract.run_id,
         )
 
+    if phase in {"failed", "abandoned"}:
+        return activity_failed(
+            binding.proposal_id,
+            card_opened=True,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
     if phase in {"running", "preflighted"}:
         return activity_executing(binding)
     if phase in {"completed", "postflighted"}:
         # Run finished but promote not started — still executing toward live.
         return activity_executing(binding)
-    if phase in {"approved"}:
+    if phase in {"approved"} and approval_ok:
         return activity_authorized(binding)
 
     return activity_awaiting_auth(binding)
@@ -855,21 +998,42 @@ def verify_and_seal_budget_activity(
             "contract hash changed since binding; refuse Outcome Check"
         )
 
+    # Astra P1: money/operation/target must match the approval-bound seal.
+    _seal_doc, seal_bytes_sha256 = _require_proposal_matches_approval_bound_seal(
+        ws, binding, parsed
+    )
+
     lookup_failure: Optional[OnlyWhenActivityError] = None
+    trail_invalid = False
     try:
         started, completed = lookup_promote_events_for_binding(
             ws, binding, now_unix=now_unix
         )
-    except OnlyWhenApproveError:
-        # Amount-free: approve refusals may echo nested budget/Decimal money.
-        lookup_failure = OnlyWhenActivityError(
-            "Outcome Check approval/promote lookup refused; "
-            "require local tty approval and promote trail"
-        )
-        started = None  # type: ignore[assignment]
-        completed = None  # type: ignore[assignment]
+    except OnlyWhenApproveError as exc:
+        if "promote trail ordering invalid" in str(exc).lower():
+            # Malformed trail — never seal verified (Astra P2).
+            trail_invalid = True
+            started = None  # type: ignore[assignment]
+            completed = None  # type: ignore[assignment]
+        else:
+            # Amount-free: approve refusals may echo nested budget/Decimal money.
+            lookup_failure = OnlyWhenActivityError(
+                "Outcome Check approval/promote lookup refused; "
+                "require local tty approval and promote trail"
+            )
+            started = None  # type: ignore[assignment]
+            completed = None  # type: ignore[assignment]
     if lookup_failure is not None:
         raise lookup_failure
+
+    if trail_invalid:
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+        )
 
     if started is None and completed is None:
         raise OnlyWhenActivityError(
@@ -907,22 +1071,9 @@ def verify_and_seal_budget_activity(
     completed_body = completed.body if isinstance(completed.body, dict) else {}
     started_body = started.body if isinstance(started.body, dict) else {}
 
-    # Re-read seal bytes and require promote trail matches that digest (same
-    # lease-verified identity promote recorded). Closes a mid-verify seal swap
-    # between lookup and mint; never seals verified on mismatch.
-    seal_failure: Optional[OnlyWhenActivityError] = None
-    try:
-        _seal_raw, _seal_doc, seal_bytes_sha256 = (
-            _approve._read_approval_bound_proposal_seal(ws)
-        )
-    except OnlyWhenApproveError:
-        # Amount-free: seal/approve errors must not re-echo via cause.
-        seal_failure = OnlyWhenActivityError(
-            "proposal seal unreadable at Outcome Check; refuse verify"
-        )
-        seal_bytes_sha256 = ""
-    if seal_failure is not None:
-        raise seal_failure
+    # Promote trail must carry lease-verified seal bytes digest (mid-verify
+    # seal swap refuse) and the authorized before digest (Astra P2).
+    expected_before = binding.live_input_sha256.lower()
     for label, body in (
         ("promote_started", started_body),
         ("promote_completed", completed_body),
@@ -932,6 +1083,13 @@ def verify_and_seal_budget_activity(
             raise OnlyWhenActivityError(
                 f"{label} proposal_seal_sha256 does not match lease-verified "
                 "proposal seal bytes digest; refuse Outcome Check"
+            )
+        before = str(body.get("before_digest", "")).lower()
+        if not before or before != expected_before:
+            return activity_executed(
+                binding,
+                promote_completed_event_hash=str(completed.event_hash),
+                needs_reconciliation=True,
             )
 
     # Live after-state must match the expected fixture (executed side effect).
@@ -962,7 +1120,15 @@ def verify_and_seal_budget_activity(
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
     # Certificate presence uses engine load_certificate (path API) — accepted
     # T4 residual; authority remains event log + verify_run_receipt below.
-    cert = load_certificate(state_dir)
+    # Malformed certificate JSON must reconcile, not escape (Astra P3).
+    try:
+        cert = load_certificate(state_dir)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
     if cert is None:
         return activity_executed(
             binding,
@@ -979,7 +1145,7 @@ def verify_and_seal_budget_activity(
             require_live_provenance=True,
             require_trailing_promote=True,
         )
-    except CertificateError:
+    except (CertificateError, json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
         return activity_executed(
             binding,
             promote_completed_event_hash=str(completed.event_hash),

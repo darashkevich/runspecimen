@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Union
 
 from runspecimen.atomic import atomic_write_json, read_json
 from runspecimen.contract import Contract
@@ -55,7 +55,7 @@ def certificate_path(state_dir: Path) -> Path:
     return state_dir / CERTIFICATE_FILENAME
 
 
-def load_certificate(state_dir: Path) -> dict[str, Any] | None:
+def load_certificate(state_dir: Path) -> Optional[dict[str, Any]]:
     path = certificate_path(state_dir)
     if not path.exists():
         return None
@@ -73,9 +73,9 @@ def build_certificate(
     source_hash: str,
     output_digests: dict[str, str],
     event_head: str,
-    approval: dict[str, Any] | None,
+    approval: Optional[dict[str, Any]],
     runtime: dict[str, Any],
-    evidence_attestation: dict[str, Any] | None = None,
+    evidence_attestation: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     body = {
         "approval_expires_at_unix": (approval or {}).get("expires_at_unix"),
@@ -443,7 +443,7 @@ def _require_bound_approval_or_holder(
     cert: dict[str, Any],
     state: dict[str, Any],
     log: EventLog,
-) -> str | None:
+) -> Optional[str]:
     """ok:true only with a chained approval event or a consistent holder receipt.
 
     confirm_channel is taken from the certificate (bound into certificate_id)
@@ -499,7 +499,7 @@ def verify_run_receipt(
     workspace: Path,
     campaign_id: str,
     run_id: str,
-    contract: Contract | None = None,
+    contract: Optional[Contract] = None,
     require_live_provenance: bool = False,
     require_trailing_promote: bool = False,
 ) -> dict[str, Any]:
@@ -664,11 +664,11 @@ def verify_run_receipt(
 def verify_certificate(
     state_dir: Path,
     *,
-    workspace: Path | None = None,
-    contract: Contract | None = None,
+    workspace: Optional[Path] = None,
+    contract: Optional[Contract] = None,
     require_live_provenance: bool = False,
-    campaign_id: str | None = None,
-    run_id: str | None = None,
+    campaign_id: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Wrapper around verify_run_receipt; infers workspace from state_dir when omitted."""
     state_dir = state_dir.resolve()

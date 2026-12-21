@@ -741,28 +741,37 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
         card = build_proposal_card(proposal)
 
-        # Live mint via private closure helpers still seals (public APIs closed).
-        live = budget_mod._mint_live_outcome_check_success(
-            proposal_id=card.proposal_id,
-            verify_receipt_sha256="c" * 64,
-            promote_completed_event_hash="d" * 64,
-            contract_hash="e" * 64,
-            campaign_id="onlywhen-budget",
-            run_id="budget-patch-r1",
-        )
-        sealed = budget_mod._activity_view_from_live_outcome_check(live)
-        self.assertTrue(activity_state_is_verified(sealed))
-        self.assertEqual(sealed.promote_completed_event_hash, "d" * 64)
-        self.assertFalse(sealed.needs_reconciliation)
-
-        # Mismatched seal/proposal via replace still refuses.
+        # Astra P2: inventing digests via former budget helpers must not seal.
+        self.assertFalse(hasattr(budget_mod, "_mint_live_outcome_check_success"))
+        self.assertFalse(hasattr(budget_mod, "_activity_view_from_live_outcome_check"))
         with self.assertRaises(OnlyWhenBudgetError):
-            dataclasses.replace(sealed, proposal_id="forged-other-id")
-
-        real_seal = sealed._outcome_seal
-        # Empty instance of the seal type is not registry-backed.
-        forged_empty = type(real_seal)()
+            budget_mod.OutcomeCheckSuccess(
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="c" * 64,
+                promote_completed_event_hash="d" * 64,
+                contract_hash="e" * 64,
+                campaign_id="onlywhen-budget",
+                run_id="budget-patch-r1",
+            )
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            ActivityView(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=card.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=CURRENT_CONTRACT_VERSION,
+                verify_receipt_sha256="c" * 64,
+                promote_completed_event_hash="d" * 64,
+                contract_hash="e" * 64,
+                campaign_id="onlywhen-budget",
+                run_id="budget-patch-r1",
+            )
+        self.assertIn("live", str(ctx.exception).lower())
+
+        # Empty instance of a seal-like type is not registry-backed.
+        forged_empty = object()
+        with self.assertRaises(OnlyWhenBudgetError) as seal_ctx:
             ActivityView(
                 schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
                 proposal_id=card.proposal_id,
@@ -777,7 +786,7 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
                 run_id="budget-patch-r1",
                 _outcome_seal=forged_empty,
             )
-        self.assertIn("sealed", str(ctx.exception).lower())
+        self.assertIn("sealed", str(seal_ctx.exception).lower())
         # Arbitrary object pretending to be a seal also refuses.
         with self.assertRaises(OnlyWhenBudgetError):
             ActivityView(

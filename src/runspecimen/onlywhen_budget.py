@@ -1107,11 +1107,11 @@ def activity_view_from_dict(raw: Mapping[str, Any]) -> ActivityView:
 class OutcomeCheckSuccess:
     """Live Outcome Check success (cannot forge with a bare digest or bool).
 
-    Construction requires a live token minted only by
-    ``_mint_live_outcome_check_success`` (closure registry) after engine
-    ``verify`` bound to ``promote_started`` / ``promote_completed``. Public
-    callers cannot mint verified Activity by inventing a digest or importing
-    former marker names (OW-M1-08 / T10).
+    Construction requires a live token minted only inside
+    ``onlywhen_activity.verify_and_seal_budget_activity`` (closure registry)
+    after engine ``verify`` bound to ``promote_started`` /
+    ``promote_completed``. Importing this type or inventing digests cannot
+    mint verified Activity (OW-M1-08 / T10 / Astra P2).
     """
 
     proposal_id: str
@@ -2591,53 +2591,6 @@ def activity_state_is_verified(view: ActivityView) -> bool:
         campaign_id=view.campaign_id,
         run_id=view.run_id,
         require_live=True,
-    )
-
-
-def _mint_live_outcome_check_success(
-    *,
-    proposal_id: str,
-    verify_receipt_sha256: str,
-    promote_completed_event_hash: str,
-    contract_hash: str,
-    campaign_id: str,
-    run_id: str,
-    contract_version: int = CURRENT_CONTRACT_VERSION,
-) -> OutcomeCheckSuccess:
-    """Private: mint OutcomeCheckSuccess after a real live verify (OW-M1-08)."""
-    return OutcomeCheckSuccess(
-        proposal_id=proposal_id,
-        verify_receipt_sha256=verify_receipt_sha256,
-        promote_completed_event_hash=promote_completed_event_hash,
-        contract_hash=contract_hash,
-        campaign_id=campaign_id,
-        run_id=run_id,
-        contract_version=contract_version,
-        _live_token=_mint_live_outcome_token(),
-    )
-
-
-def _activity_view_from_live_outcome_check(
-    result: OutcomeCheckSuccess,
-    *,
-    card_opened: bool = True,
-) -> ActivityView:
-    """Private: seal verified Activity from a live-minted OutcomeCheckSuccess."""
-    seal = _seal_outcome_check_success(result)
-    return ActivityView(
-        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
-        proposal_id=result.proposal_id,
-        state=ACTIVITY_STATE_VERIFIED,
-        verified=True,
-        card_opened=card_opened,
-        needs_reconciliation=False,
-        contract_version=result.contract_version,
-        contract_hash=result.contract_hash,
-        campaign_id=result.campaign_id,
-        run_id=result.run_id,
-        verify_receipt_sha256=result.verify_receipt_sha256,
-        promote_completed_event_hash=result.promote_completed_event_hash,
-        _outcome_seal=seal,
     )
 
 
