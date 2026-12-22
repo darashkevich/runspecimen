@@ -241,6 +241,7 @@ _PATCH_FIELDS = frozenset(
 
 def _install_outcome_check_auth() -> tuple[
     Callable[[], object],
+    Callable[[object], object],
     Callable[[object], bool],
     Callable[["OutcomeCheckSuccess"], object],
     Callable[..., bool],
@@ -251,12 +252,23 @@ def _install_outcome_check_auth() -> tuple[
     identity. There are **no** importable shared markers: importing former
     names (``_OUTCOME_SEAL_MARKER``, ``_LIVE_OUTCOME_MARKER``, a seal
     dataclass) cannot forge a live ``OutcomeCheckSuccess`` or a sealed
-    ``ActivityView``. Same-process residual: a caller that can inspect this
-    function's ``__closure__`` cells (or otherwise mutate process memory)
-    can still plant a registry entry — accepted residual.
+    ``ActivityView``.
+
+    Live tokens require a one-shot ``live verify grant`` issued only after
+    ``verify_and_seal_budget_activity`` completes engine verify + pre-mint
+    dirfd re-check (Astra P2). Calling mint helpers with invented digests
+    cannot register a verified view.
+
+    Same-process residual: a caller that can inspect this function's
+    ``__closure__`` cells (or otherwise mutate process memory) can still
+    plant a registry entry — accepted residual.
     """
     import weakref
 
+    # One-shot grants issued only after live Outcome Check succeeds.
+    live_grants: weakref.WeakKeyDictionary[object, bool] = (
+        weakref.WeakKeyDictionary()
+    )
     # Live-mint tokens for OutcomeCheckSuccess (OW-M1-08 gate).
     live_tokens: weakref.WeakKeyDictionary[object, bool] = (
         weakref.WeakKeyDictionary()
@@ -268,13 +280,37 @@ def _install_outcome_check_auth() -> tuple[
         weakref.WeakKeyDictionary()
     )
 
+    class _LiveVerifyGrant:
+        __slots__ = ("__weakref__",)
+
     class _LiveOutcomeToken:
         __slots__ = ("__weakref__",)
 
     class _OutcomeCheckSeal:
         __slots__ = ("__weakref__",)
 
-    def mint_live_token() -> object:
+    def issue_live_verify_grant() -> object:
+        """Issue a one-shot grant; only the live Outcome Check path may call."""
+        grant = _LiveVerifyGrant()
+        live_grants[grant] = True
+        return grant
+
+    def mint_live_token(grant: object) -> object:
+        """Consume a live verify grant into a live OutcomeCheckSuccess token."""
+        if grant is None or not isinstance(grant, _LiveVerifyGrant):
+            raise OnlyWhenBudgetError(
+                "OutcomeCheckSuccess mint requires a live verify grant from "
+                "verify_and_seal_budget_activity; invented digests refused"
+            )
+        try:
+            granted = live_grants.pop(grant, None)
+        except TypeError:
+            granted = None
+        if granted is not True:
+            raise OnlyWhenBudgetError(
+                "OutcomeCheckSuccess mint requires a live verify grant from "
+                "verify_and_seal_budget_activity; invented digests refused"
+            )
         token = _LiveOutcomeToken()
         live_tokens[token] = True
         return token
@@ -354,10 +390,17 @@ def _install_outcome_check_auth() -> tuple[
             and sealed_run_id == run_id
         )
 
-    return mint_live_token, live_token_valid, mint_seal, seal_matches
+    return (
+        issue_live_verify_grant,
+        mint_live_token,
+        live_token_valid,
+        mint_seal,
+        seal_matches,
+    )
 
 
 (
+    _issue_live_verify_grant,
     _mint_live_outcome_token,
     _live_outcome_token_valid,
     _seal_outcome_check_success,
@@ -1107,11 +1150,11 @@ def activity_view_from_dict(raw: Mapping[str, Any]) -> ActivityView:
 class OutcomeCheckSuccess:
     """Live Outcome Check success (cannot forge with a bare digest or bool).
 
-    Construction requires a live token minted only inside
-    ``onlywhen_activity.verify_and_seal_budget_activity`` (closure registry)
-    after engine ``verify`` bound to ``promote_started`` /
-    ``promote_completed``. Importing this type or inventing digests cannot
-    mint verified Activity (OW-M1-08 / T10 / Astra P2).
+    Construction requires a live token minted only after
+    ``onlywhen_activity.verify_and_seal_budget_activity`` issues a one-shot
+    live-verify grant (post engine ``verify`` + pre-mint dirfd re-check).
+    Importing this type, calling activity mint helpers, or inventing digests
+    cannot mint verified Activity (OW-M1-08 / T10 / Astra P2).
     """
 
     proposal_id: str

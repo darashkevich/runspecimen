@@ -741,9 +741,22 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
         card = build_proposal_card(proposal)
 
-        # Astra P2: inventing digests via former budget helpers must not seal.
+        # Astra P2: helpers left budget; invented digests must not seal verified.
         self.assertFalse(hasattr(budget_mod, "_mint_live_outcome_check_success"))
         self.assertFalse(hasattr(budget_mod, "_activity_view_from_live_outcome_check"))
+        import runspecimen.onlywhen_activity as activity_mod
+
+        with self.assertRaises(OnlyWhenBudgetError) as mint_ctx:
+            activity_mod._mint_live_outcome_check_success(
+                live_verify_grant=object(),
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="c" * 64,
+                promote_completed_event_hash="d" * 64,
+                contract_hash="e" * 64,
+                campaign_id="onlywhen-budget",
+                run_id="budget-patch-r1",
+            )
+        self.assertRegex(str(mint_ctx.exception).lower(), r"live|grant|invented")
         with self.assertRaises(OnlyWhenBudgetError):
             budget_mod.OutcomeCheckSuccess(
                 proposal_id=card.proposal_id,
@@ -769,8 +782,7 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
             )
         self.assertIn("live", str(ctx.exception).lower())
 
-        # Empty instance of a seal-like type is not registry-backed.
-        forged_empty = object()
+        # Arbitrary object pretending to be a seal also refuses.
         with self.assertRaises(OnlyWhenBudgetError) as seal_ctx:
             ActivityView(
                 schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
@@ -784,10 +796,9 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
                 contract_hash="e" * 64,
                 campaign_id="onlywhen-budget",
                 run_id="budget-patch-r1",
-                _outcome_seal=forged_empty,
+                _outcome_seal=object(),
             )
         self.assertIn("sealed", str(seal_ctx.exception).lower())
-        # Arbitrary object pretending to be a seal also refuses.
         with self.assertRaises(OnlyWhenBudgetError):
             ActivityView(
                 schema_version=CURRENT_BUDGET_SCHEMA_VERSION,

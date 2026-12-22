@@ -554,6 +554,8 @@ def verify_run_receipt(
         raise CertificateError("certificate campaign_id/run_id does not match requested identity")
 
     state = load_state(state_dir)
+    if not isinstance(state, dict):
+        raise CertificateError("state.json must be a JSON object")
     if state.get("phase") != "postflighted":
         raise CertificateError(f"state phase must be postflighted, got {state.get('phase')!r}")
 
