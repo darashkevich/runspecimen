@@ -331,9 +331,6 @@ def _iso4217_case_variants_with_uppercase(code: str) -> tuple[str, ...]:
 _ALIAS_CURRENCY_CODES_ALT = "(?:{})".format(
     "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
 )
-_ALIAS_CURRENCY_CODES_UPPER = "(?:{})".format(
-    "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
-)
 _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
     "|".join(
         re.escape(variant)
@@ -354,13 +351,12 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
     # Suffix: digit then ISO. Classic non-alnum boundary keeps ``1 Euro Shop`` /
-    # ``Euronics`` intact; uppercase ISO + trailing letters catches
-    # ``999USDMonthly`` without matching title-case ``Euro``.
+    # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
+    # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsdMonthly`` without
+    # matching spaced ``1 Euro Shop`` / ``Area 51 Eurostore``.
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
-    rf"(?:"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"(?-i:{_ALIAS_CURRENCY_CODES_UPPER})(?=[A-Za-z])"
-    rf")"
+    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])"
     rf")",
     re.IGNORECASE,
 )
@@ -6955,15 +6951,33 @@ def _text_has_savings_guarantee_cooccurrence(text: str) -> Optional[str]:
     return None
 
 
+def _split_camel_case_word(word: str) -> tuple[str, ...]:
+    """Split ``YouWillSave`` into ``('you', 'will', 'save')`` (casefolded)."""
+    if not word:
+        return ()
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1\n\2", word)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1\n\2", spaced)
+    return tuple(part.casefold() for part in spaced.split("\n") if part)
+
+
+# Fused save stem in alphanumeric skeleton (``youwillsave50``); ``(?![a-z])``
+# avoids ``savanna`` while still matching ``…save`` / ``…savings`` at a boundary.
+_ALIAS_FUSED_SAVE_RE = re.compile(r"save(?:ings|ing|d|s)?(?![a-z])")
+
+
 def _alias_has_disallowed_claim_wording(text: str) -> Optional[str]:
     """Refuse save/guarantee/subscription/cancel wording in merchant aliases.
 
-    Matches exact tokens, glued hosts (``WeGuarantee``), and digit-stripped
-    skeletons so punctuation/case cannot smuggle independent claims.
+    Matches exact tokens, camelCase parts (``YouWillSave``), glued hosts
+    (``WeGuarantee`` / ``youwillsave50``), and digit-stripped skeletons.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     words = [word for word, _start, _end in _prose_letter_tokens(nfkc)]
+    expanded: list[str] = []
     for word in words:
+        expanded.append(word)
+        expanded.extend(_split_camel_case_word(word))
+    for word in expanded:
         if word in _ALIAS_CLAIM_STEMS_EXACT:
             return word
         for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
@@ -6974,6 +6988,8 @@ def _alias_has_disallowed_claim_wording(text: str) -> Optional[str]:
     for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
         if stem in digit_free:
             return stem
+    if _ALIAS_FUSED_SAVE_RE.search(digit_free) is not None:
+        return "save"
     return None
 
 

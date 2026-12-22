@@ -9200,32 +9200,56 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
         )
 
     def test_p2_alias_currency_letter_suffix_refused(self) -> None:
-        """P2-1: ``999USDMonthly`` must refuse like ``999USD``."""
-        with self.assertRaises(OnlyWhenFindingError) as ctx:
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias="Acme: You paid 999USDMonthly",
-                date="2026-11-03",
-                source_relpath=self.source,
-            )
-        msg = str(ctx.exception).lower()
-        self.assertTrue(
-            "merchant alias" in msg or "money surface" in msg,
-            msg=str(ctx.exception),
-        )
-        self.assertEqual(
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias="USD Cafe",
-                date="2026-11-03",
-                source_relpath=self.source,
-            ).merchant_alias,
-            "USD Cafe",
-        )
+        """P2-1: digit+ISO+letters refuse in any case (total + uncertain-match)."""
+        for alias in (
+            "Acme: You paid 999USDMonthly",
+            "Acme: You paid 999usdmonthly",
+            "Acme: You paid 999UsdMonthly",
+        ):
+            with self.subTest(alias=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("12.00"),
+                        "EUR",
+                        "synthetic",
+                        "12.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        for alias in ("USD Cafe", "1 Euro Shop", "Area 51 Eurostore", "Euronics"):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
 
     def test_p2_alias_save_subscription_claims_refused(self) -> None:
         """P2-2: save/guarantee/subscription/cancel aliases refuse on all paths."""
@@ -9233,6 +9257,10 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
             "Acme: You will save 50%",
             "Acme: WeGuarantee your savings",
             "Acme: Your subscription is cancellable",
+            # camelCase / fused save claims
+            "YouWillSave 50%",
+            "Youwillsave50%",
+            "Save50%",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
