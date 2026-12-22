@@ -1566,12 +1566,55 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         _assert_claim_or_binder_refuse(self, ctx.exception, "addend")
 
     def test_p2_ordered_pair_both_directions_labels_verified_step_savings(self) -> None:
-        """P2: finding_id verified + Savings step label must refuse jointly.
+        """P2: standalone labels=['verified'] refuse + joint verified/Savings.
 
-        Fixture uses a renderer-valid Savings Bank addend step (not a free-text
-        step label or disallowed ``verified`` label) so the refuse comes from
-        the joint ordered-pair checker, not the label vocabulary gate.
+        Standalone case: ``labels=('verified',)`` must refuse at the label
+        vocabulary gate even if ``verified`` were later added to
+        ``KNOWN_FINDING_LABELS`` in memory for a different path — the
+        vocabulary check is the expected refuse for free ``verified`` labels.
+
+        Joint case: renderer-valid Savings Bank addend + ``finding_id=verified``
+        must reach the ordered-pair checker (not the label vocabulary gate).
         """
+        # Standalone: disallowed label ``verified`` refuses on vocabulary.
+        calc_standalone = CalculationTrace(
+            expression=render_finding_expression(
+                (self.cite,), amount=Decimal("12.00")
+            ),
+            result_amount=Decimal("12.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label((self.cite,)),
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    row_ids=(self.row.row_id,),
+                ),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as label_ctx:
+            make_finding(
+                finding_id="finding-pair-bypass",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, (self.cite,)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (self.cite,)
+                ),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(self.cite,),
+                calculation=calc_standalone,
+                labels=("verified",),
+            )
+        _assert_claim_or_binder_refuse(
+            self, label_ctx.exception, "is not an allowed finding label"
+        )
+
+        # Joint: finding_id verified + Savings merchant addend.
         cite = EvidenceCitation(
             row_id="charge-pair-savings",
             amount=Decimal("12.00"),
@@ -1618,8 +1661,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 calculation=calc,
                 labels=(LABEL_OBSERVATION,),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, 'jointly')
-        _assert_claim_or_binder_refuse(self, ctx.exception, 'verified saving')
+        _assert_claim_or_binder_refuse(self, ctx.exception, "jointly")
+        _assert_claim_or_binder_refuse(self, ctx.exception, "verified saving")
         self.assertEqual(
             _ordered_pairs_forbidden_hit(["verified", addend_label]),
             "verified savings",
@@ -4498,15 +4541,15 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def _november_trace(self) -> tuple[
         tuple[EvidenceCitation, ...], tuple[CalculationStep, ...]
     ]:
-        # Use the real November merchant aliases so attribution prose
-        # (``Cafe Alba charged €12.00``) matches evidence rather than A/B/C.
+        # Real November fixture dates/aliases; step labels from renderers so the
+        # unmutated base is accepted (citation date must match addend label).
         cites = (
             EvidenceCitation(
                 row_id="charge-1",
                 amount=Decimal("12.00"),
                 currency="EUR",
                 merchant_alias="Cafe Alba",
-                date="2026-11-01",
+                date="2026-11-03",
                 source_relpath=self.source,
             ),
             EvidenceCitation(
@@ -4514,7 +4557,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 amount=Decimal("18.00"),
                 currency="EUR",
                 merchant_alias="Northline Transit",
-                date="2026-11-02",
+                date="2026-11-14",
                 source_relpath=self.source,
             ),
             EvidenceCitation(
@@ -4522,45 +4565,48 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 amount=Decimal("9.00"),
                 currency="EUR",
                 merchant_alias="Streamlight Media",
-                date="2026-11-03",
+                date="2026-11-22",
                 source_relpath=self.source,
             ),
         )
-        steps = (
+        steps = tuple(
             CalculationStep(
                 op="addend",
-                label="Cafe Alba on 2026-11-03",
-                amount=Decimal("12.00"),
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
                 currency="EUR",
-                row_ids=("charge-1",),
-            ),
-            CalculationStep(
-                op="addend",
-                label="Northline Transit on 2026-11-14",
-                amount=Decimal("18.00"),
-                currency="EUR",
-                row_ids=("charge-2",),
-            ),
-            CalculationStep(
-                op="addend",
-                label="Streamlight Media on 2026-11-22",
-                amount=Decimal("9.00"),
-                currency="EUR",
-                row_ids=("charge-3",),
-            ),
+                row_ids=(cite.row_id,),
+            )
+            for cite in cites
+        ) + (
             CalculationStep(
                 op="sum",
-                label="t",
+                label=render_sum_step_label(cites),
                 amount=Decimal("39.00"),
                 currency="EUR",
-                row_ids=("charge-1", "charge-2", "charge-3"),
+                row_ids=tuple(cite.row_id for cite in cites),
             ),
         )
         return cites, steps
 
+    def _assert_november_trace_base_accepted(self) -> None:
+        """Control: unmutated ``_november_trace`` + canonical expression must accept."""
+        cites, steps = self._november_trace()
+        finding = self._solo(
+            finding_id="finding-november-trace-control",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression=render_finding_expression(cites, amount=Decimal("39.00")),
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
+        self.assertEqual(finding.amount, Decimal("39.00"))
+        self.assertEqual(len(finding.evidence), 3)
+
     def test_p2_token_stream_wrapped_equations_refuse_false_totals(self) -> None:
         """P2-1: currency-wrapped / word equations use the money token stream."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         false_eqs = (
             "€12.00 + €12.00 + €12.00 = €39.00",
             "12.00 EUR + 12.00 EUR + 12.00 EUR = 39.00 EUR",
@@ -4583,7 +4629,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
 
         for title in (
             "€12.00 + €18.00 + €9.00 = €39.00",
@@ -4668,6 +4721,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_p2_mixed_domain_equation_chains_refuse(self) -> None:
         """P2: mixed money/bare equality chains refuse on the unified stream."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         false_chains = (
             "12.00 + 18.00 = 30.00 = 39",
             "12.00 + 18.00 = 30.00 equals 39",
@@ -4692,11 +4746,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    msg = str(ctx.exception).lower()
-                    if field == "summary":
-                        self.assertIn("template", msg)
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
         for title in (
             "€12.00 + €18.00 + €9.00 = €39.00",
             "(€12.00 + €18.00 + €9.00 = €39.00)",
@@ -4729,6 +4786,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_i1_unconsumed_equality_markers_refuse(self) -> None:
         """I1: every '=' / eq-symbol must be consumed by a validated equation."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "12.00 + 18.00 = 30.00%=39",
             "12.00 + 18.00 = 30.00.=39",
@@ -4751,11 +4809,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
 
     def test_i2_unclassified_gap_after_equation_refuses(self) -> None:
         """I2: punct gap after a completed equation never silently breaks."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "12.00 + 18.00 = 30.00; 39",
             "12.00 + 18.00 = 30.00 (39)",
@@ -4780,7 +4846,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
 
     def test_i3_small_int_requires_letter_word_separation(self) -> None:
         """I3/A1: beside money, bare ints need an allowlisted count noun."""
@@ -4838,6 +4911,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_i4_equality_lexicon_soft_words_refuse(self) -> None:
         """I4: expanded equality lexicon treats soft words as equations."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "€30.00 gives 39",
             "€39.00 gives 30",
@@ -4862,11 +4936,19 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
 
     def test_d1_soft_equality_synonyms_and_boundary_refuse(self) -> None:
         """D1/D2: synonym fillers and sentence-boundary gaps refuse."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "€30.00 matches our reported figure of €39.00",
             "€30.00 matches what the statement shows €39.00",
@@ -4893,7 +4975,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
         # D1 keep-accepts (E4: count N + totalling sum bound to evidence).
         for title in (
             "3 charges totalling €39.00",
@@ -4928,6 +5017,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_c1_fragmented_lexicon_stems_refuse(self) -> None:
         """C1: de-separated letter-stream stem hits force equality (no word cap)."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "€30.00 which somehow eq uals roughly €39.00",
             "€30.00 aa bb eq-uals cc €39.00",
@@ -4952,7 +5042,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
         # Keep-accepts that must survive C1.
         for title in (
             "3 charges totalling €39.00",
@@ -4986,6 +5083,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_b1_count_noun_prefix_cannot_smuggle_equality(self) -> None:
         """B1/B3: count noun before a lexicon word never makes a money gap safe."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "€30.00 merchants equals €39.00",
             "€30.00 charges totalling €39.00",
@@ -5009,7 +5107,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
         # Count→money keep-accept: bare int is a count, not an equation operand.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
@@ -5027,6 +5132,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_a1_count_noun_allowlist_and_soft_eq_outside_lexicon(self) -> None:
         """A1/A2/A3: soft equality outside exact lexicon must REFUSE."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "€30.00 leaves 39",
             "€39.00 leaves 30",
@@ -5058,7 +5164,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
+                    else:
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
         # A1 positive: allowlisted count nouns still accept when N matches.
         for title in (
             "3 merchants observed for €12.00",
@@ -5446,6 +5559,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_p2_claimed_total_structural_binder_refuse_variants(self) -> None:
         """P2: structural total binder catches WS/hedge/inflection variants."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         refuse = (
             "Charges totalling €12.00",
             "Totalling €12.00",
@@ -5496,11 +5610,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    msg = str(ctx.exception).lower()
-                    if field == "summary":
-                        self.assertIn("template", msg)
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
 
     def test_p2_total_label_colon_still_binds(self) -> None:
         """P2/P3: ``Total:`` / ``Total::`` / ``Total [€12]`` still bind."""
@@ -6872,6 +6989,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_p2_postfix_total_intent_binds_evidence(self) -> None:
         """P2: money then total-intent (``€12 in total``) binds to evidence sum."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         refuse = (
             "€12 in total",
             "€12 total",
@@ -6902,11 +7020,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    msg = str(ctx.exception).lower()
-                    if field == "summary":
-                        self.assertIn("template", msg)
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-postfix-ok",
@@ -7853,38 +7974,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def _cafe_pair_cites_and_steps(self) -> tuple[
         tuple[EvidenceCitation, ...], tuple[CalculationStep, ...]
     ]:
-        cites = (
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias="Cafe Alba",
-                date="2026-11-01",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-2",
-                amount=Decimal("18.00"),
-                currency="EUR",
-                merchant_alias="Northline Transit",
-                date="2026-11-02",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-3",
-                amount=Decimal("9.00"),
-                currency="EUR",
-                merchant_alias="Streamlight Media",
-                date="2026-11-03",
-                source_relpath=self.source,
-            ),
-        )
-        _, steps = self._november_trace()
-        return cites, steps
+        # Same valid November cites/steps as ``_november_trace`` (dates match labels).
+        return self._november_trace()
 
     def test_e1_money_merchant_list_requires_evidence_pairs(self) -> None:
         """E1: each list item must bind exact (merchant, amount) from evidence."""
         cites, steps = self._cafe_pair_cites_and_steps()
+        self._assert_november_trace_base_accepted()
         refuse = (
             "€12.00 at Cafe Alba and €39.00 at Cafe Alba",
             "€18.00 at Cafe Alba and €12.00 at Northline Transit",
@@ -7907,19 +8003,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    msg = str(ctx.exception).lower()
-                    if field == "summary":
-                        self.assertIn("template", msg)
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
                     else:
-                        self.assertTrue(
-                            "template" in msg
-                            or "label" in msg
-                            or "merchant alias" in msg
-                            or "adjacent" in msg
-                            or "list" in msg
-                            or "connector" in msg
-                            or "equation" in msg,
-                            msg=str(ctx.exception),
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
                         )
         ok_text = "€12.00 at Cafe Alba and €18.00 at Northline Transit"
         for field, kwargs in (
@@ -7937,7 +8027,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         steps=steps,
                         **kwargs,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                if field == "labels":
+                    _assert_claim_or_binder_refuse(
+                        self, ctx.exception, "is not an allowed finding label"
+                    )
+                else:
+                    _assert_claim_or_binder_refuse(
+                        self, ctx.exception, "is not an allowed finding template"
+                    )
         with self.subTest(refuse_summary=ok_text):
             with self.assertRaises(OnlyWhenFindingError) as ctx:
                 self._solo(
@@ -7954,6 +8051,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_e2_list_leading_label_and_trailing_period(self) -> None:
         """E2: optional leading label and trailing period around lists."""
         cites, steps = self._cafe_pair_cites_and_steps()
+        self._assert_november_trace_base_accepted()
         text = "Charges: €12.00 at Cafe Alba and €18.00 at Northline Transit."
         for field, kwargs in (
             ("title", {"title": text}),
@@ -7970,7 +8068,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         steps=steps,
                         **kwargs,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                if field == "labels":
+                    _assert_claim_or_binder_refuse(
+                        self, ctx.exception, "is not an allowed finding label"
+                    )
+                else:
+                    _assert_claim_or_binder_refuse(
+                        self, ctx.exception, "is not an allowed finding template"
+                    )
         with self.subTest(refuse_summary=text):
             with self.assertRaises(OnlyWhenFindingError) as ctx:
                 self._solo(
@@ -7992,7 +8097,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 amount=Decimal("12.00"),
                 currency="EUR",
                 merchant_alias="Foods Market",
-                date="2026-11-01",
+                date="2026-11-03",
                 source_relpath=self.source,
             ),
             EvidenceCitation(
@@ -8000,7 +8105,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 amount=Decimal("18.00"),
                 currency="EUR",
                 merchant_alias="Shop 99",
-                date="2026-11-02",
+                date="2026-11-14",
                 source_relpath=self.source,
             ),
             EvidenceCitation(
@@ -8008,11 +8113,37 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 amount=Decimal("9.00"),
                 currency="EUR",
                 merchant_alias="Streamlight Media",
-                date="2026-11-03",
+                date="2026-11-22",
                 source_relpath=self.source,
             ),
         )
-        _, steps = self._november_trace()
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in cites
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(cites),
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=tuple(cite.row_id for cite in cites),
+            ),
+        )
+        # Control: unmutated e3 fixture accepts.
+        self._solo(
+            finding_id="finding-e3-control",
+            amount=Decimal("39.00"),
+            evidence=cites,
+            expression=render_finding_expression(cites, amount=Decimal("39.00")),
+            result_amount=Decimal("39.00"),
+            steps=steps,
+        )
         text = "€12.00 at Foods Market and €18.00 at Shop 99"
         for field, kwargs in (
             ("title", {"title": text}),
@@ -8029,7 +8160,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         steps=steps,
                         **kwargs,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                if field == "labels":
+                    _assert_claim_or_binder_refuse(
+                        self, ctx.exception, "is not an allowed finding label"
+                    )
+                else:
+                    _assert_claim_or_binder_refuse(
+                        self, ctx.exception, "is not an allowed finding template"
+                    )
         # Unmatched digit-bearing merchant still refuses.
         with self.assertRaises(OnlyWhenFindingError):
             self._solo(
@@ -8045,6 +8183,7 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
     def test_e4_count_n_and_total_bind_to_evidence(self) -> None:
         """E4: count N and totalling/across money must match evidence."""
         cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
         for text in (
             "99 charges totalling €12.00",
             "€12.00 across 99 charges",
@@ -8066,11 +8205,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             steps=steps,
                             **kwargs,
                         )
-                    msg = str(ctx.exception).lower()
-                    if field == "summary":
-                        self.assertIn("template", msg)
+                    if field == "labels":
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding label"
+                        )
                     else:
-                        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding label", "is not an allowed finding template")
+                        _assert_claim_or_binder_refuse(
+                            self, ctx.exception, "is not an allowed finding template"
+                        )
         for text in (
             "3 charges totalling €39.00",
             "Total €39.00 across 3 charges",

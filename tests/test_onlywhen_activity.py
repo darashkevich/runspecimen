@@ -19,6 +19,7 @@ Test plan (agents must not type APPROVE)
 
 from __future__ import annotations
 
+import errno
 import json
 import shutil
 import sys
@@ -564,6 +565,67 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(view.verified)
         self.assertFalse(activity_state_is_verified(view))
         self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+    def test_event_log_eio_after_promote_needs_reconciliation(self) -> None:
+        """P3: OSError(EIO) reading the event log after promote → executed+reconcile.
+
+        OW-M1-08: verify failure after a complete promote trail returns
+        ``executed`` with ``needs_reconciliation=True`` (never raises / seals).
+        """
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        # Minimal cert / event doubles — helper only needs certificate_id + hashes
+        # before it touches the event log.
+        class _Evt:
+            def __init__(self, event_hash: str) -> None:
+                self.event_hash = event_hash
+
+        started = _Evt("a" * 64)
+        completed = _Evt("b" * 64)
+        cert = {"certificate_id": "c" * 64}
+
+        # Case 1: verify_chain raises EIO → helper False (not raise).
+        with patch.object(
+            EventLog,
+            "verify_chain",
+            side_effect=OSError(errno.EIO, "injected EIO on verify_chain"),
+        ):
+            self.assertFalse(
+                _bound_promote_is_engine_trailing_trail(
+                    state_dir, cert, started=started, completed=completed
+                )
+            )
+
+        # Case 2: read_all raises EIO after verify_chain ok → helper False.
+        with patch.object(EventLog, "verify_chain", return_value=(True, "ok")):
+            with patch.object(
+                EventLog,
+                "read_all",
+                side_effect=OSError(errno.EIO, "injected EIO on read_all"),
+            ):
+                self.assertFalse(
+                    _bound_promote_is_engine_trailing_trail(
+                        state_dir, cert, started=started, completed=completed
+                    )
+                )
+
+        # Seal path maps helper False → executed + needs_reconciliation.
+        with patch(
+            "runspecimen.onlywhen_activity._bound_promote_is_engine_trailing_trail",
+            return_value=False,
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
 
     def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()

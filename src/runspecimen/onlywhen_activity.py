@@ -837,10 +837,15 @@ def _bound_promote_is_engine_trailing_trail(
     log = EventLog.for_state_dir(state_dir)
     if not log.path.exists():
         return False
-    ok, _msg = log.verify_chain()
-    if not ok:
+    # I/O errors (e.g. EIO) after a completed promote must not escape seal —
+    # caller maps False → executed + needs_reconciliation (OW-M1-08).
+    try:
+        ok, _msg = log.verify_chain()
+        if not ok:
+            return False
+        records = log.read_all()
+    except OSError:
         return False
-    records = log.read_all()
     issued_idx: Optional[int] = None
     for i, rec in enumerate(records):
         body = rec.body if isinstance(rec.body, dict) else {}
