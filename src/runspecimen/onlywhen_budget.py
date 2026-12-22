@@ -45,6 +45,7 @@ from runspecimen.onlywhen_csv import (
 )
 from runspecimen.onlywhen_findings import (
     Finding,
+    KNOWN_ISO4217_CODES,
     OnlyWhenFindingError,
     assert_evidence_bound,
     assert_user_visible_finding_text,
@@ -308,7 +309,11 @@ class OnlyWhenBudgetError(RunSpecimenError):
     """Budget proposal / rehearsal refused (fail closed)."""
 
 
-_BUDGET_CURRENCY_CODE_HINTS = ("usd", "eur", "gbp", "jpy", "inr", "krw")
+# Same ISO 4217 set the shared currency↔amount detector covers (not a
+# 6-code subset that lets ``12 CAD`` / ``AUD 12`` skip the regex path).
+_BUDGET_CURRENCY_CODE_HINTS = tuple(
+    sorted({code.casefold() for code in KNOWN_ISO4217_CODES})
+)
 _BUDGET_CURRENCY_SYMBOL_HINTS = frozenset("€$£¥₹₩")
 
 
@@ -316,7 +321,9 @@ def _budget_text_may_contain_money(text: str) -> bool:
     """O(n) prefilter: True only when a money regex could possibly match.
 
     Digit-only / plain-label strings (``\"1\"*n``, ``Groceries``) return False
-    without running backtracking currency regexes.
+    without running currency regexes. Code hints cover every
+    ``KNOWN_ISO4217_CODES`` entry so CAD/AUD/CHF/… cannot bypass the shared
+    detector.
     """
     if any(ch in _BUDGET_CURRENCY_SYMBOL_HINTS for ch in text):
         return True
@@ -340,7 +347,8 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
     so ``Q4 2026 planning`` is not treated as money. Findings-prose money
     extraction is intentionally not used here (it space-groups).
 
-    Prefilter is linear-time so large digit-only notes stay O(n).
+    Prefilter is linear-time so large digit-only notes stay O(n). The shared
+    detector covers every known ISO code (not a EUR/USD-only subset).
     """
     nfkc = unicodedata.normalize("NFKC", text)
     if not _budget_text_may_contain_money(nfkc):
@@ -1468,18 +1476,59 @@ def _collapse_title_whitespace(title: str) -> str:
     return " ".join(folded.split())
 
 
+# ``Observed total`` / ``Observed {Month} total`` / ``{Month} observed total``
+# across claim surfaces (title, summary, step labels). Word-bounded so
+# ``observation only`` does not false-trigger.
+_OBSERVED_TOTAL_CLAIM_RE = re.compile(
+    r"(?<![a-z0-9])observed(?:\s+[a-z]+)?\s+total(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _text_claims_observed_total(text: str) -> bool:
+    """True when *text* claims an observed / monthly total (NFKC-safe)."""
+    collapsed = _collapse_title_whitespace(text)
+    if not collapsed:
+        return False
+    if collapsed == "Observed total":
+        return True
+    if collapsed.endswith(" observed total"):
+        return True
+    return _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None
+
+
 def _title_claims_observed_total(title: str) -> bool:
     """True for ``Observed total`` / ``{Month} observed total`` (NFKC-safe).
 
     Compatibility titles (``t\\u00f3tal``, fullwidth Latin) must not skip the
     monthly completeness seal after findings template admission.
     """
-    collapsed = _collapse_title_whitespace(title)
-    if not collapsed:
-        return False
-    if collapsed == "Observed total":
-        return True
-    return collapsed.endswith(" observed total")
+    return _text_claims_observed_total(title)
+
+
+def _finding_claim_surfaces(finding: Finding) -> tuple[str, ...]:
+    """Claim / label / row-prose surfaces that can assert an observed total.
+
+    Mirrors T13 display order fields: title, summary, labels, expression,
+    and calculation step labels (sum steps render ``{Month} observed total``).
+    """
+    surfaces: list[str] = [
+        str(getattr(finding, "title", "") or ""),
+        str(getattr(finding, "summary", "") or ""),
+    ]
+    for lab in getattr(finding, "labels", ()) or ():
+        surfaces.append(str(lab))
+    calc = getattr(finding, "calculation", None)
+    if calc is not None:
+        surfaces.append(str(getattr(calc, "expression", "") or ""))
+        for step in getattr(calc, "steps", ()) or ():
+            surfaces.append(str(getattr(step, "label", "") or ""))
+    return tuple(surfaces)
+
+
+def _finding_claims_observed_total(finding: Finding) -> bool:
+    """True when any claim surface (not only title) asserts an observed total."""
+    return any(_text_claims_observed_total(text) for text in _finding_claim_surfaces(finding))
 
 
 def _assert_monthly_observed_total_cites_complete_month(
@@ -1488,15 +1537,15 @@ def _assert_monthly_observed_total_cites_complete_month(
     *,
     finding_index: int,
 ) -> None:
-    """Refuse observed-total titles that omit same-month index rows.
+    """Refuse observed-total claims that omit same-month index rows.
 
-    Applies to both ``{Month} observed total`` and generic ``Observed total``,
-    after collapsing whitespace so a trailing space cannot bypass the gate.
-    Partial subsets (e.g. drop ``charge-3`` while keeping a November / Observed
-    total title) fail closed.
+    Gates on every claim surface — title, summary, labels, expression, and
+    step labels — so a ``merchant_observation`` title cannot hide a sum step
+    labeled ``{Month} observed total`` (or an ``Observed {Month} total``
+    summary) over a partial month. Partial subsets (e.g. drop ``charge-3``)
+    fail closed.
     """
-    title = str(getattr(finding, "title", "") or "")
-    if not _title_claims_observed_total(title):
+    if not _finding_claims_observed_total(finding):
         return
     cited_months: set[str] = set()
     cited_sources: set[str] = set()

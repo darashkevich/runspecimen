@@ -65,8 +65,10 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
 from runspecimen.onlywhen_findings import (  # noqa: E402
     CalculationStep,
     CalculationTrace,
+    FINDING_KIND_MERCHANT_OBSERVATION,
     LABEL_OBSERVATION,
     OnlyWhenFindingError,
+    finding_from_dict,
     finding_prose_display_lines,
     findings_from_fixture_pack,
     make_finding,
@@ -2170,6 +2172,46 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         )
         self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
 
+    def test_p2_merchant_observation_title_cannot_hide_partial_month_total(
+        self,
+    ) -> None:
+        # Title-only seal missed sum-step / summary ``observed total`` claims:
+        # kind=merchant_observation + title=Merchant observation still showed
+        # €12+€18=€30 as November observed total while charge-3 (€9) remained.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        partial = self._renderer_finding_from_evidence(
+            base, finding_id="partial-mo", evidence=kept
+        )
+        payload = serialize_finding(partial)
+        payload["kind"] = FINDING_KIND_MERCHANT_OBSERVATION
+        payload["title"] = "Merchant observation"
+        disguised = finding_from_dict(payload)
+        self.assertEqual(disguised.kind, FINDING_KIND_MERCHANT_OBSERVATION)
+        self.assertEqual(disguised.title, "Merchant observation")
+        self.assertEqual(disguised.amount, Decimal("30.00"))
+        self.assertTrue(
+            budget_mod._finding_claims_observed_total(disguised),
+            msg="sum step / summary must still claim observed total",
+        )
+        self.assertFalse(
+            budget_mod._title_claims_observed_total(disguised.title),
+            msg="title alone must not look like observed total",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(disguised,), workspace=ROOT
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
     def test_p2_partial_total_trailing_space_and_observed_total_refused(
         self,
     ) -> None:
@@ -2310,6 +2352,43 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             budget_mod._assert_budget_visible_text("saved 12 EUR_monthly", "notes")
         self.assertRegex(str(ctx.exception).lower(), r"money figure")
         # Non-money period notes still accept.
+        self.assertEqual(
+            budget_mod._assert_budget_visible_text("Q4 2026 planning", "notes"),
+            "Q4 2026 planning",
+        )
+
+    def test_p3_budget_prefilter_covers_all_known_iso_codes(self) -> None:
+        # Prefilter must reuse KNOWN_ISO4217_CODES so CAD/AUD/CHF cannot skip
+        # the shared currency↔amount detector (EUR-only hints previously did).
+        self.assertGreaterEqual(len(budget_mod._BUDGET_CURRENCY_CODE_HINTS), 30)
+        for text in (
+            "Saved 12 CAD",
+            "CAD 12",
+            "AUD 12",
+            "Saved 12 CHF",
+            "12 MXN",
+            "12 EUR",
+        ):
+            with self.subTest(notes=text):
+                self.assertTrue(
+                    budget_mod._budget_text_may_contain_money(text),
+                    msg=f"prefilter missed {text!r}",
+                )
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(text),
+                    msg=f"shared detector missed {text!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._assert_budget_visible_text(text, "notes")
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_label:
+            budget_mod.BudgetCategory(
+                category_id="cat-cad",
+                label="CAD 12",
+                limit_eur=Decimal("10.00"),
+            )
+        self.assertRegex(str(ctx_label.exception).lower(), r"money figure")
+        # Control: non-currency period notes still accept.
         self.assertEqual(
             budget_mod._assert_budget_visible_text("Q4 2026 planning", "notes"),
             "Q4 2026 planning",
