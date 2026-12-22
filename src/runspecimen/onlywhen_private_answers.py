@@ -144,11 +144,15 @@ _ACCOUNT_IDENTIFIER_KEYS = frozenset(
     }
 )
 
-# Optional glued/spaced ``IBAN`` label must not hide the country+check body
-# (``IBAN RO77…`` / ``IBANRO77…`` / ``Show IBAN RO77…``). Body length tracks
-# ISO 13616 (15–34 alphanumeric characters including country + check digits).
-_IBAN_RE = re.compile(
-    r"(?:IBAN)?([A-Z]{2}\d{2}[A-Z0-9]{11,30})",
+# Labeled IBAN body (``IBAN RO77…`` / ``IBANRO77…`` / ``Show IBAN RO77…``).
+_IBAN_LABELED_RE = re.compile(
+    r"IBAN([A-Z]{2}\d{2}[A-Z0-9]{11,30})",
+    re.IGNORECASE,
+)
+# Standalone IBAN body: not embedded in surrounding alphanumerics (avoids
+# false hits like ``my2026recurringcharges``).
+_IBAN_STANDALONE_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{2}\d{2}[A-Z0-9]{11,30})(?![A-Z0-9])",
     re.IGNORECASE,
 )
 # Defence-in-depth for free-text envelope fields (preview_id / query / …).
@@ -160,6 +164,20 @@ _EMAIL_RE = re.compile(
 DEFAULT_RECURRING_QUERY = "What are my recurring charges?"
 DEFAULT_PERIOD_KIND = PERIOD_KIND_MONTHLY
 DEFAULT_NOVEMBER_PERIOD_LABEL = "2026-11"
+DEFAULT_NOVEMBER_PREVIEW_ID = "pa-november-recurring-2026"
+
+# Categories kept local as unrelated purchases (not disclosed as Monthly).
+_UNRELATED_PURCHASE_CATEGORIES = frozenset(
+    {
+        "one-off",
+        "one_off",
+        "oneoff",
+        "gift",
+        "unrelated",
+        "non-recurring",
+        "non_recurring",
+    }
+)
 
 # Cloud-intent envelope strings (T7 residual): closed forms only — no free-text
 # merchant / email / path leaking into serialized preview JSON. Local-only
@@ -167,6 +185,10 @@ DEFAULT_NOVEMBER_PERIOD_LABEL = "2026-11"
 CLOUD_ALLOWED_QUERIES = frozenset({DEFAULT_RECURRING_QUERY})
 # ASCII digits only — Unicode / full-width digits must not fullmatch.
 CLOUD_PERIOD_LABEL_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+# Opaque cloud preview ids only (generated / allowlisted shape); refuse
+# merchant names, paths, and other free text on cloud intent + disclosure.
+CLOUD_PREVIEW_ID_RE = re.compile(r"^pa-[a-z0-9]+(?:-[a-z0-9]+)*$")
+CLOUD_ALLOWED_PREVIEW_IDS = frozenset({DEFAULT_NOVEMBER_PREVIEW_ID})
 DEFAULT_CLOUD_DESTINATION_LABEL = "Example Cloud Model"
 # Closed destination labels for cloud intent (no merchant/email free text).
 CLOUD_ALLOWED_DESTINATION_LABELS = frozenset(
@@ -331,9 +353,10 @@ def _require_cloud_safe_envelope_strings(
     period_label: str,
     *,
     destination_label: Optional[str] = None,
+    preview_id: Optional[str] = None,
     label: str = "private_answer_preview",
 ) -> None:
-    """Cloud-intent query/period_label/destination.label: closed forms only."""
+    """Cloud-intent query/period_label/destination.label/preview_id: closed forms."""
     if query not in CLOUD_ALLOWED_QUERIES:
         raise OnlyWhenPrivateAnswersError(
             f"{label}.query must be an allowlisted cloud query; value refused"
@@ -347,6 +370,8 @@ def _require_cloud_safe_envelope_strings(
         _require_cloud_destination_label(
             destination_label, label=f"{label}.destination.label"
         )
+    if preview_id is not None:
+        _require_cloud_preview_id(preview_id, label=f"{label}.preview_id")
 
 
 # ISO/IEC 7812 PANs are 8–19 digits. Money amounts with 8–12 integer digits
@@ -465,9 +490,21 @@ def text_looks_like_account_identifier(text: str) -> bool:
     no_seps = normalized.replace("-", "")
     if re.search(r"\d{8,}", no_seps):
         return True
-    if _IBAN_RE.search(no_seps):
+    if _IBAN_LABELED_RE.search(no_seps) or _IBAN_STANDALONE_RE.search(no_seps):
         return True
     return False
+
+
+def _require_cloud_preview_id(preview_id: str, *, label: str = "preview_id") -> str:
+    """Cloud preview_id must be opaque (allowlisted or ``pa-…`` closed form)."""
+    value = _require_str(preview_id, label)
+    if value in CLOUD_ALLOWED_PREVIEW_IDS:
+        return value
+    if CLOUD_PREVIEW_ID_RE.fullmatch(value) is None:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must be an opaque cloud preview id; value refused"
+        )
+    return value
 
 
 def _require_private_answers_finding_id(
@@ -847,6 +884,8 @@ class PrivateAnswerPreview:
             resolved_finding_id = _require_private_answers_finding_id(
                 resolved_finding_id, "finding_id"
             )
+        # Construction ≡ serialization: scan finding_id (attached or wire).
+        if resolved_finding_id is not None:
             assert_no_account_identifiers(
                 resolved_finding_id, label="finding_id"
             )
@@ -871,6 +910,7 @@ class PrivateAnswerPreview:
                 query,
                 period,
                 destination_label=self.model_destination.label,
+                preview_id=preview_id,
                 label="private_answer_preview",
             )
         # Envelope string fields (T7): scan at construction, not items-only.
@@ -1013,7 +1053,7 @@ class CloudDisclosure:
         disclosed = _require_cloud_disclosed_fields_exact(
             self.disclosed_fields, label="disclosed_fields"
         )
-        preview_id = _require_str(self.preview_id, "preview_id")
+        preview_id = _require_cloud_preview_id(self.preview_id, label="preview_id")
         assert_no_account_identifiers(preview_id, label="preview_id")
         assert_no_account_identifiers(cloud_label, label="destination.label")
         # Exact allowlist: Finding / merchants / paths are never cloud fields.
@@ -1144,6 +1184,17 @@ def _normalize_merchant_alias_key(alias: str) -> str:
     return unicodedata.normalize("NFKC", alias).casefold()
 
 
+def _category_is_unrelated_purchase(category: str) -> bool:
+    """True when category marks a one-off / gift / non-recurring purchase."""
+    if not isinstance(category, str) or not category:
+        return False
+    key = unicodedata.normalize("NFKC", category).casefold().strip()
+    key = key.replace(" ", "-").replace("_", "-")
+    while "--" in key:
+        key = key.replace("--", "-")
+    return key in _UNRELATED_PURCHASE_CATEGORIES
+
+
 def _filter_rows_for_period_label(
     rows: Sequence[ChargeRow], period_label: str
 ) -> tuple[ChargeRow, ...]:
@@ -1163,6 +1214,20 @@ def _filter_rows_for_period_label(
             row.date == period_label or row.date.startswith(prefix)
         ):
             kept.append(row)
+    return tuple(kept)
+
+
+def _filter_unrelated_purchase_rows(
+    rows: Sequence[ChargeRow],
+) -> tuple[ChargeRow, ...]:
+    """Drop one-off / gift categories so they stay local (not Monthly items)."""
+    kept: list[ChargeRow] = []
+    for row in rows:
+        if not isinstance(row, ChargeRow):
+            raise OnlyWhenPrivateAnswersError("rows must be ChargeRow values")
+        if _category_is_unrelated_purchase(row.category):
+            continue
+        kept.append(row)
     return tuple(kept)
 
 
@@ -1222,7 +1287,8 @@ def build_local_preview(
     still requires ``build_cloud_disclosure`` and never sets ``transmitted``.
 
     When ``period_label`` is ``YYYY-MM``, only charge rows dated in that month
-    are disclosed; other rows stay local under ``unrelated_purchases``.
+    are disclosed. One-off / gift categories stay local under
+    ``unrelated_purchases`` even when dated in-month.
     """
     if isinstance(rows, ChargesAnalysis):
         charge_rows: Sequence[ChargeRow] = rows.rows
@@ -1230,6 +1296,7 @@ def build_local_preview(
         charge_rows = rows
     period = _require_str(period_label, "period_label")
     charge_rows = _filter_rows_for_period_label(charge_rows, period)
+    charge_rows = _filter_unrelated_purchase_rows(charge_rows)
     items = minimize_charge_rows(charge_rows, period_kind=period_kind)
     disclosed_fields = tuple(sorted(DISCLOSABLE_ITEM_FIELDS))
     if isinstance(kept_local, tuple):
@@ -1267,6 +1334,7 @@ def build_local_preview(
             query,
             period,
             destination_label=dest.label,
+            preview_id=preview_id,
             label="build_local_preview",
         )
 
@@ -1309,6 +1377,14 @@ def build_cloud_disclosure(
             "aliases/amounts only; Finding evidence carries raw "
             "merchants/paths)"
         )
+    if (
+        preview.model_destination is None
+        or preview.model_destination.kind != "cloud"
+    ):
+        raise OnlyWhenPrivateAnswersError(
+            "build_cloud_disclosure requires the preview's "
+            "model_destination.kind to be 'cloud'; value refused"
+        )
     # None / under-declare / duplicates fail closed (no silent fallback).
     fields = _require_cloud_disclosed_fields_exact(
         disclosed_fields, label="disclosed_fields"
@@ -1316,6 +1392,15 @@ def build_cloud_disclosure(
     dest = assert_cloud_mode_disclosed(
         destination=destination, disclosed_fields=fields
     )
+    # Disclosure destination must match the preview's bound cloud destination.
+    if (
+        dest.kind != preview.model_destination.kind
+        or dest.label != preview.model_destination.label
+    ):
+        raise OnlyWhenPrivateAnswersError(
+            "cloud disclosure destination must match the preview's "
+            "model_destination; value refused"
+        )
     disclosure = CloudDisclosure(
         schema_version=CURRENT_PRIVATE_ANSWER_SCHEMA_VERSION,
         destination=dest,
@@ -1333,12 +1418,12 @@ def build_november_recurring_preview(
     charges: Union[ChargesAnalysis, Sequence[ChargeRow]],
     *,
     finding: Optional[Finding] = None,
-    preview_id: str = "pa-november-recurring-2026",
+    preview_id: str = DEFAULT_NOVEMBER_PREVIEW_ID,
 ) -> PrivateAnswerPreview:
     """Handoff Private Answers preview for November recurring charges.
 
-    Only rows dated in ``2026-11`` are disclosed (Merchant A/B/C for the
-    three handoff merchants). Out-of-month rows stay local.
+    Only in-month, non-one-off rows are disclosed (Merchant A/B/C for the
+    three handoff merchants). Out-of-month and one-off/gift rows stay local.
     """
     return build_local_preview(
         charges,
@@ -1390,6 +1475,14 @@ def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
             "(T13 order); preview JSON may carry only a local finding_id ref"
         )
     _reject_unknown(obj, set(_PREVIEW_ALLOWED_KEYS), "private_answer_preview")
+    # Exact-key surface: every allowlisted key must be present (null is OK;
+    # omitting model_destination / finding and re-emitting null is refused).
+    missing = sorted(set(_PREVIEW_ALLOWED_KEYS) - set(obj))
+    if missing:
+        raise OnlyWhenPrivateAnswersError(
+            "private_answer_preview must declare exact allowlisted keys; "
+            "value refused"
+        )
     kind = _require_str(obj.get("schema_kind"), "schema_kind")
     if kind != SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW:
         raise OnlyWhenPrivateAnswersError(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import tempfile
@@ -918,8 +919,17 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
             )
         self.assertNotIn("alice@example.com", str(ctx_email.exception))
 
-        # Cloud disclosure refuses the same free-text label.
-        preview = build_november_recurring_preview(charges)
+        # Cloud disclosure refuses the same free-text label (bound to a
+        # cloud-intent preview with an opaque id).
+        preview = build_local_preview(
+            charges,
+            preview_id="pa-november-recurring-2026",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=ModelDestination(
+                kind="cloud", label="Example Cloud Model"
+            ),
+        )
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
             build_cloud_disclosure(
                 preview,
@@ -1037,12 +1047,17 @@ class PrivateAnswersCloudDisclosureTests(unittest.TestCase):
         self.assertEqual(ok.kind, "cloud")
 
     def test_cloud_disclosure_keeps_transmitted_false(self) -> None:
-        preview = build_november_recurring_preview(_november_charges())
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        preview = build_local_preview(
+            _november_charges(),
+            preview_id="pa-november-recurring-2026",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
         disclosure = build_cloud_disclosure(
             preview,
-            destination=ModelDestination(
-                kind="cloud", label="Example Cloud Model"
-            ),
+            destination=dest,
             disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
         )
         payload = disclosure.to_dict()
@@ -1102,8 +1117,14 @@ class PrivateAnswersAstraQaRegressionTests(unittest.TestCase):
     """Codex Astra QA DO-NOT-SHIP closures on OW-M1-10 (P2/P3)."""
 
     def test_p2_1_cloud_disclosure_rejects_none_underdeclare_duplicates(self) -> None:
-        preview = build_november_recurring_preview(_november_charges())
         dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        preview = build_local_preview(
+            _november_charges(),
+            preview_id="pa-november-recurring-2026",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
         for fields in (None, ["amount"], ["amount", "amount"]):
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
                 build_cloud_disclosure(
@@ -1179,10 +1200,12 @@ class PrivateAnswersAstraQaRegressionTests(unittest.TestCase):
 
     def test_p2_4_november_preview_excludes_unrelated_purchases(self) -> None:
         charges = _november_charges()
+        # In-month one-off gift: period filter alone would keep it; category
+        # filter must drop it so November recurring preview stays at 3 items.
         gift = ChargeRow(
             row_id="charge-gift",
-            date="2026-12-24",
-            merchant_alias="Gift shop",
+            date="2026-11-24",
+            merchant_alias="Merchant D",
             category="one-off",
             amount=Decimal("87.00"),
             currency="EUR",
@@ -1197,6 +1220,7 @@ class PrivateAnswersAstraQaRegressionTests(unittest.TestCase):
         self.assertIn("unrelated_purchases", preview.kept_local)
         blob = json.dumps(preview.to_dict())
         self.assertNotIn("87.00", blob)
+        self.assertNotIn("Merchant D", blob)
         self.assertNotIn("Gift shop", blob)
 
     def test_p3_merchant_aliases_stable_by_identity(self) -> None:
@@ -1305,6 +1329,147 @@ class PrivateAnswersAstraQaRegressionTests(unittest.TestCase):
             hints = typing.get_type_hints(cls)
             self.assertIsInstance(hints, dict)
             self.assertGreater(len(hints), 0)
+
+
+class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
+    """Codex Astra run10 DO-NOT-SHIP closures (0 P1 / 2 P2 / 4 P3)."""
+
+    def test_p2_1_in_month_one_off_gift_stays_local(self) -> None:
+        charges = _november_charges()
+        gift = ChargeRow(
+            row_id="charge-gift-nov",
+            date="2026-11-24",
+            merchant_alias="Merchant D",
+            category="one-off",
+            amount=Decimal("87.00"),
+            currency="EUR",
+            note="",
+            raw_amount="87.00",
+        )
+        mixed = list(charges.rows) + [gift]
+        preview = build_november_recurring_preview(mixed)
+        self.assertEqual(len(preview.items), 3)
+        self.assertNotIn(Decimal("87.00"), [i.amount for i in preview.items])
+        blob = json.dumps(preview.to_dict())
+        self.assertNotIn("87.00", blob)
+        self.assertNotIn("Merchant D", blob)
+        # Category-only: same-month recurring-shaped rows still disclose.
+        self.assertEqual(
+            [i.disclosure_alias for i in preview.items],
+            ["Merchant A", "Merchant B", "Merchant C"],
+        )
+
+    def test_p2_2_cloud_preview_id_refuses_free_text(self) -> None:
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        fields = sorted(DISCLOSABLE_ITEM_FIELDS)
+        for free_id in ("Cafe Alba", "statements/november-charges.csv"):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                build_local_preview(
+                    charges,
+                    preview_id=free_id,
+                    period_label="2026-11",
+                    query=DEFAULT_RECURRING_QUERY,
+                    model_destination=dest,
+                )
+            msg = str(ctx.exception)
+            self.assertIn("opaque cloud preview id", msg)
+            self.assertNotIn("Cafe Alba", msg)
+            self.assertNotIn("november-charges", msg)
+        # Opaque id: both preview and disclosure serialize cleanly.
+        preview = build_local_preview(
+            charges,
+            preview_id="pa-november-recurring-2026",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
+        disclosure = build_cloud_disclosure(
+            preview, destination=dest, disclosed_fields=fields
+        )
+        for blob in (
+            json.dumps(preview.to_dict()),
+            json.dumps(disclosure.to_dict()),
+        ):
+            self.assertNotIn("Cafe Alba", blob)
+            self.assertNotIn("november-charges.csv", blob)
+            self.assertIn("pa-november-recurring-2026", blob)
+
+    def test_p3_disclosure_destination_bound_to_preview(self) -> None:
+        charges = _november_charges()
+        fields = sorted(DISCLOSABLE_ITEM_FIELDS)
+        preview = build_local_preview(
+            charges,
+            preview_id="pa-november-recurring-2026",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=ModelDestination(
+                kind="cloud", label="Provider X"
+            ),
+        )
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_cloud_disclosure(
+                preview,
+                destination=ModelDestination(
+                    kind="cloud", label="Example Cloud Model"
+                ),
+                disclosed_fields=fields,
+            )
+        self.assertIn("must match the preview", str(ctx.exception))
+        ok = build_cloud_disclosure(
+            preview,
+            destination=ModelDestination(kind="cloud", label="Provider X"),
+            disclosed_fields=fields,
+        )
+        self.assertEqual(ok.destination.label, "Provider X")
+        self.assertEqual(ok.preview_id, preview.preview_id)
+
+    def test_p3_finding_id_construction_matches_serialization(self) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        bad_finding = dataclasses.replace(finding, finding_id="finding-20261103")
+        base = build_november_recurring_preview(charges)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            dataclasses.replace(base, finding=bad_finding)
+        self.assertIn("account identifiers", str(ctx.exception))
+        self.assertNotIn("20261103", str(ctx.exception))
+        # Wire / to_dict path agrees (no construct-then-serialize split).
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            build_november_recurring_preview(charges, finding=bad_finding)
+
+    def test_p3_ordinary_year_query_not_iban_false_positive(self) -> None:
+        query = "What are my 2026 recurring charges?"
+        self.assertFalse(text_looks_like_account_identifier(query))
+        preview = build_local_preview(
+            _november_charges(),
+            preview_id="pa-year-query",
+            period_label="2026",
+            query=query,
+        )
+        self.assertEqual(preview.query, query)
+        blob = json.dumps(preview.to_dict())
+        self.assertIn("2026 recurring", blob)
+
+    def test_p3_omitted_optional_keys_fail_closed(self) -> None:
+        raw = _base_preview_dict()
+        self.assertIn("model_destination", raw)
+        self.assertIn("finding", raw)
+        for key in ("model_destination", "finding"):
+            slim = dict(raw)
+            del slim[key]
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(slim)
+            self.assertIn("exact allowlisted keys", str(ctx.exception))
+        # Explicit null remains valid and round-trips as null.
+        raw["model_destination"] = None
+        raw["finding"] = None
+        restored = preview_from_dict(raw)
+        wire = restored.to_dict()
+        self.assertIsNone(wire["model_destination"])
+        self.assertIsNone(wire["finding"])
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):

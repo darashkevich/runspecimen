@@ -93,13 +93,15 @@ free-text `query` / `period_label` / destination labels subject to the
 account-id walk above. Cloud-intent previews
 (`model_destination.kind=cloud`) further constrain those fields to closed
 forms — allowlisted query text (default recurring question), `YYYY-MM`
-period labels (ASCII digits only), and allowlisted
-`model_destination.label` values — so caller merchant / email / path text
-cannot reach serialized preview or cloud-disclosure JSON. Refusal messages
-for typed fields (alias, period_kind, currency, disclosed / kept_local
-entries, etc.) never interpolate the rejected value, and wrapped findings
-errors are raised outside `except` so `__cause__` / `__context__` stay
-empty.
+period labels (ASCII digits only), opaque / allowlisted `preview_id`
+values (`pa-…` generated shape; free-text merchant names and paths
+refused), and allowlisted `model_destination.label` values — so caller
+merchant / email / path text cannot reach serialized preview or
+cloud-disclosure JSON. Cloud disclosure destinations must match the
+preview's bound `model_destination`. Refusal messages for typed fields
+(alias, period_kind, currency, disclosed / kept_local entries, etc.)
+never interpolate the rejected value, and wrapped findings errors are
+raised outside `except` so `__cause__` / `__context__` stay empty.
 
 Attached Findings are process-local (wire: `finding_id` only; the id
 round-trips, the Finding body does not) — never cloud disclosure / cloud
