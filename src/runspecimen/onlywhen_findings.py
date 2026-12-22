@@ -265,7 +265,9 @@ _ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "top merchant",
     "observation only",
 )
-_ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{2}")
+# One or two fractional digits (``18.0`` / ``18.00``); integers alone stay
+# allowed for digit merchants (``3M``, ``Coiffeur 24``).
+_ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{1,2}")
 # ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
 # Defined before the alias money gate so the code↔amount regex covers every
 # known code (not a hardcoded subset that leaves CAD/AUD/… ungated).
@@ -322,6 +324,9 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
     rf"(?:\d|{_ALIAS_CURRENCY_SEP}\d)|"
+    # Letter-run then ISO code then digit (``PaidCAD999`` / ``PaidEUR30``).
+    # Kept distinct from the non-alnum lookbehind so ``Euronics`` stays intact.
+    rf"(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_ALT}\d|"
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
     rf")",
@@ -373,6 +378,9 @@ _BANNED_CLAIM_SKELETONS: tuple[tuple[str, str], ...] = (
     ("verifiedsaving", "verified saving"),
     ("guaranteedsavings", "guaranteed savings"),
     ("guaranteedsaving", "guaranteed saving"),
+    # Verb forms (``We guarantee savings``) — substring of ``weguaranteesavings``.
+    ("guaranteesavings", "guarantee savings"),
+    ("guaranteesaving", "guarantee saving"),
     # Promissory / advice claim shapes that must not ride in merchant aliases.
     ("guaranteedtosave", "guaranteed to save"),
     ("guaranteedsave", "guaranteed save"),
@@ -849,8 +857,9 @@ def _require_decimal(obj: Any, label: str) -> Decimal:
         raise OnlyWhenFindingError(f"{label} must be a decimal string or int")
     try:
         parsed = Decimal(str(obj))
-    except (InvalidOperation, ValueError) as exc:
-        raise OnlyWhenFindingError(f"invalid {label}: {obj!r}") from exc
+    except (InvalidOperation, ValueError):
+        # Do not echo the rejected value (amounts / long tokens).
+        raise OnlyWhenFindingError(f"invalid {label}") from None
     return _require_money_amount(parsed, label)
 
 
@@ -1131,6 +1140,18 @@ def _assert_finding_arithmetic_invariant(
                     f"(got {_decimal_str(step.amount)} != "
                     f"{_decimal_str(cited_sum)})"
                 )
+            # Same under-cite gate as ``_assert_target`` (amount-less path).
+            if step.row_ids and step.amount is not None:
+                unique_ids = tuple(dict.fromkeys(step.row_ids))
+                cited_step_sum = sum(
+                    (evidence_by_id[rid][1] for rid in unique_ids),
+                    Decimal("0.00"),
+                )
+                if step.amount != _quantize_money(cited_step_sum):
+                    raise OnlyWhenFindingError(
+                        f"calculation.steps[{index}] sum amount must equal "
+                        "the sum of its cited row amounts"
+                    )
 
 
 # --- Prose money-figure parser (whole-token; fail closed on ambiguity) -----
@@ -3573,6 +3594,16 @@ def _backstop_small_integer_allowed(
             return False
         if _backstop_neighbor_is_currency(original, right, facing="right"):
             return False
+    # Note-step template ``Row N`` (N may be 3 digits up to ``_MAX_EVIDENCE``).
+    # ``Row 100`` must ACCEPT; a leading ``row`` token is not a count noun.
+    row_prefix_start = start - 4
+    if (
+        row_prefix_start >= 0
+        and original[row_prefix_start:start].casefold() == "row "
+        and (row_prefix_start == 0 or not original[row_prefix_start - 1].isalnum())
+        and (end == len(original) or not original[end].isalnum())
+    ):
+        return True
     has_money_or_equation = bool(money_spans) or bool(equation_spans)
     if has_money_or_equation:
         # Validated equation operands are not residual soft-equality leaks.
@@ -5666,12 +5697,6 @@ def _assert_count_templates_bound(
             figures = _figs
         except OnlyWhenFindingError:
             covered_spans = []
-    claimed_totals = _count_template_claimed_totals(
-        nfkc,
-        figures=figures,
-        covered=covered_spans,
-        merchant_spans=merchant_spans,
-    )
     # Scan bare ints that are A1 counts for charge/merchant templates.
     for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
         body = match.group(0)
@@ -5697,6 +5722,22 @@ def _assert_count_templates_bound(
                 f"{label} contains a count that does not match the cited "
                 "evidence"
             )
+    # Validated money↔merchant list templates already E1-bind each figure.
+    # Skip lemma total-binds so an evidence merchant literally named
+    # ``Total`` does not false-claim €12 as the field total.
+    if _field_matches_any_money_merchant_list(
+        nfkc,
+        money_spans=covered_spans,
+        evidence_pairs=_evidence_amount_merchant_pairs(finding),
+        currency=finding.currency,
+    ):
+        return
+    claimed_totals = _count_template_claimed_totals(
+        nfkc,
+        figures=figures,
+        covered=covered_spans,
+        merchant_spans=merchant_spans,
+    )
     # Claimed totals bind even without a preceding count digit (P2-3).
     if claimed_totals:
         if not all(amount == evidence_sum for amount in claimed_totals):
@@ -6318,7 +6359,10 @@ def _assert_unified_prose_equations(
         evidence_pairs=evidence_pairs,
         currency=finding.currency,
     )
-    if list_ok and not any(role == "equality" for role in roles):
+    # Merchant list templates already E1-bind each money↔merchant pair. Gap
+    # roles may still classify as ``equality`` when an evidence merchant is a
+    # total lemma (``€12.00 at Total and …``) — list_ok is authoritative.
+    if list_ok:
         _assert_d1_adjacent_pairs_allowed(
             nfkc,
             label=label,
@@ -6779,8 +6823,11 @@ def _normalize_claim_text(text: str) -> str:
 
 def _text_has_forbidden_phrase(text: str) -> Optional[str]:
     skeleton = claim_text_skeleton(text)
+    # Digit-stripped skeleton catches ``Guaranteed 100% savings`` where the
+    # interposed digits break the contiguous banned substring.
+    digit_free = "".join(ch for ch in skeleton if not ch.isdigit())
     for banned_skeleton, phrase in _BANNED_CLAIM_SKELETONS:
-        if banned_skeleton in skeleton:
+        if banned_skeleton in skeleton or banned_skeleton in digit_free:
             return phrase
     return None
 
@@ -7080,8 +7127,9 @@ def _require_source_relpath(source_relpath: Any) -> str:
     source = _require_str(source_relpath, "source_relpath")
     try:
         return validate_onlywhen_relpath(source, label="source_relpath")
-    except (OnlyWhenSchemaError, PathEscapeError) as exc:
-        raise OnlyWhenFindingError(f"invalid source_relpath: {exc}") from exc
+    except (OnlyWhenSchemaError, PathEscapeError):
+        # Do not echo the rejected path (can be long / attacker-controlled).
+        raise OnlyWhenFindingError("invalid source_relpath") from None
 
 
 def evidence_index_from_charge_rows(
@@ -7704,6 +7752,12 @@ def allowed_finding_titles(finding: Finding) -> frozenset[str]:
             allowed.add(
                 render_finding_title(TITLE_TEMPLATE_CITED_ROWS, evidence)
             )
+        elif finding.certainty == CERTAINTY_ESTIMATE:
+            # Estimates cannot keep observed-total titles (same F06 rule as
+            # monthly_total — do not return before the estimate title gate).
+            allowed.add(
+                render_finding_title(TITLE_TEMPLATE_ESTIMATED_TOTAL, evidence)
+            )
         else:
             allowed.add(
                 render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, evidence)
@@ -7873,7 +7927,24 @@ def allowed_step_labels_for_step(
         index_by_id = {
             cite.row_id: index for index, cite in enumerate(finding.evidence, start=1)
         }
-        if step.row_ids:
+        if step.amount is not None:
+            # ``Row N`` must name a row whose amount equals the note amount
+            # (blocks empty-``row_ids`` misattribution and multi-row sum labels).
+            if step.row_ids:
+                candidates = (
+                    evidence_by_id[rid]
+                    for rid in step.row_ids
+                    if rid in evidence_by_id
+                )
+            else:
+                candidates = iter(finding.evidence)
+            for cite in candidates:
+                if cite.amount != step.amount:
+                    continue
+                row_number = index_by_id.get(cite.row_id)
+                if row_number is not None:
+                    allowed.add(render_note_step_label(row_number))
+        elif step.row_ids:
             for rid in step.row_ids:
                 row_number = index_by_id.get(rid)
                 if row_number is not None:

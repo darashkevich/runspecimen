@@ -8688,6 +8688,440 @@ class OnlyWhenAstraD0696e0DoNotShipTests(unittest.TestCase):
         typing.get_type_hints(EvidenceCitation)
 
 
+class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
+    """Codex Astra DO-NOT-SHIP regressions vs 972e2ae (PR #130)."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.cafe = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Cafe Alba",
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        self.north = EvidenceCitation(
+            row_id="charge-2",
+            amount=Decimal("18.00"),
+            currency="EUR",
+            merchant_alias="Northline Transit",
+            date="2026-11-14",
+            source_relpath=self.source,
+        )
+        self.stream = EvidenceCitation(
+            row_id="charge-3",
+            amount=Decimal("9.00"),
+            currency="EUR",
+            merchant_alias="Streamlight Media",
+            date="2026-11-22",
+            source_relpath=self.source,
+        )
+        self.cites = (self.cafe, self.north, self.stream)
+
+    def test_p2_alias_guarantee_savings_claims_refused(self) -> None:
+        """P2-1: guarantee/savings aliases cannot ride into top-merchant summaries."""
+        for alias in (
+            "Acme: Guaranteed 100% savings",
+            "Northline Transit: We guarantee savings",
+        ):
+            with self.subTest(alias=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                _assert_claim_or_binder_refuse(
+                    self, ctx.exception, "merchant alias"
+                )
+        # Digit merchants / ordinary savings brand names stay intact.
+        for alias in ("Savings Bank", "3M", "Coiffeur 24"):
+            with self.subTest(accept=alias):
+                cite = EvidenceCitation(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-03",
+                    source_relpath=self.source,
+                )
+                self.assertEqual(cite.merchant_alias, alias)
+
+    def test_p2_alias_glued_currency_after_letters_refused(self) -> None:
+        """P2-2: ``PaidCAD999`` must refuse like ``Paid CAD999``."""
+        for alias in ("PaidCAD999", "PaidEUR30", "Paid CAD999"):
+            with self.subTest(alias=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Euronics",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            "Euronics",
+        )
+
+    def test_p2_alias_single_decimal_money_refused(self) -> None:
+        """P2-3: ``charged 18.0`` must refuse (not only ``18.00``)."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="charged 18.0",
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg or "money surface" in msg,
+            msg=str(ctx.exception),
+        )
+
+    def test_p2_note_label_cannot_misattribute_amount(self) -> None:
+        """P2-4: Row N notes must name a row whose amount equals the note."""
+        with self.assertRaises(OnlyWhenFindingError) as empty_ctx:
+            make_finding(
+                finding_id="finding-astra-note-empty-misattr",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_CITED_ROWS, self.cites
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, self.cites
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=self.cites,
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        self.cites, amount=None
+                    ),
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("18.00"),
+                            currency="EUR",
+                            row_ids=(),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            )
+        _assert_claim_or_binder_refuse(self, empty_ctx.exception, "label")
+
+        with self.assertRaises(OnlyWhenFindingError) as multi_ctx:
+            make_finding(
+                finding_id="finding-astra-note-multi-misattr",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_CITED_ROWS, self.cites
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, self.cites
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=self.cites,
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        self.cites, amount=None
+                    ),
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("30.00"),
+                            currency="EUR",
+                            row_ids=("charge-1", "charge-2"),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            )
+        _assert_claim_or_binder_refuse(self, multi_ctx.exception, "label")
+
+        # Correct attribution still ACCEPTS.
+        ok = make_finding(
+            finding_id="finding-astra-note-ok",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, self.cites),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE, self.cites
+            ),
+            currency="EUR",
+            amount=None,
+            evidence=self.cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(self.cites, amount=None),
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label=render_note_step_label(2),
+                        amount=Decimal("18.00"),
+                        currency="EUR",
+                        row_ids=(),
+                    ),
+                ),
+            ),
+            labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+        )
+        serialize_finding(ok)
+
+    def test_p2_merchant_estimate_cannot_keep_observed_title(self) -> None:
+        """P2-5: merchant_observation + estimate refuses Observed total."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-astra-merch-est-observed",
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_ESTIMATE,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, self.cites
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, self.cites
+                ),
+                currency="EUR",
+                amount=Decimal("39.00"),
+                evidence=self.cites,
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        self.cites, amount=Decimal("39.00")
+                    ),
+                    result_amount=Decimal("39.00"),
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label(
+                                self.cites, certainty=CERTAINTY_ESTIMATE
+                            ),
+                            amount=Decimal("39.00"),
+                            currency="EUR",
+                            row_ids=tuple(c.row_id for c in self.cites),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_ESTIMATE,),
+            )
+        self.assertIn("title", str(ctx.exception).lower())
+
+        est = make_finding(
+            finding_id="finding-astra-merch-est-ok",
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=CERTAINTY_ESTIMATE,
+            title=render_finding_title(
+                TITLE_TEMPLATE_ESTIMATED_TOTAL, self.cites
+            ),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY, self.cites
+            ),
+            currency="EUR",
+            amount=Decimal("39.00"),
+            evidence=self.cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(
+                    self.cites, amount=Decimal("39.00")
+                ),
+                result_amount=Decimal("39.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label=render_sum_step_label(
+                            self.cites, certainty=CERTAINTY_ESTIMATE
+                        ),
+                        amount=Decimal("39.00"),
+                        currency="EUR",
+                        row_ids=tuple(c.row_id for c in self.cites),
+                    ),
+                ),
+            ),
+            labels=(LABEL_ESTIMATE,),
+        )
+        self.assertIn("estimated", est.title.casefold())
+        serialize_finding(est)
+
+    def test_p3_amountless_sum_undercite_refused(self) -> None:
+        """P3: null amount/result still refuses under-cited sum steps."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-astra-null-undercite",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_CITED_ROWS, self.cites
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, self.cites
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=self.cites,
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        self.cites, amount=None
+                    ),
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label(self.cites),
+                            amount=Decimal("39.00"),
+                            currency="EUR",
+                            row_ids=("charge-1",),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            )
+        self.assertIn("cited row", str(ctx.exception).lower())
+
+    def test_p3_row_100_note_label_accepted(self) -> None:
+        """P3: ``Row 100`` must ACCEPT like ``Row 99`` (not residual-digit)."""
+        cites = tuple(
+            EvidenceCitation(
+                row_id=f"r{i}",
+                amount=Decimal("1.00"),
+                currency="EUR",
+                merchant_alias="Acme",
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+            for i in range(100)
+        )
+        finding = make_finding(
+            finding_id="finding-astra-row-100",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, cites),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE, cites
+            ),
+            currency="EUR",
+            amount=None,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(cites, amount=None),
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label=render_note_step_label(100),
+                        amount=None,
+                        currency=None,
+                        row_ids=(cites[99].row_id,),
+                    ),
+                ),
+            ),
+            labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+        )
+        self.assertEqual(finding.calculation.steps[0].label, "Row 100")
+        serialize_finding(finding)
+
+    def test_p3_merchant_named_total_breakdown_accepted(self) -> None:
+        """P3: per_merchant_breakdown with merchant ``Total`` must ACCEPT."""
+        cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Total",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+            self.north,
+        )
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, cites
+        )
+        self.assertIn("€12.00 at Total", summary)
+        finding = make_finding(
+            finding_id="finding-astra-total-breakdown",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=summary,
+            currency="EUR",
+            amount=Decimal("30.00"),
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(
+                    cites, amount=Decimal("30.00")
+                ),
+                result_amount=Decimal("30.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="sum",
+                        label=render_sum_step_label(cites),
+                        amount=Decimal("30.00"),
+                        currency="EUR",
+                        row_ids=tuple(c.row_id for c in cites),
+                    ),
+                ),
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+        serialize_finding(finding)
+        roundtrip = finding_from_dict(serialize_finding(finding))
+        self.assertEqual(roundtrip.evidence[0].merchant_alias, "Total")
+
+    def test_p3_errors_do_not_echo_rejected_values(self) -> None:
+        """P3: invalid amount/path refusals must not echo the rejected value."""
+        from runspecimen.onlywhen_findings import (
+            _require_decimal,
+            _require_source_relpath,
+        )
+
+        with self.assertRaises(OnlyWhenFindingError) as amt_ctx:
+            _require_decimal("987.65 EUR", "amount")
+        self.assertNotIn("987.65", str(amt_ctx.exception))
+        self.assertNotIn("EUR", str(amt_ctx.exception))
+        self.assertIsNone(amt_ctx.exception.__cause__)
+        _assert_exc_amount_free(self, amt_ctx.exception, "987.65")
+
+        long_path = "abc//" + ("d" * 500)
+        with self.assertRaises(OnlyWhenFindingError) as path_ctx:
+            _require_source_relpath(long_path)
+        self.assertEqual(str(path_ctx.exception), "invalid source_relpath")
+        self.assertNotIn("abc", str(path_ctx.exception))
+        self.assertLess(len(str(path_ctx.exception)), 80)
+        self.assertIsNone(path_ctx.exception.__cause__)
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)
