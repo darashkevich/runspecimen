@@ -26,7 +26,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from runspecimen.errors import RunSpecimenError
 from runspecimen.onlywhen_snapshots import (
@@ -100,6 +100,41 @@ _AMOUNT_COMMA_DECIMAL = re.compile(r"^-?\d+,\d{1,4}$")
 
 class OnlyWhenCsvError(RunSpecimenError):
     """Financial CSV fixture pack refused or failed closed."""
+
+
+class _StrictExcelDialect(csv.excel):
+    """Excel dialect with ``strict=True`` so unclosed quotes refuse."""
+
+    strict = True
+
+
+def _require_unique_csv_fieldnames(
+    fieldnames: Optional[Sequence[Any]], *, label: str
+) -> tuple[str, ...]:
+    """Refuse missing or duplicate CSV headers (last-wins DictReader silent)."""
+    if fieldnames is None:
+        raise OnlyWhenCsvError(f"{label} missing header row")
+    names = tuple("" if name is None else str(name) for name in fieldnames)
+    if not names:
+        raise OnlyWhenCsvError(f"{label} missing header row")
+    seen: set[str] = set()
+    for name in names:
+        if name in seen:
+            raise OnlyWhenCsvError(f"{label} has duplicate header {name!r}")
+        seen.add(name)
+    return names
+
+
+def _strict_csv_dict_reader(text: str, *, label: str) -> csv.DictReader:
+    """Build a strict DictReader; refuse unclosed quotes / malformed rows."""
+    try:
+        reader = csv.DictReader(io.StringIO(text), dialect=_StrictExcelDialect)
+    except csv.Error as exc:
+        raise OnlyWhenCsvError(
+            f"{label} is malformed (unclosed quotes or bad rows)"
+        ) from exc
+    _require_unique_csv_fieldnames(reader.fieldnames, label=label)
+    return reader
 
 
 @dataclass(frozen=True)
@@ -586,37 +621,45 @@ def analyze_charges_csv_text(
     schema_version: int = CURRENT_CSV_SCHEMA_VERSION,
     fx_table: Mapping[str, Decimal] | None = None,
 ) -> ChargesAnalysis:
-    """Parse charge CSV text; compute totals and run warning hooks."""
+    """Parse charge CSV text; compute totals and run warning hooks.
+
+    Uses a strict CSV dialect so unclosed quotes cannot silently absorb later
+    rows into a note field, and refuses duplicate headers (DictReader would
+    otherwise keep the last column silently).
+    """
     _require_schema_version(schema_version)
     if not isinstance(text, str):
         raise OnlyWhenCsvError("charges csv text must be a string")
 
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames is None:
-        raise OnlyWhenCsvError("charges csv missing header row")
+    reader = _strict_csv_dict_reader(text, label="charges csv")
 
     rows: list[ChargeRow] = []
     warnings: list[CsvWarning] = []
     formula_cells: list[tuple[str, str]] = []
 
-    for index, raw in enumerate(reader):
-        if index >= _MAX_ROWS:
-            raise OnlyWhenCsvError(f"charges csv exceeds max rows {_MAX_ROWS}")
-        if not isinstance(raw, dict):
-            raise OnlyWhenCsvError("charges csv row must be a mapping")
-        # DictReader may yield None values; normalize to strings.
-        normalized = {
-            (k if k is not None else ""): ("" if v is None else v)
-            for k, v in raw.items()
-        }
-        row_id = f"charge-{index + 1}"
-        for key, value in normalized.items():
-            if key and _is_formula_like(value):
-                formula_cells.append((row_id, value))
-        row, row_warnings = _parse_charge_dict(normalized, index=index)
-        warnings.extend(row_warnings)
-        if row is not None:
-            rows.append(row)
+    try:
+        for index, raw in enumerate(reader):
+            if index >= _MAX_ROWS:
+                raise OnlyWhenCsvError(f"charges csv exceeds max rows {_MAX_ROWS}")
+            if not isinstance(raw, dict):
+                raise OnlyWhenCsvError("charges csv row must be a mapping")
+            # DictReader may yield None values; normalize to strings.
+            normalized = {
+                (k if k is not None else ""): ("" if v is None else v)
+                for k, v in raw.items()
+            }
+            row_id = f"charge-{index + 1}"
+            for key, value in normalized.items():
+                if key and _is_formula_like(value):
+                    formula_cells.append((row_id, value))
+            row, row_warnings = _parse_charge_dict(normalized, index=index)
+            warnings.extend(row_warnings)
+            if row is not None:
+                rows.append(row)
+    except csv.Error as exc:
+        raise OnlyWhenCsvError(
+            "charges csv is malformed (unclosed quotes or bad rows)"
+        ) from exc
 
     warnings.extend(warn_formula_like_cells(formula_cells))
     warnings.extend(warn_duplicate_charge_rows(rows))
@@ -662,57 +705,65 @@ def analyze_monthly_totals_csv_text(
     schema_version: int = CURRENT_CSV_SCHEMA_VERSION,
     fx_table: Mapping[str, Decimal] | None = None,
 ) -> MonthlyTotalsAnalysis:
-    """Parse monthly-totals CSV; expose Jun–Nov history vector."""
+    """Parse monthly-totals CSV; expose Jun–Nov history vector.
+
+    Same strict dialect + unique-header gates as ``analyze_charges_csv_text``.
+    """
     _require_schema_version(schema_version)
     if not isinstance(text, str):
         raise OnlyWhenCsvError("monthly totals csv text must be a string")
 
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames is None:
-        raise OnlyWhenCsvError("monthly totals csv missing header row")
+    reader = _strict_csv_dict_reader(text, label="monthly totals csv")
 
     rows: list[MonthlyTotalRow] = []
     warnings: list[CsvWarning] = []
 
-    for index, raw in enumerate(reader):
-        if index >= _MAX_ROWS:
-            raise OnlyWhenCsvError(
-                f"monthly totals csv exceeds max rows {_MAX_ROWS}"
+    try:
+        for index, raw in enumerate(reader):
+            if index >= _MAX_ROWS:
+                raise OnlyWhenCsvError(
+                    f"monthly totals csv exceeds max rows {_MAX_ROWS}"
+                )
+            normalized = {
+                (k if k is not None else ""): ("" if v is None else v)
+                for k, v in raw.items()
+            }
+            row_id = f"month-{index + 1}"
+            month = _clip_cell(normalized.get("month", ""), label="month").strip()
+            raw_total = _clip_cell(
+                normalized.get("total_eur", normalized.get("total", "")),
+                label="total_eur",
             )
-        normalized = {
-            (k if k is not None else ""): ("" if v is None else v)
-            for k, v in raw.items()
-        }
-        row_id = f"month-{index + 1}"
-        month = _clip_cell(normalized.get("month", ""), label="month").strip()
-        raw_total = _clip_cell(
-            normalized.get("total_eur", normalized.get("total", "")),
-            label="total_eur",
-        )
-        currency = (
-            _clip_cell(normalized.get("currency", ""), label="currency")
-            .strip()
-            .upper()
-        )
-        note = _clip_cell(normalized.get("note", ""), label="note")
-        if not month or not currency:
-            raise OnlyWhenCsvError(f"monthly row {row_id} missing required fields")
-        amount, amount_warnings = parse_amount_token(
-            raw_total, row_id=row_id, label="total_eur"
-        )
-        warnings.extend(amount_warnings)
-        if amount is None:
-            continue
-        rows.append(
-            MonthlyTotalRow(
-                row_id=row_id,
-                month=month,
-                total=amount,
-                currency=currency,
-                note=note,
-                raw_total=raw_total,
+            currency = (
+                _clip_cell(normalized.get("currency", ""), label="currency")
+                .strip()
+                .upper()
             )
-        )
+            note = _clip_cell(normalized.get("note", ""), label="note")
+            if not month or not currency:
+                raise OnlyWhenCsvError(
+                    f"monthly row {row_id} missing required fields"
+                )
+            amount, amount_warnings = parse_amount_token(
+                raw_total, row_id=row_id, label="total_eur"
+            )
+            warnings.extend(amount_warnings)
+            if amount is None:
+                continue
+            rows.append(
+                MonthlyTotalRow(
+                    row_id=row_id,
+                    month=month,
+                    total=amount,
+                    currency=currency,
+                    note=note,
+                    raw_total=raw_total,
+                )
+            )
+    except csv.Error as exc:
+        raise OnlyWhenCsvError(
+            "monthly totals csv is malformed (unclosed quotes or bad rows)"
+        ) from exc
 
     # Synthetic charge-shaped rows so currency / refund hooks stay uniform.
     as_charges = tuple(

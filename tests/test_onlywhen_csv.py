@@ -252,6 +252,30 @@ class OnlyWhenCsvWarningHookTests(unittest.TestCase):
         self.assertNotIn(huge, dup_err)
         self.assertNotIn("Decimal(", dup_err)
 
+    def test_p2_unclosed_quote_refuses_false_complete_month(self) -> None:
+        # Non-strict DictReader absorbed the third charge into the note and
+        # returned two rows with zero warnings (EUR 30 as a false month).
+        text = NOVEMBER.read_text(encoding="utf-8")
+        bad = text.replace("18.00,EUR,synthetic", '18.00,EUR,"synthetic', 1)
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(bad)
+        self.assertRegex(str(ctx.exception).lower(), r"malformed|unclosed|quote")
+        # Control: pristine fixture still parses three rows.
+        ok = analyze_charges_csv_text(text)
+        self.assertEqual(len(ok.rows), 3)
+        self.assertEqual(ok.total.amount, HANDOFF_NOVEMBER_SUM_EUR)
+
+    def test_p2_duplicate_amount_header_refused(self) -> None:
+        # Duplicate amount_eur headers previously kept the last column silently.
+        text = (
+            "date,merchant_alias,category,amount_eur,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,99.00,EUR,synthetic\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        self.assertRegex(str(ctx.exception).lower(), r"duplicate header")
+        self.assertIn("amount_eur", str(ctx.exception))
+
     def test_locale_warning_hook(self) -> None:
         text = (
             "date,merchant_alias,category,amount_eur,currency,note\n"

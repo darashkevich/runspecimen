@@ -78,6 +78,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     render_finding_title,
     render_sum_step_label,
     serialize_finding,
+    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
     SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
     TITLE_TEMPLATE_MONTHLY_OBSERVED,
     TITLE_TEMPLATE_OBSERVED_TOTAL,
@@ -2172,6 +2173,64 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         )
         self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
 
+    def test_p2_finding_id_november_observed_total_triggers_month_seal(
+        self,
+    ) -> None:
+        # Displayed finding_id ``november-observed-total`` must trigger the
+        # completeness seal even when title/summary/sum-step do not claim it.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        amount = sum((c.amount for c in kept), Decimal("0.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency=cite.currency,
+                row_ids=(cite.row_id,),
+            )
+            for cite in kept
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(kept, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=steps,
+        )
+        summary = render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, kept)
+        finding = make_finding(
+            finding_id="november-observed-total",
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=base.certainty,
+            title="Merchant observation",
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=tuple(kept),
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+        self.assertEqual(finding.finding_id, "november-observed-total")
+        self.assertEqual(finding.amount, Decimal("30.00"))
+        self.assertFalse(
+            budget_mod._title_claims_observed_total(finding.title)
+        )
+        self.assertTrue(
+            budget_mod._finding_claims_observed_total(finding),
+            msg="separator-normalized finding_id must claim observed total",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
     def test_p2_merchant_observation_title_cannot_hide_partial_month_total(
         self,
     ) -> None:
@@ -2322,6 +2381,25 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 contract_version=CURRENT_CONTRACT_VERSION,
             )
 
+    def test_p3_category_id_glued_currency_refused_like_finding_id(self) -> None:
+        # Finding-id strictness: glued ISO+digits inside the slug refuse.
+        for bad_id in ("savedeur999", "saved-999eurx"):
+            with self.subTest(category_id=bad_id):
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._require_category_id(bad_id)
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                self.assertNotIn("999", str(ctx.exception))
+                patch_raw = handoff_subscriptions_limit_patch().to_dict()
+                patch_raw["category_id"] = bad_id
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_patch:
+                    parse_typed_budget_patch(patch_raw)
+                self.assertRegex(str(ctx_patch.exception).lower(), r"money figure")
+                self.assertNotIn("999", str(ctx_patch.exception))
+        # Alphabetic embedding without adjacent digits still accepts.
+        self.assertEqual(
+            budget_mod._require_category_id("subscriptions"), "subscriptions"
+        )
+
     def test_p3_finding_id_money_surface_refused(self) -> None:
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
@@ -2403,6 +2481,37 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             with self.assertRaises(OnlyWhenBudgetError) as ctx:
                 dataclasses.replace(card, schema_version=bad)
             self.assertRegex(str(ctx.exception).lower(), r"schema_version|integer")
+
+    def test_p3_amount_free_handoff_mismatch_and_bind_sanitize(self) -> None:
+        # Patch/document mismatch must not echo document=/patch= money literals.
+        doc = budget_mod.BudgetDocument(
+            schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+            currency="EUR",
+            planned_annual_total_eur=Decimal("9234.56"),
+            categories=(
+                budget_mod.BudgetCategory(
+                    category_id="subscriptions",
+                    label="Subscriptions",
+                    limit_eur=Decimal("35.00"),
+                ),
+            ),
+            notes="ok",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            apply_typed_budget_patch(doc, handoff_subscriptions_limit_patch())
+        err = str(ctx.exception)
+        self.assertIn("planned_annual_total_eur_before", err.lower())
+        self.assertNotIn("9234.56", err)
+        self.assertNotIn("1200.00", err)
+        self.assertNotIn("document=", err)
+        self.assertNotIn("patch=", err)
+        # Bind sanitizer strips glued currency amounts (``12.00EUR``).
+        sanitized = budget_mod._sanitize_evidence_bind_error(
+            "evidence amount mismatch: 12.00EUR cited"
+        )
+        self.assertNotIn("12.00", sanitized)
+        self.assertNotIn("12.00EUR", sanitized)
+        self.assertIn("<amount>", sanitized)
 
     def test_p2_dropped_csv_row_refuses_card_binding(self) -> None:
         # Unsupported amount form drops a row; sealed bytes still hash-match,

@@ -59,6 +59,7 @@ from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 help
     _ALIAS_CURRENCY_SEP as _BUDGET_ALIAS_CURRENCY_SEP,
     _ALIAS_CURRENCY_SYMBOL_CLASS as _BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS,
     _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
+    _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE as _BUDGET_ID_GLUED_CURRENCY_AMOUNT_RE,
     _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
     _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
 )
@@ -968,7 +969,12 @@ def _require_str(obj: Any, label: str) -> str:
 
 
 def _require_category_id(obj: Any, label: str = "category_id") -> str:
-    """Fail-closed slug for budget category ids (no controls / money / claims)."""
+    """Fail-closed slug for budget category ids (no controls / money / claims).
+
+    Money surfaces match finding-id strictness: explicit ``\\d+[.,]\\d{2}``,
+    currency-adjacent digits, and currency codes glued to digits even inside
+    a longer token (``savedeur999`` / ``saved-999eurx``).
+    """
     value = _require_str(obj, label)
     for ch in value:
         if unicodedata.category(ch).startswith("C"):
@@ -978,7 +984,13 @@ def _require_category_id(obj: Any, label: str = "category_id") -> str:
             f"{label} must be a lowercase slug "
             r"[a-z][a-z0-9_-]{0,63}"
         )
-    if _budget_visible_text_has_money_surface(value):
+    if (
+        _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(value) is not None
+        or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(value) is not None
+        or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(value) is not None
+        or _BUDGET_ID_GLUED_CURRENCY_AMOUNT_RE.search(value) is not None
+        or _budget_visible_text_has_money_surface(value)
+    ):
         raise OnlyWhenBudgetError(f"{label} must not contain money figures")
     try:
         assert_user_visible_finding_text(value, label=label)
@@ -1315,14 +1327,18 @@ _BIND_AMOUNT_LEAK = re.compile(
     r"actual\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)",
     re.IGNORECASE,
 )
+# Exact-cent literals including glued currency (``12.00EUR`` / ``EUR12.00``).
+_BIND_CENT_LITERAL = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]{3})?[+-]?\d+\.\d{2}(?:[A-Za-z]{3})?(?!\d)"
+)
 
 
 def _sanitize_evidence_bind_error(message: str) -> str:
-    """Omit concrete money amounts from evidence-bind errors (P2-A)."""
+    """Omit concrete money amounts from evidence-bind errors (P2-A / P3-2)."""
     text = str(message)
     text = _BIND_AMOUNT_LEAK.sub("cited amount != actual amount", text)
-    # Defense in depth: strip remaining exact-cent literals from bind text.
-    text = re.sub(r"(?<![A-Za-z0-9_])[+-]?\d+\.\d{2}(?![A-Za-z0-9_])", "<amount>", text)
+    # Defense in depth: strip exact-cent literals, including glued ISO codes.
+    text = _BIND_CENT_LITERAL.sub("<amount>", text)
     return text
 
 
@@ -1506,16 +1522,30 @@ def _title_claims_observed_total(title: str) -> bool:
     return _text_claims_observed_total(title)
 
 
+def _normalize_id_separators_for_claim(text: str) -> str:
+    """Turn id separators into spaces so ``november-observed-total`` claims."""
+    collapsed = _collapse_title_whitespace(text)
+    separated = (
+        collapsed.replace("-", " ").replace("_", " ").replace(".", " ")
+    )
+    return " ".join(separated.split())
+
+
 def _finding_claim_surfaces(finding: Finding) -> tuple[str, ...]:
     """Claim / label / row-prose surfaces that can assert an observed total.
 
-    Mirrors T13 display order fields: title, summary, labels, expression,
-    and calculation step labels (sum steps render ``{Month} observed total``).
+    Mirrors T13 display order fields, including ``finding_id`` (raw and with
+    ``-``/``_``/``.`` normalized to spaces) so a displayed id like
+    ``november-observed-total`` cannot skip the monthly completeness seal.
+    Also covers title, summary, labels, expression, and step labels.
     """
-    surfaces: list[str] = [
-        str(getattr(finding, "title", "") or ""),
-        str(getattr(finding, "summary", "") or ""),
-    ]
+    surfaces: list[str] = []
+    finding_id = str(getattr(finding, "finding_id", "") or "")
+    if finding_id:
+        surfaces.append(finding_id)
+        surfaces.append(_normalize_id_separators_for_claim(finding_id))
+    surfaces.append(str(getattr(finding, "title", "") or ""))
+    surfaces.append(str(getattr(finding, "summary", "") or ""))
     for lab in getattr(finding, "labels", ()) or ():
         surfaces.append(str(lab))
     calc = getattr(finding, "calculation", None)
@@ -1539,10 +1569,10 @@ def _assert_monthly_observed_total_cites_complete_month(
 ) -> None:
     """Refuse observed-total claims that omit same-month index rows.
 
-    Gates on every claim surface — title, summary, labels, expression, and
-    step labels — so a ``merchant_observation`` title cannot hide a sum step
-    labeled ``{Month} observed total`` (or an ``Observed {Month} total``
-    summary) over a partial month. Partial subsets (e.g. drop ``charge-3``)
+    Gates on every claim surface — finding_id (separator-normalized), title,
+    summary, labels, expression, and step labels — so a
+    ``merchant_observation`` title or ``november-observed-total`` id cannot
+    hide a partial-month total. Partial subsets (e.g. drop ``charge-3``)
     fail closed.
     """
     if not _finding_claims_observed_total(finding):
@@ -1622,11 +1652,13 @@ def _load_evidence_index_for_sources(
                 )
         try:
             text = decode_csv_bytes(raw)
-        except OnlyWhenCsvError as exc:
+            analysis = analyze_charges_csv_text(text)
+        except OnlyWhenCsvError:
+            # Amount-free: malformed CSV / unclosed quotes / duplicate headers
+            # must not echo cell payloads that may name money tokens.
             raise OnlyWhenBudgetError(
-                f"evidence source read refused for {source!r}: {exc}"
-            ) from exc
-        analysis = analyze_charges_csv_text(text)
+                f"evidence source {source!r} refused: malformed or invalid CSV"
+            ) from None
         # Dropped / unparsed rows (e.g. unsupported_amount_form) must not let a
         # partial CSV look like a complete month total. Amount-free: do not echo
         # warning payloads (they may name refused money tokens).
@@ -1979,18 +2011,15 @@ def apply_typed_budget_patch(
             f"patch {patch.currency!r}"
         )
     if document.planned_annual_total_eur != patch.planned_annual_total_eur_before:
+        # Amount-free: do not echo document=/patch= money literals.
         raise OnlyWhenBudgetError(
-            "planned_annual_total_eur_before does not match document "
-            f"(document={_decimal_str(document.planned_annual_total_eur)}, "
-            f"patch={_decimal_str(patch.planned_annual_total_eur_before)})"
+            "planned_annual_total_eur_before does not match document"
         )
     cat = document.category(patch.category_id)
     _require_limit_or_total_money(cat.limit_eur, "limit_eur")
     if cat.limit_eur != patch.limit_eur_before:
         raise OnlyWhenBudgetError(
-            "limit_eur_before does not match document category "
-            f"(document={_decimal_str(cat.limit_eur)}, "
-            f"patch={_decimal_str(patch.limit_eur_before)})"
+            "limit_eur_before does not match document category"
         )
     new_categories: list[BudgetCategory] = []
     for item in document.categories:
