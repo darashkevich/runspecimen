@@ -319,14 +319,22 @@ KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
 _ALIAS_CURRENCY_CODES_ALT = "(?:{})".format(
     "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
 )
+# Uppercase-only alt for camelCase arms (``PaidCAD`` / ``xEUR``); case-sensitive
+# so ``Coiffeur 24`` (lowercase ``eur`` suffix) is not false-refused.
+_ALIAS_CURRENCY_CODES_UPPER = "(?:{})".format(
+    "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
+)
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
     rf"(?:\d|{_ALIAS_CURRENCY_SEP}\d)|"
-    # Letter-run then ISO code then digit (``PaidCAD999`` / ``PaidEUR30``).
-    # Kept distinct from the non-alnum lookbehind so ``Euronics`` stays intact.
-    rf"(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_ALT}\d|"
+    # camelCase: lowercase letter + UPPERCASE ISO + digit or sep+digit
+    # (``PaidCAD999``, ``PaidCAD 999`` / ``PaidCAD-999`` / ``xEUR 30`` /
+    # ``ShopEUR 12``). ``(?-i:…)`` keeps the lookbehind/code case-sensitive
+    # under the pattern-wide IGNORECASE flag so ``Coiffeur 24`` stays intact.
+    rf"(?-i:(?<=[a-z]){_ALIAS_CURRENCY_CODES_UPPER})"
+    rf"(?:\d|{_ALIAS_CURRENCY_SEP}\d)|"
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
     rf")",
@@ -386,6 +394,41 @@ _BANNED_CLAIM_SKELETONS: tuple[tuple[str, str], ...] = (
     ("guaranteedsave", "guaranteed save"),
     ("savingsareguaranteed", "savings are guaranteed"),
     ("savingareguaranteed", "saving are guaranteed"),
+    ("savingsguaranteed", "savings guaranteed"),
+    ("savingguaranteed", "saving guaranteed"),
+)
+
+# Letter-token stems for order/gap-insensitive savings-guarantee co-occurrence
+# (``100% savings guaranteed``, ``we guarantee your savings``). Exact tokens
+# only — short stems like ``save`` must not match inside unrelated words.
+_PROMISSORY_CLAIM_WORDS: frozenset[str] = frozenset(
+    {
+        "guarantee",
+        "guaranteed",
+        "guarantees",
+        "guaranteeing",
+        "promised",
+        "promise",
+        "promises",
+        "promising",
+        "verified",
+        "verify",
+        "verifies",
+        "verifying",
+        "proven",
+        "prove",
+        "proves",
+        "proving",
+    }
+)
+_SAVE_CLAIM_WORDS: frozenset[str] = frozenset(
+    {
+        "save",
+        "saving",
+        "savings",
+        "saved",
+        "saves",
+    }
 )
 
 # Latin-1 / Extended-A letters that often do **not** decompose under NFKD to
@@ -6821,6 +6864,38 @@ def _normalize_claim_text(text: str) -> str:
     return claim_text_skeleton(text)
 
 
+def _glued_token_has_promissory_and_save(word: str) -> bool:
+    """True when one alphanumeric token concatenates both stem families."""
+    has_promissory = any(stem in word for stem in _PROMISSORY_CLAIM_WORDS)
+    if not has_promissory:
+        return False
+    # Prefer longer save stems so ``save`` does not match inside ``savanna``.
+    if "savings" in word or "saving" in word:
+        return True
+    for stem in ("saved", "saves", "save"):
+        if word.startswith(stem) or word.endswith(stem):
+            return True
+    return False
+
+
+def _text_has_savings_guarantee_cooccurrence(text: str) -> Optional[str]:
+    """Refuse promissory + save stems in either order / with intervening words.
+
+    Letter-token co-occurrence (not contiguous skeleton) so
+    ``100% savings guaranteed`` and ``we guarantee your savings`` refuse while
+    ``Savings Bank`` (save stem only) stays intact.
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    words = [word for word, _start, _end in _prose_letter_tokens(nfkc)]
+    has_promissory = any(word in _PROMISSORY_CLAIM_WORDS for word in words)
+    has_save = any(word in _SAVE_CLAIM_WORDS for word in words)
+    if has_promissory and has_save:
+        return "savings guarantee claim"
+    if any(_glued_token_has_promissory_and_save(word) for word in words):
+        return "savings guarantee claim"
+    return None
+
+
 def _text_has_forbidden_phrase(text: str) -> Optional[str]:
     skeleton = claim_text_skeleton(text)
     # Digit-stripped skeleton catches ``Guaranteed 100% savings`` where the
@@ -6829,7 +6904,7 @@ def _text_has_forbidden_phrase(text: str) -> Optional[str]:
     for banned_skeleton, phrase in _BANNED_CLAIM_SKELETONS:
         if banned_skeleton in skeleton or banned_skeleton in digit_free:
             return phrase
-    return None
+    return _text_has_savings_guarantee_cooccurrence(text)
 
 
 def _canonical_prose_strings_from_payload(

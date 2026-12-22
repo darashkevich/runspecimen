@@ -8720,10 +8720,15 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
         self.cites = (self.cafe, self.north, self.stream)
 
     def test_p2_alias_guarantee_savings_claims_refused(self) -> None:
-        """P2-1: guarantee/savings aliases cannot ride into top-merchant summaries."""
+        """P2-1 / P2-B: guarantee/savings claims refuse across order and gaps."""
         for alias in (
             "Acme: Guaranteed 100% savings",
             "Northline Transit: We guarantee savings",
+            # Reversed order / intervening words (Cursor QA P2-B).
+            "100% savings guaranteed",
+            "we guarantee your savings",
+            "proven savings tip",
+            "we promised savings",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -8739,7 +8744,7 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                     self, ctx.exception, "merchant alias"
                 )
         # Digit merchants / ordinary savings brand names stay intact.
-        for alias in ("Savings Bank", "3M", "Coiffeur 24"):
+        for alias in ("Savings Bank", "3M", "Coiffeur 24", "Promise Land"):
             with self.subTest(accept=alias):
                 cite = EvidenceCitation(
                     row_id="charge-1",
@@ -8752,8 +8757,18 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                 self.assertEqual(cite.merchant_alias, alias)
 
     def test_p2_alias_glued_currency_after_letters_refused(self) -> None:
-        """P2-2: ``PaidCAD999`` must refuse like ``Paid CAD999``."""
-        for alias in ("PaidCAD999", "PaidEUR30", "Paid CAD999"):
+        """P2-2 / P2-A: letter+ISO with glued or sep digits must refuse."""
+        for alias in (
+            "PaidCAD999",
+            "PaidEUR30",
+            "Paid CAD999",
+            # Separator after camelCase ISO (Cursor QA P2-A).
+            "PaidCAD 999",
+            "PaidCAD-999",
+            "PaidCAD_999",
+            "xEUR 30",
+            "ShopEUR 12",
+        ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     EvidenceCitation(
@@ -8769,17 +8784,19 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                     "merchant alias" in msg or "money surface" in msg,
                     msg=str(ctx.exception),
                 )
-        self.assertEqual(
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias="Euronics",
-                date="2026-11-03",
-                source_relpath=self.source,
-            ).merchant_alias,
-            "Euronics",
-        )
+        for alias in ("Euronics", "USD Cafe", "Coiffeur 24"):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
 
     def test_p2_alias_single_decimal_money_refused(self) -> None:
         """P2-3: ``charged 18.0`` must refuse (not only ``18.00``)."""
