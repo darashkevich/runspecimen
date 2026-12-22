@@ -9257,10 +9257,15 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
             "Acme: You will save 50%",
             "Acme: WeGuarantee your savings",
             "Acme: Your subscription is cancellable",
-            # camelCase / fused save claims
+            # camelCase / fused save claims (incl. save-prefix / mid-camelCase)
             "YouWillSave 50%",
             "Youwillsave50%",
             "Save50%",
+            "SaveNow 50%",
+            "SaveToday",
+            "WeWillSaveNow",
+            "savenow",
+            "savetoday",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:

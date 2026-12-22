@@ -6960,22 +6960,33 @@ def _split_camel_case_word(word: str) -> tuple[str, ...]:
     return tuple(part.casefold() for part in spaced.split("\n") if part)
 
 
-# Fused save stem in alphanumeric skeleton (``youwillsave50``); ``(?![a-z])``
-# avoids ``savanna`` while still matching ``…save`` / ``…savings`` at a boundary.
-_ALIAS_FUSED_SAVE_RE = re.compile(r"save(?:ings|ing|d|s)?(?![a-z])")
+# Fused save stem in alphanumeric skeleton:
+# - suffix / standalone: ``youwillsave50``, ``save50`` (``(?![a-z])``)
+# - lowercase prefix: ``savenow`` / ``savetoday`` (``(?=[a-z])`` at a
+#   non-letter boundary so ``presave…`` and ``savanna`` stay untouched —
+#   ``savanna`` lacks the ``save`` letter sequence).
+_ALIAS_FUSED_SAVE_RE = re.compile(
+    r"save(?:ings|ing|d|s)?(?![a-z])"
+    r"|(?:^|(?<=[^a-z]))save(?:ings|ing|d|s)?(?=[a-z])"
+)
 
 
 def _alias_has_disallowed_claim_wording(text: str) -> Optional[str]:
     """Refuse save/guarantee/subscription/cancel wording in merchant aliases.
 
-    Matches exact tokens, camelCase parts (``YouWillSave``), glued hosts
-    (``WeGuarantee`` / ``youwillsave50``), and digit-stripped skeletons.
+    Matches exact tokens, camelCase parts (``YouWillSave`` / ``SaveNow``),
+    glued hosts (``WeGuarantee`` / ``youwillsave50`` / ``savenow``), and
+    digit-stripped skeletons.
+
+    CamelCase splitting must run on **original-case** letter runs; casefolded
+    ``_prose_letter_tokens`` alone makes ``_split_camel_case_word`` a no-op.
     """
     nfkc = unicodedata.normalize("NFKC", text)
-    words = [word for word, _start, _end in _prose_letter_tokens(nfkc)]
+    # Original-case letter runs (not casefolded) so camelCase boundaries remain.
+    raw_words = [match.group(0) for match in _LETTER_WORD_RE.finditer(nfkc)]
     expanded: list[str] = []
-    for word in words:
-        expanded.append(word)
+    for word in raw_words:
+        expanded.append(word.casefold())
         expanded.extend(_split_camel_case_word(word))
     for word in expanded:
         if word in _ALIAS_CLAIM_STEMS_EXACT:
