@@ -306,49 +306,51 @@ KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
         "THB",
     }
 )
-# Money+ISO-code adjacency after NFKC (linear; bounded sep, no nested overlap).
-# Separator: up to 3 non-alphanumerics (spaces, NBSP, ``-/_:.``, etc.) so
-# ``12-EUR`` / ``EUR/12`` refuse like ``12 EUR`` / ``EUR 12``. Digit body uses
-# ``\d+(?:[.,]\d+)*`` so it does not share chars with the sep class.
+# Money+ISO-code adjacency after NFKC (linear; no nested overlap).
 # Non-alnum edges (not ``\b``) so ``_USD_`` / ``99 _USD_`` refuse while
-# ``Euronics``, ``1 Euro Shop``, and ``USD Cafe`` stay intact. Prefix arm
-# also matches glued ``EUR30`` / ``Paid EUR30`` (code then digit) without
-# allowing ``Euronics``. Suffix arm omits a leading lookbehind so ``12EUR``
-# (empty sep after a digit) still matches. Built from ALL known ISO codes
-# (sorted + escaped; ``re.IGNORECASE``) so CAD/AUD/CHF/… match like EUR/USD.
+# ``Euronics``, ``1 Euro Shop``, and ``USD Cafe`` stay intact. Letter-prefixed
+# arm matches ISO codes with ≥1 uppercase letter (``CAD``/``Cad``/``CaD``/…)
+# so ``PAIDCad 999`` refuses while all-lowercase natural endings
+# (``Coiffeur 24``) stay intact. Separator is any run of non-alphanumerics
+# (including empty / ``=`` / ``,``) so glued and exotic seps share one rule.
+# Suffix arm omits a leading lookbehind so ``12EUR`` still matches.
+def _iso4217_case_variants_with_uppercase(code: str) -> tuple[str, ...]:
+    """All case spellings of *code* that contain at least one uppercase letter."""
+    upper = code.upper()
+    variants: list[str] = []
+    # Bitmask over three letters; skip 0 (all lowercase).
+    for mask in range(1, 1 << len(upper)):
+        chars = [
+            ch.upper() if mask & (1 << (len(upper) - 1 - index)) else ch.lower()
+            for index, ch in enumerate(upper)
+        ]
+        variants.append("".join(chars))
+    return tuple(variants)
+
+
 _ALIAS_CURRENCY_CODES_ALT = "(?:{})".format(
     "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
 )
-# Case-sensitive ISO alts for letter-prefixed arms (``(?-i:…)``) so lowercase
-# suffixes like ``Coiffeur 24`` are not false-refused.
-_ALIAS_CURRENCY_CODES_UPPER = "(?:{})".format(
-    "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
-)
-_ALIAS_CURRENCY_CODES_TITLE = "(?:{})".format(
+_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
     "|".join(
-        re.escape(code[0] + code[1:].lower())
+        re.escape(variant)
         for code in sorted(KNOWN_ISO4217_CODES)
+        for variant in _iso4217_case_variants_with_uppercase(code)
     )
 )
-# Bounded any-non-alnum sep (symbol arms / legacy suffix width).
+# Bounded any-non-alnum sep (symbol arms).
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
-# Unbounded common separators for letter-prefixed ISO↔amount (``PaidCAD----999``).
-_ALIAS_CURRENCY_LETTER_SEP = r"[\s\-_.:/]+"
+# Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
+_ALIAS_CURRENCY_ANY_SEP = r"[^A-Za-z0-9]*"
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
-    rf"(?:\d|{_ALIAS_CURRENCY_LETTER_SEP}\d)|"
-    # Letter + UPPERCASE ISO + digit or unbounded sep+digit (``PaidCAD999``,
-    # ``PAIDCAD 999`` / ``XEUR 30`` / ``PaidCAD----999``). Lookbehind is any
-    # letter so ALLCAPS hosts match; code stays case-sensitive uppercase.
-    rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_UPPER})"
-    rf"(?:\d|{_ALIAS_CURRENCY_LETTER_SEP}\d)|"
-    # Lowercase letter + Title-case ISO (``PaidCad 999`` / ``ShopEur 12``).
-    rf"(?-i:(?<=[a-z]){_ALIAS_CURRENCY_CODES_TITLE})"
-    rf"(?:\d|{_ALIAS_CURRENCY_LETTER_SEP}\d)|"
-    # Suffix: digit body then optional unbounded sep then ISO (``12EUR``,
-    # ``12----EUR``). Sep is optional so empty-sep glued forms still match.
-    rf"\d+(?:[.,]\d+)*(?:{_ALIAS_CURRENCY_LETTER_SEP})?"
+    rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
+    # Letter + ISO-with-uppercase + any non-alnum sep* + digit.
+    # ``(?-i:…)`` keeps variant spelling case-sensitive under IGNORECASE.
+    rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
+    rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
+    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
     rf")",
     re.IGNORECASE,

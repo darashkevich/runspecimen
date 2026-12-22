@@ -8757,26 +8757,31 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                 self.assertEqual(cite.merchant_alias, alias)
 
     def test_p2_alias_glued_currency_after_letters_refused(self) -> None:
-        """P2-2 / P2-A / P2-1 / P3-2: letter+ISO amounts must refuse."""
+        """Letter+ISO amounts refuse for any non-lowercase ISO spelling / sep."""
         for alias in (
             "PaidCAD999",
             "PaidEUR30",
             "Paid CAD999",
-            # Separator after camelCase ISO (Cursor QA P2-A).
             "PaidCAD 999",
             "PaidCAD-999",
             "PaidCAD_999",
             "xEUR 30",
             "ShopEUR 12",
-            # ALLCAPS host + uppercase ISO (Cursor QA P2-1).
             "PAIDCAD 999",
             "XEUR 30",
             "SHOPEUR 12",
             "ACMECAD 12",
-            # Title-case ISO / long separators (Cursor QA P3-2).
             "PaidCad 999",
             "ShopEur 12",
             "PaidCAD----999",
+            # Uppercase host + Title/mixed ISO; exotic seps.
+            "PAIDCad 999",
+            "XEur 30",
+            "SHOPEur 12",
+            "ACMECad 12",
+            "PAIDCaD 999",
+            "PaidCAD====999",
+            "PaidCAD,,,,999",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -8793,7 +8798,15 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                     "merchant alias" in msg or "money surface" in msg,
                     msg=str(ctx.exception),
                 )
-        for alias in ("Euronics", "USD Cafe", "Coiffeur 24"):
+        for alias in (
+            "Euronics",
+            "USD Cafe",
+            "Coiffeur 24",
+            "Savings Bank",
+            "Promise Land",
+            "Mall 24",
+            "Pantry 24",
+        ):
             with self.subTest(accept=alias):
                 self.assertEqual(
                     EvidenceCitation(
