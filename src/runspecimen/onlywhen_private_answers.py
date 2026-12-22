@@ -167,15 +167,27 @@ DEFAULT_NOVEMBER_PERIOD_LABEL = "2026-11"
 DEFAULT_NOVEMBER_PREVIEW_ID = "pa-november-recurring-2026"
 
 # Categories kept local as unrelated purchases (not disclosed as Monthly).
+# Matched after ``_normalize_category_token`` (NFKC / Cf·Cc strip / Pd→``-``).
 _UNRELATED_PURCHASE_CATEGORIES = frozenset(
     {
         "one-off",
-        "one_off",
         "oneoff",
         "gift",
         "unrelated",
         "non-recurring",
-        "non_recurring",
+        "nonrecurring",
+    }
+)
+# Fail-closed allowlist: only these normalized tokens may become Monthly items.
+# Unknown / novel categories stay local as unrelated purchases.
+_RECURRING_PURCHASE_CATEGORIES = frozenset(
+    {
+        "dining",
+        "transit",
+        "subscriptions",
+        "subscription",
+        "recurring",
+        "monthly",
     }
 )
 
@@ -226,12 +238,12 @@ def _require_bool(obj: Any, label: str) -> bool:
 
 
 def _strip_format_controls(text: str) -> str:
-    """Drop Cf / soft hyphen after the caller applies NFKC."""
+    """Drop Cf / Cc / soft hyphen after the caller applies NFKC."""
     out: list[str] = []
     for ch in text:
         if ch == "\u00ad":  # soft hyphen
             continue
-        if unicodedata.category(ch) == "Cf":
+        if unicodedata.category(ch) in {"Cf", "Cc"}:
             continue
         out.append(ch)
     return "".join(out)
@@ -1184,15 +1196,46 @@ def _normalize_merchant_alias_key(alias: str) -> str:
     return unicodedata.normalize("NFKC", alias).casefold()
 
 
-def _category_is_unrelated_purchase(category: str) -> bool:
-    """True when category marks a one-off / gift / non-recurring purchase."""
+def _normalize_category_token(category: str) -> str:
+    """Normalize a charge category for unrelated / recurring matching.
+
+    After NFKC + casefold: strip format/control (Cf/Cc) and soft hyphen,
+    map Unicode dashes (Pd), minus (U+2212), whitespace, and ``_`` to ``-``,
+    then collapse repeated hyphens. Empty / noise-only results stay empty.
+    """
     if not isinstance(category, str) or not category:
-        return False
-    key = unicodedata.normalize("NFKC", category).casefold().strip()
-    key = key.replace(" ", "-").replace("_", "-")
+        return ""
+    text = _strip_format_controls(unicodedata.normalize("NFKC", category)).casefold()
+    out: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if ch in {"_", "\u2212"} or cat == "Pd" or cat.startswith("Z"):
+            out.append("-")
+            continue
+        if cat in {"Cf", "Cc"}:
+            continue
+        out.append(ch)
+    key = "".join(out).strip("-")
     while "--" in key:
         key = key.replace("--", "-")
-    return key in _UNRELATED_PURCHASE_CATEGORIES
+    return key.strip("-")
+
+
+def _category_is_unrelated_purchase(category: str) -> bool:
+    """True when category must stay local (not disclosed as Monthly).
+
+    Fail-closed: unrelated denylist tokens, empty/noise tokens, and any
+    category outside the recurring allowlist stay local so Unicode-dash /
+    ZWSP variants of ``one-off`` / ``gift`` cannot slip into preview JSON.
+    """
+    key = _normalize_category_token(category)
+    if not key:
+        return True
+    if key in _UNRELATED_PURCHASE_CATEGORIES:
+        return True
+    if key not in _RECURRING_PURCHASE_CATEGORIES:
+        return True
+    return False
 
 
 def _filter_rows_for_period_label(

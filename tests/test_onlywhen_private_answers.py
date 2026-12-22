@@ -1359,6 +1359,46 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
             ["Merchant A", "Merchant B", "Merchant C"],
         )
 
+    def test_p2_unicode_category_bypass_stays_local(self) -> None:
+        """Unicode dashes / ZWSP must not bypass the unrelated-purchase filter."""
+        charges = _november_charges()
+        variants = (
+            ("one\u2010off", "Merchant D"),  # hyphen
+            ("one\u2011off", "Merchant E"),  # non-breaking hyphen
+            ("gift\u200b", "Merchant F"),  # ZWSP
+            ("one\u2013off", "Merchant G"),  # en dash
+            ("one\u2014off", "Merchant H"),  # em dash
+            ("one\u2212off", "Merchant I"),  # minus sign
+            ("gift\ufeff", "Merchant J"),  # BOM
+            ("gift\u00ad", "Merchant K"),  # soft hyphen
+        )
+        extras: list[ChargeRow] = []
+        for i, (category, alias) in enumerate(variants):
+            extras.append(
+                ChargeRow(
+                    row_id=f"charge-unicode-{i}",
+                    date="2026-11-24",
+                    merchant_alias=alias,
+                    category=category,
+                    amount=Decimal("87.00"),
+                    currency="EUR",
+                    note="",
+                    raw_amount="87.00",
+                )
+            )
+        preview = build_november_recurring_preview(list(charges.rows) + extras)
+        self.assertEqual(len(preview.items), 3)
+        blob = json.dumps(preview.to_dict())
+        self.assertNotIn("87.00", blob)
+        for _, alias in variants:
+            self.assertNotIn(alias, blob)
+        # Required Cursor QA cases explicitly.
+        for required in ("one\u2010off", "one\u2011off", "gift\u200b"):
+            self.assertTrue(
+                any(r.category == required for r in extras),
+                msg=f"missing required variant {required!r}",
+            )
+
     def test_p2_2_cloud_preview_id_refuses_free_text(self) -> None:
         charges = _november_charges()
         dest = ModelDestination(kind="cloud", label="Example Cloud Model")
