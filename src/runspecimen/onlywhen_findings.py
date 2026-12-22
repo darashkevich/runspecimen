@@ -331,6 +331,9 @@ def _iso4217_case_variants_with_uppercase(code: str) -> tuple[str, ...]:
 _ALIAS_CURRENCY_CODES_ALT = "(?:{})".format(
     "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
 )
+_ALIAS_CURRENCY_CODES_UPPER = "(?:{})".format(
+    "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
+)
 _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
     "|".join(
         re.escape(variant)
@@ -350,8 +353,14 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # ``(?-i:…)`` keeps variant spelling case-sensitive under IGNORECASE.
     rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
+    # Suffix: digit then ISO. Classic non-alnum boundary keeps ``1 Euro Shop`` /
+    # ``Euronics`` intact; uppercase ISO + trailing letters catches
+    # ``999USDMonthly`` without matching title-case ``Euro``.
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
-    rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
+    rf"(?:"
+    rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
+    rf"(?-i:{_ALIAS_CURRENCY_CODES_UPPER})(?=[A-Za-z])"
+    rf")"
     rf")",
     re.IGNORECASE,
 )
@@ -443,6 +452,37 @@ _SAVE_CLAIM_WORDS: frozenset[str] = frozenset(
         "savings",
         "saved",
         "saves",
+    }
+)
+# Alias-only claim stems (exact tokens + longer-stem substrings / skeletons).
+# Closes independent save / guarantee / subscription / cancel wording on every
+# builder path; ``Savings Bank`` is intentionally refused.
+_ALIAS_CLAIM_STEMS_EXACT: frozenset[str] = frozenset(
+    _SAVE_CLAIM_WORDS
+    | {
+        "guarantee",
+        "guaranteed",
+        "guarantees",
+        "guaranteeing",
+        "subscription",
+        "subscriptions",
+        "cancel",
+        "cancels",
+        "canceled",
+        "cancelled",
+        "cancellable",
+        "cancelable",
+        "cancellation",
+        "cancellations",
+    }
+)
+_ALIAS_CLAIM_STEMS_SUBSTR: frozenset[str] = frozenset(
+    {
+        "savings",
+        "saving",
+        "guarantee",
+        "subscription",
+        "cancel",
     }
 )
 
@@ -1085,7 +1125,7 @@ def _assert_finding_arithmetic_invariant(
             raise OnlyWhenFindingError(
                 f"calculation.steps[{index}] note amount must be None or "
                 "equal finding.amount, result_amount, or a cited evidence "
-                f"amount (got {_decimal_str(step.amount)})"
+                "amount"
             )
 
     addend_sum = Decimal("0.00")
@@ -1112,8 +1152,7 @@ def _assert_finding_arithmetic_invariant(
             if step.amount != expected_amount:
                 raise OnlyWhenFindingError(
                     f"calculation addend amount for {rid!r} must equal cited "
-                    f"evidence amount (got {_decimal_str(step.amount)} != "
-                    f"{_decimal_str(expected_amount)})"
+                    "evidence amount"
                 )
             addend_sum += step.amount
         if len(addend_ids) != len(set(addend_ids)):
@@ -1130,13 +1169,11 @@ def _assert_finding_arithmetic_invariant(
     def _assert_target(target: Decimal, *, label: str) -> None:
         if target != cited_sum:
             raise OnlyWhenFindingError(
-                f"{label} must equal the sum of cited evidence amounts "
-                f"(got {_decimal_str(target)} != {_decimal_str(cited_sum)})"
+                f"{label} must equal the sum of cited evidence amounts"
             )
         if addend_steps and target != addend_sum:
             raise OnlyWhenFindingError(
-                f"{label} must equal the sum of addend amounts "
-                f"(got {_decimal_str(target)} != {_decimal_str(addend_sum)})"
+                f"{label} must equal the sum of addend amounts"
             )
         for index, step in enumerate(calculation.steps):
             if step.op != _CALC_OP_SUM:
@@ -1144,8 +1181,7 @@ def _assert_finding_arithmetic_invariant(
             if step.amount is not None and step.amount != target:
                 raise OnlyWhenFindingError(
                     f"calculation.steps[{index}] sum amount must equal "
-                    f"{label} (got {_decimal_str(step.amount)} != "
-                    f"{_decimal_str(target)})"
+                    f"{label}"
                 )
             if step.row_ids and step.amount is not None:
                 # Unique cited rows must actually sum to the step amount
@@ -1168,9 +1204,7 @@ def _assert_finding_arithmetic_invariant(
             )
         if finding.amount != calculation.result_amount:
             raise OnlyWhenFindingError(
-                "finding.amount must equal calculation.result_amount "
-                f"(got {_decimal_str(finding.amount)} != "
-                f"{_decimal_str(calculation.result_amount)})"
+                "finding.amount must equal calculation.result_amount"
             )
         _assert_target(finding.amount, label="finding.amount")
         if not addend_steps and not sum_steps:
@@ -1194,9 +1228,7 @@ def _assert_finding_arithmetic_invariant(
             if step.amount is not None and step.amount != cited_sum:
                 raise OnlyWhenFindingError(
                     f"calculation.steps[{index}] sum amount must equal "
-                    "the sum of cited evidence amounts "
-                    f"(got {_decimal_str(step.amount)} != "
-                    f"{_decimal_str(cited_sum)})"
+                    "the sum of cited evidence amounts"
                 )
             # Same under-cite gate as ``_assert_target`` (amount-less path).
             if step.row_ids and step.amount is not None:
@@ -4075,12 +4107,14 @@ def _merchant_alias_is_gap_inert(alias: str) -> bool:
         return True
     if len(alias_nfkc) < 2:
         return True
+    # Id surfaces (``Invoice #365``) before the digit short-circuit so digits
+    # inside invoice/order aliases stay unmaskable residual digits.
+    if _merchant_alias_has_id_surface(alias_nfkc):
+        return True
     if any(ch.isdigit() for ch in alias_nfkc):
         return False
     folded = alias_nfkc.casefold()
     if folded in _MERCHANT_MATCH_STOPWORDS:
-        return True
-    if _merchant_alias_has_id_surface(alias_nfkc):
         return True
     tokens = _prose_letter_tokens(alias_nfkc)
     if not tokens:
@@ -5761,7 +5795,8 @@ def _assert_count_templates_bound(
         start, end = match.start(), match.end()
         if any(ch in ".," for ch in body):
             continue
-        if not (1 <= len(body) <= 2) or body[0] == "0":
+        # Any digit length (``100 charges`` must refuse like ``99 charges``).
+        if not body.isdigit() or body[0] == "0":
             continue
         noun = _next_letter_word(nfkc, end)
         if noun is None:
@@ -6897,17 +6932,48 @@ def _text_has_savings_guarantee_cooccurrence(text: str) -> Optional[str]:
     """Refuse promissory + save stems in either order / with intervening words.
 
     Letter-token co-occurrence (not contiguous skeleton) so
-    ``100% savings guaranteed`` and ``we guarantee your savings`` refuse while
-    ``Savings Bank`` (save stem only) stays intact.
+    ``100% savings guaranteed`` and ``we guarantee your savings`` refuse.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     words = [word for word, _start, _end in _prose_letter_tokens(nfkc)]
-    has_promissory = any(word in _PROMISSORY_CLAIM_WORDS for word in words)
-    has_save = any(word in _SAVE_CLAIM_WORDS for word in words)
+    has_promissory = any(
+        word in _PROMISSORY_CLAIM_WORDS
+        or any(stem in word for stem in ("guarantee", "promised", "verified", "proven"))
+        for word in words
+    )
+    has_save = any(
+        word in _SAVE_CLAIM_WORDS
+        or "savings" in word
+        or "saving" in word
+        or word.startswith("save")
+        for word in words
+    )
     if has_promissory and has_save:
         return "savings guarantee claim"
     if any(_glued_token_has_promissory_and_save(word) for word in words):
         return "savings guarantee claim"
+    return None
+
+
+def _alias_has_disallowed_claim_wording(text: str) -> Optional[str]:
+    """Refuse save/guarantee/subscription/cancel wording in merchant aliases.
+
+    Matches exact tokens, glued hosts (``WeGuarantee``), and digit-stripped
+    skeletons so punctuation/case cannot smuggle independent claims.
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    words = [word for word, _start, _end in _prose_letter_tokens(nfkc)]
+    for word in words:
+        if word in _ALIAS_CLAIM_STEMS_EXACT:
+            return word
+        for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
+            if stem in word:
+                return stem
+    skeleton = claim_text_skeleton(nfkc)
+    digit_free = "".join(ch for ch in skeleton if not ch.isdigit())
+    for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
+        if stem in digit_free:
+            return stem
     return None
 
 
@@ -7310,14 +7376,11 @@ def assert_evidence_bound(
 
         if cite.source_relpath != expected_source:
             raise OnlyWhenFindingError(
-                f"evidence source_relpath mismatch for {cite.row_id}: "
-                f"cited {cite.source_relpath!r} != actual {expected_source!r}"
+                f"evidence source_relpath mismatch for {cite.row_id}"
             )
         if _quantize_money(cite.amount) != expected_amount:
             raise OnlyWhenFindingError(
-                f"evidence amount mismatch for {cite.row_id}: "
-                f"cited {_decimal_str(cite.amount)} != "
-                f"actual {_decimal_str(expected_amount)}"
+                f"evidence amount mismatch for {cite.row_id}"
             )
         if cite.currency.upper() != expected_currency:
             raise OnlyWhenFindingError(
@@ -7494,13 +7557,13 @@ def _normalize_summary_template_surface(text: str) -> str:
 def _assert_merchant_alias_safe(alias: Any) -> str:
     """Refuse merchant aliases that can forge claim-template surfaces.
 
-    Exact-match claim templates make ``total`` / ``savings`` / ``()+:=``
-    tokens safe as merchant text (owner-decided ACCEPTs include
-    ``Total Foods`` / ``A+ Cleaners`` / ``Café (Lisboa)``). ``;`` remains
-    banned because summary templates use it as a clause separator
-    (``…; top merchant {alias}``). Under template-only claims, aliases also
-    refuse sentence boundaries (``. ``), collapsed forbidden phrases, and
-    banned claim skeletons so they cannot carry independent prose claims.
+    Exact-match claim templates make ``total`` / ``()+:=`` tokens safe as
+    merchant text (owner-decided ACCEPTs include ``Total Foods`` /
+    ``A+ Cleaners`` / ``Café (Lisboa)``). ``;`` remains banned because summary
+    templates use it as a clause separator (``…; top merchant {alias}``).
+    Under template-only claims, aliases also refuse sentence boundaries
+    (``. ``), save/guarantee/subscription/cancel wording, invoice/id
+    surfaces, banned claim skeletons, and money surfaces.
     """
     if not isinstance(alias, str) or not alias:
         raise OnlyWhenFindingError("merchant alias is invalid")
@@ -7528,6 +7591,14 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
             raise OnlyWhenFindingError(
                 "merchant alias contains disallowed template text"
             )
+    if _merchant_alias_has_id_surface(nfkc):
+        raise OnlyWhenFindingError(
+            "merchant alias contains disallowed id surface"
+        )
+    if _alias_has_disallowed_claim_wording(nfkc) is not None:
+        raise OnlyWhenFindingError(
+            "merchant alias contains disallowed claim text"
+        )
     if _text_has_forbidden_phrase(nfkc) is not None:
         raise OnlyWhenFindingError(
             "merchant alias contains disallowed claim text"
@@ -7589,15 +7660,25 @@ def _summary_cited_rows_noun_phrase(count: int) -> str:
 
 
 def _summary_top_merchant_alias(evidence: Sequence[EvidenceCitation]) -> str:
-    """Merchant with the largest cited amount; earliest cite wins ties."""
-    top = evidence[0]
-    top_amount = _quantize_money(top.amount)
-    for cite in evidence[1:]:
-        amount = _quantize_money(cite.amount)
-        if amount > top_amount:
-            top = cite
-            top_amount = amount
-    return top.merchant_alias
+    """Merchant with the largest summed cited amount; earliest cite wins ties."""
+    totals: dict[str, Decimal] = {}
+    first_alias: dict[str, str] = {}
+    order: list[str] = []
+    for cite in evidence:
+        key = _normalize_merchant_key(cite.merchant_alias)
+        if key not in totals:
+            totals[key] = Decimal("0.00")
+            first_alias[key] = cite.merchant_alias
+            order.append(key)
+        totals[key] += _quantize_money(cite.amount)
+    best_key = order[0]
+    best_total = totals[best_key]
+    for key in order[1:]:
+        amount = totals[key]
+        if amount > best_total:
+            best_key = key
+            best_total = amount
+    return first_alias[best_key]
 
 
 def _summary_shared_month_name(evidence: Sequence[EvidenceCitation]) -> str:
