@@ -319,23 +319,36 @@ KNOWN_ISO4217_CODES: frozenset[str] = frozenset(
 _ALIAS_CURRENCY_CODES_ALT = "(?:{})".format(
     "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
 )
-# Uppercase-only alt for camelCase arms (``PaidCAD`` / ``xEUR``); case-sensitive
-# so ``Coiffeur 24`` (lowercase ``eur`` suffix) is not false-refused.
+# Case-sensitive ISO alts for letter-prefixed arms (``(?-i:…)``) so lowercase
+# suffixes like ``Coiffeur 24`` are not false-refused.
 _ALIAS_CURRENCY_CODES_UPPER = "(?:{})".format(
     "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
 )
+_ALIAS_CURRENCY_CODES_TITLE = "(?:{})".format(
+    "|".join(
+        re.escape(code[0] + code[1:].lower())
+        for code in sorted(KNOWN_ISO4217_CODES)
+    )
+)
+# Bounded any-non-alnum sep (symbol arms / legacy suffix width).
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
+# Unbounded common separators for letter-prefixed ISO↔amount (``PaidCAD----999``).
+_ALIAS_CURRENCY_LETTER_SEP = r"[\s\-_.:/]+"
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
-    rf"(?:\d|{_ALIAS_CURRENCY_SEP}\d)|"
-    # camelCase: lowercase letter + UPPERCASE ISO + digit or sep+digit
-    # (``PaidCAD999``, ``PaidCAD 999`` / ``PaidCAD-999`` / ``xEUR 30`` /
-    # ``ShopEUR 12``). ``(?-i:…)`` keeps the lookbehind/code case-sensitive
-    # under the pattern-wide IGNORECASE flag so ``Coiffeur 24`` stays intact.
-    rf"(?-i:(?<=[a-z]){_ALIAS_CURRENCY_CODES_UPPER})"
-    rf"(?:\d|{_ALIAS_CURRENCY_SEP}\d)|"
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}"
+    rf"(?:\d|{_ALIAS_CURRENCY_LETTER_SEP}\d)|"
+    # Letter + UPPERCASE ISO + digit or unbounded sep+digit (``PaidCAD999``,
+    # ``PAIDCAD 999`` / ``XEUR 30`` / ``PaidCAD----999``). Lookbehind is any
+    # letter so ALLCAPS hosts match; code stays case-sensitive uppercase.
+    rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_UPPER})"
+    rf"(?:\d|{_ALIAS_CURRENCY_LETTER_SEP}\d)|"
+    # Lowercase letter + Title-case ISO (``PaidCad 999`` / ``ShopEur 12``).
+    rf"(?-i:(?<=[a-z]){_ALIAS_CURRENCY_CODES_TITLE})"
+    rf"(?:\d|{_ALIAS_CURRENCY_LETTER_SEP}\d)|"
+    # Suffix: digit body then optional unbounded sep then ISO (``12EUR``,
+    # ``12----EUR``). Sep is optional so empty-sep glued forms still match.
+    rf"\d+(?:[.,]\d+)*(?:{_ALIAS_CURRENCY_LETTER_SEP})?"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])"
     rf")",
     re.IGNORECASE,

@@ -8757,7 +8757,7 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                 self.assertEqual(cite.merchant_alias, alias)
 
     def test_p2_alias_glued_currency_after_letters_refused(self) -> None:
-        """P2-2 / P2-A: letter+ISO with glued or sep digits must refuse."""
+        """P2-2 / P2-A / P2-1 / P3-2: letter+ISO amounts must refuse."""
         for alias in (
             "PaidCAD999",
             "PaidEUR30",
@@ -8768,6 +8768,15 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
             "PaidCAD_999",
             "xEUR 30",
             "ShopEUR 12",
+            # ALLCAPS host + uppercase ISO (Cursor QA P2-1).
+            "PAIDCAD 999",
+            "XEUR 30",
+            "SHOPEUR 12",
+            "ACMECAD 12",
+            # Title-case ISO / long separators (Cursor QA P3-2).
+            "PaidCad 999",
+            "ShopEur 12",
+            "PaidCAD----999",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
