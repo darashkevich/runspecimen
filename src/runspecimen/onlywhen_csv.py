@@ -26,7 +26,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, Union
 
 from runspecimen.errors import RunSpecimenError
 from runspecimen.onlywhen_snapshots import (
@@ -206,7 +206,7 @@ class CurrencyTotal:
     """Sum for one currency, with confidence flag."""
 
     currency: str
-    amount: Decimal | None
+    amount: Optional[Decimal]
     confident: bool
     warnings: tuple[CsvWarning, ...]
 
@@ -268,7 +268,7 @@ class FixturePackAnalysis:
     schema_version: int
     charges: ChargesAnalysis
     monthly: MonthlyTotalsAnalysis
-    november_sum_eur: Decimal | None
+    november_sum_eur: Optional[Decimal]
     november_confident: bool
     history_matches_handoff: bool
     november_matches_monthly: bool
@@ -360,7 +360,7 @@ def _is_formula_like(raw: str) -> bool:
 
 def parse_amount_token(
     raw: str, *, row_id: str, label: str = "amount"
-) -> tuple[Decimal | None, tuple[CsvWarning, ...]]:
+) -> tuple[Optional[Decimal], tuple[CsvWarning, ...]]:
     """Parse one amount cell; emit locale / unsupported warnings.
 
     Dot-decimal forms parse confidently. Comma-decimal locale forms are
@@ -488,7 +488,7 @@ def warn_locale_amount_rows(
 def warn_mixed_currency_without_fx(
     currencies: Sequence[str],
     *,
-    fx_table: Mapping[str, Decimal] | None,
+    fx_table: Optional[Mapping[str, Decimal]],
 ) -> tuple[CsvWarning, ...]:
     """Hook: more than one currency and no FX table → visible warning."""
     unique = tuple(sorted({c.upper() for c in currencies if c}))
@@ -524,7 +524,7 @@ def warn_formula_like_cells(
 def sum_charge_amounts(
     rows: Sequence[ChargeRow],
     *,
-    fx_table: Mapping[str, Decimal] | None = None,
+    fx_table: Optional[Mapping[str, Decimal]] = None,
 ) -> CurrencyTotal:
     """Sum charge amounts with fail-closed mixed-currency behavior.
 
@@ -579,7 +579,7 @@ def sum_charge_amounts(
 
 def _parse_charge_dict(
     raw: Mapping[str, str], *, index: int
-) -> tuple[ChargeRow | None, tuple[CsvWarning, ...]]:
+) -> tuple[Optional[ChargeRow], tuple[CsvWarning, ...]]:
     row_id = f"charge-{index + 1}"
     date = _clip_cell(raw.get("date", ""), label="date").strip()
     merchant = _clip_cell(
@@ -619,7 +619,7 @@ def analyze_charges_csv_text(
     text: str,
     *,
     schema_version: int = CURRENT_CSV_SCHEMA_VERSION,
-    fx_table: Mapping[str, Decimal] | None = None,
+    fx_table: Optional[Mapping[str, Decimal]] = None,
 ) -> ChargesAnalysis:
     """Parse charge CSV text; compute totals and run warning hooks.
 
@@ -703,7 +703,7 @@ def analyze_monthly_totals_csv_text(
     text: str,
     *,
     schema_version: int = CURRENT_CSV_SCHEMA_VERSION,
-    fx_table: Mapping[str, Decimal] | None = None,
+    fx_table: Optional[Mapping[str, Decimal]] = None,
 ) -> MonthlyTotalsAnalysis:
     """Parse monthly-totals CSV; expose Jun–Nov history vector.
 
@@ -820,7 +820,7 @@ def decode_csv_bytes(data: bytes) -> str:
 
 
 def load_csv_text_nofollow(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     relpath: str,
     *,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
@@ -836,12 +836,12 @@ def load_csv_text_nofollow(
 
 
 def analyze_fixture_pack(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     *,
     november_relpath: str = DEFAULT_NOVEMBER_CHARGES_RELPATH,
     monthly_relpath: str = DEFAULT_MONTHLY_TOTALS_RELPATH,
     schema_version: int = CURRENT_CSV_SCHEMA_VERSION,
-    fx_table: Mapping[str, Decimal] | None = None,
+    fx_table: Optional[Mapping[str, Decimal]] = None,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> FixturePackAnalysis:
     """Load + analyze the synthetic fixture pack via nofollow reads."""
@@ -891,7 +891,9 @@ def analyze_fixture_pack(
     )
 
 
-def handoff_november_sum_matches(analysis: ChargesAnalysis | FixturePackAnalysis) -> bool:
+def handoff_november_sum_matches(
+    analysis: Union[ChargesAnalysis, FixturePackAnalysis],
+) -> bool:
     """True when November rows confidently total the handoff €39.00."""
     if isinstance(analysis, FixturePackAnalysis):
         return (
@@ -904,7 +906,9 @@ def handoff_november_sum_matches(analysis: ChargesAnalysis | FixturePackAnalysis
     )
 
 
-def handoff_history_matches(analysis: MonthlyTotalsAnalysis | FixturePackAnalysis) -> bool:
+def handoff_history_matches(
+    analysis: Union[MonthlyTotalsAnalysis, FixturePackAnalysis],
+) -> bool:
     """True when history vector matches the handoff Jun–Nov series."""
     if isinstance(analysis, FixturePackAnalysis):
         return analysis.history_matches_handoff
