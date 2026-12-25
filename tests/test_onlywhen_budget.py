@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -1484,8 +1485,9 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 break
         else:
             raw["calculation"]["steps"][0]["amount"] = "1.00"
-        # Confirm the findings gate still refuses the mismatch. Prefer
-        # amount-free wording (#130); tolerate legacy amount-bearing text.
+        # Confirm the findings gate still refuses the mismatch with
+        # amount-free wording (#130): addend + cited evidence amount, no
+        # arithmetic literals echoed in the probe message.
         try:
             _ffd(raw)
         except OnlyWhenFindingError as probe:
@@ -1494,6 +1496,10 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             raise AssertionError("expected OnlyWhenFindingError from mismatch JSON")
         if "addend" not in probe_msg or "cited evidence amount" not in probe_msg:
             raise AssertionError(f"expected addend mismatch probe, got {probe_msg!r}")
+        if re.search(r"\d+\.\d{2}", probe_msg):
+            raise AssertionError(
+                f"expected amount-free mismatch probe, got {probe_msg!r}"
+            )
         return raw
 
     def test_p2a_alt_charges_source_not_operator_selected(self) -> None:
@@ -2771,6 +2777,96 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         typing.get_type_hints(budget_mod.build_proposal_card)
         typing.get_type_hints(budget_mod.proposal_card_from_dict)
         typing.get_type_hints(budget_mod._assert_budget_visible_text)
+
+    def test_p2_budget_notes_refuse_full_iso_money_arms(self) -> None:
+        # Cursor QA P2: notes/labels must reuse #130 full ISO currency-adjacent
+        # gates (not a ≤3-sep subset). Letter+ISO / glued digit+ISO+letters refuse.
+        for money in (
+            "PAIDCad 999",
+            "999usdmonthly",
+            "12EURMonthly",
+            "xEUR12",
+            "PaidCAD999",
+            "Acme: You paid 999USDMonthly",
+        ):
+            with self.subTest(notes=money):
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(money),
+                    msg=f"budget money surface missed {money!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._assert_budget_visible_text(money, "notes")
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                self.assertNotIn("999", str(ctx.exception))
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_label:
+                    budget_mod.BudgetCategory(
+                        category_id="cat-iso",
+                        label=money,
+                        limit_eur=Decimal("10.00"),
+                    )
+                self.assertRegex(str(ctx_label.exception).lower(), r"money figure")
+        # Allowed period / non-money labels stay accepted.
+        for ok in (
+            "Q4 2026 planning",
+            "Kids 2-5 activities",
+            "Budget for 2027",
+            "Room 12 rent split",
+            "Groceries",
+            "Cafés (Lisboa)",
+        ):
+            with self.subTest(accept=ok):
+                self.assertFalse(
+                    budget_mod._budget_visible_text_has_money_surface(ok),
+                    msg=f"false money hit on {ok!r}",
+                )
+                self.assertEqual(
+                    budget_mod._assert_budget_visible_text(ok, "notes"), ok
+                )
+
+    def test_p3_bind_sanitizer_strips_comma_decimal_and_glued_iso(self) -> None:
+        # Cursor QA P3-1: European comma-decimal + glued ISO forms.
+        for raw in (
+            "evidence amount mismatch: 12,00 cited",
+            "evidence amount mismatch: 12,00EUR cited",
+            "evidence amount mismatch: EUR12,00 cited",
+            "evidence amount mismatch: 12.00EUR cited",
+            "evidence amount mismatch: EUR12.00 cited",
+        ):
+            with self.subTest(raw=raw):
+                sanitized = budget_mod._sanitize_evidence_bind_error(raw)
+                self.assertNotIn("12,00", sanitized)
+                self.assertNotIn("12.00", sanitized)
+                self.assertNotIn("12,00EUR", sanitized)
+                self.assertNotIn("EUR12,00", sanitized)
+                self.assertNotIn("12.00EUR", sanitized)
+                self.assertNotIn("EUR12.00", sanitized)
+                self.assertIn("<amount>", sanitized)
+
+    def test_p3_card_finding_id_precheck_matches_require_finding_id(self) -> None:
+        # Cursor QA P3-2: card finding_id precheck must not be weaker than
+        # ``_require_finding_id`` (glued ISO+digits inside the slug).
+        for bad_id in (
+            "savedeur999",
+            "saved-999eurx",
+            "saved-eur999",
+            "saved-999.99-eur",
+            "xeur999",
+        ):
+            with self.subTest(finding_id=bad_id):
+                with self.assertRaises(OnlyWhenFindingError):
+                    _require_finding_id(bad_id)
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._assert_card_rendered_claim_skeleton(
+                        (("finding_id", bad_id), ("title", "Observation only"))
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(), r"finding_id|money"
+                )
+                self.assertNotIn("999", str(ctx.exception))
+        # Control: ordinary ids still pass the card precheck.
+        budget_mod._assert_card_rendered_claim_skeleton(
+            (("finding_id", "finding-ok"), ("title", "Observation only"))
+        )
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):

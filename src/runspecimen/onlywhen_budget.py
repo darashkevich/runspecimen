@@ -55,13 +55,13 @@ from runspecimen.onlywhen_findings import (
     serialize_finding,
 )
 from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
-    _ALIAS_CURRENCY_CODES_ALT as _BUDGET_ALIAS_CURRENCY_CODES_ALT,
-    _ALIAS_CURRENCY_SEP as _BUDGET_ALIAS_CURRENCY_SEP,
-    _ALIAS_CURRENCY_SYMBOL_CLASS as _BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS,
+    _ALIAS_CURRENCY_CODE_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE,
+    _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE,
     _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
     _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE as _BUDGET_ID_GLUED_CURRENCY_AMOUNT_RE,
     _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
     _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
+    _require_finding_id as _finding_require_finding_id,
 )
 from runspecimen.onlywhen_policy import (
     DECISION_ALLOW,
@@ -98,25 +98,12 @@ SUPPORTED_BUDGET_SCHEMA_VERSIONS = frozenset({1})
 _MAX_JSON_INT_DIGITS = 4300
 # Budget category ids are lowercase slugs (no controls / money / claim prose).
 _CATEGORY_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
-# Budget-visible currency adjacency: same ≤3 non-alnum sep as merchant aliases,
-# but trailing/leading bounds use ``(?![A-Za-z0-9])`` / ``(?<![A-Za-z0-9])`` so
-# ``12 EUR_monthly`` still counts as money (``\b`` does not, because ``_`` is
-# a word character).
-# Linear-time digit↔currency adjacency (no unanchored ``\d+(?:[.,]\d+)*``).
-# Suffix arm anchors on ``(?<=\d)`` then at most one fractional group so
-# ``"1"*n + "."`` / ``"1"*n + " EUR"`` stay O(n).
-_BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
-    rf"(?:(?<![A-Za-z0-9]){_BUDGET_ALIAS_CURRENCY_CODES_ALT}"
-    rf"{_BUDGET_ALIAS_CURRENCY_SEP}\d|"
-    rf"(?<=\d)(?:[.,]\d+)?{_BUDGET_ALIAS_CURRENCY_SEP}"
-    rf"{_BUDGET_ALIAS_CURRENCY_CODES_ALT}(?![A-Za-z0-9]))",
-    re.IGNORECASE,
-)
-_BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
-    rf"(?:[{_BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS}]{_BUDGET_ALIAS_CURRENCY_SEP}\d|"
-    rf"(?<=\d)(?:[.,]\d+)?{_BUDGET_ALIAS_CURRENCY_SEP}"
-    rf"[{_BUDGET_ALIAS_CURRENCY_SYMBOL_CLASS}])"
-)
+# Budget notes/labels reuse findings' full ISO currency↔amount gates
+# (``_ALIAS_CURRENCY_CODE_AMOUNT_RE`` / symbol / explicit money) — not a
+# ≤3-sep subset — so ``PAIDCad 999`` / ``999usdmonthly`` / ``12EURMonthly`` /
+# ``xEUR12`` refuse like merchant aliases while period notes stay intact.
+# Regexes stay linear-time (``(?<=\d)(?:[.,]\d{1,2})?…``; no nested
+# ``\d+(?:[.,]\d+)*``) so 16 384-digit notes remain < 0.1 s.
 
 SCHEMA_KIND_BUDGET_DOCUMENT = "onlywhen.budget.fixture.v1"
 SCHEMA_KIND_TYPED_BUDGET_PATCH = "onlywhen.typed_budget_patch"
@@ -342,11 +329,13 @@ def _budget_text_may_contain_money(text: str) -> bool:
 def _budget_visible_text_has_money_surface(text: str) -> bool:
     """True when *text* carries an explicit / currency-adjacent money surface.
 
-    Uses the same bounded (≤3 non-alnum separator) adjacency rules as merchant
-    aliases, with identifier-safe code bounds so ``12 EUR_monthly`` refuses.
-    Does **not** join space-separated digit groups without a currency marker,
-    so ``Q4 2026 planning`` is not treated as money. Findings-prose money
-    extraction is intentionally not used here (it space-groups).
+    Reuses findings' full ISO currency↔amount gates (any-non-alnum sep, letter+
+    ISO-with-uppercase, glued digit+ISO+letters) so budget notes/labels match
+    #130 merchant-alias refusals. Identifier-safe code bounds still catch
+    ``12 EUR_monthly``. Does **not** join space-separated digit groups without
+    a currency marker, so ``Q4 2026 planning`` is not treated as money.
+    Findings-prose money extraction is intentionally not used here (it
+    space-groups).
 
     Prefilter is linear-time so large digit-only notes stay O(n). The shared
     detector covers every known ISO code (not a EUR/USD-only subset).
@@ -1190,18 +1179,28 @@ def _assert_card_rendered_claim_skeleton(
     later title \"savings\" with ``fb-x`` between them, or the reverse order).
 
     ``finding_id`` lines additionally refuse currency-adjacent / explicit money
-    surfaces (``saved-999.99-eur``) — claim templates may contain bound money,
-    but ids must not.
+    surfaces via the same gates as ``_require_finding_id`` (including glued
+    ``savedeur999`` / ``saved-999eurx``) — claim templates may contain bound
+    money, but ids must not.
     """
     texts = [text for _field, text in lines]
     # Per-line allowlist / length / claim (amount-free mapped errors).
     line_failure: Optional[OnlyWhenBudgetError] = None
     for field, text in lines:
-        if field == "finding_id" and _budget_visible_text_has_money_surface(text):
-            line_failure = OnlyWhenBudgetError(
-                "card finding_id must not contain money figures"
-            )
-            break
+        if field == "finding_id":
+            # Align with findings ``_require_finding_id`` money/format gates so
+            # the card precheck is not a weaker layer than Finding construction.
+            try:
+                _finding_require_finding_id(text, "finding_id")
+            except OnlyWhenFindingError as exc:
+                err = str(exc).lower()
+                if "money" in err:
+                    line_failure = OnlyWhenBudgetError(
+                        "card finding_id must not contain money figures"
+                    )
+                else:
+                    line_failure = _map_card_prose_finding_error(exc)
+                break
         try:
             assert_user_visible_finding_text(text, label="card.finding_prose")
         except OnlyWhenFindingError as exc:
@@ -1327,17 +1326,18 @@ _BIND_AMOUNT_LEAK = re.compile(
     r"actual\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)",
     re.IGNORECASE,
 )
-# Exact-cent literals including glued currency (``12.00EUR`` / ``EUR12.00``).
+# Exact-cent / European comma-decimal literals including glued ISO codes
+# (``12.00EUR`` / ``EUR12.00`` / ``12,00`` / ``12,00EUR`` / ``EUR12,00``).
 _BIND_CENT_LITERAL = re.compile(
-    r"(?<![A-Za-z0-9_])(?:[A-Za-z]{3})?[+-]?\d+\.\d{2}(?:[A-Za-z]{3})?(?!\d)"
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]{3})?[+-]?\d+[.,]\d{2}(?:[A-Za-z]{3})?(?!\d)"
 )
 
 
 def _sanitize_evidence_bind_error(message: str) -> str:
-    """Omit concrete money amounts from evidence-bind errors (P2-A / P3-2)."""
+    """Omit concrete money amounts from evidence-bind errors (P2-A / P3-1)."""
     text = str(message)
     text = _BIND_AMOUNT_LEAK.sub("cited amount != actual amount", text)
-    # Defense in depth: strip exact-cent literals, including glued ISO codes.
+    # Defense in depth: strip cent / comma-decimal literals + glued ISO codes.
     text = _BIND_CENT_LITERAL.sub("<amount>", text)
     return text
 

@@ -9522,6 +9522,46 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
         serialize_finding(finding)
 
 
+class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
+    """Cursor QA P3-3: nested ``\\d+(?:[.,]\\d+)*`` must not remain in code↔amount."""
+
+    def test_p3_alias_currency_code_amount_regex_is_linear(self) -> None:
+        import time
+
+        from runspecimen.onlywhen_findings import (
+            _ALIAS_CURRENCY_CODE_AMOUNT_RE,
+        )
+
+        # Adversarial shapes that catastrophic-backtracked under nested
+        # ``\\d+(?:[.,]\\d+)*`` must stay near-linear and keep detection.
+        adversarial = (
+            (("1" * 5000) + ("." * 5000), False),
+            (("1" * 16383) + ",00", False),
+            (("1" * 16383) + ",00EUR", True),
+            (("1" * 16384) + "EUR", True),
+            ("999usdmonthly", True),
+            ("12EURMonthly", True),
+            ("PAIDCad 999", True),
+            ("xEUR12", True),
+            ("1 Euro Shop", False),
+            ("Euronics", False),
+        )
+        for text, expect_hit in adversarial:
+            with self.subTest(text=text[:24], expect_hit=expect_hit):
+                t0 = time.perf_counter()
+                hit = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text) is not None
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(hit, expect_hit)
+                self.assertLess(elapsed, 0.1)
+
+    def test_p3_alias_currency_code_amount_pattern_has_no_nested_digit_groups(self) -> None:
+        from runspecimen.onlywhen_findings import _ALIAS_CURRENCY_CODE_AMOUNT_RE
+
+        pattern = _ALIAS_CURRENCY_CODE_AMOUNT_RE.pattern
+        self.assertNotIn(r"\d+(?:[.,]\d+)*", pattern)
+        self.assertIn(r"(?<=\d)", pattern)
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)

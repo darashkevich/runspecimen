@@ -347,6 +347,8 @@ _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 # Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
 _ALIAS_CURRENCY_ANY_SEP = r"[^A-Za-z0-9]*"
+# Linear-time digit↔ISO adjacency: lookbehind + at most one ``[.,]\d{1,2}``
+# fractional group (no nested ``\d+(?:[.,]\d+)*`` backtracking).
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
@@ -359,9 +361,9 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
     # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsdMonthly`` without
     # matching spaced ``1 Euro Shop`` / ``Area 51 Eurostore``.
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])"
     rf")",
     re.IGNORECASE,
 )
