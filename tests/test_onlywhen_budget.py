@@ -63,11 +63,16 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
     rehearse_budget_patch_on_copy,
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
+    CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
     CalculationStep,
     CalculationTrace,
     FINDING_KIND_MERCHANT_OBSERVATION,
+    FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+    LABEL_ESTIMATE,
     LABEL_OBSERVATION,
+    LABEL_UNCERTAIN_MERCHANT_MATCH,
     OnlyWhenFindingError,
+    STEP_LABEL_UNCERTAIN_MERCHANT_MATCH,
     finding_from_dict,
     finding_prose_display_lines,
     findings_from_fixture_pack,
@@ -80,8 +85,10 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     serialize_finding,
     SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
     SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH,
     TITLE_TEMPLATE_MONTHLY_OBSERVED,
     TITLE_TEMPLATE_OBSERVED_TOTAL,
+    TITLE_TEMPLATE_UNCERTAIN_MATCH,
     _require_finding_id,
 )
 from runspecimen.onlywhen_schemas import (  # noqa: E402
@@ -903,6 +910,22 @@ class OnlyWhenBudgetP1SymlinkSwapTests(unittest.TestCase):
 
 
 class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
+    @staticmethod
+    def _finding_id_needs_save_free_body(finding_id: str) -> bool:
+        """True when monthly ``not a savings claim`` would co-occur with id.
+
+        #130 treats ``verified`` / ``guarantee`` / ``promised`` / ``proven`` as
+        promissory stems; pairing them with the default observation suffix
+        refuses at Finding construction. Card ordered-pair probes still need
+        constructible findings, so those ids use the uncertain templates
+        (subscription wording, no save stem).
+        """
+        folded = finding_id.casefold()
+        return any(
+            stem in folded
+            for stem in ("verified", "guarantee", "promised", "proven")
+        )
+
     def _renderer_finding(
         self,
         base,
@@ -914,6 +937,62 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
         expression: Optional[str] = None,
     ):
         """Build a finding; claim fields default to evidence-derived renderers."""
+        save_free = self._finding_id_needs_save_free_body(finding_id)
+        if save_free:
+            cite0 = base.evidence[0]
+            evidence = (cite0,)
+            title_v = (
+                title
+                if title is not None
+                else render_finding_title(TITLE_TEMPLATE_UNCERTAIN_MATCH, evidence)
+            )
+            summary_v = (
+                summary
+                if summary is not None
+                else render_finding_summary(
+                    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, evidence
+                )
+            )
+            if last_label is not None:
+                step_label = last_label
+            else:
+                step_label = STEP_LABEL_UNCERTAIN_MERCHANT_MATCH
+            expr = (
+                expression
+                if expression is not None
+                else render_finding_expression(evidence, amount=None)
+            )
+            calc = CalculationTrace(
+                expression=expr,
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label=step_label,
+                        amount=None,
+                        currency="EUR",
+                        row_ids=(),
+                    ),
+                ),
+            )
+            return make_finding(
+                finding_id=finding_id,
+                kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                title=title_v,
+                summary=summary_v,
+                currency="EUR",
+                amount=None,
+                evidence=evidence,
+                calculation=calc,
+                labels=(
+                    LABEL_UNCERTAIN_MERCHANT_MATCH,
+                    LABEL_ESTIMATE,
+                    LABEL_OBSERVATION,
+                ),
+            )
+
         title_v = (
             title
             if title is not None
@@ -1405,15 +1484,16 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 break
         else:
             raw["calculation"]["steps"][0]["amount"] = "1.00"
-        # Confirm the findings gate still emits amount-bearing text.
+        # Confirm the findings gate still refuses the mismatch. Prefer
+        # amount-free wording (#130); tolerate legacy amount-bearing text.
         try:
             _ffd(raw)
         except OnlyWhenFindingError as probe:
-            probe_msg = str(probe)
+            probe_msg = str(probe).lower()
         else:
             raise AssertionError("expected OnlyWhenFindingError from mismatch JSON")
-        if "1.00" not in probe_msg or "12.00" not in probe_msg:
-            raise AssertionError(f"expected amount-bearing probe, got {probe_msg!r}")
+        if "addend" not in probe_msg or "cited evidence amount" not in probe_msg:
+            raise AssertionError(f"expected addend mismatch probe, got {probe_msg!r}")
         return raw
 
     def test_p2a_alt_charges_source_not_operator_selected(self) -> None:
