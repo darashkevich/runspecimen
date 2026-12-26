@@ -10,8 +10,11 @@ read-only dashboard, or protected-mode coverage refusals. Agents never
 type ``APPROVE`` or pass ``--human-invoked``.
 
 Opening a proposal card never marks Activity as verified (threat-model
-T10). User-visible finding text on cards goes through
-``onlywhen_findings`` validators and canonical prose order (T13).
+T10). Green verified requires OW-M1-08 live Outcome Check sealing
+(``onlywhen_activity.verify_and_seal_budget_activity``); bare
+``OutcomeCheckSuccess`` construction is refused. User-visible finding text
+on cards goes through ``onlywhen_findings`` validators and canonical prose
+order (T13).
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import json
 import os
 import re
 import stat
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -131,20 +135,64 @@ DEFAULT_BUDGET_REHEARSAL_RELPATH = (
 APPROVAL_METHOD_LOCAL_TTY = "local_tty_approve"
 KNOWN_APPROVAL_METHODS = frozenset({APPROVAL_METHOD_LOCAL_TTY})
 
-# Minimal Activity vocabulary for this ticket. Full authorize→execute→verify
-# machine is OW-M1-08; here we only need "opened card ≠ verified".
+# Activity vocabulary (OW-M1-06 card-open + OW-M1-08 authorize/execute/verify).
+# Green verified requires a live Outcome Check seal (threat-model T10) — see
+# ``onlywhen_activity.verify_and_seal_budget_activity``. Bare
+# ``OutcomeCheckSuccess`` construction is refused.
 ACTIVITY_STATE_PROPOSED = "proposed"
 ACTIVITY_STATE_CARD_OPENED = "card_opened"
 ACTIVITY_STATE_REHEARSED = "rehearsed"
 ACTIVITY_STATE_AWAITING_AUTH = "awaiting_auth"
+ACTIVITY_STATE_AUTHORIZED = "authorized"
+ACTIVITY_STATE_EXECUTING = "executing"
+ACTIVITY_STATE_EXECUTED = "executed"
 ACTIVITY_STATE_VERIFIED = "verified"
+ACTIVITY_STATE_FAILED = "failed"
+ACTIVITY_STATE_OUTCOME_UNKNOWN = "outcome_unknown"
+ACTIVITY_STATE_REJECTED = "rejected"
+ACTIVITY_STATE_EXPIRED = "expired"
+ACTIVITY_STATE_REVOKED = "revoked"
+ACTIVITY_STATE_CONFLICTED = "conflicted"
 ACTIVITY_STATES = frozenset(
     {
         ACTIVITY_STATE_PROPOSED,
         ACTIVITY_STATE_CARD_OPENED,
         ACTIVITY_STATE_REHEARSED,
         ACTIVITY_STATE_AWAITING_AUTH,
+        ACTIVITY_STATE_AUTHORIZED,
+        ACTIVITY_STATE_EXECUTING,
+        ACTIVITY_STATE_EXECUTED,
         ACTIVITY_STATE_VERIFIED,
+        ACTIVITY_STATE_FAILED,
+        ACTIVITY_STATE_OUTCOME_UNKNOWN,
+        ACTIVITY_STATE_REJECTED,
+        ACTIVITY_STATE_EXPIRED,
+        ACTIVITY_STATE_REVOKED,
+        ACTIVITY_STATE_CONFLICTED,
+    }
+)
+# Authorize vs execute vs verify (distinct; green only after live verify).
+ACTIVITY_AUTHORIZE_STATES = frozenset(
+    {
+        ACTIVITY_STATE_AWAITING_AUTH,
+        ACTIVITY_STATE_AUTHORIZED,
+    }
+)
+ACTIVITY_EXECUTE_STATES = frozenset(
+    {
+        ACTIVITY_STATE_EXECUTING,
+        ACTIVITY_STATE_EXECUTED,
+    }
+)
+ACTIVITY_VERIFY_STATES = frozenset({ACTIVITY_STATE_VERIFIED})
+ACTIVITY_TERMINAL_FAILURE_STATES = frozenset(
+    {
+        ACTIVITY_STATE_FAILED,
+        ACTIVITY_STATE_OUTCOME_UNKNOWN,
+        ACTIVITY_STATE_REJECTED,
+        ACTIVITY_STATE_EXPIRED,
+        ACTIVITY_STATE_REVOKED,
+        ACTIVITY_STATE_CONFLICTED,
     }
 )
 
@@ -185,70 +233,222 @@ _PATCH_FIELDS = frozenset(
     }
 )
 
-def _install_outcome_check_seal() -> tuple[
+def _install_outcome_check_auth() -> tuple[
+    Callable[[], object],
+    Callable[[object], object],
+    Callable[[object], bool],
     Callable[["OutcomeCheckSuccess"], object],
-    Callable[[object, str, int], bool],
+    Callable[..., bool],
 ]:
-    """Mint/verify verified-Activity seals without an importable marker (T10).
+    """Mint/verify live Outcome Check tokens and verified-Activity seals (T10).
 
-    Auth metadata lives in a per-process closure registry keyed by seal
-    identity. Importing module-private names is not enough to forge
-    ``state=verified``. Same-process residual: a caller that can inspect
-    this function's ``__closure__`` cells (or otherwise mutate process
-    memory) can still plant a registry entry — accepted residual. The
-    public ``OutcomeCheckSuccess`` mint remains the M1-07/08 residual.
+    Auth metadata lives in per-process closure registries keyed by token/seal
+    identity. There are **no** importable shared markers: importing former
+    names (``_OUTCOME_SEAL_MARKER``, ``_LIVE_OUTCOME_MARKER``, a seal
+    dataclass) cannot forge a live ``OutcomeCheckSuccess`` or a sealed
+    ``ActivityView``.
+
+    Live tokens require a one-shot ``live verify grant``.
+    ``issue_live_verify_grant`` refuses unless its immediate caller is
+    ``verify_and_seal_budget_activity`` in ``onlywhen_activity`` (call-stack
+    gate). That public path places the grant call after engine verify +
+    pre-mint dirfd re-check; this helper does not re-run verify. Mint
+    helpers with invented digests or out-of-band grants cannot register a
+    verified view.
+
+    Same-process residual: a caller that can inspect this function's
+    ``__closure__`` cells, forge frames, or otherwise mutate process memory
+    can still plant a registry entry — accepted residual.
     """
     import weakref
 
-    registry: weakref.WeakKeyDictionary[object, tuple[str, str, int]] = (
+    # One-shot grants; issuance is call-stack gated (see issue_live_verify_grant).
+    live_grants: weakref.WeakKeyDictionary[object, bool] = (
         weakref.WeakKeyDictionary()
     )
+    # Live-mint tokens for OutcomeCheckSuccess (OW-M1-08 gate).
+    live_tokens: weakref.WeakKeyDictionary[object, bool] = (
+        weakref.WeakKeyDictionary()
+    )
+    # Seal meta: proposal_id, verify_receipt_sha256, contract_version,
+    # promote_completed_event_hash, contract_hash, campaign_id, run_id, live.
+    SealMeta = tuple[str, str, int, str, str, str, str, bool]
+    seal_registry: weakref.WeakKeyDictionary[object, SealMeta] = (
+        weakref.WeakKeyDictionary()
+    )
+
+    class _LiveVerifyGrant:
+        __slots__ = ("__weakref__",)
+
+    class _LiveOutcomeToken:
+        __slots__ = ("__weakref__",)
 
     class _OutcomeCheckSeal:
         __slots__ = ("__weakref__",)
 
-    def mint(result: OutcomeCheckSuccess) -> object:
+    def issue_live_verify_grant() -> object:
+        """Issue a one-shot grant under a call-stack gate.
+
+        Refuses unless the immediate caller is
+        ``verify_and_seal_budget_activity`` defined in ``onlywhen_activity``
+        (name + source filename). That path issues the grant only after live
+        verify + pre-mint re-check; this helper does not re-check those
+        conditions itself. Same-named impostors in other files are refused.
+        """
+        try:
+            caller = sys._getframe(1)
+        except ValueError as exc:
+            raise OnlyWhenBudgetError(
+                "live verify grant may only be issued from "
+                "verify_and_seal_budget_activity"
+            ) from exc
+        caller_name = caller.f_code.co_name
+        caller_file = caller.f_code.co_filename.replace("\\", "/")
+        if (
+            caller_name != "verify_and_seal_budget_activity"
+            or not caller_file.endswith("/onlywhen_activity.py")
+        ):
+            raise OnlyWhenBudgetError(
+                "live verify grant may only be issued from "
+                "verify_and_seal_budget_activity"
+            )
+        grant = _LiveVerifyGrant()
+        live_grants[grant] = True
+        return grant
+
+    def mint_live_token(grant: object) -> object:
+        """Consume a live verify grant into a live OutcomeCheckSuccess token."""
+        if grant is None or not isinstance(grant, _LiveVerifyGrant):
+            raise OnlyWhenBudgetError(
+                "OutcomeCheckSuccess mint requires a live verify grant from "
+                "verify_and_seal_budget_activity; invented digests refused"
+            )
+        try:
+            granted = live_grants.pop(grant, None)
+        except TypeError:
+            granted = None
+        if granted is not True:
+            raise OnlyWhenBudgetError(
+                "OutcomeCheckSuccess mint requires a live verify grant from "
+                "verify_and_seal_budget_activity; invented digests refused"
+            )
+        token = _LiveOutcomeToken()
+        live_tokens[token] = True
+        return token
+
+    def live_token_valid(token: object) -> bool:
+        if token is None or not isinstance(token, _LiveOutcomeToken):
+            return False
+        try:
+            return live_tokens.get(token) is True
+        except TypeError:
+            return False
+
+    def mint_seal(result: OutcomeCheckSuccess) -> object:
         if not isinstance(result, OutcomeCheckSuccess):
             raise OnlyWhenBudgetError(
                 "outcome seal requires an OutcomeCheckSuccess result object"
             )
+        if not live_token_valid(getattr(result, "_live_token", None)):
+            raise OnlyWhenBudgetError(
+                "outcome seal requires a live Outcome Check mint "
+                "(verify_and_seal_budget_activity); bare OutcomeCheckSuccess "
+                "refused"
+            )
         seal = _OutcomeCheckSeal()
-        registry[seal] = (
+        seal_registry[seal] = (
             result.proposal_id,
             result.verify_receipt_sha256,
             result.contract_version,
+            result.promote_completed_event_hash,
+            result.contract_hash,
+            result.campaign_id,
+            result.run_id,
+            True,  # live mint (rehearsal never seals verified)
         )
         return seal
 
-    def matches(seal: object, proposal_id: str, contract_version: int) -> bool:
+    def seal_matches(
+        seal: object,
+        *,
+        proposal_id: str,
+        contract_version: int,
+        verify_receipt_sha256: Optional[str],
+        promote_completed_event_hash: Optional[str],
+        contract_hash: Optional[str],
+        campaign_id: Optional[str],
+        run_id: Optional[str],
+        require_live: bool = True,
+    ) -> bool:
         if seal is None or not isinstance(seal, _OutcomeCheckSeal):
             return False
         try:
-            meta = registry.get(seal)
+            meta = seal_registry.get(seal)
         except TypeError:
             # Non-weakrefable impostors fail closed.
             return False
         if meta is None:
             return False
-        sealed_proposal_id, _digest, sealed_contract_version = meta
+        (
+            sealed_proposal_id,
+            sealed_digest,
+            sealed_contract_version,
+            sealed_promote,
+            sealed_contract_hash,
+            sealed_campaign_id,
+            sealed_run_id,
+            sealed_live,
+        ) = meta
+        if require_live and not sealed_live:
+            return False
         return (
             sealed_proposal_id == proposal_id
             and sealed_contract_version == contract_version
+            and sealed_digest == verify_receipt_sha256
+            and sealed_promote == promote_completed_event_hash
+            and sealed_contract_hash == contract_hash
+            and sealed_campaign_id == campaign_id
+            and sealed_run_id == run_id
         )
 
-    return mint, matches
+    return (
+        issue_live_verify_grant,
+        mint_live_token,
+        live_token_valid,
+        mint_seal,
+        seal_matches,
+    )
 
 
-_seal_outcome_check_success, _outcome_seal_matches = _install_outcome_check_seal()
+(
+    _issue_live_verify_grant,
+    _mint_live_outcome_token,
+    _live_outcome_token_valid,
+    _seal_outcome_check_success,
+    _outcome_seal_matches,
+) = _install_outcome_check_auth()
 
 
 __all__ = [
+    "ACTIVITY_AUTHORIZE_STATES",
+    "ACTIVITY_EXECUTE_STATES",
+    "ACTIVITY_STATE_AUTHORIZED",
     "ACTIVITY_STATE_AWAITING_AUTH",
     "ACTIVITY_STATE_CARD_OPENED",
+    "ACTIVITY_STATE_CONFLICTED",
+    "ACTIVITY_STATE_EXECUTED",
+    "ACTIVITY_STATE_EXECUTING",
+    "ACTIVITY_STATE_EXPIRED",
+    "ACTIVITY_STATE_FAILED",
+    "ACTIVITY_STATE_OUTCOME_UNKNOWN",
     "ACTIVITY_STATE_PROPOSED",
     "ACTIVITY_STATE_REHEARSED",
+    "ACTIVITY_STATE_REJECTED",
+    "ACTIVITY_STATE_REVOKED",
     "ACTIVITY_STATE_VERIFIED",
     "ACTIVITY_STATES",
+    "ACTIVITY_TERMINAL_FAILURE_STATES",
+    "ACTIVITY_VERIFY_STATES",
     "APPROVAL_METHOD_LOCAL_TTY",
     "CURRENT_BUDGET_SCHEMA_VERSION",
     "DEFAULT_BUDGET_AFTER_RELPATH",
@@ -262,7 +462,6 @@ __all__ = [
     "HANDOFF_LIMIT_EUR_BEFORE",
     "KNOWN_APPROVAL_METHODS",
     "OnlyWhenBudgetError",
-    "OutcomeCheckSuccess",
     "ProposalCard",
     "ProposalCardEvidence",
     "REHEARSAL_LABEL_NON_AUTHORITATIVE",
@@ -278,7 +477,7 @@ __all__ = [
     "BudgetDocument",
     "ActivityView",
     "activity_state_is_verified",
-    "activity_view_from_outcome_check_success",
+    "activity_view_from_dict",
     "apply_typed_budget_patch",
     "assert_proposal_matches_patch",
     "budget_documents_financially_equal",
@@ -851,14 +1050,35 @@ class ProposalCard:
         }
 
 
+_ACTIVITY_VIEW_FIELDS = frozenset(
+    {
+        "schema_kind",
+        "schema_version",
+        "proposal_id",
+        "state",
+        "verified",
+        "card_opened",
+        "needs_reconciliation",
+        "contract_version",
+        "contract_hash",
+        "campaign_id",
+        "run_id",
+        "verify_receipt_sha256",
+        "promote_completed_event_hash",
+    }
+)
+
+
 @dataclass(frozen=True)
 class ActivityView:
-    """Minimal Activity surface for proposal-card open semantics (not verified).
+    """Activity surface: authorize / execute / verify (and terminal failures).
 
     ``state=verified`` / ``verified=True`` is sealed: construction and
-    ``dataclasses.replace`` require a seal minted only by
-    ``activity_view_from_outcome_check_success`` (closure registry; importing
-    module-private names is not enough to forge).
+    ``dataclasses.replace`` require a seal minted only from a **live** Outcome
+    Check (``onlywhen_activity.verify_and_seal_budget_activity``) via a
+    per-process closure registry. Importing module-private names is not
+    enough to forge; inventing an ``OutcomeCheckSuccess`` digest cannot
+    either (threat-model T10).
     """
 
     schema_version: int
@@ -867,6 +1087,13 @@ class ActivityView:
     verified: bool
     card_opened: bool
     contract_version: int
+    # OW-M1-08 Outcome Check fields (keep #136; parent ActivityView is minimal).
+    needs_reconciliation: bool = False
+    contract_hash: Optional[str] = None
+    campaign_id: Optional[str] = None
+    run_id: Optional[str] = None
+    verify_receipt_sha256: Optional[str] = None
+    promote_completed_event_hash: Optional[str] = None
     _outcome_seal: Optional[object] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -883,7 +1110,9 @@ class ActivityView:
             raise OnlyWhenBudgetError("verified must be a bool")
         if not isinstance(self.card_opened, bool):
             raise OnlyWhenBudgetError("card_opened must be a bool")
-        # Card-open / proposed / rehearsed states must never claim verified.
+        if not isinstance(self.needs_reconciliation, bool):
+            raise OnlyWhenBudgetError("needs_reconciliation must be a bool")
+        # Non-verified states must never claim verified.
         if state != ACTIVITY_STATE_VERIFIED and self.verified:
             raise OnlyWhenBudgetError(
                 f"activity state {state!r} must not set verified=True"
@@ -892,18 +1121,59 @@ class ActivityView:
             raise OnlyWhenBudgetError(
                 "verified activity state requires verified=True"
             )
+        if state == ACTIVITY_STATE_VERIFIED and self.needs_reconciliation:
+            raise OnlyWhenBudgetError(
+                "verified Activity must not set needs_reconciliation"
+            )
+        if (
+            state == ACTIVITY_STATE_OUTCOME_UNKNOWN
+            and not self.needs_reconciliation
+        ):
+            raise OnlyWhenBudgetError(
+                "outcome_unknown Activity requires needs_reconciliation=True"
+            )
         contract_version = _require_int(self.contract_version, "contract_version")
         if contract_version != CURRENT_CONTRACT_VERSION:
             raise OnlyWhenBudgetError(
                 f"contract_version must be {CURRENT_CONTRACT_VERSION}"
             )
 
+        contract_hash = self.contract_hash
+        if contract_hash is not None:
+            contract_hash = _require_sha256_hex(contract_hash, "contract_hash")
+        campaign_id = self.campaign_id
+        if campaign_id is not None:
+            campaign_id = _require_str(campaign_id, "campaign_id")
+        run_id = self.run_id
+        if run_id is not None:
+            run_id = _require_str(run_id, "run_id")
+        verify_receipt = self.verify_receipt_sha256
+        if verify_receipt is not None:
+            verify_receipt = _require_sha256_hex(
+                verify_receipt, "verify_receipt_sha256"
+            )
+        promote_hash = self.promote_completed_event_hash
+        if promote_hash is not None:
+            promote_hash = _require_sha256_hex(
+                promote_hash, "promote_completed_event_hash"
+            )
+
         seal = self._outcome_seal
         if state == ACTIVITY_STATE_VERIFIED:
-            if not _outcome_seal_matches(seal, proposal_id, contract_version):
+            if not _outcome_seal_matches(
+                seal,
+                proposal_id=proposal_id,
+                contract_version=contract_version,
+                verify_receipt_sha256=verify_receipt,
+                promote_completed_event_hash=promote_hash,
+                contract_hash=contract_hash,
+                campaign_id=campaign_id,
+                run_id=run_id,
+                require_live=True,
+            ):
                 raise OnlyWhenBudgetError(
-                    "verified Activity requires a sealed OutcomeCheckSuccess "
-                    "from activity_view_from_outcome_check_success"
+                    "verified Activity requires a sealed live Outcome Check "
+                    "from verify_and_seal_budget_activity"
                 )
         elif seal is not None:
             raise OnlyWhenBudgetError(
@@ -913,47 +1183,138 @@ class ActivityView:
         object.__setattr__(self, "proposal_id", proposal_id)
         object.__setattr__(self, "state", state)
         object.__setattr__(self, "contract_version", contract_version)
+        object.__setattr__(self, "contract_hash", contract_hash)
+        object.__setattr__(self, "campaign_id", campaign_id)
+        object.__setattr__(self, "run_id", run_id)
+        object.__setattr__(self, "verify_receipt_sha256", verify_receipt)
+        object.__setattr__(self, "promote_completed_event_hash", promote_hash)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_kind": SCHEMA_KIND_ACTIVITY_VIEW,
             "schema_version": self.schema_version,
             "proposal_id": self.proposal_id,
             "state": self.state,
             "verified": self.verified,
             "card_opened": self.card_opened,
+            "needs_reconciliation": self.needs_reconciliation,
             "contract_version": self.contract_version,
         }
+        if self.contract_hash is not None:
+            payload["contract_hash"] = self.contract_hash
+        if self.campaign_id is not None:
+            payload["campaign_id"] = self.campaign_id
+        if self.run_id is not None:
+            payload["run_id"] = self.run_id
+        if self.verify_receipt_sha256 is not None:
+            payload["verify_receipt_sha256"] = self.verify_receipt_sha256
+        if self.promote_completed_event_hash is not None:
+            payload["promote_completed_event_hash"] = (
+                self.promote_completed_event_hash
+            )
+        return payload
+
+
+def activity_view_from_dict(raw: Mapping[str, Any]) -> ActivityView:
+    """Deserialize a non-verified Activity view (exact key allowlist).
+
+    Refuses unknown fields. Refuses ``state=verified`` / ``verified=True`` —
+    verified Activity cannot be restored from JSON; only
+    ``verify_and_seal_budget_activity`` can mint it.
+    """
+    if not isinstance(raw, Mapping):
+        raise OnlyWhenBudgetError("activity view must be an object")
+    unknown = set(raw.keys()) - _ACTIVITY_VIEW_FIELDS
+    if unknown:
+        raise OnlyWhenBudgetError(
+            f"activity view unknown fields: {sorted(unknown)}"
+        )
+    schema_kind = raw.get("schema_kind")
+    if schema_kind is not None and schema_kind != SCHEMA_KIND_ACTIVITY_VIEW:
+        raise OnlyWhenBudgetError(
+            f"activity view schema_kind must be {SCHEMA_KIND_ACTIVITY_VIEW!r}"
+        )
+    state = _require_str(raw.get("state"), "state")
+    verified = raw.get("verified", False)
+    if not isinstance(verified, bool):
+        raise OnlyWhenBudgetError("verified must be a bool")
+    if state == ACTIVITY_STATE_VERIFIED or verified is True:
+        raise OnlyWhenBudgetError(
+            "verified Activity cannot be deserialized; requires live Outcome "
+            "Check seal from verify_and_seal_budget_activity"
+        )
+    needs = raw.get("needs_reconciliation", False)
+    if not isinstance(needs, bool):
+        raise OnlyWhenBudgetError("needs_reconciliation must be a bool")
+    card_opened = raw.get("card_opened", False)
+    if not isinstance(card_opened, bool):
+        raise OnlyWhenBudgetError("card_opened must be a bool")
+    return ActivityView(
+        schema_version=_require_int(raw.get("schema_version"), "schema_version"),
+        proposal_id=_require_str(raw.get("proposal_id"), "proposal_id"),
+        state=state,
+        verified=False,
+        card_opened=card_opened,
+        needs_reconciliation=needs,
+        contract_version=_require_int(
+            raw.get("contract_version"), "contract_version"
+        ),
+        contract_hash=raw.get("contract_hash"),
+        campaign_id=raw.get("campaign_id"),
+        run_id=raw.get("run_id"),
+        verify_receipt_sha256=raw.get("verify_receipt_sha256"),
+        promote_completed_event_hash=raw.get("promote_completed_event_hash"),
+    )
 
 
 @dataclass(frozen=True)
 class OutcomeCheckSuccess:
-    """Successful Outcome Check / verify receipt (cannot forge with a bare bool).
+    """Live Outcome Check success (cannot forge with a bare digest or bool).
 
-    Public Activity verified transitions require this typed result. A caller
-    cannot pass ``outcome_check_passed=True`` alone.
+    Construction requires a live token minted only after
+    ``onlywhen_activity.verify_and_seal_budget_activity`` issues a one-shot
+    live-verify grant (post engine ``verify`` + pre-mint dirfd re-check).
+    Importing this type, calling activity mint helpers, or inventing digests
+    cannot mint verified Activity (OW-M1-08 / T10 / Astra P2).
     """
 
     proposal_id: str
     verify_receipt_sha256: str
+    promote_completed_event_hash: str
+    contract_hash: str
+    campaign_id: str
+    run_id: str
     contract_version: int = CURRENT_CONTRACT_VERSION
+    _live_token: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        proposal_id = _require_str(self.proposal_id, "proposal_id")
-        digest = _require_str(self.verify_receipt_sha256, "verify_receipt_sha256")
-        if len(digest) != 64 or any(
-            ch not in "0123456789abcdef" for ch in digest.lower()
-        ):
+        if not _live_outcome_token_valid(self._live_token):
             raise OnlyWhenBudgetError(
-                "verify_receipt_sha256 must be a 64-char hex digest"
+                "OutcomeCheckSuccess can only be minted by a live Outcome "
+                "Check (verify_and_seal_budget_activity); bare construction "
+                "refused"
             )
+        proposal_id = _require_str(self.proposal_id, "proposal_id")
+        digest = _require_sha256_hex(
+            self.verify_receipt_sha256, "verify_receipt_sha256"
+        )
+        promote_hash = _require_sha256_hex(
+            self.promote_completed_event_hash, "promote_completed_event_hash"
+        )
+        contract_hash = _require_sha256_hex(self.contract_hash, "contract_hash")
+        campaign_id = _require_str(self.campaign_id, "campaign_id")
+        run_id = _require_str(self.run_id, "run_id")
         contract_version = _require_int(self.contract_version, "contract_version")
         if contract_version != CURRENT_CONTRACT_VERSION:
             raise OnlyWhenBudgetError(
                 f"contract_version must be {CURRENT_CONTRACT_VERSION}"
             )
         object.__setattr__(self, "proposal_id", proposal_id)
-        object.__setattr__(self, "verify_receipt_sha256", digest.lower())
+        object.__setattr__(self, "verify_receipt_sha256", digest)
+        object.__setattr__(self, "promote_completed_event_hash", promote_hash)
+        object.__setattr__(self, "contract_hash", contract_hash)
+        object.__setattr__(self, "campaign_id", campaign_id)
+        object.__setattr__(self, "run_id", run_id)
         object.__setattr__(self, "contract_version", contract_version)
 
 
@@ -988,6 +1349,15 @@ class RehearsalResult:
             "policy_decision": self.policy_decision,
             "contract_version": self.contract_version,
         }
+
+
+def _require_sha256_hex(obj: Any, label: str) -> str:
+    digest = _require_str(obj, label)
+    if len(digest) != 64 or any(
+        ch not in "0123456789abcdef" for ch in digest.lower()
+    ):
+        raise OnlyWhenBudgetError(f"{label} must be a 64-char hex digest")
+    return digest.lower()
 
 
 def _require_str(obj: Any, label: str) -> str:
@@ -2530,46 +2900,40 @@ def open_proposal_card(
         state=ACTIVITY_STATE_CARD_OPENED,
         verified=False,
         card_opened=True,
+        needs_reconciliation=False,
         contract_version=card.contract_version,
     )
 
 
 def activity_state_is_verified(view: ActivityView) -> bool:
-    """True only for an explicit verified Activity state (not card-opened)."""
+    """True only for a seal-backed verified Activity (not card-opened).
+
+    Re-validates the module-private ``_outcome_seal`` against the view fields
+    so a same-process ``object.__setattr__`` / ``__new__`` flag flip is not
+    trusted (threat-model T10 / E2-class residual: a same-user process that can
+    rewrite Python objects can still forge in-memory views; disk evidence still
+    requires the live Outcome Check path).
+    """
     if not isinstance(view, ActivityView):
         raise OnlyWhenBudgetError("view must be an ActivityView")
     if view.state not in ACTIVITY_STATES:
         raise OnlyWhenBudgetError(f"unknown activity state: {view.state!r}")
-    return view.state == ACTIVITY_STATE_VERIFIED and view.verified is True
-
-
-def activity_view_from_outcome_check_success(
-    result: OutcomeCheckSuccess,
-) -> ActivityView:
-    """Create a verified Activity view from a typed Outcome Check success.
-
-    Public API — requires ``OutcomeCheckSuccess`` (receipt digest), not a
-    caller-supplied boolean. Mints a module-private seal so direct
-    ``ActivityView`` / ``dataclasses.replace`` cannot forge verified.
-    Live verify wiring remains OW-M1-07 / OW-M1-08.
-    """
-    seal = _seal_outcome_check_success(result)
-    return ActivityView(
-        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
-        proposal_id=result.proposal_id,
-        state=ACTIVITY_STATE_VERIFIED,
-        verified=True,
-        card_opened=True,
-        contract_version=result.contract_version,
-        _outcome_seal=seal,
+    if view.state != ACTIVITY_STATE_VERIFIED:
+        return False
+    if view.verified is not True or view.needs_reconciliation is not False:
+        return False
+    seal = getattr(view, "_outcome_seal", None)
+    return _outcome_seal_matches(
+        seal,
+        proposal_id=view.proposal_id,
+        contract_version=view.contract_version,
+        verify_receipt_sha256=view.verify_receipt_sha256,
+        promote_completed_event_hash=view.promote_completed_event_hash,
+        contract_hash=view.contract_hash,
+        campaign_id=view.campaign_id,
+        run_id=view.run_id,
+        require_live=True,
     )
-
-
-def _activity_view_from_outcome_check_success_for_tests(
-    result: OutcomeCheckSuccess,
-) -> ActivityView:
-    """Test-only alias of ``activity_view_from_outcome_check_success``."""
-    return activity_view_from_outcome_check_success(result)
 
 
 def _assert_distinct_paths(left: str, right: str, *, label: str) -> None:

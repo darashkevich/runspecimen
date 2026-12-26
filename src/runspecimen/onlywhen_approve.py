@@ -749,6 +749,7 @@ __all__ = [
     "SCHEMA_KIND_PROMOTE_RECEIPT",
     "SCHEMA_KIND_PROPOSAL_SEAL",
     "format_tty_approve_command",
+    "lookup_promote_events_for_binding",
     "prepare_budget_approve_binding",
     "promote_authorized_budget_patch",
     "proposal_seal_document",
@@ -1318,6 +1319,12 @@ def _find_promote_events_for_auth(
 ) -> Tuple[Optional[Any], Optional[Any]]:
     """Return (promote_started, promote_completed) for this authorization.
 
+    Accepts only a well-formed trail: at most one matching ``promote_started``
+    then at most one matching ``promote_completed`` (completed must hash-chain
+    to started). Duplicates, reversed order, or completed-without-started are
+    refused (``OnlyWhenApproveError``) so callers cannot treat a malformed
+    trail as clean execution (OW-M1-08 / Astra P2).
+
     Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
     identity fields must match those fields. Bodies that only record ``run_id``
     (pre-identity schema) still match on ``run_id`` alone — a documented residual
@@ -1355,11 +1362,102 @@ def _find_promote_events_for_auth(
             verified_seal_bytes_sha256=verified_seal_bytes_sha256,
         ):
             continue
-        if rec.type == PROMOTE_STARTED_EVENT and started is None:
+        if rec.type == PROMOTE_STARTED_EVENT:
+            if started is not None or completed is not None:
+                # Duplicate started, or started after a completed (reorder).
+                raise OnlyWhenApproveError(
+                    "promote trail ordering invalid; refuse promote lookup"
+                )
             started = rec
         elif rec.type == PROMOTE_COMPLETED_EVENT:
+            if started is None or completed is not None:
+                # Completed without started, duplicate completed, or reorder.
+                raise OnlyWhenApproveError(
+                    "promote trail ordering invalid; refuse promote lookup"
+                )
+            if str(getattr(rec, "prev_hash", "") or "") != str(
+                getattr(started, "event_hash", "") or ""
+            ):
+                raise OnlyWhenApproveError(
+                    "promote trail ordering invalid; refuse promote lookup"
+                )
             completed = rec
     return started, completed
+
+
+def _promote_events_from_seal_and_log(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+) -> Tuple[Optional[Any], Optional[Any]]:
+    """Read seal + event log promote trail (no approval TTL gate).
+
+    Used by public lookup (after TTL pin) and by OW-M1-08 derive so expired
+    approval cannot hide a completed or incomplete promote trail.
+    """
+    _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
+        _read_approval_bound_proposal_seal(workspace)
+    )
+    disk_field = str(seal_doc.get("proposal_seal_sha256", "")).lower()
+    if not disk_field:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal missing proposal_seal_sha256"
+        )
+    if binding.proposal_seal_sha256.lower() != disk_field:
+        raise OnlyWhenApproveError(
+            "binding proposal seal does not match approval-bound seal; "
+            "refuse forged binding"
+        )
+    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    approval_rec = latest_approval_event(state_dir)
+    if approval_rec is None:
+        raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+    return _find_promote_events_for_auth(
+        state_dir,
+        binding=binding,
+        contract=contract,
+        approval_event_hash=str(approval_rec.event_hash),
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
+
+
+def lookup_promote_events_for_binding(
+    workspace: Union[Path, str],
+    binding: BudgetApproveBinding,
+    *,
+    now_unix: int,
+) -> Tuple[Optional[Any], Optional[Any]]:
+    """Public read of chained promote_started / promote_completed for a binding.
+
+    Does not mutate disk. Requires a still-valid local-TTY approval (TTL /
+    chain / prepare-recorded ``confirm_channel``). Used by OW-M1-08 Outcome
+    Check wiring to bind verified Activity to the promote events from M1-07.
+
+    Promote bodies record the lease-verified seal *file bytes* digest. This
+    lookup re-reads the seal once, refuses a forged binding claim against the
+    approval-bound seal field, and matches ``proposal_seal_sha256`` on promote
+    events to that bytes digest (same identity promote recorded under lease).
+    """
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
+    clock = _require_unix_clock(now_unix)
+    ws = resolve_workspace(workspace)
+    contract_path = ws / DEFAULT_CONTRACT_RELPATH
+    if not contract_path.is_file():
+        raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
+    contract = load_contract(contract_path)
+    if contract.contract_hash != binding.contract_hash:
+        raise OnlyWhenApproveError(
+            "contract hash changed since binding; refuse stale promote lookup"
+        )
+    # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
+    _require_valid_approval(
+        ws,
+        contract,
+        now_unix=clock,
+        expected_confirm_channel=binding.approval_method,
+    )
+    return _promote_events_from_seal_and_log(ws, binding, contract)
 
 
 def _write_derived_promote_receipt(

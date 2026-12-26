@@ -69,6 +69,10 @@ from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import ApprovalError  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.contract import load_contract  # noqa: E402
+from runspecimen.onlywhen_activity import (  # noqa: E402
+    OnlyWhenActivityError,
+    verify_and_seal_budget_activity,
+)
 from runspecimen.onlywhen_approve import (  # noqa: E402
     APPROVAL_METHOD_LOCAL_TTY,
     DEFAULT_APPLIED_DIGEST_RELPATH,
@@ -97,6 +101,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     _validate_applied_bytes,
     _write_derived_promote_receipt,
     format_tty_approve_command,
+    lookup_promote_events_for_binding,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
     proposal_seal_sha256,
@@ -654,6 +659,122 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
             self.ws, binding, proposal, now_unix=NOW_UNIX + 10
         )
         self.assertTrue(result.promoted)
+
+    def _prepare_and_tty_approve(self):
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approval = approve(self.ws, contract_path, now=float(NOW_UNIX))
+        return proposal, binding, contract_path, approval
+
+    def _lookup_with_channel_override(self, binding, *, confirm_channel):
+        """Drive lookup's channel pin with a synthetic approval document.
+
+        Chain / TTL checks are stubbed so the refusal under test is only the
+        prepare-recorded local-TTY ``confirm_channel`` gate on the Outcome
+        Check lookup path (not a planted-approval / chain failure).
+        """
+        if confirm_channel is None:
+            synthetic = {"schema_version": 1}
+        else:
+            synthetic = {
+                "schema_version": 1,
+                "confirm_channel": confirm_channel,
+            }
+        # Nested ``with`` (not parenthesized multi-context) for Python 3.9.
+        with patch(
+            "runspecimen.onlywhen_approve.load_approval",
+            return_value=synthetic,
+        ):
+            with patch(
+                "runspecimen.onlywhen_approve.approval_matches_latest_event",
+                return_value=(True, ""),
+            ):
+                with patch(
+                    "runspecimen.onlywhen_approve.approval_is_valid",
+                    return_value=(True, ""),
+                ):
+                    return lookup_promote_events_for_binding(
+                        self.ws, binding, now_unix=NOW_UNIX + 10
+                    )
+
+    def test_lookup_refuses_remote_human_confirm(self) -> None:
+        # P3: Outcome Check lookup itself pins confirm_channel (not only run).
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        self._settle_remote_human_confirm(contract_path)
+        approval = load_approval(
+            run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        )
+        self.assertIsNotNone(approval)
+        self.assertEqual(approval["confirm_channel"], "remote_human_confirm")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, binding, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_missing_confirm_channel(self) -> None:
+        _proposal, binding, _cpath, _approval = self._prepare_and_tty_approve()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            self._lookup_with_channel_override(binding, confirm_channel=None)
+        self.assertIn("missing", str(ctx.exception).lower())
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_unknown_confirm_channel(self) -> None:
+        _proposal, binding, _cpath, _approval = self._prepare_and_tty_approve()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            self._lookup_with_channel_override(
+                binding, confirm_channel="agent_auto_approve"
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_accepts_local_tty_confirm_channel(self) -> None:
+        proposal, binding, _cpath, approval = self._prepare_and_tty_approve()
+        self.assertEqual(approval["confirm_channel"], APPROVAL_METHOD_LOCAL_TTY)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 10
+        )
+        self.assertIsNone(started)
+        self.assertIsNone(completed)
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+
+    def test_outcome_check_refuses_remote_human_confirm_never_verified(
+        self,
+    ) -> None:
+        # End-to-end: remote settle must not mint verified Activity.
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        self._settle_remote_human_confirm(contract_path)
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        msg = str(ctx.exception).lower()
+        self.assertIn("local tty", msg)
+        # Wrapped OnlyWhenApproveError may be __cause__; still amount-free text.
+        for amount in ("99.00", "35.00", "40.00", "1200.00", "1205.00", "12.00"):
+            self.assertNotIn(amount, str(ctx.exception))
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
 
 class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
@@ -1793,25 +1914,29 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
 
 
 class OnlyWhenApprovePy39TypeHintsTests(unittest.TestCase):
-    """Public approve APIs must support ``typing.get_type_hints`` on Python 3.9."""
+    """Every public approve callable/class must support ``get_type_hints`` on 3.9.
+
+    Iterates ``onlywhen_approve.__all__`` so no public symbol can be omitted
+    (QA ``bc-5b3fd5b3`` P3). Skips non-callable constants (paths, ints, strings).
+    """
 
     def test_public_approve_apis_get_type_hints(self) -> None:
         import runspecimen.onlywhen_approve as approve_mod
 
-        public_callables = [
-            approve_mod.format_tty_approve_command,
-            approve_mod.prepare_budget_approve_binding,
-            approve_mod.run_budget_patch_after_approval,
-            approve_mod.promote_authorized_budget_patch,
-            approve_mod.proposal_seal_document,
-            approve_mod.proposal_seal_sha256,
-            approve_mod.BudgetApproveBinding,
-            approve_mod.AuthorizedRunResult,
-        ]
-        for obj in public_callables:
-            with self.subTest(api=getattr(obj, "__name__", repr(obj))):
+        covered = 0
+        for name in approve_mod.__all__:
+            obj = getattr(approve_mod, name)
+            if not (isinstance(obj, type) or callable(obj)):
+                continue
+            covered += 1
+            with self.subTest(api=name):
                 hints = typing.get_type_hints(obj)
                 self.assertIsInstance(hints, dict)
+        self.assertGreater(
+            covered,
+            0,
+            msg="expected at least one callable/class in onlywhen_approve.__all__",
+        )
 
 
 class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):

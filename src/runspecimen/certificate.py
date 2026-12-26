@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Union
 
 from runspecimen.atomic import atomic_write_json, read_json
 from runspecimen.contract import Contract
 from runspecimen.errors import CertificateError
-from runspecimen.events import EventLog, utc_now_iso
+from runspecimen.events import EventLog, EventRecord, utc_now_iso
 from runspecimen.hashutil import canonical_json_bytes, hash_source, sha256_bytes, sha256_file
 from runspecimen.paths import CERTIFICATE_FILENAME, STATE_FILENAME, ensure_within, run_state_dir
 from runspecimen.runtime import runtime_provenance
@@ -20,12 +20,42 @@ from runspecimen.schema import (
 )
 from runspecimen.state import load_state
 
+# Bound trailing promote trail after certificate_issued (OnlyWhen M1-07/M1-08).
+# Exact rule: zero events, OR promote_started, OR promote_started then
+# promote_completed. Legacy onlywhen_budget_promoted and any other type refuse.
+# ``require_trailing_promote=True`` (OnlyWhen Outcome Check) refuses zero /
+# started-only and refuses promote events anywhere except that trailing slot.
+PROMOTE_STARTED_EVENT = "promote_started"
+PROMOTE_COMPLETED_EVENT = "promote_completed"
+PROMOTE_LEGACY_EVENT = "onlywhen_budget_promoted"
+_PROMOTE_EVENT_TYPES = frozenset(
+    {
+        PROMOTE_STARTED_EVENT,
+        PROMOTE_COMPLETED_EVENT,
+        PROMOTE_LEGACY_EVENT,
+    }
+)
+
+_PROMOTE_BODY_REQUIRED_KEYS = frozenset(
+    {
+        "campaign_id",
+        "run_id",
+        "approval_event_hash",
+        "proposal_id",
+        "proposal_revision",
+        "contract_hash",
+        "proposal_seal_sha256",
+        "before_digest",
+        "after_digest",
+    }
+)
+
 
 def certificate_path(state_dir: Path) -> Path:
     return state_dir / CERTIFICATE_FILENAME
 
 
-def load_certificate(state_dir: Path) -> dict[str, Any] | None:
+def load_certificate(state_dir: Path) -> Optional[dict[str, Any]]:
     path = certificate_path(state_dir)
     if not path.exists():
         return None
@@ -43,9 +73,9 @@ def build_certificate(
     source_hash: str,
     output_digests: dict[str, str],
     event_head: str,
-    approval: dict[str, Any] | None,
+    approval: Optional[dict[str, Any]],
     runtime: dict[str, Any],
-    evidence_attestation: dict[str, Any] | None = None,
+    evidence_attestation: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     body = {
         "approval_expires_at_unix": (approval or {}).get("expires_at_unix"),
@@ -101,7 +131,206 @@ def _recompute_certificate_id(cert: dict[str, Any]) -> str:
     return sha256_bytes(canonical_json_bytes(certificate_id_material(cert)))
 
 
-def _verify_issuance_ordering(log: EventLog, cert: dict[str, Any]) -> None:
+def _require_sha256_hex_field(value: Any, label: str) -> str:
+    if not isinstance(value, str) or len(value) != 64:
+        raise CertificateError(f"promote event {label} must be a 64-char hex digest")
+    if any(ch not in "0123456789abcdef" for ch in value.lower()):
+        raise CertificateError(f"promote event {label} must be a 64-char hex digest")
+    return value.lower()
+
+
+def _latest_approval_event_hash(records: list[EventRecord], *, before_idx: int) -> str:
+    """Latest ``approval`` event hash strictly before ``before_idx``."""
+    for rec in reversed(records[:before_idx]):
+        if rec.type == "approval":
+            return str(rec.event_hash)
+    raise CertificateError(
+        "promote trail requires a chained approval event before certificate_issued"
+    )
+
+
+def _validate_bound_promote_body(
+    body: Any,
+    *,
+    cert: dict[str, Any],
+    approval_event_hash: str,
+    label: str,
+) -> dict[str, Any]:
+    """Validate one promote event body against cert + approval binding."""
+    if not isinstance(body, dict):
+        raise CertificateError(f"{label} body must be an object")
+    unknown = set(body.keys()) - _PROMOTE_BODY_REQUIRED_KEYS
+    if unknown:
+        raise CertificateError(
+            f"{label} unknown fields refused: {sorted(unknown)}"
+        )
+    missing = _PROMOTE_BODY_REQUIRED_KEYS - set(body.keys())
+    if missing:
+        raise CertificateError(
+            f"{label} missing required fields: {sorted(missing)}"
+        )
+
+    if body.get("campaign_id") != cert["campaign_id"]:
+        raise CertificateError(f"{label} campaign_id does not match certificate")
+    if body.get("run_id") != cert["run_id"]:
+        raise CertificateError(f"{label} run_id does not match certificate")
+    contract_hash = _require_sha256_hex_field(body.get("contract_hash"), "contract_hash")
+    if contract_hash != str(cert["contract_hash"]).lower():
+        raise CertificateError(f"{label} contract_hash does not match certificate")
+    approval_hash = _require_sha256_hex_field(
+        body.get("approval_event_hash"), "approval_event_hash"
+    )
+    if approval_hash != approval_event_hash.lower():
+        raise CertificateError(
+            f"{label} approval_event_hash does not match chained approval"
+        )
+    proposal_id = body.get("proposal_id")
+    if not isinstance(proposal_id, str) or not proposal_id or "\x00" in proposal_id:
+        raise CertificateError(f"{label} proposal_id must be a non-empty string")
+    proposal_revision = body.get("proposal_revision")
+    if isinstance(proposal_revision, bool) or not isinstance(proposal_revision, int):
+        raise CertificateError(f"{label} proposal_revision must be an integer")
+    if proposal_revision < 1:
+        raise CertificateError(f"{label} proposal_revision must be >= 1")
+    proposal_seal = _require_sha256_hex_field(
+        body.get("proposal_seal_sha256"), "proposal_seal_sha256"
+    )
+    _require_sha256_hex_field(body.get("before_digest"), "before_digest")
+    _require_sha256_hex_field(body.get("after_digest"), "after_digest")
+    return {
+        "campaign_id": body["campaign_id"],
+        "run_id": body["run_id"],
+        "approval_event_hash": approval_hash,
+        "proposal_id": proposal_id,
+        "proposal_revision": proposal_revision,
+        "contract_hash": contract_hash,
+        "proposal_seal_sha256": proposal_seal,
+        "before_digest": str(body["before_digest"]).lower(),
+        "after_digest": str(body["after_digest"]).lower(),
+    }
+
+
+def _verify_bound_promote_trail(
+    trail: list[EventRecord],
+    *,
+    cert: dict[str, Any],
+    approval_event_hash: str,
+    issued: EventRecord,
+    require: bool = False,
+) -> None:
+    """Exact trailing rule after ``certificate_issued``.
+
+    Permit only:
+    - zero events (final event remains ``certificate_issued``), or
+    - exactly ``promote_started``, or
+    - exactly ``promote_started`` then ``promote_completed``.
+
+    When ``require`` is True (OnlyWhen Outcome Check), zero and started-only
+    trails refuse; the trail must be exactly ``promote_started`` then
+    ``promote_completed``.
+
+    Each promote event must bind run_id, approval event hash, proposal id /
+    revision, contract digest, approval-bound ``proposal_seal_sha256``, and
+    before/after digests. ``promote_completed`` must reference its
+    ``promote_started`` (same bindings + hash-chain link). Refuse duplicates,
+    reorders, legacy ``onlywhen_budget_promoted``, foreign bindings, and any
+    other event type.
+    """
+    if not trail:
+        if require:
+            raise CertificateError(
+                "exact bound trailing promote trail required "
+                f"({PROMOTE_STARTED_EVENT!r} then {PROMOTE_COMPLETED_EVENT!r} "
+                "after certificate_issued)"
+            )
+        return
+
+    if any(rec.type == PROMOTE_LEGACY_EVENT for rec in trail):
+        raise CertificateError(
+            f"legacy {PROMOTE_LEGACY_EVENT!r} after certificate_issued is refused"
+        )
+
+    if len(trail) == 1:
+        started = trail[0]
+        if require:
+            raise CertificateError(
+                "exact bound trailing promote trail required "
+                f"(got {started.type!r} only; need "
+                f"{PROMOTE_STARTED_EVENT!r}+{PROMOTE_COMPLETED_EVENT!r})"
+            )
+        if started.type != PROMOTE_STARTED_EVENT:
+            raise CertificateError(
+                f"unexpected event after certificate_issued: {started.type!r} "
+                f"(only {PROMOTE_STARTED_EVENT!r} or "
+                f"{PROMOTE_STARTED_EVENT!r}+{PROMOTE_COMPLETED_EVENT!r} allowed)"
+            )
+        if started.prev_hash != issued.event_hash:
+            raise CertificateError(
+                "promote_started must chain directly from certificate_issued"
+            )
+        _validate_bound_promote_body(
+            started.body,
+            cert=cert,
+            approval_event_hash=approval_event_hash,
+            label="promote_started",
+        )
+        return
+
+    if len(trail) == 2:
+        started, completed = trail[0], trail[1]
+        if started.type != PROMOTE_STARTED_EVENT:
+            raise CertificateError(
+                f"promote trail must begin with {PROMOTE_STARTED_EVENT!r}, "
+                f"got {started.type!r}"
+            )
+        if completed.type != PROMOTE_COMPLETED_EVENT:
+            raise CertificateError(
+                f"promote trail second event must be {PROMOTE_COMPLETED_EVENT!r}, "
+                f"got {completed.type!r}"
+            )
+        if started.prev_hash != issued.event_hash:
+            raise CertificateError(
+                "promote_started must chain directly from certificate_issued"
+            )
+        if completed.prev_hash != started.event_hash:
+            raise CertificateError(
+                "promote_completed must reference its promote_started "
+                "(hash-chain prev_hash mismatch)"
+            )
+        started_bind = _validate_bound_promote_body(
+            started.body,
+            cert=cert,
+            approval_event_hash=approval_event_hash,
+            label="promote_started",
+        )
+        completed_bind = _validate_bound_promote_body(
+            completed.body,
+            cert=cert,
+            approval_event_hash=approval_event_hash,
+            label="promote_completed",
+        )
+        if started_bind != completed_bind:
+            raise CertificateError(
+                "promote_completed bindings must match promote_started "
+                "(foreign or mutated promote trail refused)"
+            )
+        return
+
+    # Extra / duplicate promote events or anything longer.
+    types = [rec.type for rec in trail]
+    raise CertificateError(
+        f"refuse extra or duplicate events after certificate_issued: {types!r} "
+        f"(only zero, {PROMOTE_STARTED_EVENT!r}, or "
+        f"{PROMOTE_STARTED_EVENT!r}+{PROMOTE_COMPLETED_EVENT!r} allowed)"
+    )
+
+
+def _verify_issuance_ordering(
+    log: EventLog,
+    cert: dict[str, Any],
+    *,
+    require_trailing_promote: bool = False,
+) -> None:
     records = log.read_all()
     if not records:
         raise CertificateError("event log empty; missing certificate issuance events")
@@ -129,19 +358,56 @@ def _verify_issuance_ordering(log: EventLog, cert: dict[str, Any]) -> None:
     if issued.body.get("event_head") != cert["event_head"]:
         raise CertificateError("certificate_issued event event_head mismatch")
 
-    final_issued = None
-    for rec in records:
+    matching_issued = [
+        rec
+        for rec in records
         if (
             rec.type == "certificate_issued"
             and rec.body.get("certificate_id") == cert["certificate_id"]
-        ):
-            final_issued = rec
-    if final_issued is None:
+        )
+    ]
+    if not matching_issued:
         raise CertificateError("no matching certificate_issued event")
-    if records[-1].event_hash != final_issued.event_hash:
-        raise CertificateError("final event is not the matching certificate_issued event")
-    if final_issued.event_hash != issued.event_hash:
+    if matching_issued[0].event_hash != issued.event_hash:
         raise CertificateError("certificate issuance ordering fork detected")
+    if len(matching_issued) != 1:
+        raise CertificateError("duplicate certificate_issued events refused")
+
+    if require_trailing_promote:
+        # Promote events may appear only in the exact trailing slot.
+        for rec in records[: assertions_idx + 2]:
+            if rec.type in _PROMOTE_EVENT_TYPES:
+                raise CertificateError(
+                    f"promote event {rec.type!r} must appear only after "
+                    "certificate_issued in the exact trailing position"
+                )
+
+    trail = records[assertions_idx + 2 :]
+    if not trail:
+        if require_trailing_promote:
+            raise CertificateError(
+                "exact bound trailing promote trail required "
+                f"({PROMOTE_STARTED_EVENT!r} then {PROMOTE_COMPLETED_EVENT!r} "
+                "after certificate_issued)"
+            )
+        # Plain engine receipts: final event remains certificate_issued.
+        if records[-1].event_hash != issued.event_hash:
+            raise CertificateError(
+                "final event is not the matching certificate_issued event"
+            )
+        return
+
+    # Bound promote trail only (exact shapes). Requires chained approval.
+    approval_event_hash = _latest_approval_event_hash(
+        records, before_idx=assertions_idx + 1
+    )
+    _verify_bound_promote_trail(
+        trail,
+        cert=cert,
+        approval_event_hash=approval_event_hash,
+        issued=issued,
+        require=require_trailing_promote,
+    )
 
 
 def _verify_live_outputs(workspace: Path, cert: dict[str, Any]) -> None:
@@ -177,7 +443,7 @@ def _require_bound_approval_or_holder(
     cert: dict[str, Any],
     state: dict[str, Any],
     log: EventLog,
-) -> str | None:
+) -> Optional[str]:
     """ok:true only with a chained approval event or a consistent holder receipt.
 
     confirm_channel is taken from the certificate (bound into certificate_id)
@@ -233,16 +499,25 @@ def verify_run_receipt(
     workspace: Path,
     campaign_id: str,
     run_id: str,
-    contract: Contract | None = None,
+    contract: Optional[Contract] = None,
     require_live_provenance: bool = False,
+    require_trailing_promote: bool = False,
 ) -> dict[str, Any]:
     """Strict verification of a postflighted run receipt.
 
     Always checks: certificate integrity, state identity/phase, event chain,
-    assertions_ok→certificate_issued ordering, and live output digests.
+    assertions_ok→certificate_issued ordering (with the exact bound trailing
+    promote rule: zero events, or ``promote_started``, or
+    ``promote_started`` then ``promote_completed``), and live output digests.
 
     When require_live_provenance is True, contract must be provided and current
     contract/source hashes are rehashed and compared to the certificate/state.
+
+    When require_trailing_promote is True (OnlyWhen Outcome Check), the trail
+    must be exactly ``promote_started`` then ``promote_completed`` after
+    ``certificate_issued``, bound to this run/approval/digests; promote events
+    anywhere else refuse. Plain receipts without a promote trail remain valid
+    when this flag is False (default).
     """
     workspace = workspace.resolve()
     state_dir = run_state_dir(workspace, campaign_id, run_id)
@@ -279,6 +554,8 @@ def verify_run_receipt(
         raise CertificateError("certificate campaign_id/run_id does not match requested identity")
 
     state = load_state(state_dir)
+    if not isinstance(state, dict):
+        raise CertificateError("state.json must be a JSON object")
     if state.get("phase") != "postflighted":
         raise CertificateError(f"state phase must be postflighted, got {state.get('phase')!r}")
 
@@ -294,7 +571,9 @@ def verify_run_receipt(
     if not ok:
         raise CertificateError(f"event log chain invalid: {msg}")
 
-    _verify_issuance_ordering(log, cert)
+    _verify_issuance_ordering(
+        log, cert, require_trailing_promote=require_trailing_promote
+    )
     _verify_live_outputs(workspace, cert)
 
     confirm_channel = _require_bound_approval_or_holder(
@@ -387,11 +666,11 @@ def verify_run_receipt(
 def verify_certificate(
     state_dir: Path,
     *,
-    workspace: Path | None = None,
-    contract: Contract | None = None,
+    workspace: Optional[Path] = None,
+    contract: Optional[Contract] = None,
     require_live_provenance: bool = False,
-    campaign_id: str | None = None,
-    run_id: str | None = None,
+    campaign_id: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Wrapper around verify_run_receipt; infers workspace from state_dir when omitted."""
     state_dir = state_dir.resolve()
