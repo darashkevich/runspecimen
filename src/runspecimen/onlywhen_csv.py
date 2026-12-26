@@ -126,15 +126,41 @@ def _require_unique_csv_fieldnames(
 
 
 def _strict_csv_dict_reader(text: str, *, label: str) -> csv.DictReader:
-    """Build a strict DictReader; refuse unclosed quotes / malformed rows."""
+    """Build a strict DictReader; refuse unclosed quotes / malformed rows.
+
+    ``DictReader.fieldnames`` is lazy (reads the header on first access) and
+    can raise ``csv.Error`` for unclosed quotes — keep that inside the typed
+    handler so callers never see a raw ``_csv.Error``.
+    """
     try:
         reader = csv.DictReader(io.StringIO(text), dialect=_StrictExcelDialect)
+        _require_unique_csv_fieldnames(reader.fieldnames, label=label)
     except csv.Error as exc:
         raise OnlyWhenCsvError(
             f"{label} is malformed (unclosed quotes or bad rows)"
         ) from exc
-    _require_unique_csv_fieldnames(reader.fieldnames, label=label)
     return reader
+
+
+def _normalize_strict_csv_row(
+    raw: Mapping[Any, Any], *, label: str, row_id: str
+) -> dict[str, str]:
+    """Normalize a DictReader row; refuse surplus columns fail-closed.
+
+    ``csv.DictReader`` places cells beyond the header under key ``None``.
+    Mapping that key to ``\"\"`` would silently drop the surplus values (and
+    any money they carry). Refuse before normalization.
+    """
+    if not isinstance(raw, Mapping):
+        raise OnlyWhenCsvError(f"{label} row must be a mapping")
+    if None in raw:
+        raise OnlyWhenCsvError(
+            f"{label} row {row_id} has surplus columns beyond the header"
+        )
+    return {
+        str(key): ("" if value is None else value)
+        for key, value in raw.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -641,14 +667,11 @@ def analyze_charges_csv_text(
         for index, raw in enumerate(reader):
             if index >= _MAX_ROWS:
                 raise OnlyWhenCsvError(f"charges csv exceeds max rows {_MAX_ROWS}")
-            if not isinstance(raw, dict):
-                raise OnlyWhenCsvError("charges csv row must be a mapping")
-            # DictReader may yield None values; normalize to strings.
-            normalized = {
-                (k if k is not None else ""): ("" if v is None else v)
-                for k, v in raw.items()
-            }
             row_id = f"charge-{index + 1}"
+            # DictReader may yield None values; refuse surplus (None-key) columns.
+            normalized = _normalize_strict_csv_row(
+                raw, label="charges csv", row_id=row_id
+            )
             for key, value in normalized.items():
                 if key and _is_formula_like(value):
                     formula_cells.append((row_id, value))
@@ -724,11 +747,10 @@ def analyze_monthly_totals_csv_text(
                 raise OnlyWhenCsvError(
                     f"monthly totals csv exceeds max rows {_MAX_ROWS}"
                 )
-            normalized = {
-                (k if k is not None else ""): ("" if v is None else v)
-                for k, v in raw.items()
-            }
             row_id = f"month-{index + 1}"
+            normalized = _normalize_strict_csv_row(
+                raw, label="monthly totals csv", row_id=row_id
+            )
             month = _clip_cell(normalized.get("month", ""), label="month").strip()
             raw_total = _clip_cell(
                 normalized.get("total_eur", normalized.get("total", "")),

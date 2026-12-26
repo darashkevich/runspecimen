@@ -9561,6 +9561,25 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
         self.assertNotIn(r"\d+(?:[.,]\d+)*", pattern)
         self.assertIn(r"(?<=\d)", pattern)
 
+    def test_astra_p2_digit_surrounded_iso_codes_match(self) -> None:
+        # Codex Astra P2: ISO codes immediately surrounded by digits
+        # (``12EUR34`` / ``12USD99``) must hit the shared detector.
+        from runspecimen.onlywhen_findings import _ALIAS_CURRENCY_CODE_AMOUNT_RE
+
+        for text, expect in (
+            ("12EUR34", True),
+            ("12USD99", True),
+            ("Total 12EUR34 per month", True),
+            ("12EUR", True),
+            ("EUR34", True),
+            ("1 Euro Shop", False),
+            ("Euronics", False),
+            ("12EURMonthly", True),
+        ):
+            with self.subTest(text=text):
+                hit = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text) is not None
+                self.assertEqual(hit, expect)
+
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:

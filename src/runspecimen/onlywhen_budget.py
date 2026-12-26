@@ -1331,14 +1331,26 @@ _BIND_AMOUNT_LEAK = re.compile(
 _BIND_CENT_LITERAL = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Za-z]{3})?[+-]?\d+[.,]\d{2}(?:[A-Za-z]{3})?(?!\d)"
 )
+# Untrusted row_id / key quotes in Finding bind errors (may embed money
+# tokens such as ``item_EUR999,00`` that the cent-literal regex misses when
+# an underscore abuts the ISO code).
+_BIND_ROW_ID_QUOTED = re.compile(
+    r"((?:row_id|key)\s+)(?P<q>['\"])(?P<val>.*?)(?P=q)",
+    re.IGNORECASE,
+)
 
 
 def _sanitize_evidence_bind_error(message: str) -> str:
-    """Omit concrete money amounts from evidence-bind errors (P2-A / P3-1)."""
+    """Omit concrete money amounts from evidence-bind errors (P2-A / P3-1).
+
+    Also redacts quoted ``row_id`` / ``key`` payloads — untrusted citation ids
+    must not disclose monetary literals in binding diagnostics.
+    """
     text = str(message)
     text = _BIND_AMOUNT_LEAK.sub("cited amount != actual amount", text)
     # Defense in depth: strip cent / comma-decimal literals + glued ISO codes.
     text = _BIND_CENT_LITERAL.sub("<amount>", text)
+    text = _BIND_ROW_ID_QUOTED.sub(r"\1\g<q><redacted>\g<q>", text)
     return text
 
 
@@ -1394,13 +1406,22 @@ def _json_parse_float_refuse_signed_zero(token: str) -> float:
 
 
 def _loads_budget_json(text: str) -> Any:
-    """Parse budget JSON; refuse duplicate keys and signed-zero number tokens."""
-    return json.loads(
-        text,
-        object_pairs_hook=_object_without_duplicate_keys,
-        parse_int=_json_parse_int_refuse_signed_zero,
-        parse_float=_json_parse_float_refuse_signed_zero,
-    )
+    """Parse budget JSON; refuse duplicate keys and signed-zero number tokens.
+
+    Deeply nested payloads can raise ``RecursionError`` from ``json.loads``;
+    map that to a typed budget error so callers never see a raw traceback.
+    """
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_object_without_duplicate_keys,
+            parse_int=_json_parse_int_refuse_signed_zero,
+            parse_float=_json_parse_float_refuse_signed_zero,
+        )
+    except RecursionError as exc:
+        raise OnlyWhenBudgetError(
+            "budget JSON parse failed: nesting too deep"
+        ) from exc
 
 
 def _operator_selected_evidence_bindings(proposal: Proposal) -> dict[str, str]:
@@ -1492,11 +1513,26 @@ def _collapse_title_whitespace(title: str) -> str:
     return " ".join(folded.split())
 
 
-# ``Observed total`` / ``Observed {Month} total`` / ``{Month} observed total``
-# across claim surfaces (title, summary, step labels). Word-bounded so
-# ``observation only`` does not false-trigger.
+# English month names + ``monthly`` for monthly-total claim surfaces
+# (``finding-november-total-2026-11`` → ``finding november total 2026 11``).
+_MONTH_OR_MONTHLY_ALT = (
+    r"january|february|march|april|may|june|july|august|"
+    r"september|october|november|december|monthly"
+)
+# ``Observed total`` / ``Observed {Month} total`` / ``Observed {Month} {Year} total``
+# across claim surfaces (title, summary, step labels, separator-normalized
+# finding_id). Allow multiple intervening alnum tokens (including year digits)
+# so ``observed-november-2026-total`` cannot skip the completeness seal.
+# Word-bounded so ``observation only`` does not false-trigger.
 _OBSERVED_TOTAL_CLAIM_RE = re.compile(
-    r"(?<![a-z0-9])observed(?:\s+[a-z]+)?\s+total(?![a-z0-9])",
+    r"(?<![a-z0-9])observed(?:\s+[a-z0-9]+)*\s+total(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# Equivalent monthly-total claims without the word ``observed``:
+# ``{Month} total`` / ``monthly total`` / ``november total 2026``.
+_MONTHLY_TOTAL_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9])(?:{_MONTH_OR_MONTHLY_ALT})"
+    rf"(?:\s+[a-z0-9]+)*\s+total(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -1510,7 +1546,9 @@ def _text_claims_observed_total(text: str) -> bool:
         return True
     if collapsed.endswith(" observed total"):
         return True
-    return _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None
+    if _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None:
+        return True
+    return _MONTHLY_TOTAL_CLAIM_RE.search(collapsed) is not None
 
 
 def _title_claims_observed_total(title: str) -> bool:
@@ -1950,6 +1988,11 @@ def load_budget_document_nofollow(
         payload = _loads_budget_json(text)
     except json.JSONDecodeError as exc:
         raise OnlyWhenBudgetError(f"budget JSON parse failed: {exc}") from exc
+    except RecursionError as exc:
+        # Defense in depth if a future loader path re-raises RecursionError.
+        raise OnlyWhenBudgetError(
+            "budget JSON parse failed: nesting too deep"
+        ) from exc
     except OnlyWhenBudgetError:
         raise
     if not isinstance(payload, dict):

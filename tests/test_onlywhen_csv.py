@@ -478,6 +478,54 @@ class OnlyWhenCsvAdversarialTests(unittest.TestCase):
         self.assertNotIsInstance(csv_ctx.exception, FileNotFoundError)
 
 
+class OnlyWhenCsvAstraQaClosureTests(unittest.TestCase):
+    """Codex Astra CSV fail-closed regressions (surplus columns / headers)."""
+
+    def test_astra_p2_surplus_columns_refuse_confident_total(self) -> None:
+        # DictReader places surplus cells under None; normalization must not
+        # drop them while reporting a confident €39 total.
+        text = NOVEMBER.read_text(encoding="utf-8")
+        patched = (
+            text.rstrip("\n") + "2026-11-29,Cafe,food,5.00,EUR,synthetic\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(patched)
+        self.assertRegex(
+            str(ctx.exception).lower(), r"surplus|malformed|column"
+        )
+        self.assertNotIn("5.00", str(ctx.exception))
+        # Control: pristine fixture still parses three rows confidently.
+        ok = analyze_charges_csv_text(text)
+        self.assertEqual(len(ok.rows), 3)
+        self.assertEqual(ok.total.amount, HANDOFF_NOVEMBER_SUM_EUR)
+        self.assertTrue(ok.total.confident)
+
+    def test_astra_p2_monthly_totals_surplus_columns_refused(self) -> None:
+        text = MONTHLY.read_text(encoding="utf-8")
+        patched = text.rstrip("\n") + ",extra,surplus\n"
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_monthly_totals_csv_text(patched)
+        self.assertRegex(
+            str(ctx.exception).lower(), r"surplus|malformed|column"
+        )
+
+    def test_astra_p3_unclosed_header_quote_typed_error(self) -> None:
+        # Lazy fieldnames access previously escaped the typed csv.Error handler.
+        bad = 'date,merchant_alias,category,amount_eur,currency,"note\n'
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(bad)
+        self.assertRegex(
+            str(ctx.exception).lower(), r"malformed|unclosed|quote|bad rows"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(
+                'month,total_eur,currency,"note\n'
+            )
+        self.assertRegex(
+            str(ctx_m.exception).lower(), r"malformed|unclosed|quote|bad rows"
+        )
+
+
 class OnlyWhenCsvCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         status = evaluate_coverage_status(

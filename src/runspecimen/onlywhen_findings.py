@@ -360,10 +360,13 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # Suffix: digit then ISO. Classic non-alnum boundary keeps ``1 Euro Shop`` /
     # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
     # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsdMonthly`` without
-    # matching spaced ``1 Euro Shop`` / ``Area 51 Eurostore``.
+    # matching spaced ``1 Euro Shop`` / ``Area 51 Eurostore``. Digit-surrounded
+    # ISO (``12EUR34`` / ``12USD99``) is a separate arm: neither end-boundary
+    # nor letter-continuation matches when digits follow the code.
     rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=\d)"
     rf")",
     re.IGNORECASE,
 )

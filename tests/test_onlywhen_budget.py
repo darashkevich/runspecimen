@@ -1107,42 +1107,76 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             "summary is not an allowed finding template",
         )
 
+    def _assert_ordered_pair_gate_reached(
+        self, findings: tuple, *, ctx_exception: BaseException
+    ) -> None:
+        """Prove refusal came from ordered-pair straddle, not co-occurrence.
+
+        After #130 savings co-occurrence, ``verified``+``savings`` ids hit the
+        contiguous-window gate first. Use ``verif`` / ``ied-savings`` (and
+        optional ``fb-x``) so only ``_finding_ordered_pairs_forbidden_hit``
+        fires — assert that helper returns a hit on the card line texts and
+        that the card error names the ordered-pair path.
+        """
+        from runspecimen.onlywhen_findings import (
+            _contiguous_window_forbidden_hit,
+            _ordered_pairs_forbidden_hit,
+        )
+
+        lines: list[tuple[str, str]] = []
+        for finding in findings:
+            lines.extend(finding_prose_display_lines(finding))
+        texts = [text for _field, text in lines]
+        self.assertIsNone(
+            _contiguous_window_forbidden_hit(texts),
+            msg="contiguous window must miss so ordered-pair gate is reached",
+        )
+        pair_hit = _ordered_pairs_forbidden_hit(texts)
+        self.assertIsNotNone(
+            pair_hit,
+            msg="ordered-pair helper must hit verifiedsavings straddle",
+        )
+        self.assertEqual(pair_hit, "verified savings")
+        err = str(ctx_exception).lower()
+        self.assertIn("ordered pair", err)
+        self.assertRegex(err, r"forbidden claim|verified savings")
+
     def test_cross_finding_verified_savings_refused(self) -> None:
-        # Live surface: finding_id ordered-pair straddle verified→savings
-        # must refuse at build_proposal_card (renderer-built claim fields).
+        # Live surface: finding_id ordered-pair straddle verif→ied-savings
+        # must refuse at build_proposal_card via ordered-pair gate (not
+        # co-occurrence). ``verif``+``ied-savings`` skeletons form
+        # ``verifiedsavings`` only across the pair boundary.
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._renderer_finding(base, finding_id="verified")
-        finding_b = self._renderer_finding(base, finding_id="savings")
+        finding_a = self._renderer_finding(base, finding_id="verif")
+        finding_b = self._renderer_finding(base, finding_id="ied-savings")
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
                 proposal, findings=(finding_a, finding_b), workspace=ROOT
             )
-        self.assertRegex(
-            str(ctx.exception).lower(),
-            r"forbidden claim|verified savings|joint|ordered pair",
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_b), ctx_exception=ctx.exception
         )
 
     def test_cross_finding_ordered_pair_with_intervening_id_refused(self) -> None:
-        # Contiguous windows miss verified … fb-x … savings; ordered pairs refuse.
+        # Contiguous windows miss verif … fb-x … ied-savings; ordered pairs refuse.
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._renderer_finding(base, finding_id="verified")
+        finding_a = self._renderer_finding(base, finding_id="verif")
         finding_mid = self._renderer_finding(base, finding_id="fb-x")
-        finding_b = self._renderer_finding(base, finding_id="savings")
+        finding_b = self._renderer_finding(base, finding_id="ied-savings")
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
                 proposal,
                 findings=(finding_a, finding_mid, finding_b),
                 workspace=ROOT,
             )
-        self.assertRegex(
-            str(ctx.exception).lower(),
-            r"ordered pair|verified savings|forbidden claim",
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_mid, finding_b), ctx_exception=ctx.exception
         )
 
     def test_cross_finding_ordered_pair_intervening_summary_refused(self) -> None:
@@ -1152,9 +1186,9 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._renderer_finding(base, finding_id="verified")
+        finding_a = self._renderer_finding(base, finding_id="verif")
         finding_mid = self._renderer_finding(base, finding_id="bridge-obs")
-        finding_b = self._renderer_finding(base, finding_id="savings")
+        finding_b = self._renderer_finding(base, finding_id="ied-savings")
         mid_summary = finding_mid.summary
         self.assertTrue(mid_summary)
         # Prove the mid finding's summary (after bridge-obs id) straddles.
@@ -1164,8 +1198,8 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
             + finding_prose_display_lines(finding_b)
         )
         texts = [text for _field, text in sequence]
-        verified_idx = texts.index("verified")
-        savings_idx = texts.index("savings")
+        verif_idx = texts.index("verif")
+        savings_idx = texts.index("ied-savings")
         bridge_id_idx = next(
             i
             for i, (_field, text) in enumerate(sequence)
@@ -1181,7 +1215,7 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
                 and i < savings_idx
             )
         )
-        self.assertLess(verified_idx, bridge_id_idx)
+        self.assertLess(verif_idx, bridge_id_idx)
         self.assertLess(bridge_id_idx, mid_summary_idx)
         self.assertLess(mid_summary_idx, savings_idx)
         self.assertNotEqual(finding_mid.finding_id, "fb-x")
@@ -1191,26 +1225,26 @@ class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
                 findings=(finding_a, finding_mid, finding_b),
                 workspace=ROOT,
             )
-        self.assertRegex(
-            str(ctx.exception).lower(),
-            r"ordered pair|verified savings|forbidden claim",
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_mid, finding_b), ctx_exception=ctx.exception
         )
 
     def test_cross_finding_reverse_order_ordered_pairs_refused(self) -> None:
-        # Both-direction ordered pairs: savings then later verified.
+        # Both-direction ordered pairs: ied-savings then later verif still
+        # straddles ``verifiedsavings`` (pair helper is order-agnostic on
+        # indices).
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         base = findings_from_fixture_pack(ROOT)[0]
-        finding_a = self._renderer_finding(base, finding_id="savings")
-        finding_b = self._renderer_finding(base, finding_id="verified")
+        finding_a = self._renderer_finding(base, finding_id="ied-savings")
+        finding_b = self._renderer_finding(base, finding_id="verif")
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             build_proposal_card(
                 proposal, findings=(finding_a, finding_b), workspace=ROOT
             )
-        self.assertRegex(
-            str(ctx.exception).lower(),
-            r"ordered pair|verified savings|forbidden claim",
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_b), ctx_exception=ctx.exception
         )
 
     def test_cross_finding_card_joint_skeleton_still_refuses(self) -> None:
@@ -2866,6 +2900,179 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         # Control: ordinary ids still pass the card precheck.
         budget_mod._assert_card_rendered_claim_skeleton(
             (("finding_id", "finding-ok"), ("title", "Observation only"))
+        )
+
+    def _partial_november_merchant_observation(self, *, finding_id: str):
+        """Partial (€30) November finding with merchant-observation surfaces."""
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        amount = sum((c.amount for c in kept), Decimal("0.00"))
+        self.assertEqual(amount, Decimal("30.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency=cite.currency,
+                row_ids=(cite.row_id,),
+            )
+            for cite in kept
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(kept, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=steps,
+        )
+        summary = render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, kept)
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=base.certainty,
+            title="Merchant observation",
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=tuple(kept),
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_astra_p2_equivalent_observed_total_ids_refuse_partial_month(
+        self,
+    ) -> None:
+        # Codex Astra P2: ``observed-november-2026-total`` /
+        # ``finding-november-total-2026-11`` must trigger the completeness seal
+        # (same as ``november-observed-total``), on construction and
+        # reconstruction.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for fid in (
+            "observed-november-2026-total",
+            "finding-november-total-2026-11",
+        ):
+            with self.subTest(finding_id=fid):
+                finding = self._partial_november_merchant_observation(
+                    finding_id=fid
+                )
+                self.assertFalse(
+                    budget_mod._title_claims_observed_total(finding.title)
+                )
+                self.assertTrue(
+                    budget_mod._finding_claims_observed_total(finding),
+                    msg=f"{fid!r} must claim observed/monthly total",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"observed total|every evidence row|complete",
+                )
+                self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+                # Reconstruction path must refuse the same partial claim.
+                full = findings_from_fixture_pack(ROOT)
+                card_ok = build_proposal_card(
+                    proposal, findings=full, workspace=ROOT
+                )
+                payload = card_ok.to_dict()
+                payload.pop("finding_prose", None)
+                payload["findings"] = [serialize_finding(finding)]
+                payload["evidence"] = [
+                    {
+                        "finding_id": finding.finding_id,
+                        "content_sha256": budget_mod._finding_content_digest(
+                            finding
+                        ),
+                    }
+                ]
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_r:
+                    proposal_card_from_dict(
+                        payload, proposal=proposal, workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx_r.exception).lower(),
+                    r"observed total|every evidence row|complete|binding",
+                )
+                self.assertNotIn("30.00", str(ctx_r.exception))
+
+    def test_astra_p2_digit_surrounded_iso_refused_in_budget_text(self) -> None:
+        # Codex Astra P2: ``12EUR34`` / ``12USD99`` must refuse like ``12EUR``.
+        for money in (
+            "Total 12EUR34 per month",
+            "12USD99",
+            "12EUR34",
+            "99cad00",
+        ):
+            with self.subTest(label=money):
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(money),
+                    msg=f"missed digit-surrounded ISO in {money!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label=money,
+                        limit_eur=Decimal("35.00"),
+                    )
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                self.assertNotIn("12", str(ctx.exception))
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_notes:
+                    budget_mod._assert_budget_visible_text(money, "notes")
+                self.assertRegex(
+                    str(ctx_notes.exception).lower(), r"money figure"
+                )
+
+    def test_astra_p3_bind_diagnostic_redacts_untrusted_row_id(self) -> None:
+        # Codex Astra P3: replacing charge-1 with ``item_EUR999,00`` must not
+        # disclose the monetary literal in binding diagnostics.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        raw = serialize_finding(base)
+        blob = json.dumps(raw)
+        self.assertIn("charge-1", blob)
+        tainted = json.loads(blob.replace("charge-1", "item_EUR999,00"))
+        forged = finding_from_dict(tainted)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(forged,), workspace=ROOT
+            )
+        err = str(ctx.exception)
+        self.assertRegex(err.lower(), r"binding failed|unknown evidence|row_id")
+        self.assertNotIn("EUR999", err)
+        self.assertNotIn("999,00", err)
+        self.assertNotIn("item_EUR999,00", err)
+        # Sanitizer unit: quoted row_id payloads are redacted.
+        sanitized = budget_mod._sanitize_evidence_bind_error(
+            "finding cites unknown evidence row_id 'item_EUR999,00'"
+        )
+        self.assertNotIn("EUR999", sanitized)
+        self.assertNotIn("999,00", sanitized)
+        self.assertIn("<redacted>", sanitized)
+
+    def test_astra_p3_deeply_nested_budget_json_typed_error(self) -> None:
+        # Codex Astra P3: RecursionError from deep nesting must become typed.
+        deep = '{"notes":' + "[" * 10000 + "]" * 10000 + "}"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._loads_budget_json(deep)
+        self.assertRegex(str(ctx.exception).lower(), r"nesting|parse failed")
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+        # Public loader path.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        rel = "docs/onlywhen/fixtures/budget/budget-nested.json"
+        target = ws / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(deep, encoding="utf-8")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_load:
+            load_budget_document_nofollow(ws, rel)
+        self.assertRegex(
+            str(ctx_load.exception).lower(), r"nesting|parse failed|budget"
         )
 
 
