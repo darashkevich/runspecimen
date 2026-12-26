@@ -9205,6 +9205,12 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
             "Acme: You paid 999USDMonthly",
             "Acme: You paid 999usdmonthly",
             "Acme: You paid 999UsdMonthly",
+            # Compound / plural money suffixes (fail-closed; not exact-set).
+            "999 UsdMonthlyFee",
+            "999 Usdmonthlys",
+            "999 Cadfees",
+            "999 Usdplans",
+            "Acme 999 UsdMonthlyFee",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:

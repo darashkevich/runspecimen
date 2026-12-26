@@ -342,48 +342,21 @@ _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 # Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
 _ALIAS_CURRENCY_ANY_SEP = r"[^A-Za-z0-9]*"
-# Financial / billing / period / amount suffixes after a Titlecase ISO stem.
-# ``Usdmonthly`` / ``Cadmonthly`` refuse; ordinary stems like ``Cadence`` /
-# ``Audible`` / ``Eurostore`` / ``Euronics`` stay intact.
-_ALIAS_ISO_FINANCIAL_SUFFIXES: frozenset[str] = frozenset(
+# Exact ordinary non-currency merchant words (casefolded) that may follow a
+# digit amount as Titlecase ISO + lowercase letter tail. Fail-closed: any
+# other digit+ISO+letters surface refuses (incl. compounds/plurals like
+# ``UsdMonthlyFee`` / ``Cadfees`` / ``Usdplans``).
+_ALIAS_ISO_ORDINARY_MERCHANT_WORDS: frozenset[str] = frozenset(
     {
-        "monthly",
-        "yearly",
-        "annual",
-        "weekly",
-        "daily",
-        "total",
-        "fee",
-        "charge",
-        "paid",
-        "billed",
-        "credit",
-        "debit",
-        "balance",
-        "plan",
-        "sub",
-        "subscription",
-        "cost",
-        "price",
-        "rate",
-        "tax",
-        "vat",
-        "refund",
-        "discount",
-        "saving",
-        "savings",
-        "payment",
-        "invoice",
-        "receipt",
-        "spent",
-        "spend",
-        "due",
-        "owed",
-        "amount",
-        "per",
-        "each",
-        "now",
-        "today",
+        "cadence",
+        "audible",
+        "audio",
+        "audit",
+        "audience",
+        "cadillac",
+        "cadet",
+        "eurostore",
+        "euronics",
     }
 )
 # Bare currency-name tokens after a digit amount (``999 Euro`` / ``999 Euros``).
@@ -401,11 +374,11 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
     # Digit + ISO + trailing letters (separated or glued). Filtered in
-    # ``_alias_has_disallowed_currency_code_amount`` so Titlecase ordinary
-    # merchant words (``12 Cadence`` / ``9 Audible`` / ``Eurostore``) stay
-    # intact while money surfaces (``999 Usdmonthly`` / ``999USDMonthly`` /
-    # ``999 Euro`` / ``999 Euros``) refuse. ALLCAPS / mixed / lowercase ISO
-    # stems with any letter suffix always refuse.
+    # ``_alias_has_disallowed_currency_code_amount``: fail-closed by default;
+    # only an exact Titlecase+lowercase-tail allowlist of ordinary merchant
+    # words (``12 Cadence`` / ``9 Audible`` / ``Eurostore``) stays intact.
+    # Money surfaces (``999 Usdmonthly`` / ``999 UsdMonthlyFee`` /
+    # ``999USDMonthly`` / ``999 Euro`` / ``999 Euros``) refuse.
     rf"\d+(?:[.,]\d+)*"
     rf"(?P<iso_sep>[^A-Za-z0-9]*)"
     rf"(?P<iso_code>{_ALIAS_CURRENCY_CODES_ALT})"
@@ -7898,10 +7871,12 @@ def _alias_currency_letter_suffix_is_money(
 ) -> bool:
     """True when digit+ISO+letters is a money surface, not ordinary merchant.
 
-    Titlecase ISO stems with a non-financial letter suffix stay intact
-    (``12 Cadence``, ``9 Audible``, ``Eurostore``). Bare ``Euro`` / ``Euros``
-    after an amount refuse unless a merchant noun follows (``1 Euro Shop``).
-    ALLCAPS / mixed / lowercase ISO stems with any letter suffix refuse.
+    Fail-closed: refuse every digit+ISO+letters surface unless it is an
+    exact allowlisted ordinary merchant word with Titlecase ISO stem and
+    lowercase letter tail (``12 Cadence``, ``9 Audible``, ``Eurostore``).
+    Bare ``Euro`` / ``Euros`` after an amount refuse unless a merchant noun
+    follows (``1 Euro Shop``). Compounds / plurals / mixed casing
+    (``UsdMonthlyFee``, ``Cadfees``, ``USDMonthly``) always refuse.
     """
     word = f"{iso}{suffix}".casefold()
     if word in _ALIAS_BARE_CURRENCY_NAME_WORDS:
@@ -7909,7 +7884,8 @@ def _alias_currency_letter_suffix_is_money(
         return re.match(r"\s+[A-Za-z]", after) is None
     if (
         _alias_iso_spelling_is_titlecase(iso)
-        and suffix.casefold() not in _ALIAS_ISO_FINANCIAL_SUFFIXES
+        and suffix.islower()
+        and word in _ALIAS_ISO_ORDINARY_MERCHANT_WORDS
     ):
         return False
     return True
