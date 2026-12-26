@@ -347,6 +347,13 @@ _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 # Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
 _ALIAS_CURRENCY_ANY_SEP = r"[^A-Za-z0-9]*"
+# Exact Titlecase ordinary-word allowlist for separated digit+ISO+letters.
+# Generic ``[A-Z][a-z]+`` previously carved out ``Usdmonthly`` / ``Eurmonthly``
+# / ``Cadmonthly``. Only complete ``Euro`` / ``Euros`` / ``Eurostore`` /
+# ``Euronics`` words stay intact (``1 Euro Shop``, ``Area 51 Eurostore``).
+_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD = (
+    r"(?-i:(?:Euros?|Eurostore|Euronics))(?![A-Za-z])"
+)
 # Linear-time digit↔ISO adjacency: lookbehind + at most one ``[.,]\d{1,2}``
 # fractional group (no nested ``\d+(?:[.,]\d+)*`` backtracking).
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
@@ -357,18 +364,20 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # ``(?-i:…)`` keeps variant spelling case-sensitive under IGNORECASE.
     rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
-    # Suffix: digit then ISO. Classic non-alnum boundary keeps ``1 Euro Shop`` /
+    # Suffix: digit then ISO. Classic non-alnum boundary keeps ``USD Cafe`` /
     # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
-    # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsdMonthly`` without
-    # matching spaced ``1 Euro Shop`` / ``Area 51 Eurostore``. Separated digit +
-    # ALL-CAPS ISO + trailing letters catches ``999 USDMonthly`` without
-    # matching ``Area 51 Eurostore`` (``Eur…``). Digit-surrounded ISO
-    # (``12EUR34`` / ``12USD99``) is a separate arm: neither end-boundary nor
-    # letter-continuation matches when digits follow the code.
+    # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsDMonthly``.
+    # Separated digit + ISO + trailing letters is case-insensitive for every
+    # ISO casing (``999 USDMonthly`` / ``999 UsDMonthly`` / ``999 EuRMonthly``
+    # / ``999 Usdmonthly`` / ``999 Eurmonthly``) but carves out the exact
+    # ordinary-word allowlist so ``1 Euro Shop`` / ``Area 51 Eurostore`` stay
+    # intact. Digit-surrounded ISO (``12EUR34`` / ``12USD99``) is a separate
+    # arm: neither end-boundary nor letter-continuation matches when digits
+    # follow the code.
     rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]+(?-i:{_ALIAS_CURRENCY_CODES_ALT})"
-    rf"(?=[A-Za-z])|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]+(?!{_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD})"
+    rf"{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
     rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
     rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=\d)"
     rf")",
@@ -3527,10 +3536,27 @@ def _backstop_pos_in_spans(
 
 # Equation / total-claim surfaces inside a merchant span (false arithmetic).
 # Word-boundary verbal ops so ``Payless`` is not treated as ``less``.
+# Verbal set stays aligned with prose equality lemmas plus arithmetic ops.
+_MERCHANT_EQUATION_VERBAL_TOKENS = frozenset(
+    token
+    for token in (
+        _PROSE_EQ_LEMMA_TOKENS
+        | {t for t in _PROSE_OP_GAP_TOKENS if t.isalpha()}
+        | {t for t in _PROSE_MUL_GAP_TOKENS if t.isalpha()}
+        | {t for t in _PROSE_SUB_GAP_TOKENS if t.isalpha()}
+    )
+    if token.isalpha()
+)
 _MERCHANT_EQUATION_SURFACE_RE = re.compile(
     r"[+=≈×]|=>|→|⇒|"
-    r"(?<![A-Za-z])(?:plus|minus|less|equals?|times|totals?|amounts?)"
-    r"(?![A-Za-z])",
+    r"(?<![A-Za-z])(?:{})(?![A-Za-z])".format(
+        "|".join(
+            re.escape(token)
+            for token in sorted(
+                _MERCHANT_EQUATION_VERBAL_TOKENS, key=len, reverse=True
+            )
+        )
+    ),
     re.IGNORECASE,
 )
 
@@ -7752,6 +7778,175 @@ def _normalize_summary_template_surface(text: str) -> str:
     return _normalize_claim_template_surface(text)
 
 
+# Honorific / place abbreviations whose trailing period is not a sentence
+# boundary (``St. Louis``, ``Dr. Pepper``, ``Mr.`` / ``Mrs.`` / ``Ms.`` /
+# ``Mt.`` / ``Ft.``).
+_ALIAS_HONORIFIC_ABBREVS = frozenset(
+    {"st", "dr", "mr", "mrs", "ms", "mt", "ft"}
+)
+# Common DNS labels after a merchant domain period (case-insensitive).
+_ALIAS_COMMON_TLDS = frozenset(
+    {
+        "com",
+        "org",
+        "net",
+        "io",
+        "co",
+        "ai",
+        "app",
+        "dev",
+        "edu",
+        "gov",
+        "info",
+        "biz",
+        "me",
+        "us",
+        "uk",
+        "de",
+        "fr",
+        "eu",
+        "ca",
+        "au",
+        "nz",
+        "jp",
+        "cn",
+        "in",
+        "br",
+        "mx",
+        "es",
+        "it",
+        "nl",
+        "se",
+        "no",
+        "dk",
+        "fi",
+        "ch",
+        "at",
+        "be",
+        "pl",
+        "pt",
+        "ie",
+        "za",
+        "kr",
+        "sg",
+        "hk",
+        "tw",
+        "xyz",
+        "online",
+        "store",
+        "shop",
+        "tech",
+        "cloud",
+        "pro",
+    }
+)
+_ALIAS_BANG_Q_BOUNDARY_RE = re.compile(r"[!?]\s|[!?][A-Za-z]")
+_ALIAS_MULTI_LETTER_PERIOD_RE = re.compile(r"(?<=[A-Za-z]{2})\.")
+# Benign trailing junk after a domain TLD before an optional legal suffix.
+_ALIAS_TLD_TRAILING_SKIP_CHARS = frozenset(" \t\r\n,.")
+# Short Titlecase proper-noun token after an honorific / place abbreviation.
+_ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(r"[A-Z][a-z]{0,23}$")
+_ALIAS_HONORIFIC_MAX_PROPER_NOUNS = 2
+
+
+def _alias_tld_trailing_is_safe(text: str, after_tld: int) -> bool:
+    """True when text after a domain TLD is empty or only a legal suffix.
+
+    Ignores trailing whitespace / ``,`` / ``.``. Arbitrary prose after the
+    TLD (``Amazon.com All charges were refunded``) is unsafe.
+    """
+    i = after_tld
+    n = len(text)
+    while i < n and text[i] in _ALIAS_TLD_TRAILING_SKIP_CHARS:
+        i += 1
+    if i >= n:
+        return True
+    end = i
+    while end < n and text[end].isalpha():
+        end += 1
+    if end == i:
+        return False
+    if text[i:end].casefold() not in _MERCHANT_COMPANY_SUFFIXES:
+        return False
+    j = end
+    while j < n and text[j] in _ALIAS_TLD_TRAILING_SKIP_CHARS:
+        j += 1
+    return j >= n
+
+
+def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
+    """True when honorific trailing text is 1–2 short proper-noun tokens.
+
+    Accepts ``St. Louis`` / ``Dr. Pepper`` / ``Mt. Hood`` / ``Mr. Coffee``.
+    Refuses clause / sentence structure (``Dr. All charges were refunded``,
+    ``St. You were overcharged``) and 3+ trailing words.
+    """
+    rest = text[after_period:]
+    if not rest:
+        return True
+    if rest.strip() == "":
+        return True
+    for ch in rest:
+        if ch in "!?":
+            return False
+    tokens = rest.split()
+    if len(tokens) > _ALIAS_HONORIFIC_MAX_PROPER_NOUNS:
+        return False
+    if not tokens:
+        return True
+    # Honorifics used as merchant names keep a space before the name
+    # (``Dr. Pepper``). A glued letter immediately after the period is not
+    # a place/person abbreviation form we carve out.
+    if rest[0].isalpha():
+        return False
+    for token in tokens:
+        core = token.rstrip(".,")
+        if not core or _ALIAS_HONORIFIC_PROPER_NOUN_RE.fullmatch(core) is None:
+            return False
+    return True
+
+
+def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
+    """True when *text* embeds an independent sentence claim clause.
+
+    ``!`` / ``?`` followed by whitespace or a letter always refuse (any
+    casing). A period after a multi-letter stem refuses when it starts a
+    new clause (``Acme.All…`` / ``Acme.ALL…`` / ``Acme. All…``), but keeps
+    dotted merchant domains (case-insensitive common TLDs ending the alias
+    or followed only by a legal entity suffix), honorific / place
+    abbreviations with 1–2 short proper-noun tokens (``St. Louis``,
+    ``Dr. Pepper``), and single-letter initials (``J.Crew``, ``U.S. Bank``,
+    ``A.B Corp`` — excluded by the multi-letter lookbehind).
+    """
+    if _ALIAS_BANG_Q_BOUNDARY_RE.search(text) is not None:
+        return True
+    for match in _ALIAS_MULTI_LETTER_PERIOD_RE.finditer(text):
+        period_index = match.start()
+        stem_start = period_index
+        while stem_start > 0 and text[stem_start - 1].isalpha():
+            stem_start -= 1
+        stem = text[stem_start:period_index].casefold()
+        after = period_index + 1
+        if after >= len(text):
+            continue
+        if stem in _ALIAS_HONORIFIC_ABBREVS:
+            if _alias_honorific_trailing_is_safe(text, after):
+                continue
+            return True
+        if text[after].isspace():
+            return True
+        if text[after].isalpha():
+            token_end = after
+            while token_end < len(text) and text[token_end].isalpha():
+                token_end += 1
+            if text[after:token_end].casefold() in _ALIAS_COMMON_TLDS:
+                if _alias_tld_trailing_is_safe(text, token_end):
+                    continue
+                return True
+            return True
+    return False
+
+
 def _assert_merchant_alias_safe(alias: Any) -> str:
     """Refuse merchant aliases that can forge claim-template surfaces.
 
@@ -7777,10 +7972,9 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
             )
     nfkc = unicodedata.normalize("NFKC", alias)
     # Sentence / exclamation / question boundaries introduce independent
-    # claim clauses (``Name! Savings are guaranteed`` / ``Name!All charges…``).
-    # Require whitespace *or* a glued letter after ``!``/``?``, and treat
-    # ``.`` + uppercase as a new sentence (keep ``Amazon.com`` intact).
-    if re.search(r"[.!?]\s|[!?][A-Za-z]|\.[A-Z]", nfkc) is not None:
+    # claim clauses regardless of casing after the delimiter. Domains,
+    # honorifics, and dotted initials stay intact (see helper).
+    if _alias_has_disallowed_sentence_boundary(nfkc):
         raise OnlyWhenFindingError(
             "merchant alias contains disallowed sentence text"
         )
