@@ -97,6 +97,30 @@ _MAX_AMOUNT_DIGITS = 16
 _AMOUNT_DOT = re.compile(r"^-?\d+(\.\d{1,4})?$")
 _AMOUNT_COMMA_DECIMAL = re.compile(r"^-?\d+,\d{1,4}$")
 
+# Known charge CSV columns (required + optional aliases). Unexpected named
+# headers (and empty / whitespace-only headers) refuse fail-closed so surplus
+# cells cannot be silently ignored while totals stay confident.
+_CHARGES_CSV_KNOWN_COLUMNS = frozenset(
+    {
+        "date",
+        "merchant_alias",
+        "category",
+        "amount_eur",
+        "amount",
+        "currency",
+        "note",
+    }
+)
+_MONTHLY_CSV_KNOWN_COLUMNS = frozenset(
+    {
+        "month",
+        "total_eur",
+        "total",
+        "currency",
+        "note",
+    }
+)
+
 
 class OnlyWhenCsvError(RunSpecimenError):
     """Financial CSV fixture pack refused or failed closed."""
@@ -109,9 +133,17 @@ class _StrictExcelDialect(csv.excel):
 
 
 def _require_unique_csv_fieldnames(
-    fieldnames: Optional[Sequence[Any]], *, label: str
+    fieldnames: Optional[Sequence[Any]],
+    *,
+    label: str,
+    allowed: Optional[frozenset[str]] = None,
 ) -> tuple[str, ...]:
-    """Refuse missing or duplicate CSV headers (last-wins DictReader silent)."""
+    """Refuse missing, empty, duplicate, or unexpected CSV headers.
+
+    Empty / whitespace-only names (trailing ``note,`` → ``\"\"``) and named
+    columns outside *allowed* would otherwise let DictReader keep surplus
+    values that parsers silently ignore while reporting a confident total.
+    """
     if fieldnames is None:
         raise OnlyWhenCsvError(f"{label} missing header row")
     names = tuple("" if name is None else str(name) for name in fieldnames)
@@ -119,13 +151,24 @@ def _require_unique_csv_fieldnames(
         raise OnlyWhenCsvError(f"{label} missing header row")
     seen: set[str] = set()
     for name in names:
+        if not name.strip():
+            raise OnlyWhenCsvError(f"{label} has empty header name")
         if name in seen:
             raise OnlyWhenCsvError(f"{label} has duplicate header {name!r}")
+        if allowed is not None and name not in allowed:
+            raise OnlyWhenCsvError(
+                f"{label} has unexpected header {name!r}"
+            )
         seen.add(name)
     return names
 
 
-def _strict_csv_dict_reader(text: str, *, label: str) -> csv.DictReader:
+def _strict_csv_dict_reader(
+    text: str,
+    *,
+    label: str,
+    allowed: Optional[frozenset[str]] = None,
+) -> csv.DictReader:
     """Build a strict DictReader; refuse unclosed quotes / malformed rows.
 
     ``DictReader.fieldnames`` is lazy (reads the header on first access) and
@@ -134,7 +177,9 @@ def _strict_csv_dict_reader(text: str, *, label: str) -> csv.DictReader:
     """
     try:
         reader = csv.DictReader(io.StringIO(text), dialect=_StrictExcelDialect)
-        _require_unique_csv_fieldnames(reader.fieldnames, label=label)
+        _require_unique_csv_fieldnames(
+            reader.fieldnames, label=label, allowed=allowed
+        )
     except csv.Error as exc:
         raise OnlyWhenCsvError(
             f"{label} is malformed (unclosed quotes or bad rows)"
@@ -430,10 +475,11 @@ def parse_amount_token(
         except InvalidOperation as exc:
             raise OnlyWhenCsvError(f"invalid locale {label} at {row_id}") from exc
 
+    # Amount-free: do not echo the rejected token (may name currency / money).
     warnings.append(
         CsvWarning(
             WARNING_UNSUPPORTED_AMOUNT,
-            f"unsupported {label} form {raw!r}; no confident parse",
+            f"unsupported {label} form; no confident parse",
             (row_id,),
         )
     )
@@ -657,7 +703,9 @@ def analyze_charges_csv_text(
     if not isinstance(text, str):
         raise OnlyWhenCsvError("charges csv text must be a string")
 
-    reader = _strict_csv_dict_reader(text, label="charges csv")
+    reader = _strict_csv_dict_reader(
+        text, label="charges csv", allowed=_CHARGES_CSV_KNOWN_COLUMNS
+    )
 
     rows: list[ChargeRow] = []
     warnings: list[CsvWarning] = []
@@ -714,6 +762,15 @@ def analyze_charges_csv_text(
         seen.add(key)
         unique_warnings.append(w)
 
+    # Unparsed / unsupported amount rows must not leave a confident total.
+    if any(w.code == WARNING_UNSUPPORTED_AMOUNT for w in unique_warnings):
+        total = CurrencyTotal(
+            currency=total.currency,
+            amount=total.amount,
+            confident=False,
+            warnings=total.warnings,
+        )
+
     return ChargesAnalysis(
         schema_version=schema_version,
         rows=tuple(rows),
@@ -736,7 +793,9 @@ def analyze_monthly_totals_csv_text(
     if not isinstance(text, str):
         raise OnlyWhenCsvError("monthly totals csv text must be a string")
 
-    reader = _strict_csv_dict_reader(text, label="monthly totals csv")
+    reader = _strict_csv_dict_reader(
+        text, label="monthly totals csv", allowed=_MONTHLY_CSV_KNOWN_COLUMNS
+    )
 
     rows: list[MonthlyTotalRow] = []
     warnings: list[CsvWarning] = []
@@ -816,6 +875,15 @@ def analyze_monthly_totals_csv_text(
             continue
         seen.add(key)
         unique_warnings.append(w)
+
+    # Unparsed / unsupported amount rows must not leave a confident total.
+    if any(w.code == WARNING_UNSUPPORTED_AMOUNT for w in unique_warnings):
+        total = CurrencyTotal(
+            currency=total.currency,
+            amount=total.amount,
+            confident=False,
+            warnings=total.warnings,
+        )
 
     return MonthlyTotalsAnalysis(
         schema_version=schema_version,

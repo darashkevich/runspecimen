@@ -10382,6 +10382,40 @@ class OnlyWhenCursorSourceQaTitlecaseTldDoNotShipTests(unittest.TestCase):
                 )
 
 
+class OnlyWhenFindingCursorSourceQaNestedMappingTests(unittest.TestCase):
+    """Cursor source QA DO-NOT-SHIP (PR #133) — deep finding mappings."""
+
+    def test_p3_deeply_nested_finding_from_dict_typed_error(self) -> None:
+        deep: dict = {}
+        cur = deep
+        for _ in range(200):
+            cur["x"] = {}
+            cur = cur["x"]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(deep)
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+        self.assertRegex(str(ctx.exception).lower(), r"nesting|depth")
+        # Merchant-alias Euro allowlist from #130 must stay intact.
+        for alias in (
+            "1 Euro Shop",
+            "Eurostore",
+            "Area 51 Eurostore",
+            "Euronics",
+        ):
+            with self.subTest(accept=alias):
+                cite = EvidenceCitation(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-03",
+                    source_relpath=(
+                        "docs/onlywhen/fixtures/statements/november-charges.csv"
+                    ),
+                )
+                self.assertEqual(cite.merchant_alias, alias)
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)

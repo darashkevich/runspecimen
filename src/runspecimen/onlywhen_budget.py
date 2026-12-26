@@ -303,6 +303,39 @@ _BUDGET_CURRENCY_CODE_HINTS = tuple(
     sorted({code.casefold() for code in KNOWN_ISO4217_CODES})
 )
 _BUDGET_CURRENCY_SYMBOL_HINTS = frozenset("€$£¥₹₩")
+# Budget notes/labels are a no-evidence surface: do **not** inherit the
+# merchant-alias ordinary-word allowlist (``Euro`` / ``Euros`` / ``Eurostore`` /
+# ``Euronics``). Also catch prefixed dollars and word currency names that the
+# shared ISO/symbol gates miss (``12 US$``, ``Paid 40 Euro``, ``12 Dollars``).
+_BUDGET_PREFIXED_DOLLAR_ALT = r"(?:US|CA|AU|HK|NZ|S|R)\$"
+_BUDGET_WORD_CURRENCY_ALT = r"(?:Euros?|Dollars?|Pounds?)"
+_BUDGET_PREFIXED_DOLLAR_AMOUNT_RE = re.compile(
+    rf"(?:"
+    rf"(?<![A-Za-z0-9]){_BUDGET_PREFIXED_DOLLAR_ALT}"
+    rf"[^A-Za-z0-9]*\d|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]*{_BUDGET_PREFIXED_DOLLAR_ALT}"
+    rf"(?![A-Za-z0-9])"
+    rf")"
+)
+_BUDGET_WORD_CURRENCY_AMOUNT_RE = re.compile(
+    rf"(?:"
+    rf"(?<![A-Za-z0-9]){_BUDGET_WORD_CURRENCY_ALT}"
+    rf"[^A-Za-z0-9]*\d|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]+{_BUDGET_WORD_CURRENCY_ALT}"
+    rf"(?![A-Za-z0-9])|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_BUDGET_WORD_CURRENCY_ALT}"
+    rf"(?![A-Za-z0-9])"
+    rf")",
+    re.IGNORECASE,
+)
+_BUDGET_WORD_CURRENCY_HINTS = (
+    "euro",
+    "euros",
+    "dollar",
+    "dollars",
+    "pound",
+    "pounds",
+)
 
 
 def _budget_text_may_contain_money(text: str) -> bool:
@@ -311,7 +344,7 @@ def _budget_text_may_contain_money(text: str) -> bool:
     Digit-only / plain-label strings (``\"1\"*n``, ``Groceries``) return False
     without running currency regexes. Code hints cover every
     ``KNOWN_ISO4217_CODES`` entry so CAD/AUD/CHF/… cannot bypass the shared
-    detector.
+    detector. Word-currency / prefixed-dollar hints cover budget-only arms.
     """
     if any(ch in _BUDGET_CURRENCY_SYMBOL_HINTS for ch in text):
         return True
@@ -323,6 +356,9 @@ def _budget_text_may_contain_money(text: str) -> bool:
     for code in _BUDGET_CURRENCY_CODE_HINTS:
         if code in lowered:
             return True
+    for word in _BUDGET_WORD_CURRENCY_HINTS:
+        if word in lowered:
+            return True
     return False
 
 
@@ -331,11 +367,14 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
 
     Reuses findings' full ISO currency↔amount gates (any-non-alnum sep, letter+
     ISO-with-uppercase, glued digit+ISO+letters) so budget notes/labels match
-    #130 merchant-alias refusals. Identifier-safe code bounds still catch
-    ``12 EUR_monthly``. Does **not** join space-separated digit groups without
-    a currency marker, so ``Q4 2026 planning`` is not treated as money.
-    Findings-prose money extraction is intentionally not used here (it
-    space-groups).
+    #130 merchant-alias refusals for ISO/symbol forms. Adds budget-only arms
+    for word currencies (``Euro`` / ``Euros`` / ``Dollars`` / ``Pounds``) and
+    prefixed dollars (``US$`` / ``CA$`` / ``AU$`` / ``HK$`` / ``NZ$`` / ``S$`` /
+    ``R$``) that merchant aliases intentionally allow as ordinary words.
+    Identifier-safe code bounds still catch ``12 EUR_monthly``. Does **not**
+    join space-separated digit groups without a currency marker, so
+    ``Q4 2026 planning`` is not treated as money. Findings-prose money
+    extraction is intentionally not used here (it space-groups).
 
     Prefilter is linear-time so large digit-only notes stay O(n). The shared
     detector covers every known ISO code (not a EUR/USD-only subset).
@@ -347,6 +386,8 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
         _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(nfkc) is not None
         or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc) is not None
         or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_PREFIXED_DOLLAR_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_WORD_CURRENCY_AMOUNT_RE.search(nfkc) is not None
     )
 
 
@@ -1519,20 +1560,26 @@ _MONTH_OR_MONTHLY_ALT = (
     r"january|february|march|april|may|june|july|august|"
     r"september|october|november|december|monthly"
 )
-# ``Observed total`` / ``Observed {Month} total`` / ``Observed {Month} {Year} total``
-# across claim surfaces (title, summary, step labels, separator-normalized
-# finding_id). Allow multiple intervening alnum tokens (including year digits)
-# so ``observed-november-2026-total`` cannot skip the completeness seal.
+# Separators optional so glued ids (``novembertotal`` / ``observednovembertotal``)
+# and hyphen/underscore/dot forms share one rule. ``totals?`` covers plural
+# ``november-totals`` / ``observed-november-totals``.
+_CLAIM_SEP = r"[\s\-_.]*"
+# ``Observed total(s)`` / ``Observed {Month} total(s)`` / glued equivalents
+# across claim surfaces (title, summary, step labels, finding_id). Allow
+# multiple intervening alnum tokens (including year digits) so
+# ``observed-november-2026-total`` cannot skip the completeness seal.
 # Word-bounded so ``observation only`` does not false-trigger.
 _OBSERVED_TOTAL_CLAIM_RE = re.compile(
-    r"(?<![a-z0-9])observed(?:\s+[a-z0-9]+)*\s+total(?![a-z0-9])",
+    rf"(?<![a-z0-9])observed(?:{_CLAIM_SEP}[a-z0-9]+)*{_CLAIM_SEP}"
+    rf"totals?(?![a-z0-9])",
     re.IGNORECASE,
 )
 # Equivalent monthly-total claims without the word ``observed``:
-# ``{Month} total`` / ``monthly total`` / ``november total 2026``.
+# ``{Month} total(s)`` / ``monthly total(s)`` / ``novembertotal`` /
+# ``november total 2026``.
 _MONTHLY_TOTAL_CLAIM_RE = re.compile(
     rf"(?<![a-z0-9])(?:{_MONTH_OR_MONTHLY_ALT})"
-    rf"(?:\s+[a-z0-9]+)*\s+total(?![a-z0-9])",
+    rf"(?:{_CLAIM_SEP}[a-z0-9]+)*{_CLAIM_SEP}totals?(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -1542,9 +1589,10 @@ def _text_claims_observed_total(text: str) -> bool:
     collapsed = _collapse_title_whitespace(text)
     if not collapsed:
         return False
-    if collapsed == "Observed total":
+    folded = collapsed.casefold()
+    if folded in {"observed total", "observed totals"}:
         return True
-    if collapsed.endswith(" observed total"):
+    if folded.endswith(" observed total") or folded.endswith(" observed totals"):
         return True
     if _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None:
         return True
@@ -1704,9 +1752,16 @@ def _load_evidence_index_for_sources(
             raise OnlyWhenBudgetError(
                 f"evidence source {source!r} has dropped or unparsed charge rows"
             )
-        index = evidence_index_from_charge_rows(
-            analysis.rows, source_relpath=source
-        )
+        try:
+            index = evidence_index_from_charge_rows(
+                analysis.rows, source_relpath=source
+            )
+        except OnlyWhenFindingError:
+            # Amount-free: Finding messages may name merchant / money tokens
+            # (e.g. NUL merchant alias). Callers expect OnlyWhenBudgetError.
+            raise OnlyWhenBudgetError(
+                f"evidence source {source!r} refused: invalid evidence rows"
+            ) from None
         for row_id, citation in index.items():
             if row_id in merged and merged[row_id] != citation:
                 raise OnlyWhenBudgetError(
@@ -2343,6 +2398,11 @@ def proposal_card_from_dict(
             raise OnlyWhenBudgetError(f"findings[{index}] must be an object")
         try:
             findings.append(finding_from_dict(item))
+        except RecursionError:
+            findings_failure = OnlyWhenBudgetError(
+                f"findings[{index}] nesting exceeds max depth"
+            )
+            break
         except OnlyWhenFindingError:
             findings_failure = _amount_free_findings_validator_error(
                 f"findings[{index}] failed findings validators"

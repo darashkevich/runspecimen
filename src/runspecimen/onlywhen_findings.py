@@ -606,6 +606,9 @@ _MAX_STEPS = 256
 _MAX_LABELS = 32
 _MAX_ROW_IDS_PER_STEP = 256
 _MAX_GENERIC_LIST = 256
+# Bound nested mapping / list depth so finding_from_dict raises a typed
+# OnlyWhenFindingError instead of an unwrapped RecursionError.
+_MAX_MAPPING_DEPTH = 64
 # Bound prose money integer digits before Decimal ops (P3-3: no figure leak).
 _MAX_PROSE_MONEY_INT_DIGITS = 18
 # Joint skeleton work is near-linear (full concat + banned-skeleton
@@ -6870,11 +6873,15 @@ def _assert_string_length(value: Any, label: str) -> None:
 
 
 def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
-    """Enforce list/string bounds before joint or skeleton scans."""
+    """Enforce list/string/depth bounds before joint or skeleton scans."""
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
 
-    def _walk(node: Any, *, label: str, list_limit: int) -> None:
+    def _walk(node: Any, *, label: str, list_limit: int, depth: int) -> None:
+        if depth > _MAX_MAPPING_DEPTH:
+            raise OnlyWhenFindingError(
+                f"{label} nesting exceeds max depth {_MAX_MAPPING_DEPTH}"
+            )
         if isinstance(node, str):
             _assert_string_length(node, label)
             return
@@ -6892,7 +6899,12 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                     child_limit = _MAX_STEPS
                 elif key == "row_ids":
                     child_limit = _MAX_ROW_IDS_PER_STEP
-                _walk(value, label=key_label, list_limit=child_limit)
+                _walk(
+                    value,
+                    label=key_label,
+                    list_limit=child_limit,
+                    depth=depth + 1,
+                )
             return
         if isinstance(node, list):
             if len(node) > list_limit:
@@ -6904,10 +6916,11 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                     item,
                     label=f"{label}[{index}]",
                     list_limit=_MAX_GENERIC_LIST,
+                    depth=depth + 1,
                 )
             return
 
-    _walk(obj, label="finding", list_limit=_MAX_GENERIC_LIST)
+    _walk(obj, label="finding", list_limit=_MAX_GENERIC_LIST, depth=0)
 
 
 def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> None:
@@ -7321,8 +7334,19 @@ def _iter_non_evidence_payload_strings(
     collected: list[str] = []
     total_chars = 0
 
-    def _walk(obj: Any, *, under_evidence_item: bool, parent_key: Optional[str]) -> None:
+    def _walk(
+        obj: Any,
+        *,
+        under_evidence_item: bool,
+        parent_key: Optional[str],
+        depth: int,
+    ) -> None:
         nonlocal total_chars
+        if depth > _MAX_MAPPING_DEPTH:
+            raise OnlyWhenFindingError(
+                "finding payload nesting exceeds max depth "
+                f"{_MAX_MAPPING_DEPTH}"
+            )
         if isinstance(obj, str):
             if under_evidence_item and parent_key in _EVIDENCE_SKELETON_EXEMPT_KEYS:
                 return
@@ -7348,6 +7372,7 @@ def _iter_non_evidence_payload_strings(
                     value,
                     under_evidence_item=under_evidence_item,
                     parent_key=key_s,
+                    depth=depth + 1,
                 )
             return
         if isinstance(obj, (list, tuple)):
@@ -7359,9 +7384,10 @@ def _iter_non_evidence_payload_strings(
                     item,
                     under_evidence_item=nested_evidence,
                     parent_key=parent_key,
+                    depth=depth + 1,
                 )
 
-    _walk(payload, under_evidence_item=False, parent_key=None)
+    _walk(payload, under_evidence_item=False, parent_key=None, depth=0)
     return collected
 
 
@@ -8807,6 +8833,16 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     """Validate a finding mapping (unknown fields fail closed)."""
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
+    try:
+        return _finding_from_dict_unguarded(obj)
+    except RecursionError as exc:
+        raise OnlyWhenFindingError(
+            f"finding nesting exceeds max depth {_MAX_MAPPING_DEPTH}"
+        ) from exc
+
+
+def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
+    """Inner finding deserialize (bounds + typed errors; no RecursionError)."""
     # Bounds BEFORE joint/skeleton scans (labels/steps/row_ids/strings).
     _assert_finding_mapping_bounds(obj)
     _reject_unknown(obj, _FINDING_ALLOWED_KEYS, "finding")

@@ -31,6 +31,7 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     WARNING_LOCALE_AMOUNT,
     WARNING_MIXED_CURRENCY_NO_FX,
     WARNING_REFUND,
+    WARNING_UNSUPPORTED_AMOUNT,
     ChargeRow,
     OnlyWhenCsvError,
     analyze_charges_csv_text,
@@ -524,6 +525,94 @@ class OnlyWhenCsvAstraQaClosureTests(unittest.TestCase):
         self.assertRegex(
             str(ctx_m.exception).lower(), r"malformed|unclosed|quote|bad rows"
         )
+
+
+class OnlyWhenCsvCursorSourceQaDoNotShipTests(unittest.TestCase):
+    """Cursor source QA DO-NOT-SHIP regressions (PR #133) — CSV P2/P3."""
+
+    def test_p2_empty_header_name_refused(self) -> None:
+        # Trailing empty header (``note,`` → ``""``) previously kept confident €39.
+        body = "\n".join(NOVEMBER.read_text(encoding="utf-8").splitlines()[1:])
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note,\n" + body
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        self.assertRegex(str(ctx.exception).lower(), r"empty header")
+        self.assertNotIn("39.00", str(ctx.exception))
+        ws_header = "month,total_eur,currency,note, \n2026-06,30.00,EUR,x\n"
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(ws_header)
+        self.assertRegex(str(ctx_m.exception).lower(), r"empty header")
+
+    def test_p2_unexpected_named_column_refused(self) -> None:
+        # Extra named column with data previously ignored while confident=True.
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note,extra\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic,secret39\n"
+            "2026-11-14,Northline Transit,transit,18.00,EUR,synthetic,\n"
+            "2026-11-22,Streamlight Media,subscriptions,9.00,EUR,synthetic,\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        err = str(ctx.exception).lower()
+        self.assertRegex(err, r"unexpected header|surplus|column")
+        self.assertNotIn("secret39", str(ctx.exception))
+        self.assertNotIn("39.00", str(ctx.exception))
+        monthly = (
+            "month,total_eur,currency,note,bonus\n"
+            "2026-06,30.00,EUR,synthetic,1\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(monthly)
+        self.assertRegex(
+            str(ctx_m.exception).lower(), r"unexpected header|surplus|column"
+        )
+        # Known optional alias columns still accept.
+        alias_ok = (
+            "date,merchant_alias,category,amount,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic\n"
+        )
+        analysis = analyze_charges_csv_text(alias_ok)
+        self.assertEqual(len(analysis.rows), 1)
+        self.assertTrue(analysis.total.confident)
+        self.assertEqual(analysis.total.amount, Decimal("12.00"))
+        monthly_alias = (
+            "month,total,currency,note\n"
+            "2026-06,30.00,EUR,synthetic\n"
+        )
+        monthly_ok = analyze_monthly_totals_csv_text(monthly_alias)
+        self.assertEqual(monthly_ok.history_vector, (Decimal("30.00"),))
+        self.assertTrue(monthly_ok.total.confident)
+
+    def test_p2_unsupported_amount_forces_confident_false(self) -> None:
+        text = NOVEMBER.read_text(encoding="utf-8").rstrip("\n")
+        text = text + "\n2026-11-27,Extra,transit,EUR 5.00,EUR,synthetic\n"
+        analysis = analyze_charges_csv_text(text)
+        codes = {w.code for w in analysis.warnings}
+        self.assertIn(WARNING_UNSUPPORTED_AMOUNT, codes)
+        self.assertEqual(len(analysis.rows), 3)
+        self.assertEqual(analysis.total.amount, HANDOFF_NOVEMBER_SUM_EUR)
+        self.assertFalse(analysis.total.confident)
+        # Control: pristine fixture stays confident.
+        ok = analyze_charges_csv_text(NOVEMBER.read_text(encoding="utf-8"))
+        self.assertTrue(ok.total.confident)
+
+    def test_p3_unsupported_amount_warning_redacts_money_token(self) -> None:
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,EUR 12.00,EUR,synthetic\n"
+        )
+        analysis = analyze_charges_csv_text(text)
+        unsupported = [
+            w for w in analysis.warnings if w.code == WARNING_UNSUPPORTED_AMOUNT
+        ]
+        self.assertTrue(unsupported)
+        for w in unsupported:
+            self.assertNotIn("EUR 12.00", w.message)
+            self.assertNotIn("12.00", w.message)
+            self.assertNotIn("EUR", w.message)
+            self.assertRegex(w.message.lower(), r"unsupported.*form|no confident")
 
 
 class OnlyWhenCsvCoverageRegressionTests(unittest.TestCase):
