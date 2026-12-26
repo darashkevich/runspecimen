@@ -12,7 +12,8 @@ Handoff arithmetic (authoritative):
 - Planned annual total moves **€1,200 → €1,205** (planning only; no money movement)
 
 Automated by OW-M1-04 (`src/runspecimen/onlywhen_csv.py`,
-`tests/test_onlywhen_csv.py`).
+`tests/test_onlywhen_csv.py`) and OW-M1-05
+(`src/runspecimen/onlywhen_findings.py`, `tests/test_onlywhen_findings.py`).
 
 Files:
 
@@ -23,6 +24,7 @@ Files:
 | `budget/budget-before.json` | Category limit €35 before proposal |
 | `budget/budget-after.json` | Expected post-execution limit €40 |
 | `budget/budget-rehearsal-copy.json` | Copy used for rehearsal (starts at €35) |
+| `findings/november-total.v1.json` | OW-M1-05 November €39 finding round-trip fixture |
 | `schemas/session.v1.json` | OW-M1-01 Session round-trip fixture |
 | `schemas/data-grant.v1.json` | OW-M1-01 DataGrant round-trip fixture |
 | `schemas/proposal.v1.json` | OW-M1-01 Proposal revision 1 fixture |
