@@ -10596,6 +10596,105 @@ class OnlyWhenCursorSourceQaEuroHonorificDoNotShipTests(unittest.TestCase):
                 self._accept_alias(alias)
 
 
+class OnlyWhenCursorSourceQaFinalP3BillingDenylistTests(unittest.TestCase):
+    """Final Cursor source QA P3 residuals — honorific + digit+ISO billing."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+
+    def _refuse(self, alias: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg
+            or "money surface" in msg
+            or "sentence" in msg,
+            msg=str(ctx.exception),
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            row = ChargeRow(
+                "r1",
+                "2026-11-03",
+                alias,
+                "cat",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            )
+            build_uncertain_merchant_match_finding(
+                (row,),
+                source_relpath=self.source,
+                candidate_alias=alias,
+            )
+
+    def _accept(self, alias: str) -> None:
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            alias,
+        )
+
+    def test_p3_honorific_billing_vocabulary_refused(self) -> None:
+        """P3: honorific denylist covers billing/financial proper-noun tokens."""
+        for alias in (
+            "Dr. Overcharge",
+            "Dr. Premium",
+            "Dr. Deductible",
+            "Dr. Expense",
+            "Dr. Expenses",
+            "Dr. Surcharge",
+            "Dr. Reimbursement",
+            "Dr. Payable",
+            "Dr. Receivable",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse(alias)
+        for alias in (
+            "Dr. Pepper",
+            "St. Louis",
+            "Mt. Hood",
+            "Ft. Worth",
+            "Mr. Coffee",
+        ):
+            with self.subTest(accept=alias):
+                self._accept(alias)
+
+    def test_p3_digit_iso_stem_trailing_claim_tokens_refused(self) -> None:
+        """P3: allowlisted digit+ISO stems refuse trailing claim/billing tokens."""
+        for alias in (
+            "12 Cadence Total",
+            "999 Cadence Fee",
+            "9 Audible Monthly",
+            "51 Eurostore Total",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse(alias)
+        for alias in (
+            "12 Cadence",
+            "9 Audible",
+            "1 Euro Shop",
+            "Eurostore",
+            "Euronics",
+        ):
+            with self.subTest(accept=alias):
+                self._accept(alias)
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)

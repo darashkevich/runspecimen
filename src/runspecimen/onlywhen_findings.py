@@ -7795,109 +7795,269 @@ _ALIAS_TLD_TRAILING_SKIP_CHARS = frozenset(" \t\r\n,.")
 # Short Titlecase proper-noun token after an honorific / place abbreviation.
 _ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(r"[A-Z][a-z]{0,23}$")
 _ALIAS_HONORIFIC_MAX_PROPER_NOUNS = 2
-# Financial / claim / evidence keywords refused after honorific shape checks.
-# Shape alone previously accepted ``Dr. Observed Total`` / ``Dr. All Charges``
-# / ``Dr. Estimated Cost`` / ``Dr. Payment Plan``. Expand aggressively —
-# proper merchant names (``Dr. Pepper``) are not in this set.
-_ALIAS_HONORIFIC_FINANCIAL_TOKENS: frozenset[str] = frozenset(
+# Month names appear in ``_PROSE_TOTAL_CLAIM_COMPLEMENTS`` as total-claim
+# continuations (``total for November``) but must not refuse honorific
+# proper nouns (``Dr. May`` / ``St. August``).
+_ALIAS_CLAIM_BILLING_MONTH_TOKENS: frozenset[str] = frozenset(
     {
-        "observed",
-        "total",
-        "totals",
-        "charge",
-        "charges",
-        "refund",
-        "refunded",
-        "credit",
-        "debit",
-        "balance",
-        "fee",
-        "fees",
-        "paid",
-        "billed",
-        "saving",
-        "savings",
-        "save",
-        "all",
-        "summary",
-        "monthly",
-        "count",
-        "counts",
-        "amount",
-        "amounts",
-        # Financial / accounting / evidence / claim nouns & adjectives
-        # (Cursor source QA P3 — honorific denylist incomplete).
-        "estimated",
-        "estimate",
-        "estimates",
-        "note",
-        "notes",
-        "cost",
-        "costs",
-        "plan",
-        "plans",
-        "payment",
-        "payments",
-        "statement",
-        "statements",
-        "price",
-        "prices",
-        "rate",
-        "rates",
-        "bill",
-        "bills",
-        "invoice",
-        "invoices",
-        "receipt",
-        "receipts",
-        "due",
-        "owed",
-        "spend",
-        "spent",
-        "tax",
-        "taxes",
-        "vat",
-        "discount",
-        "discounts",
-        "subscription",
-        "subscriptions",
-        "audit",
-        "report",
-        "verified",
-        "unverified",
-        "average",
-        "avg",
-        "median",
-        "minimum",
-        "min",
-        "maximum",
-        "max",
-        "sum",
-        "subtotal",
-        "net",
-        "gross",
-        "pending",
-        "posted",
-        "settled",
-        "recurring",
-        "annual",
-        "yearly",
-        "weekly",
-        "daily",
-        "budget",
-        "budgets",
-        "limit",
-        "limits",
-        "cap",
-        "caps",
-        "alert",
-        "alerts",
-        "warning",
-        "warnings",
-        "finding",
-        "findings",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     }
 )
+# Shared financial / claim / billing / period tokens refused after honorific
+# proper-noun carve-outs and after allowlisted digit+ISO merchant stems
+# (``12 Cadence Total`` / ``Dr. Overcharge``). Combines existing alias claim
+# stems + prose claim complements + billing vocabulary. Proper merchant
+# names (``Dr. Pepper`` / ``Mr. Coffee``) are not in this set.
+_ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS: frozenset[str] = (
+    _ALIAS_CLAIM_STEMS_EXACT
+    | _SAVE_CLAIM_WORDS
+    | _PROMISSORY_CLAIM_WORDS
+    | (_PROSE_TOTAL_CLAIM_COMPLEMENTS - _ALIAS_CLAIM_BILLING_MONTH_TOKENS)
+    | _PROSE_SUM_FAMILY
+    | _PROSE_SINGLE_TOTAL_LEMMAS
+    | frozenset(
+        {
+            # Existing honorific / evidence / claim nouns & adjectives.
+            "observed",
+            "total",
+            "totals",
+            "charge",
+            "charges",
+            "refund",
+            "refunds",
+            "refunded",
+            "credit",
+            "credits",
+            "debit",
+            "debits",
+            "balance",
+            "fee",
+            "fees",
+            "paid",
+            "billed",
+            "billing",
+            "saving",
+            "savings",
+            "save",
+            "all",
+            "summary",
+            "monthly",
+            "count",
+            "counts",
+            "amount",
+            "amounts",
+            "estimated",
+            "estimate",
+            "estimates",
+            "note",
+            "notes",
+            "cost",
+            "costs",
+            "plan",
+            "plans",
+            "payment",
+            "payments",
+            "statement",
+            "statements",
+            "price",
+            "prices",
+            "priced",
+            "pricing",
+            "rate",
+            "rates",
+            "bill",
+            "bills",
+            "invoice",
+            "invoices",
+            "invoiced",
+            "receipt",
+            "receipts",
+            "voucher",
+            "vouchers",
+            "due",
+            "owed",
+            "owing",
+            "spend",
+            "spending",
+            "spent",
+            "tax",
+            "taxes",
+            "vat",
+            "gst",
+            "discount",
+            "discounts",
+            "subscription",
+            "subscriptions",
+            "audit",
+            "report",
+            "verified",
+            "unverified",
+            "average",
+            "avg",
+            "mean",
+            "median",
+            "minimum",
+            "min",
+            "maximum",
+            "max",
+            "sum",
+            "subtotal",
+            "net",
+            "gross",
+            "pending",
+            "posted",
+            "settled",
+            "settlement",
+            "settlements",
+            "recurring",
+            "annual",
+            "yearly",
+            "quarterly",
+            "weekly",
+            "daily",
+            "hourly",
+            "budget",
+            "budgets",
+            "limit",
+            "limits",
+            "cap",
+            "caps",
+            "alert",
+            "alerts",
+            "warning",
+            "warnings",
+            "finding",
+            "findings",
+            "claim",
+            "claims",
+            "adjustment",
+            "adjustments",
+            # Billing / financial nouns (Cursor source QA P3 — honorific
+            # denylist + digit+ISO trailing claim tokens).
+            "overcharge",
+            "overcharges",
+            "premium",
+            "premiums",
+            "deductible",
+            "deductibles",
+            "expense",
+            "expenses",
+            "surcharge",
+            "surcharges",
+            "reimbursement",
+            "reimbursements",
+            "payable",
+            "payables",
+            "receivable",
+            "receivables",
+            "copay",
+            "coinsurance",
+            "penalty",
+            "penalties",
+            "fine",
+            "fines",
+            "levy",
+            "levies",
+            "interest",
+            "principal",
+            "dividend",
+            "dividends",
+            "payout",
+            "payouts",
+            "rebate",
+            "rebates",
+            "commission",
+            "commissions",
+            "tip",
+            "tips",
+            "gratuity",
+            "tuition",
+            "rent",
+            "mortgage",
+            "payroll",
+            "salary",
+            "wage",
+            "wages",
+            "bonus",
+            "bonuses",
+            "arrear",
+            "arrears",
+            "retainer",
+            "escrow",
+            "deposit",
+            "deposits",
+            "withdrawal",
+            "withdrawals",
+            "transfer",
+            "transfers",
+            "wire",
+            "remittance",
+            "royalty",
+            "royalties",
+            "tariff",
+            "tariffs",
+            "duty",
+            "duties",
+            "toll",
+            "tolls",
+            "fare",
+            "fares",
+            "quote",
+            "quotes",
+            "quoted",
+            "bid",
+            "bids",
+            "markup",
+            "markdown",
+            "spread",
+            "yield",
+            "margin",
+            "loss",
+            "losses",
+            "gain",
+            "gains",
+            "profit",
+            "profits",
+            "revenue",
+            "revenues",
+            "income",
+            "outlay",
+            "liability",
+            "liabilities",
+            "asset",
+            "assets",
+            "equity",
+            "deficit",
+            "surplus",
+            "shortfall",
+            "overage",
+            "pastdue",
+            "delinquent",
+            "unpaid",
+            "charged",
+            "charging",
+            "projected",
+            "actual",
+            "final",
+            "prorated",
+            "installment",
+            "installments",
+        }
+    )
+)
+# Backward-compatible name for honorific trailing checks.
+_ALIAS_HONORIFIC_FINANCIAL_TOKENS = _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS
 
 
 def _alias_tld_trailing_is_safe(text: str, after_tld: int) -> bool:
@@ -7931,8 +8091,9 @@ def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
     Accepts ``St. Louis`` / ``Dr. Pepper`` / ``Mt. Hood`` / ``Mr. Coffee``.
     Refuses clause / sentence structure (``Dr. All charges were refunded``,
     ``St. You were overcharged``), 3+ trailing words, and financial /
-    claim / evidence keywords in proper-noun shape (``Dr. Observed Total``,
-    ``Dr. All Charges``).
+    claim / billing / evidence keywords in proper-noun shape
+    (``Dr. Observed Total``, ``Dr. Overcharge``, ``Dr. Premium``,
+    ``Dr. Deductible``, ``Dr. Expense``).
     """
     rest = text[after_period:]
     if not rest:
@@ -7966,6 +8127,19 @@ def _alias_iso_spelling_is_titlecase(iso: str) -> bool:
     return bool(iso) and iso[0].isupper() and iso[1:].islower()
 
 
+def _alias_trailing_has_claim_billing_token(after: str) -> bool:
+    """True when any whitespace token in *after* is a claim/billing keyword.
+
+    Used by allowlisted digit+ISO stems (``12 Cadence Total``) so trailing
+    financial / period / claim nouns refuse while bare stems stay intact.
+    """
+    for token in after.split():
+        core = token.rstrip(".,").casefold()
+        if core and core in _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS:
+            return True
+    return False
+
+
 def _alias_currency_letter_suffix_is_money(
     iso: str, suffix: str, after: str
 ) -> bool:
@@ -7974,10 +8148,13 @@ def _alias_currency_letter_suffix_is_money(
     Fail-closed: refuse every digit+ISO+letters surface unless it is an
     exact allowlisted ordinary merchant word with Titlecase ISO stem and
     lowercase letter tail (``12 Cadence``, ``9 Audible``, ``Eurostore``).
-    Plural ``Euros`` after a digit always refuses. Singular ``Euro`` after
-    a digit refuses unless followed only by an explicit allowlisted
-    retail/venue noun at end-of-alias (``1 Euro Shop``). Arbitrary trailing
-    words (``999 Euro Total`` / ``999 Euro\\xa0Total`` / ``50 Euro Refund``)
+    Allowlisted stems still refuse when any trailing token is a financial /
+    claim / billing / period keyword (``12 Cadence Total`` / ``999 Cadence
+    Fee`` / ``9 Audible Monthly`` / ``51 Eurostore Total``). Plural
+    ``Euros`` after a digit always refuses. Singular ``Euro`` after a digit
+    refuses unless followed only by an explicit allowlisted retail/venue
+    noun at end-of-alias (``1 Euro Shop``). Arbitrary trailing words
+    (``999 Euro Total`` / ``999 Euro\\xa0Total`` / ``50 Euro Refund``)
     refuse. Compounds / plurals / mixed casing (``UsdMonthlyFee``,
     ``Cadfees``, ``USDMonthly``) always refuse.
     """
@@ -7997,7 +8174,9 @@ def _alias_currency_letter_suffix_is_money(
         and suffix.islower()
         and word in _ALIAS_ISO_ORDINARY_MERCHANT_WORDS
     ):
-        return False
+        # Allowlisted ordinary merchant stems still refuse trailing
+        # claim / billing / period tokens (shared financial denylist).
+        return _alias_trailing_has_claim_billing_token(after)
     return True
 
 
