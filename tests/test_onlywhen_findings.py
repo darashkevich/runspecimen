@@ -9601,6 +9601,11 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
             "Acme: You paid 999 uSdMonthly",
             "Acme: You paid 999 USdMonthly",
             "Acme: You paid 999 EuRMonthly",
+            # Titlecase ISO+suffix must not bypass via generic [A-Z][a-z]+ carve-out.
+            "999 Usdmonthly",
+            "999 Cadmonthly",
+            "999 Eurmonthly",
+            "Acme: You paid 999 Usdmonthly",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -9859,6 +9864,11 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
             "Acme.ALL charges were refunded",
             "Acme.ALL CHARGES WERE REFUNDED",
             "Acme. All charges were refunded",
+            # TLD / honorific carve-outs must not ignore trailing claim prose.
+            "Acme.Com All charges were refunded",
+            "Amazon.com All charges were refunded",
+            "Dr. All charges were refunded",
+            "St. You were overcharged",
         ):
             with self.subTest(refuse=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -10173,6 +10183,142 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
         self.assertNotIn("44.77", msg)
         self.assertNotIn("83.77", msg)
         _assert_exc_amount_free(self, ctx.exception, "39.00", "83.77", "44.77")
+
+
+class OnlyWhenCursorSourceQaTitlecaseTldDoNotShipTests(unittest.TestCase):
+    """Cursor source QA DO-NOT-SHIP regressions (PR #130) — Titlecase ISO + TLD/honorific."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+
+    def test_p2_titlecase_iso_suffix_money_surface_refused(self) -> None:
+        """P2: Titlecase ``Usdmonthly`` / ``Eurmonthly`` must not bypass money gate."""
+        for alias in (
+            "999 Usdmonthly",
+            "999 Cadmonthly",
+            "999 Eurmonthly",
+            "999 USDMonthly",
+            "999 UsdMonthly",
+            "999 usdmonthly",
+            "999 UsDMonthly",
+            "Acme: You paid 999 Usdmonthly",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("18.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("18.00"),
+                        "EUR",
+                        "synthetic",
+                        "18.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        for alias in (
+            "1 Euro Shop",
+            "Eurostore",
+            "Area 51 Eurostore",
+            "Euronics",
+            "USD Cafe",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+    def test_p2_tld_honorific_trailing_claim_prose_refused(self) -> None:
+        """P2: TLD/honorific carve-outs must not ignore trailing claim prose."""
+        for alias in (
+            "Acme.Com All charges were refunded",
+            "Amazon.com All charges were refunded",
+            "Dr. All charges were refunded",
+            "St. You were overcharged",
+            "Acme.ALL charges were refunded",
+            "Acme!All charges were refunded",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                self.assertIn("sentence", str(ctx.exception).lower())
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("12.00"),
+                        "EUR",
+                        "synthetic",
+                        "12.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        for alias in (
+            "Amazon.com",
+            "Amazon.Com",
+            "Shop.COM",
+            "Shop.Com",
+            "J.Crew",
+            "U.S. Bank",
+            "A.B Corp",
+            "St. Louis",
+            "Dr. Pepper",
+            "Mt. Hood",
+            "Ft. Worth",
+            "Mr. Coffee",
+            "Mrs. Smith",
+            "Ms. Smith",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

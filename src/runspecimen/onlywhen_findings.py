@@ -342,10 +342,13 @@ _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 # Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
 _ALIAS_CURRENCY_ANY_SEP = r"[^A-Za-z0-9]*"
-# Title-case alphabetic word (``Euro`` / ``Eurostore``): first upper, rest lower.
-# Used as a negative lookahead so natural words that happen to start with an
-# ISO prefix stay intact under case-insensitive separated ISO+letter matching.
-_ALIAS_TITLECASE_WORD_LOOKAHEAD = r"(?-i:[A-Z][a-z]+(?![A-Za-z]))"
+# Exact Titlecase ordinary-word allowlist for separated digit+ISO+letters.
+# Generic ``[A-Z][a-z]+`` previously carved out ``Usdmonthly`` / ``Eurmonthly``
+# / ``Cadmonthly``. Only complete ``Euro`` / ``Euros`` / ``Eurostore`` /
+# ``Euronics`` words stay intact (``1 Euro Shop``, ``Area 51 Eurostore``).
+_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD = (
+    r"(?-i:(?:Euros?|Eurostore|Euronics))(?![A-Za-z])"
+)
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
@@ -358,12 +361,13 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
     # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsDMonthly``.
     # Separated digit + ISO + trailing letters is case-insensitive for every
-    # ISO casing (``999 USDMonthly`` / ``999 UsDMonthly`` / ``999 EuRMonthly``)
-    # but carves out a natural Titlecase word so ``1 Euro Shop`` /
-    # ``Area 51 Eurostore`` stay intact.
+    # ISO casing (``999 USDMonthly`` / ``999 UsDMonthly`` / ``999 EuRMonthly``
+    # / ``999 Usdmonthly`` / ``999 Eurmonthly``) but carves out the exact
+    # ordinary-word allowlist so ``1 Euro Shop`` / ``Area 51 Eurostore`` stay
+    # intact.
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"\d+(?:[.,]\d+)*[^A-Za-z0-9]+(?!{_ALIAS_TITLECASE_WORD_LOOKAHEAD})"
+    rf"\d+(?:[.,]\d+)*[^A-Za-z0-9]+(?!{_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD})"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])"
     rf")",
@@ -7746,6 +7750,68 @@ _ALIAS_COMMON_TLDS = frozenset(
 )
 _ALIAS_BANG_Q_BOUNDARY_RE = re.compile(r"[!?]\s|[!?][A-Za-z]")
 _ALIAS_MULTI_LETTER_PERIOD_RE = re.compile(r"(?<=[A-Za-z]{2})\.")
+# Benign trailing junk after a domain TLD before an optional legal suffix.
+_ALIAS_TLD_TRAILING_SKIP_CHARS = frozenset(" \t\r\n,.")
+# Short Titlecase proper-noun token after an honorific / place abbreviation.
+_ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(r"[A-Z][a-z]{0,23}$")
+_ALIAS_HONORIFIC_MAX_PROPER_NOUNS = 2
+
+
+def _alias_tld_trailing_is_safe(text: str, after_tld: int) -> bool:
+    """True when text after a domain TLD is empty or only a legal suffix.
+
+    Ignores trailing whitespace / ``,`` / ``.``. Arbitrary prose after the
+    TLD (``Amazon.com All charges were refunded``) is unsafe.
+    """
+    i = after_tld
+    n = len(text)
+    while i < n and text[i] in _ALIAS_TLD_TRAILING_SKIP_CHARS:
+        i += 1
+    if i >= n:
+        return True
+    end = i
+    while end < n and text[end].isalpha():
+        end += 1
+    if end == i:
+        return False
+    if text[i:end].casefold() not in _MERCHANT_COMPANY_SUFFIXES:
+        return False
+    j = end
+    while j < n and text[j] in _ALIAS_TLD_TRAILING_SKIP_CHARS:
+        j += 1
+    return j >= n
+
+
+def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
+    """True when honorific trailing text is 1–2 short proper-noun tokens.
+
+    Accepts ``St. Louis`` / ``Dr. Pepper`` / ``Mt. Hood`` / ``Mr. Coffee``.
+    Refuses clause / sentence structure (``Dr. All charges were refunded``,
+    ``St. You were overcharged``) and 3+ trailing words.
+    """
+    rest = text[after_period:]
+    if not rest:
+        return True
+    if rest.strip() == "":
+        return True
+    for ch in rest:
+        if ch in "!?":
+            return False
+    tokens = rest.split()
+    if len(tokens) > _ALIAS_HONORIFIC_MAX_PROPER_NOUNS:
+        return False
+    if not tokens:
+        return True
+    # Honorifics used as merchant names keep a space before the name
+    # (``Dr. Pepper``). A glued letter immediately after the period is not
+    # a place/person abbreviation form we carve out.
+    if rest[0].isalpha():
+        return False
+    for token in tokens:
+        core = token.rstrip(".,")
+        if not core or _ALIAS_HONORIFIC_PROPER_NOUN_RE.fullmatch(core) is None:
+            return False
+    return True
 
 
 def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
@@ -7754,10 +7820,11 @@ def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
     ``!`` / ``?`` followed by whitespace or a letter always refuse (any
     casing). A period after a multi-letter stem refuses when it starts a
     new clause (``Acme.All…`` / ``Acme.ALL…`` / ``Acme. All…``), but keeps
-    dotted merchant domains (case-insensitive common TLDs), honorific /
-    place abbreviations (``St. Louis``, ``Dr. Pepper``), and single-letter
-    initials (``J.Crew``, ``U.S. Bank``, ``A.B Corp`` — excluded by the
-    multi-letter lookbehind).
+    dotted merchant domains (case-insensitive common TLDs ending the alias
+    or followed only by a legal entity suffix), honorific / place
+    abbreviations with 1–2 short proper-noun tokens (``St. Louis``,
+    ``Dr. Pepper``), and single-letter initials (``J.Crew``, ``U.S. Bank``,
+    ``A.B Corp`` — excluded by the multi-letter lookbehind).
     """
     if _ALIAS_BANG_Q_BOUNDARY_RE.search(text) is not None:
         return True
@@ -7767,11 +7834,13 @@ def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
         while stem_start > 0 and text[stem_start - 1].isalpha():
             stem_start -= 1
         stem = text[stem_start:period_index].casefold()
-        if stem in _ALIAS_HONORIFIC_ABBREVS:
-            continue
         after = period_index + 1
         if after >= len(text):
             continue
+        if stem in _ALIAS_HONORIFIC_ABBREVS:
+            if _alias_honorific_trailing_is_safe(text, after):
+                continue
+            return True
         if text[after].isspace():
             return True
         if text[after].isalpha():
@@ -7779,7 +7848,9 @@ def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
             while token_end < len(text) and text[token_end].isalpha():
                 token_end += 1
             if text[after:token_end].casefold() in _ALIAS_COMMON_TLDS:
-                continue
+                if _alias_tld_trailing_is_safe(text, token_end):
+                    continue
+                return True
             return True
     return False
 
