@@ -904,6 +904,33 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
 class OnlyWhenActivityAstraRun10Tests(_OnlyWhenActivityWorkspace):
     """Regressions for Codex Astra run10 DO-NOT-SHIP on #136."""
 
+    def test_issue_live_verify_grant_refuses_out_of_band(self) -> None:
+        # P3 residual: ungated grant issuer + docstring overclaim.
+        # Direct / impostor callers must not obtain a live verify grant.
+        import runspecimen.onlywhen_budget as budget_mod
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._issue_live_verify_grant()
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"live verify grant|verify_and_seal_budget_activity",
+        )
+
+        def verify_and_seal_budget_activity() -> object:
+            # Same name, wrong module file — must still refuse.
+            return budget_mod._issue_live_verify_grant()
+
+        with self.assertRaises(OnlyWhenBudgetError) as impostor_ctx:
+            verify_and_seal_budget_activity()
+        self.assertRegex(
+            str(impostor_ctx.exception).lower(),
+            r"live verify grant|verify_and_seal_budget_activity",
+        )
+
+        # Out-of-band grant must not unlock mint with invented digests.
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._mint_live_outcome_token(object())
+
     def test_mint_helpers_refuse_without_live_verify_grant(self) -> None:
         # P2-1: invented digests via moved helpers must not seal verified.
         import runspecimen.onlywhen_activity as activity_mod

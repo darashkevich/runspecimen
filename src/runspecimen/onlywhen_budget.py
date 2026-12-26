@@ -24,6 +24,7 @@ import json
 import os
 import re
 import stat
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -254,18 +255,21 @@ def _install_outcome_check_auth() -> tuple[
     dataclass) cannot forge a live ``OutcomeCheckSuccess`` or a sealed
     ``ActivityView``.
 
-    Live tokens require a one-shot ``live verify grant`` issued only after
-    ``verify_and_seal_budget_activity`` completes engine verify + pre-mint
-    dirfd re-check (Astra P2). Calling mint helpers with invented digests
-    cannot register a verified view.
+    Live tokens require a one-shot ``live verify grant``.
+    ``issue_live_verify_grant`` refuses unless its immediate caller is
+    ``verify_and_seal_budget_activity`` in ``onlywhen_activity`` (call-stack
+    gate). That public path places the grant call after engine verify +
+    pre-mint dirfd re-check; this helper does not re-run verify. Mint
+    helpers with invented digests or out-of-band grants cannot register a
+    verified view.
 
     Same-process residual: a caller that can inspect this function's
-    ``__closure__`` cells (or otherwise mutate process memory) can still
-    plant a registry entry — accepted residual.
+    ``__closure__`` cells, forge frames, or otherwise mutate process memory
+    can still plant a registry entry — accepted residual.
     """
     import weakref
 
-    # One-shot grants issued only after live Outcome Check succeeds.
+    # One-shot grants; issuance is call-stack gated (see issue_live_verify_grant).
     live_grants: weakref.WeakKeyDictionary[object, bool] = (
         weakref.WeakKeyDictionary()
     )
@@ -290,7 +294,31 @@ def _install_outcome_check_auth() -> tuple[
         __slots__ = ("__weakref__",)
 
     def issue_live_verify_grant() -> object:
-        """Issue a one-shot grant; only the live Outcome Check path may call."""
+        """Issue a one-shot grant under a call-stack gate.
+
+        Refuses unless the immediate caller is
+        ``verify_and_seal_budget_activity`` defined in ``onlywhen_activity``
+        (name + source filename). That path issues the grant only after live
+        verify + pre-mint re-check; this helper does not re-check those
+        conditions itself. Same-named impostors in other files are refused.
+        """
+        try:
+            caller = sys._getframe(1)
+        except ValueError as exc:
+            raise OnlyWhenBudgetError(
+                "live verify grant may only be issued from "
+                "verify_and_seal_budget_activity"
+            ) from exc
+        caller_name = caller.f_code.co_name
+        caller_file = caller.f_code.co_filename.replace("\\", "/")
+        if (
+            caller_name != "verify_and_seal_budget_activity"
+            or not caller_file.endswith("/onlywhen_activity.py")
+        ):
+            raise OnlyWhenBudgetError(
+                "live verify grant may only be issued from "
+                "verify_and_seal_budget_activity"
+            )
         grant = _LiveVerifyGrant()
         live_grants[grant] = True
         return grant
