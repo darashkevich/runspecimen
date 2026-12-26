@@ -56,6 +56,7 @@ from runspecimen.onlywhen_findings import (
 )
 from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
     _ALIAS_CURRENCY_CODE_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE,
+    _alias_has_disallowed_currency_code_amount as _budget_alias_has_disallowed_currency_code_amount,
     _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE,
     _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
     _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE as _BUDGET_ID_GLUED_CURRENCY_AMOUNT_RE,
@@ -384,7 +385,10 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
         return False
     return (
         _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(nfkc) is not None
-        or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc) is not None
+        # Use the #130 filter (not raw search) so ordinary merchant stems
+        # like ``Area 51 Eurostore`` stay intact while digit-surrounded ISO
+        # (``12EUR34``) and billing suffixes still refuse.
+        or _budget_alias_has_disallowed_currency_code_amount(nfkc)
         or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc) is not None
         or _BUDGET_PREFIXED_DOLLAR_AMOUNT_RE.search(nfkc) is not None
         or _BUDGET_WORD_CURRENCY_AMOUNT_RE.search(nfkc) is not None

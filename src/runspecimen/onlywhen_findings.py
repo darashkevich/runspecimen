@@ -395,7 +395,12 @@ _ALIAS_EURO_MERCHANT_NOUN_AFTER_RE = re.compile(
     r"\s+([A-Za-z]+)\s*\Z", re.UNICODE
 )
 # Linear-time digit↔ISO adjacency: lookbehind + at most one ``[.,]\d{1,2}``
-# fractional group (no nested ``\d+(?:[.,]\d+)*`` backtracking).
+# fractional group (no nested ``\d+(?:[.,]\d+)*`` backtracking). Digit + ISO
+# + trailing letters use named groups so
+# ``_alias_has_disallowed_currency_code_amount`` can keep ordinary merchant
+# stems (``12 Cadence`` / ``1 Euro Shop`` / ``Eurostore``) while refusing
+# money / billing suffixes. Digit-surrounded ISO (``12EUR34``) is a separate
+# arm for budget / raw detectors.
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
@@ -405,7 +410,7 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
     # Bare ISO after digits (no trailing letters). Keeps ``USD Cafe`` intact.
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
     # Digit + ISO + trailing letters (separated or glued). Filtered in
     # ``_alias_has_disallowed_currency_code_amount``: fail-closed by default;
@@ -413,10 +418,13 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # words (``12 Cadence`` / ``9 Audible`` / ``Eurostore``) stays intact.
     # Money surfaces (``999 Usdmonthly`` / ``999 UsdMonthlyFee`` /
     # ``999USDMonthly`` / ``999 Euro`` / ``999 Euros``) refuse.
-    rf"\d+(?:[.,]\d+)*"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?"
     rf"(?P<iso_sep>[^A-Za-z0-9]*)"
     rf"(?P<iso_code>{_ALIAS_CURRENCY_CODES_ALT})"
-    rf"(?P<iso_suffix>[A-Za-z]+)"
+    rf"(?P<iso_suffix>[A-Za-z]+)|"
+    # Digit-surrounded ISO (``12EUR34`` / ``12USD99``): neither end-boundary
+    # nor letter-continuation matches when digits follow the code.
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=\d)"
     rf")",
     re.IGNORECASE,
 )

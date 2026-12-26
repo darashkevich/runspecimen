@@ -9536,10 +9536,14 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
 
         from runspecimen.onlywhen_findings import (
             _ALIAS_CURRENCY_CODE_AMOUNT_RE,
+            _alias_has_disallowed_currency_code_amount,
         )
 
         # Adversarial shapes that catastrophic-backtracked under nested
         # ``\\d+(?:[.,]\\d+)*`` must stay near-linear and keep detection.
+        # Merchant-alias allowlists (``1 Euro Shop`` / ``Eurostore``) may
+        # still *match* the shared regex; money vs ordinary is decided by
+        # ``_alias_has_disallowed_currency_code_amount`` (PR #130 filter).
         adversarial = (
             (("1" * 5000) + ("." * 5000), False),
             (("1" * 16383) + ",00", False),
@@ -9557,7 +9561,9 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
         for text, expect_hit in adversarial:
             with self.subTest(text=text[:24], expect_hit=expect_hit):
                 t0 = time.perf_counter()
-                hit = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text) is not None
+                # Exercise the linear regex path even when the filter decides.
+                _ = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text)
+                hit = _alias_has_disallowed_currency_code_amount(text)
                 elapsed = time.perf_counter() - t0
                 self.assertEqual(hit, expect_hit)
                 self.assertLess(elapsed, 0.1)
@@ -9571,8 +9577,11 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
 
     def test_astra_p2_digit_surrounded_iso_codes_match(self) -> None:
         # Codex Astra P2: ISO codes immediately surrounded by digits
-        # (``12EUR34`` / ``12USD99``) must hit the shared detector.
-        from runspecimen.onlywhen_findings import _ALIAS_CURRENCY_CODE_AMOUNT_RE
+        # (``12EUR34`` / ``12USD99``) must hit the shared detector. Ordinary
+        # merchant stems are decided by the #130 filter (not raw search).
+        from runspecimen.onlywhen_findings import (
+            _alias_has_disallowed_currency_code_amount,
+        )
 
         for text, expect in (
             ("12EUR34", True),
@@ -9585,7 +9594,7 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
             ("12EURMonthly", True),
         ):
             with self.subTest(text=text):
-                hit = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text) is not None
+                hit = _alias_has_disallowed_currency_code_amount(text)
                 self.assertEqual(hit, expect)
 
 
