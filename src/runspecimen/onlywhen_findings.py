@@ -360,8 +360,35 @@ _ALIAS_ISO_ORDINARY_MERCHANT_WORDS: frozenset[str] = frozenset(
     }
 )
 # Bare currency-name tokens after a digit amount (``999 Euro`` / ``999 Euros``).
-# ``1 Euro Shop`` keeps a following merchant noun and is not bare.
+# Plural ``Euros`` after a digit always refuses. Singular ``Euro`` after a
+# digit refuses unless followed only by an explicit small retail/venue noun
+# from ``_ALIAS_EURO_MERCHANT_NOUNS`` (``1 Euro Shop``). Compounds like
+# ``Eurostore`` / ``Euronics`` use ``_ALIAS_ISO_ORDINARY_MERCHANT_WORDS``.
 _ALIAS_BARE_CURRENCY_NAME_WORDS: frozenset[str] = frozenset({"euro", "euros"})
+# Explicit retail/venue nouns that may follow singular ``Euro`` after a digit.
+# Fail-closed: any other trailing token (``Total`` / ``Charges`` / ``Refund`` /
+# ``Monthly Fee``) or bare ``Euro`` refuses. Whitespace includes Unicode Zs
+# (``\xa0``) via ``\s``.
+_ALIAS_EURO_MERCHANT_NOUNS: frozenset[str] = frozenset(
+    {
+        "shop",
+        "store",
+        "market",
+        "mart",
+        "outlet",
+        "cafe",
+        "bakery",
+        "bar",
+        "grill",
+        "hotel",
+        "inn",
+        "park",
+        "star",
+    }
+)
+_ALIAS_EURO_MERCHANT_NOUN_AFTER_RE = re.compile(
+    r"\s+([A-Za-z]+)\s*\Z", re.UNICODE
+)
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
@@ -7769,7 +7796,9 @@ _ALIAS_TLD_TRAILING_SKIP_CHARS = frozenset(" \t\r\n,.")
 _ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(r"[A-Z][a-z]{0,23}$")
 _ALIAS_HONORIFIC_MAX_PROPER_NOUNS = 2
 # Financial / claim / evidence keywords refused after honorific shape checks.
-# Shape alone previously accepted ``Dr. Observed Total`` / ``Dr. All Charges``.
+# Shape alone previously accepted ``Dr. Observed Total`` / ``Dr. All Charges``
+# / ``Dr. Estimated Cost`` / ``Dr. Payment Plan``. Expand aggressively —
+# proper merchant names (``Dr. Pepper``) are not in this set.
 _ALIAS_HONORIFIC_FINANCIAL_TOKENS: frozenset[str] = frozenset(
     {
         "observed",
@@ -7796,6 +7825,77 @@ _ALIAS_HONORIFIC_FINANCIAL_TOKENS: frozenset[str] = frozenset(
         "counts",
         "amount",
         "amounts",
+        # Financial / accounting / evidence / claim nouns & adjectives
+        # (Cursor source QA P3 — honorific denylist incomplete).
+        "estimated",
+        "estimate",
+        "estimates",
+        "note",
+        "notes",
+        "cost",
+        "costs",
+        "plan",
+        "plans",
+        "payment",
+        "payments",
+        "statement",
+        "statements",
+        "price",
+        "prices",
+        "rate",
+        "rates",
+        "bill",
+        "bills",
+        "invoice",
+        "invoices",
+        "receipt",
+        "receipts",
+        "due",
+        "owed",
+        "spend",
+        "spent",
+        "tax",
+        "taxes",
+        "vat",
+        "discount",
+        "discounts",
+        "subscription",
+        "subscriptions",
+        "audit",
+        "report",
+        "verified",
+        "unverified",
+        "average",
+        "avg",
+        "median",
+        "minimum",
+        "min",
+        "maximum",
+        "max",
+        "sum",
+        "subtotal",
+        "net",
+        "gross",
+        "pending",
+        "posted",
+        "settled",
+        "recurring",
+        "annual",
+        "yearly",
+        "weekly",
+        "daily",
+        "budget",
+        "budgets",
+        "limit",
+        "limits",
+        "cap",
+        "caps",
+        "alert",
+        "alerts",
+        "warning",
+        "warnings",
+        "finding",
+        "findings",
     }
 )
 
@@ -7874,14 +7974,24 @@ def _alias_currency_letter_suffix_is_money(
     Fail-closed: refuse every digit+ISO+letters surface unless it is an
     exact allowlisted ordinary merchant word with Titlecase ISO stem and
     lowercase letter tail (``12 Cadence``, ``9 Audible``, ``Eurostore``).
-    Bare ``Euro`` / ``Euros`` after an amount refuse unless a merchant noun
-    follows (``1 Euro Shop``). Compounds / plurals / mixed casing
-    (``UsdMonthlyFee``, ``Cadfees``, ``USDMonthly``) always refuse.
+    Plural ``Euros`` after a digit always refuses. Singular ``Euro`` after
+    a digit refuses unless followed only by an explicit allowlisted
+    retail/venue noun at end-of-alias (``1 Euro Shop``). Arbitrary trailing
+    words (``999 Euro Total`` / ``999 Euro\\xa0Total`` / ``50 Euro Refund``)
+    refuse. Compounds / plurals / mixed casing (``UsdMonthlyFee``,
+    ``Cadfees``, ``USDMonthly``) always refuse.
     """
     word = f"{iso}{suffix}".casefold()
     if word in _ALIAS_BARE_CURRENCY_NAME_WORDS:
-        # ``1 Euro Shop`` — whitespace + letter after the currency name.
-        return re.match(r"\s+[A-Za-z]", after) is None
+        # Plural ``Euros`` after a digit is always a money surface.
+        if word == "euros":
+            return True
+        # Singular ``Euro`` after a digit is money unless followed only by
+        # one allowlisted retail/venue noun (Unicode whitespace ok).
+        match = _ALIAS_EURO_MERCHANT_NOUN_AFTER_RE.fullmatch(after)
+        if match is None:
+            return True
+        return match.group(1).casefold() not in _ALIAS_EURO_MERCHANT_NOUNS
     if (
         _alias_iso_spelling_is_titlecase(iso)
         and suffix.islower()
