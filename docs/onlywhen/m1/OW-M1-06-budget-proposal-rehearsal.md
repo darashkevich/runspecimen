@@ -19,7 +19,8 @@ marks Activity as verified.
 No model calls. No network. Never mutates the real before-file from the
 rehearsal path. Does not weaken TTY `APPROVE`, the read-only dashboard, or
 protected-mode coverage refusals. Agents never type `APPROVE` or pass
-`--human-invoked`. Live approve binding is OW-M1-07.
+`--human-invoked`. Live approve binding: see
+[`OW-M1-07-approve-lifecycle-bind.md`](OW-M1-07-approve-lifecycle-bind.md).
 
 ## Acceptance (handoff / ticket)
 
@@ -97,8 +98,12 @@ cross-finding: contiguous windows **and** ordered pairs, same helper as
 OW-M1-05). Reconstruction requires card `evidence` digests to match
 attached findings and `assert_evidence_bound` against sealed `workspace`
 CSV loads (an `evidence_index` alone is refused — digests cannot be
-verified without workspace bytes). When both `patch` and `before_after` are
-present they must agree. Policy `budget_limit_patch` remains `propose_only`.
+verified without workspace bytes). Monthly observed-total citation
+completeness and money-free `finding_id` surfaces are **card-path gates**
+(findings + `build_proposal_card` / `proposal_card_from_dict`); they are
+not preconditions of OW-M1-07 prepare/promote. When both `patch` and
+`before_after` are present they must agree. Policy `budget_limit_patch`
+remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 
@@ -125,7 +130,7 @@ private `_seed_rehearsal_copy_from_before` test helper). Both:
 
 `rehearse_budget_patch_on_copy` is further pinned to the handoff patch
 amounts. Policy still decides by **operation table only** (open M1-02 P3)
-— see threat-model **T16**.
+— see threat-model **T14**.
 
 ## API
 
@@ -152,7 +157,7 @@ regression.
 
 ## Non-goals (this ticket)
 
-- Binding proposals into live `approve` (OW-M1-07)
+- Binding proposals into live `approve` (done in OW-M1-07)
 - Full Activity authorize → execute → verify machine (OW-M1-08)
 - Stop / revoke session (OW-M1-09)
 - Private Answers minimization (OW-M1-10)
