@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from runspecimen.atomic import (
     atomic_write_bytes,
+    atomic_write_bytes_via_dir_fd,
     atomic_write_json,
     atomic_write_text,
     read_json,
@@ -343,6 +346,92 @@ class TestAtomicWriteSymlinkEdgeCases(unittest.TestCase):
             with self.assertRaises(PathEscapeError) as ctx:
                 atomic_write_bytes(target, b"data")
             self.assertIn("symlink", str(ctx.exception).lower())
+
+
+def _posix_dir_fd_open_supported() -> bool:
+    """True when opening a directory with O_RDONLY yields a usable dir fd.
+
+    Windows raises PermissionError on ``os.open(dir, O_RDONLY)``; POSIX keeps
+    the dir-fd atomic write path. Do not weaken the POSIX assertions.
+    """
+    if os.name == "nt":
+        return False
+    if not hasattr(os, "O_RDONLY"):
+        return False
+    try:
+        fd = os.open(".", os.O_RDONLY)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+@unittest.skipUnless(
+    _posix_dir_fd_open_supported(),
+    "POSIX directory fd open required for atomic_write_bytes_via_dir_fd tests",
+)
+class TestAtomicWriteBytesViaDirFd(unittest.TestCase):
+    """P3: temp mode 0o600 under umask 0; tmp_prefix leaf validation."""
+
+    def test_temp_created_mode_0600_under_umask_0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            old_umask = os.umask(0)
+            try:
+                dir_fd = os.open(str(td_path), os.O_RDONLY)
+                try:
+                    atomic_write_bytes_via_dir_fd(dir_fd, "leaf.bin", b"secret")
+                finally:
+                    os.close(dir_fd)
+                mode = stat.S_IMODE((td_path / "leaf.bin").stat().st_mode)
+                self.assertEqual(mode, 0o600)
+            finally:
+                os.umask(old_umask)
+
+    def test_tmp_prefix_refuses_slash_and_dotdot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            dir_fd = os.open(str(td_path), os.O_RDONLY)
+            try:
+                with self.assertRaises(PathEscapeError):
+                    atomic_write_bytes_via_dir_fd(
+                        dir_fd, "leaf.bin", b"x", tmp_prefix="../escape."
+                    )
+                with self.assertRaises(PathEscapeError):
+                    atomic_write_bytes_via_dir_fd(
+                        dir_fd, "leaf.bin", b"x", tmp_prefix="sub/dir."
+                    )
+            finally:
+                os.close(dir_fd)
+
+    def test_p3_close_raising_does_not_double_close(self) -> None:
+        # On 38740ee: if os.close raised after the write finally released the
+        # fd only after close returned, outer cleanup could close again.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            dir_fd = os.open(str(td_path), os.O_RDONLY)
+            close_calls: list[int] = []
+            real_close = os.close
+
+            def tracking_close(fd: int) -> None:  # noqa: ANN001
+                close_calls.append(fd)
+                if len(close_calls) == 1:
+                    # Close succeeds at the OS, then raises — old code retried.
+                    real_close(fd)
+                    raise OSError("simulated close failure")
+                real_close(fd)
+
+            try:
+                with mock.patch("runspecimen.atomic.os.close", tracking_close):
+                    with self.assertRaises(OSError) as ctx:
+                        atomic_write_bytes_via_dir_fd(
+                            dir_fd, "leaf.bin", b"payload"
+                        )
+                self.assertIn("simulated close failure", str(ctx.exception))
+                # Exactly one close attempt for the temp fd — never double-close.
+                self.assertEqual(len(close_calls), 1)
+            finally:
+                os.close(dir_fd)
 
 
 if __name__ == "__main__":

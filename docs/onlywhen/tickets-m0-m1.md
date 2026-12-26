@@ -198,12 +198,14 @@ symlink/path escape tests.
 
 **Deliverable:** Typed patch object €35→€40 / €1200→€1205; rehearsal writer for
 `budget-rehearsal-copy.json`.  
+**Module:** `src/runspecimen/onlywhen_budget.py`  
+**Doc:** `m1/OW-M1-06-budget-proposal-rehearsal.md`  
 **Acceptance**
 
-- [ ] Rehearsal output equals `budget-after.json`
-- [ ] Real before-file unchanged
-- [ ] Proposal card fields: target, before/after, evidence, expiry, approval method
-- [ ] Opening card ≠ verified Activity state
+- [x] Rehearsal output equals `budget-after.json` (financial / category state)
+- [x] Real before-file unchanged
+- [x] Proposal card fields: target, before/after, evidence, expiry, approval method
+- [x] Opening card ≠ verified Activity state
 
 **Size:** M · **Depends on:** OW-M1-02, OW-M1-05
 

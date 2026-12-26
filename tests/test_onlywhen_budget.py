@@ -1,0 +1,3300 @@
+"""OW-M1-06 budget proposal + rehearsal-on-copy (no model calls)."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+import typing
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from typing import Optional
+
+from tests.helpers import ROOT, SRC
+
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from runspecimen.coverage_status import (  # noqa: E402
+    DOCKER_PROOFS_OUTSTANDING_DETAIL,
+    MODE_PROTECTED,
+    STATUS_UNSUPPORTED,
+    evaluate_coverage_status,
+)
+from runspecimen import onlywhen_budget as budget_mod  # noqa: E402
+from runspecimen.onlywhen_budget import (  # noqa: E402
+    ACTIVITY_STATE_CARD_OPENED,
+    ACTIVITY_STATE_VERIFIED,
+    APPROVAL_METHOD_LOCAL_TTY,
+    CURRENT_BUDGET_SCHEMA_VERSION,
+    DEFAULT_BUDGET_AFTER_RELPATH,
+    DEFAULT_BUDGET_BEFORE_RELPATH,
+    DEFAULT_BUDGET_REHEARSAL_RELPATH,
+    HANDOFF_ANNUAL_EUR_AFTER,
+    HANDOFF_ANNUAL_EUR_BEFORE,
+    HANDOFF_LIMIT_EUR_AFTER,
+    HANDOFF_LIMIT_EUR_BEFORE,
+    REHEARSAL_LABEL_NON_AUTHORITATIVE,
+    ActivityView,
+    OnlyWhenBudgetError,
+    OutcomeCheckSuccess,
+    ProposalCard,
+    TypedBudgetPatch,
+    activity_state_is_verified,
+    activity_view_from_outcome_check_success,
+    apply_typed_budget_patch,
+    assert_proposal_matches_patch,
+    budget_documents_financially_equal,
+    build_proposal_card,
+    handoff_subscriptions_limit_patch,
+    load_budget_document_nofollow,
+    open_proposal_card,
+    parse_budget_document,
+    parse_typed_budget_patch,
+    patch_from_proposal,
+    proposal_card_from_dict,
+    rehearse_budget_patch_on_copy,
+)
+from runspecimen.onlywhen_findings import (  # noqa: E402
+    CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+    CalculationStep,
+    CalculationTrace,
+    FINDING_KIND_MERCHANT_OBSERVATION,
+    FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+    LABEL_ESTIMATE,
+    LABEL_OBSERVATION,
+    LABEL_UNCERTAIN_MERCHANT_MATCH,
+    OnlyWhenFindingError,
+    STEP_LABEL_UNCERTAIN_MERCHANT_MATCH,
+    finding_from_dict,
+    finding_prose_display_lines,
+    findings_from_fixture_pack,
+    make_finding,
+    render_addend_step_label,
+    render_finding_expression,
+    render_finding_summary,
+    render_finding_title,
+    render_sum_step_label,
+    serialize_finding,
+    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+    SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH,
+    TITLE_TEMPLATE_MONTHLY_OBSERVED,
+    TITLE_TEMPLATE_OBSERVED_TOTAL,
+    TITLE_TEMPLATE_UNCERTAIN_MATCH,
+    _require_finding_id,
+)
+from runspecimen.onlywhen_schemas import (  # noqa: E402
+    CURRENT_CONTRACT_VERSION,
+    parse_proposal,
+)
+
+FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
+BUDGET_DIR = FIXTURES / "budget"
+BEFORE = BUDGET_DIR / "budget-before.json"
+AFTER = BUDGET_DIR / "budget-after.json"
+REHEARSAL = BUDGET_DIR / "budget-rehearsal-copy.json"
+PROPOSAL_FIXTURE = FIXTURES / "schemas" / "proposal.v1.json"
+
+
+_NON_FINITE_MONEY_STRINGS = (
+    "NaN",
+    "+NaN",
+    "-NaN",
+    "sNaN",
+    "Infinity",
+    "-Infinity",
+    "+Infinity",
+)
+
+
+class OnlyWhenTypedBudgetPatchTests(unittest.TestCase):
+    def test_handoff_patch_amounts(self) -> None:
+        patch = handoff_subscriptions_limit_patch()
+        self.assertEqual(patch.limit_eur_before, HANDOFF_LIMIT_EUR_BEFORE)
+        self.assertEqual(patch.limit_eur_after, HANDOFF_LIMIT_EUR_AFTER)
+        self.assertEqual(
+            patch.planned_annual_total_eur_before, HANDOFF_ANNUAL_EUR_BEFORE
+        )
+        self.assertEqual(
+            patch.planned_annual_total_eur_after, HANDOFF_ANNUAL_EUR_AFTER
+        )
+        self.assertEqual(patch.category_id, "subscriptions")
+        self.assertEqual(patch.currency, "EUR")
+
+    def test_apply_patch_to_before_matches_after_financially(self) -> None:
+        before = parse_budget_document(json.loads(BEFORE.read_text(encoding="utf-8")))
+        after = parse_budget_document(json.loads(AFTER.read_text(encoding="utf-8")))
+        updated = apply_typed_budget_patch(before, handoff_subscriptions_limit_patch())
+        self.assertTrue(budget_documents_financially_equal(updated, after))
+        self.assertEqual(updated.category("subscriptions").limit_eur, Decimal("40.00"))
+        self.assertEqual(updated.planned_annual_total_eur, Decimal("1205.00"))
+
+    def test_apply_refuses_mismatched_before(self) -> None:
+        after = parse_budget_document(json.loads(AFTER.read_text(encoding="utf-8")))
+        with self.assertRaises(OnlyWhenBudgetError):
+            apply_typed_budget_patch(after, handoff_subscriptions_limit_patch())
+
+    def test_unknown_patch_fields_fail_closed(self) -> None:
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["extra"] = "nope"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_typed_budget_patch(payload)
+
+    def test_parser_refuses_non_finite_money_strings(self) -> None:
+        # P2: NaN / sNaN / ±Infinity must not flow into TypedBudgetPatch /
+        # proposal-card before_after.
+        base = handoff_subscriptions_limit_patch().to_dict()
+        money_fields = (
+            "limit_eur_before",
+            "limit_eur_after",
+            "planned_annual_total_eur_before",
+            "planned_annual_total_eur_after",
+        )
+        for field in money_fields:
+            for raw in _NON_FINITE_MONEY_STRINGS:
+                payload = dict(base)
+                payload[field] = raw
+                with self.assertRaises(OnlyWhenBudgetError, msg=f"{field}={raw!r}"):
+                    parse_typed_budget_patch(payload)
+
+    def test_require_money_refuses_non_finite_at_entry(self) -> None:
+        for raw in _NON_FINITE_MONEY_STRINGS:
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod._require_money(raw, "limit_eur")
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod._require_money(Decimal(raw), "limit_eur")
+
+    def test_dataclass_post_init_refuses_non_finite_and_negative(self) -> None:
+        # TypedBudgetPatch / BudgetCategory / BudgetDocument __post_init__.
+        for raw in _NON_FINITE_MONEY_STRINGS:
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                TypedBudgetPatch(
+                    schema_version=1,
+                    category_id="subscriptions",
+                    currency="EUR",
+                    limit_eur_before=Decimal(raw),
+                    limit_eur_after=Decimal("40.00"),
+                    planned_annual_total_eur_before=Decimal("1200.00"),
+                    planned_annual_total_eur_after=Decimal("1205.00"),
+                    contract_version=CURRENT_CONTRACT_VERSION,
+                )
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod.BudgetCategory(
+                    category_id="subscriptions",
+                    label="Subscriptions",
+                    limit_eur=Decimal(raw),
+                )
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            TypedBudgetPatch(
+                schema_version=1,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=Decimal("-1.00"),
+                limit_eur_after=Decimal("40.00"),
+                planned_annual_total_eur_before=Decimal("1200.00"),
+                planned_annual_total_eur_after=Decimal("1205.00"),
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        with self.assertRaises(OnlyWhenBudgetError):
+            TypedBudgetPatch(
+                schema_version=1,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=Decimal("35.00"),
+                limit_eur_after=Decimal("40.00"),
+                planned_annual_total_eur_before=Decimal("-1200.00"),
+                planned_annual_total_eur_after=Decimal("1205.00"),
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.BudgetCategory(
+                category_id="subscriptions",
+                label="Subscriptions",
+                limit_eur=Decimal("-5.00"),
+            )
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("-1.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="n",
+            )
+
+    def test_parser_and_document_refuse_negative_limits_and_totals(self) -> None:
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["limit_eur_after"] = "-40.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_typed_budget_patch(payload)
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["planned_annual_total_eur_after"] = "-1205.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_typed_budget_patch(payload)
+
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["planned_annual_total_eur"] = "-1200.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_budget_document(doc)
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["categories"][0]["limit_eur"] = "-35.00"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_budget_document(doc)
+
+    def test_budget_notes_and_category_labels_user_visible_gates(self) -> None:
+        # P3: rehearsal document notes / category labels are user-visible text.
+        # Plain labels / period notes stay accepted (no space-group money join).
+        # Claim phrases, controls, and currency-adjacent / explicit money refuse.
+        for index, label in enumerate(
+            (
+                "Groceries",
+                "Streaming",
+                "Gym & Fitness",
+                "Cafés (Lisboa)",
+                "Subscriptions",
+                "Kids 2-5 activities",
+                "Room 12 rent split",
+            )
+        ):
+            cat = budget_mod.BudgetCategory(
+                category_id=f"cat-{index}",
+                label=label,
+                limit_eur=Decimal("10.00"),
+            )
+            self.assertEqual(cat.label, label)
+
+        for notes in (
+            "Q4 2026 planning",
+            "Budget for 2027",
+            "Kids 2-5 activities",
+            "Room 12 rent split",
+        ):
+            doc_ok = budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes=notes,
+            )
+            self.assertEqual(doc_ok.notes, notes)
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_claim:
+            budget_mod.BudgetCategory(
+                category_id="bad-claim",
+                label="verified savings",
+                limit_eur=Decimal("10.00"),
+            )
+        self.assertRegex(
+            str(ctx_claim.exception).lower(),
+            r"user-visible text validation|forbidden claim",
+        )
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_nl:
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="line one\nline two",
+            )
+        self.assertRegex(
+            str(ctx_nl.exception).lower(),
+            r"user-visible text validation|disallowed",
+        )
+
+        for money_notes in (
+            "Planned spend €12.00 this month",
+            "saved €12",
+            "€1 200",
+            "1 200 EUR",
+            "12.00 EUR",
+        ):
+            with self.assertRaises(OnlyWhenBudgetError) as ctx_money:
+                budget_mod.BudgetDocument(
+                    schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                    currency="EUR",
+                    planned_annual_total_eur=Decimal("1200.00"),
+                    categories=(
+                        budget_mod.BudgetCategory(
+                            category_id="subscriptions",
+                            label="Subscriptions",
+                            limit_eur=Decimal("35.00"),
+                        ),
+                    ),
+                    notes=money_notes,
+                )
+            self.assertRegex(str(ctx_money.exception).lower(), r"money figure")
+
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["notes"] = "verified savings in notes"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_parse:
+            parse_budget_document(doc)
+        self.assertRegex(
+            str(ctx_parse.exception).lower(),
+            r"user-visible text validation|forbidden claim",
+        )
+        doc = json.loads(BEFORE.read_text(encoding="utf-8"))
+        doc["categories"][0]["label"] = "verified savings"
+        with self.assertRaises(OnlyWhenBudgetError):
+            parse_budget_document(doc)
+
+    def test_apply_refuses_non_finite_and_negative_via_new_bypass(self) -> None:
+        # apply re-validates even if TypedBudgetPatch.__post_init__ is bypassed.
+        before = parse_budget_document(json.loads(BEFORE.read_text(encoding="utf-8")))
+        for raw in ("NaN", "+NaN", "sNaN", "Infinity", "-Infinity"):
+            forged = object.__new__(TypedBudgetPatch)
+            object.__setattr__(forged, "schema_version", 1)
+            object.__setattr__(forged, "category_id", "subscriptions")
+            object.__setattr__(forged, "currency", "EUR")
+            object.__setattr__(forged, "limit_eur_before", Decimal("35.00"))
+            object.__setattr__(forged, "limit_eur_after", Decimal(raw))
+            object.__setattr__(
+                forged, "planned_annual_total_eur_before", Decimal("1200.00")
+            )
+            object.__setattr__(
+                forged, "planned_annual_total_eur_after", Decimal("1205.00")
+            )
+            object.__setattr__(forged, "contract_version", CURRENT_CONTRACT_VERSION)
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                apply_typed_budget_patch(before, forged)
+
+        negative = object.__new__(TypedBudgetPatch)
+        object.__setattr__(negative, "schema_version", 1)
+        object.__setattr__(negative, "category_id", "subscriptions")
+        object.__setattr__(negative, "currency", "EUR")
+        object.__setattr__(negative, "limit_eur_before", Decimal("35.00"))
+        object.__setattr__(negative, "limit_eur_after", Decimal("-40.00"))
+        object.__setattr__(
+            negative, "planned_annual_total_eur_before", Decimal("1200.00")
+        )
+        object.__setattr__(
+            negative, "planned_annual_total_eur_after", Decimal("1205.00")
+        )
+        object.__setattr__(negative, "contract_version", CURRENT_CONTRACT_VERSION)
+        with self.assertRaises(OnlyWhenBudgetError):
+            apply_typed_budget_patch(before, negative)
+
+
+class OnlyWhenRehearsalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        budget = self.ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        # Start rehearsal identical financially to before (fresh copy).
+        budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.before_path = self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        self.after_path = self.ws / DEFAULT_BUDGET_AFTER_RELPATH
+        self.rehearsal_path = self.ws / DEFAULT_BUDGET_REHEARSAL_RELPATH
+        self.before_bytes = self.before_path.read_bytes()
+
+    def test_rehearsal_matches_after_and_before_unchanged(self) -> None:
+        result = rehearse_budget_patch_on_copy(self.ws)
+        self.assertTrue(result.matches_expected_after)
+        self.assertTrue(result.before_unchanged)
+        self.assertFalse(result.authoritative)
+        self.assertEqual(result.label, REHEARSAL_LABEL_NON_AUTHORITATIVE)
+        self.assertEqual(result.policy_decision, "allow")
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+
+        written = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_REHEARSAL_RELPATH
+        )
+        expected = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_AFTER_RELPATH
+        )
+        self.assertTrue(budget_documents_financially_equal(written, expected))
+        self.assertEqual(written.category("subscriptions").limit_eur, Decimal("40.00"))
+        self.assertEqual(written.planned_annual_total_eur, Decimal("1205.00"))
+
+        # Real before still €35 / €1200.
+        before = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_BEFORE_RELPATH
+        )
+        self.assertEqual(before.category("subscriptions").limit_eur, Decimal("35.00"))
+        self.assertEqual(before.planned_annual_total_eur, Decimal("1200.00"))
+
+    def test_rehearsal_refuses_symlink_target(self) -> None:
+        # Replace rehearsal with a symlink to before — write must fail closed.
+        self.rehearsal_path.unlink()
+        os.symlink(self.before_path.name, self.rehearsal_path)
+        with self.assertRaises(OnlyWhenBudgetError):
+            rehearse_budget_patch_on_copy(self.ws)
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+
+    def test_rehearsal_refuses_hardlink_alias_of_before(self) -> None:
+        # Destination hardlinked to before must refuse (inode alias).
+        self.rehearsal_path.unlink()
+        os.link(self.before_path, self.rehearsal_path)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"hardlink|inode|alias",
+        )
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+
+    def test_rehearsal_refuses_attacker_chosen_relpaths(self) -> None:
+        # P3(c): pinned fixture paths — before-path as rehearsal refuses.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(
+                self.ws,
+                rehearsal_relpath=DEFAULT_BUDGET_BEFORE_RELPATH,
+            )
+        self.assertIn("pinned", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError):
+            rehearse_budget_patch_on_copy(
+                self.ws,
+                expected_after_relpath="docs/onlywhen/fixtures/budget/evil-after.json",
+            )
+
+    def test_rehearsal_refuses_arbitrary_typed_patch(self) -> None:
+        # P3(c): handoff amounts only.
+        other = TypedBudgetPatch(
+            schema_version=1,
+            category_id="subscriptions",
+            currency="EUR",
+            limit_eur_before=Decimal("35.00"),
+            limit_eur_after=Decimal("99.00"),
+            planned_annual_total_eur_before=Decimal("1200.00"),
+            planned_annual_total_eur_after=Decimal("1999.00"),
+            contract_version=CURRENT_CONTRACT_VERSION,
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws, patch=other)
+        self.assertIn("pinned", str(ctx.exception).lower())
+        # Identical handoff object is accepted.
+        result = rehearse_budget_patch_on_copy(
+            self.ws, patch=handoff_subscriptions_limit_patch()
+        )
+        self.assertTrue(result.matches_expected_after)
+
+
+class OnlyWhenSeedWriteSurfaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        budget = self.ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        self.before_path = self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        self.before_bytes = self.before_path.read_bytes()
+
+    def test_public_seed_api_removed_from_module(self) -> None:
+        # P2: former public seed_rehearsal_copy_from_before must not be callable.
+        self.assertNotIn("seed_rehearsal_copy_from_before", budget_mod.__all__)
+        self.assertFalse(hasattr(budget_mod, "seed_rehearsal_copy_from_before"))
+        self.assertTrue(callable(budget_mod._seed_rehearsal_copy_from_before))
+
+    def test_seed_rejects_caller_chosen_relpaths_and_notes(self) -> None:
+        # Exact DO-NOT-SHIP repro kwargs must TypeError (no free surface).
+        with self.assertRaises(TypeError):
+            budget_mod._seed_rehearsal_copy_from_before(
+                self.ws,
+                before_relpath=DEFAULT_BUDGET_AFTER_RELPATH,
+                rehearsal_relpath=DEFAULT_BUDGET_BEFORE_RELPATH,
+                notes="MUTATED",
+            )
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+
+    def test_seed_writes_only_rehearsal_and_preserves_before(self) -> None:
+        seeded = budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+        rehearsal = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_REHEARSAL_RELPATH
+        )
+        before = load_budget_document_nofollow(
+            self.ws, DEFAULT_BUDGET_BEFORE_RELPATH
+        )
+        self.assertTrue(budget_documents_financially_equal(seeded, before))
+        self.assertTrue(budget_documents_financially_equal(rehearsal, before))
+        self.assertEqual(seeded.notes, before.notes)
+
+    def test_seed_refuses_hardlink_destination_aliasing_before(self) -> None:
+        rehearsal_path = self.ws / DEFAULT_BUDGET_REHEARSAL_RELPATH
+        os.link(self.before_path, rehearsal_path)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.assertRegex(str(ctx.exception).lower(), r"hardlink|inode|alias")
+        self.assertEqual(self.before_path.read_bytes(), self.before_bytes)
+
+
+class OnlyWhenProposalCardTests(unittest.TestCase):
+    def test_card_fields_target_before_after_evidence_expiry_approval(self) -> None:
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        findings = findings_from_fixture_pack(ROOT)
+        card = build_proposal_card(proposal, findings=findings, workspace=ROOT)
+        payload = card.to_dict()
+
+        self.assertEqual(payload["target"]["path"], proposal.target.path)
+        self.assertEqual(payload["target"]["sha256"], proposal.target.sha256)
+        self.assertEqual(payload["before_after"]["limit_eur"]["before"], "35.00")
+        self.assertEqual(payload["before_after"]["limit_eur"]["after"], "40.00")
+        self.assertEqual(
+            payload["before_after"]["planned_annual_total_eur"]["before"], "1200.00"
+        )
+        self.assertEqual(
+            payload["before_after"]["planned_annual_total_eur"]["after"], "1205.00"
+        )
+        self.assertEqual(payload["expires_at_unix"], proposal.expires_at_unix)
+        self.assertEqual(payload["approval_method"], APPROVAL_METHOD_LOCAL_TTY)
+        self.assertFalse(payload["rehearsal_authoritative"])
+        self.assertGreaterEqual(len(payload["evidence"]), 1)
+        self.assertEqual(payload["evidence"][0]["finding_id"], findings[0].finding_id)
+        self.assertEqual(len(payload["findings"]), len(findings))
+
+        # Finding prose on the card is derived (T13) — never a stored field.
+        expected_prose = finding_prose_display_lines(findings[0])
+        self.assertEqual(
+            card.finding_prose_display_lines()[: len(expected_prose)],
+            expected_prose,
+        )
+        self.assertEqual(
+            [entry["field"] for entry in payload["finding_prose"][:3]],
+            ["finding_id", "title", "summary"],
+        )
+        self.assertFalse(hasattr(card, "finding_prose"))
+        serialize_finding(findings[0])
+
+    def test_raw_finding_prose_replace_refused_and_cannot_split_verified_savings(
+        self,
+    ) -> None:
+        # P2 repro: replace(card, finding_prose=(...split...)) must not open /
+        # emit "verified savings".
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        findings = findings_from_fixture_pack(ROOT)
+        card = build_proposal_card(proposal, findings=findings, workspace=ROOT)
+
+        with self.assertRaises(TypeError):
+            dataclasses.replace(
+                card,
+                finding_prose=(
+                    ("title", "veri"),
+                    ("summary", "fied sav"),
+                    ("labels[0]", "ings"),
+                ),
+            )
+
+        # from_dict also refuses raw finding_prose input.
+        payload = card.to_dict()
+        payload["finding_prose"] = [
+            {"field": "title", "text": "veri"},
+            {"field": "summary", "text": "fied sav"},
+            {"field": "labels", "text": "ings"},
+        ]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, proposal=proposal, workspace=ROOT)
+        self.assertIn("finding_prose is not accepted", str(ctx.exception))
+
+        # Happy path still derives prose; concatenated display must not form
+        # the banned claim (findings gates already enforce this).
+        opened = open_proposal_card(card, now_unix=1)
+        self.assertEqual(opened.state, ACTIVITY_STATE_CARD_OPENED)
+        joined = "".join(text for _name, text in card.finding_prose_display_lines())
+        self.assertNotIn("verifiedsavings", joined.replace(" ", "").lower())
+
+    def test_agent_prose_cannot_replace_canonical_args(self) -> None:
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        patch = handoff_subscriptions_limit_patch()
+        assert_proposal_matches_patch(proposal, patch)
+        tampered = parse_proposal(
+            {
+                **proposal.to_dict(),
+                "canonical_arguments": {
+                    **proposal.canonical_arguments,
+                    "limit_eur_after": "999.00",
+                },
+            }
+        )
+        with self.assertRaises(OnlyWhenBudgetError):
+            assert_proposal_matches_patch(tampered, patch)
+        with self.assertRaises(OnlyWhenBudgetError):
+            build_proposal_card(tampered, patch)
+
+    def test_patch_from_proposal_round_trip(self) -> None:
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        patch = patch_from_proposal(proposal)
+        self.assertEqual(patch.limit_eur_before, Decimal("35.00"))
+        self.assertEqual(patch.limit_eur_after, Decimal("40.00"))
+
+
+class OnlyWhenActivityCardOpenTests(unittest.TestCase):
+    def test_opening_card_is_not_verified(self) -> None:
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        view = open_proposal_card(card, now_unix=1)
+        self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
+        self.assertTrue(view.card_opened)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+
+        verified = activity_view_from_outcome_check_success(
+            OutcomeCheckSuccess(
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="a" * 64,
+            )
+        )
+        self.assertEqual(verified.state, ACTIVITY_STATE_VERIFIED)
+        self.assertTrue(activity_state_is_verified(verified))
+        self.assertNotEqual(view.state, verified.state)
+
+    def test_open_refuses_expired_card(self) -> None:
+        # P3(a): expires_at_unix <= now_unix refuses.
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=card.expires_at_unix)
+        self.assertIn("expired", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError):
+            open_proposal_card(card, now_unix=card.expires_at_unix + 1)
+        # Still openable before expiry.
+        view = open_proposal_card(card, now_unix=card.expires_at_unix - 1)
+        self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
+
+    def test_verified_requires_outcome_check_success_object(self) -> None:
+        # P3(b): no public bool forge API.
+        self.assertFalse(
+            hasattr(budget_mod, "mark_activity_verified_after_outcome_check")
+        )
+        with self.assertRaises(OnlyWhenBudgetError):
+            activity_view_from_outcome_check_success(True)  # type: ignore[arg-type]
+        with self.assertRaises(OnlyWhenBudgetError):
+            OutcomeCheckSuccess(
+                proposal_id="prop-budget-subs-limit",
+                verify_receipt_sha256="not-a-digest",
+            )
+
+    def test_constructor_and_replace_cannot_forge_verified(self) -> None:
+        # P3: ActivityView(state=verified) / dataclasses.replace without seal.
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        opened = open_proposal_card(card, now_unix=1)
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            ActivityView(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=card.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        self.assertIn("sealed", str(ctx.exception).lower())
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            dataclasses.replace(
+                opened,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+            )
+        self.assertIn("sealed", str(ctx.exception).lower())
+
+        # Seal minted only via OutcomeCheckSuccess path still works.
+        sealed = activity_view_from_outcome_check_success(
+            OutcomeCheckSuccess(
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="b" * 64,
+            )
+        )
+        self.assertTrue(activity_state_is_verified(sealed))
+        # Mismatched seal/proposal via replace still refuses.
+        with self.assertRaises(OnlyWhenBudgetError):
+            dataclasses.replace(sealed, proposal_id="forged-other-id")
+
+    def test_importing_seal_names_cannot_forge_verified(self) -> None:
+        # P3: former marker/dataclass forge path must not work via imports.
+        self.assertFalse(hasattr(budget_mod, "_OUTCOME_SEAL_MARKER"))
+        proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
+        card = build_proposal_card(proposal)
+        sealed = activity_view_from_outcome_check_success(
+            OutcomeCheckSuccess(
+                proposal_id=card.proposal_id,
+                verify_receipt_sha256="c" * 64,
+            )
+        )
+        real_seal = sealed._outcome_seal
+        # Empty instance of the seal type is not registry-backed.
+        forged_empty = type(real_seal)()
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            ActivityView(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=card.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=CURRENT_CONTRACT_VERSION,
+                _outcome_seal=forged_empty,
+            )
+        self.assertIn("sealed", str(ctx.exception).lower())
+        # Arbitrary object pretending to be a seal also refuses.
+        with self.assertRaises(OnlyWhenBudgetError):
+            ActivityView(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=card.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=CURRENT_CONTRACT_VERSION,
+                _outcome_seal=object(),
+            )
+
+
+class OnlyWhenBudgetFixturePackTests(unittest.TestCase):
+    def test_checked_in_rehearsal_starts_at_35(self) -> None:
+        rehearsal = parse_budget_document(
+            json.loads(REHEARSAL.read_text(encoding="utf-8"))
+        )
+        self.assertEqual(
+            rehearsal.category("subscriptions").limit_eur, Decimal("35.00")
+        )
+        self.assertEqual(rehearsal.planned_annual_total_eur, Decimal("1200.00"))
+
+    def test_nofollow_load_from_repo_fixtures(self) -> None:
+        doc = load_budget_document_nofollow(ROOT, DEFAULT_BUDGET_BEFORE_RELPATH)
+        self.assertEqual(doc.category("subscriptions").limit_eur, Decimal("35.00"))
+
+
+class OnlyWhenBudgetP1SymlinkSwapTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        budget = self.ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.before_bytes = (
+            self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        ).read_bytes()
+        self.external = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.external, ignore_errors=True))
+
+    def _swap_fixtures_to_external(self, workspace: Path) -> Path:
+        fixtures = workspace / "docs" / "onlywhen" / "fixtures"
+        external_fixtures = self.external / "fixtures"
+        shutil.copytree(fixtures, external_fixtures)
+        # Plant a marker file that must remain untouched if write is redirected.
+        marker = (
+            external_fixtures / "budget" / "budget-rehearsal-copy.json"
+        )
+        marker_before = marker.read_bytes()
+        shutil.rmtree(fixtures)
+        os.symlink(external_fixtures, fixtures)
+        return marker_before
+
+    def test_rehearsal_symlink_swap_does_not_write_external(self) -> None:
+        marker_path = (
+            self.external / "fixtures" / "budget" / "budget-rehearsal-copy.json"
+        )
+
+        def _swap(_ws: Path) -> None:
+            self._swap_fixtures_to_external(self.ws)
+            self.assertTrue(
+                (self.ws / "docs" / "onlywhen" / "fixtures").is_symlink()
+            )
+
+        # Capture external marker after swap setup path prepares it mid-call.
+        original_hook = budget_mod._after_rehearsal_sources_loaded
+        external_bytes_after_swap: dict[str, bytes] = {}
+
+        def _hook(ws: Path) -> None:
+            _swap(ws)
+            external_bytes_after_swap["bytes"] = (
+                self.external
+                / "fixtures"
+                / "budget"
+                / "budget-rehearsal-copy.json"
+            ).read_bytes()
+
+        budget_mod._after_rehearsal_sources_loaded = _hook  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(
+                budget_mod, "_after_rehearsal_sources_loaded", original_hook
+            )
+        )
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            rehearse_budget_patch_on_copy(self.ws)
+
+        self.assertIn("bytes", external_bytes_after_swap)
+        self.assertEqual(
+            (
+                self.external
+                / "fixtures"
+                / "budget"
+                / "budget-rehearsal-copy.json"
+            ).read_bytes(),
+            external_bytes_after_swap["bytes"],
+        )
+        # Real before-file under the original tree must remain unchanged if still
+        # reachable; after swap the workspace before path is the external copy.
+        self.assertEqual(marker_path.read_bytes(), external_bytes_after_swap["bytes"])
+
+    def test_seed_symlink_swap_does_not_write_external(self) -> None:
+        # Fresh workspace without rehearsal leaf so seed must create it.
+        ws2 = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws2, ignore_errors=True))
+        budget = ws2 / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+
+        external_bytes_after_swap: dict[str, bytes] = {}
+        original_hook = budget_mod._after_rehearsal_sources_loaded
+
+        def _hook(ws: Path) -> None:
+            fixtures = ws / "docs" / "onlywhen" / "fixtures"
+            external_fixtures = self.external / "seed-fixtures"
+            if external_fixtures.exists():
+                shutil.rmtree(external_fixtures)
+            shutil.copytree(fixtures, external_fixtures)
+            # Ensure external rehearsal path exists as a marker target.
+            ext_reh = external_fixtures / "budget" / "budget-rehearsal-copy.json"
+            if not ext_reh.exists():
+                ext_reh.write_text('{"marker":true}\n', encoding="utf-8")
+            external_bytes_after_swap["bytes"] = ext_reh.read_bytes()
+            shutil.rmtree(fixtures)
+            os.symlink(external_fixtures, fixtures)
+
+        budget_mod._after_rehearsal_sources_loaded = _hook  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(
+                budget_mod, "_after_rehearsal_sources_loaded", original_hook
+            )
+        )
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._seed_rehearsal_copy_from_before(ws2)
+
+        self.assertEqual(
+            (
+                self.external
+                / "seed-fixtures"
+                / "budget"
+                / "budget-rehearsal-copy.json"
+            ).read_bytes(),
+            external_bytes_after_swap["bytes"],
+        )
+
+
+class OnlyWhenBudgetP2CardIntegrationTests(unittest.TestCase):
+    @staticmethod
+    def _finding_id_needs_save_free_body(finding_id: str) -> bool:
+        """True when monthly ``not a savings claim`` would co-occur with id.
+
+        #130 treats ``verified`` / ``guarantee`` / ``promised`` / ``proven`` as
+        promissory stems; pairing them with the default observation suffix
+        refuses at Finding construction. Card ordered-pair probes still need
+        constructible findings, so those ids use the uncertain templates
+        (subscription wording, no save stem).
+        """
+        folded = finding_id.casefold()
+        return any(
+            stem in folded
+            for stem in ("verified", "guarantee", "promised", "proven")
+        )
+
+    def _renderer_finding(
+        self,
+        base,
+        *,
+        finding_id: str,
+        title: Optional[str] = None,
+        summary: Optional[str] = None,
+        last_label: Optional[str] = None,
+        expression: Optional[str] = None,
+    ):
+        """Build a finding; claim fields default to evidence-derived renderers."""
+        save_free = self._finding_id_needs_save_free_body(finding_id)
+        if save_free:
+            cite0 = base.evidence[0]
+            evidence = (cite0,)
+            title_v = (
+                title
+                if title is not None
+                else render_finding_title(TITLE_TEMPLATE_UNCERTAIN_MATCH, evidence)
+            )
+            summary_v = (
+                summary
+                if summary is not None
+                else render_finding_summary(
+                    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, evidence
+                )
+            )
+            if last_label is not None:
+                step_label = last_label
+            else:
+                step_label = STEP_LABEL_UNCERTAIN_MERCHANT_MATCH
+            expr = (
+                expression
+                if expression is not None
+                else render_finding_expression(evidence, amount=None)
+            )
+            calc = CalculationTrace(
+                expression=expr,
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label=step_label,
+                        amount=None,
+                        currency="EUR",
+                        row_ids=(),
+                    ),
+                ),
+            )
+            return make_finding(
+                finding_id=finding_id,
+                kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                title=title_v,
+                summary=summary_v,
+                currency="EUR",
+                amount=None,
+                evidence=evidence,
+                calculation=calc,
+                labels=(
+                    LABEL_UNCERTAIN_MERCHANT_MATCH,
+                    LABEL_ESTIMATE,
+                    LABEL_OBSERVATION,
+                ),
+            )
+
+        title_v = (
+            title
+            if title is not None
+            else render_finding_title(TITLE_TEMPLATE_MONTHLY_OBSERVED, base.evidence)
+        )
+        summary_v = (
+            summary
+            if summary is not None
+            else render_finding_summary(
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, base.evidence
+            )
+        )
+        steps = list(base.calculation.steps)
+        if last_label is not None:
+            last = steps[-1]
+            steps[-1] = CalculationStep(
+                op=last.op,
+                label=last_label,
+                amount=last.amount,
+                currency=last.currency,
+                row_ids=last.row_ids,
+            )
+        else:
+            # Rebuild step labels through renderers (template-only).
+            rebuilt: list[CalculationStep] = []
+            for step in steps:
+                if step.op == "addend" and len(step.row_ids) == 1:
+                    cite = next(
+                        c for c in base.evidence if c.row_id == step.row_ids[0]
+                    )
+                    label = render_addend_step_label(cite)
+                elif step.op == "sum":
+                    label = render_sum_step_label(base.evidence)
+                else:
+                    label = step.label
+                rebuilt.append(
+                    CalculationStep(
+                        op=step.op,
+                        label=label,
+                        amount=step.amount,
+                        currency=step.currency,
+                        row_ids=step.row_ids,
+                    )
+                )
+            steps = rebuilt
+        expr = (
+            expression
+            if expression is not None
+            else render_finding_expression(
+                base.evidence, amount=base.calculation.result_amount
+            )
+        )
+        calc = CalculationTrace(
+            expression=expr,
+            result_amount=base.calculation.result_amount,
+            result_currency=base.calculation.result_currency,
+            steps=tuple(steps),
+        )
+        return make_finding(
+            finding_id=finding_id,
+            kind=base.kind,
+            certainty=base.certainty,
+            title=title_v,
+            summary=summary_v,
+            currency="EUR",
+            amount=base.amount,
+            evidence=base.evidence,
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_cross_finding_free_text_step_label_refused(self) -> None:
+        # Template-only: free-text step labels refuse with the exact template gate.
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding(
+                base,
+                finding_id="finding-a-step",
+                last_label="Verified",
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"calculation\.steps\[\d+\]\.label is not an allowed finding template",
+        )
+
+    def test_cross_finding_free_text_title_refused(self) -> None:
+        # Template-only: free-text titles refuse with the exact template gate.
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding(
+                base,
+                finding_id="fb-x",
+                title="savings",
+            )
+        self.assertEqual(
+            str(ctx.exception).lower(),
+            "title is not an allowed finding template",
+        )
+
+    def test_cross_finding_free_text_summary_refused(self) -> None:
+        # Template-only: free-text summary refuses with the exact template gate.
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding(
+                base,
+                finding_id="other-id",
+                summary="savings",
+            )
+        self.assertEqual(
+            str(ctx.exception).lower(),
+            "summary is not an allowed finding template",
+        )
+
+    def _assert_ordered_pair_gate_reached(
+        self, findings: tuple, *, ctx_exception: BaseException
+    ) -> None:
+        """Prove refusal came from ordered-pair straddle, not co-occurrence.
+
+        After #130 savings co-occurrence, ``verified``+``savings`` ids hit the
+        contiguous-window gate first. Use ``verif`` / ``ied-savings`` (and
+        optional ``fb-x``) so only ``_finding_ordered_pairs_forbidden_hit``
+        fires — assert that helper returns a hit on the card line texts and
+        that the card error names the ordered-pair path.
+        """
+        from runspecimen.onlywhen_findings import (
+            _contiguous_window_forbidden_hit,
+            _ordered_pairs_forbidden_hit,
+        )
+
+        lines: list[tuple[str, str]] = []
+        for finding in findings:
+            lines.extend(finding_prose_display_lines(finding))
+        texts = [text for _field, text in lines]
+        self.assertIsNone(
+            _contiguous_window_forbidden_hit(texts),
+            msg="contiguous window must miss so ordered-pair gate is reached",
+        )
+        pair_hit = _ordered_pairs_forbidden_hit(texts)
+        self.assertIsNotNone(
+            pair_hit,
+            msg="ordered-pair helper must hit verifiedsavings straddle",
+        )
+        self.assertEqual(pair_hit, "verified savings")
+        err = str(ctx_exception).lower()
+        self.assertIn("ordered pair", err)
+        self.assertRegex(err, r"forbidden claim|verified savings")
+
+    def test_cross_finding_verified_savings_refused(self) -> None:
+        # Live surface: finding_id ordered-pair straddle verif→ied-savings
+        # must refuse at build_proposal_card via ordered-pair gate (not
+        # co-occurrence). ``verif``+``ied-savings`` skeletons form
+        # ``verifiedsavings`` only across the pair boundary.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._renderer_finding(base, finding_id="verif")
+        finding_b = self._renderer_finding(base, finding_id="ied-savings")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(finding_a, finding_b), workspace=ROOT
+            )
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_b), ctx_exception=ctx.exception
+        )
+
+    def test_cross_finding_ordered_pair_with_intervening_id_refused(self) -> None:
+        # Contiguous windows miss verif … fb-x … ied-savings; ordered pairs refuse.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._renderer_finding(base, finding_id="verif")
+        finding_mid = self._renderer_finding(base, finding_id="fb-x")
+        finding_b = self._renderer_finding(base, finding_id="ied-savings")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal,
+                findings=(finding_a, finding_mid, finding_b),
+                workspace=ROOT,
+            )
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_mid, finding_b), ctx_exception=ctx.exception
+        )
+
+    def test_cross_finding_ordered_pair_intervening_summary_refused(self) -> None:
+        # Distinct from intervening_id: a third finding whose rendered summary
+        # sits between the straddling finding_ids in T13 order still refuses.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._renderer_finding(base, finding_id="verif")
+        finding_mid = self._renderer_finding(base, finding_id="bridge-obs")
+        finding_b = self._renderer_finding(base, finding_id="ied-savings")
+        mid_summary = finding_mid.summary
+        self.assertTrue(mid_summary)
+        # Prove the mid finding's summary (after bridge-obs id) straddles.
+        sequence = (
+            finding_prose_display_lines(finding_a)
+            + finding_prose_display_lines(finding_mid)
+            + finding_prose_display_lines(finding_b)
+        )
+        texts = [text for _field, text in sequence]
+        verif_idx = texts.index("verif")
+        savings_idx = texts.index("ied-savings")
+        bridge_id_idx = next(
+            i
+            for i, (_field, text) in enumerate(sequence)
+            if _field == "finding_id" and text == "bridge-obs"
+        )
+        mid_summary_idx = next(
+            i
+            for i, (_field, text) in enumerate(sequence)
+            if (
+                _field == "summary"
+                and text == mid_summary
+                and i > bridge_id_idx
+                and i < savings_idx
+            )
+        )
+        self.assertLess(verif_idx, bridge_id_idx)
+        self.assertLess(bridge_id_idx, mid_summary_idx)
+        self.assertLess(mid_summary_idx, savings_idx)
+        self.assertNotEqual(finding_mid.finding_id, "fb-x")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal,
+                findings=(finding_a, finding_mid, finding_b),
+                workspace=ROOT,
+            )
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_mid, finding_b), ctx_exception=ctx.exception
+        )
+
+    def test_cross_finding_reverse_order_ordered_pairs_refused(self) -> None:
+        # Both-direction ordered pairs: ied-savings then later verif still
+        # straddles ``verifiedsavings`` (pair helper is order-agnostic on
+        # indices).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._renderer_finding(base, finding_id="ied-savings")
+        finding_b = self._renderer_finding(base, finding_id="verif")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(finding_a, finding_b), workspace=ROOT
+            )
+        self._assert_ordered_pair_gate_reached(
+            (finding_a, finding_b), ctx_exception=ctx.exception
+        )
+
+    def test_cross_finding_card_joint_skeleton_still_refuses(self) -> None:
+        # Card joint skeleton remains fail-closed on split claim lines even
+        # though Finding claim fields are template-only at construction.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Verified"), ("summary", "savings"))
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"forbidden claim|verified savings|joint|ordered pair",
+        )
+
+    def test_renderer_findings_build_proposal_card(self) -> None:
+        # Happy path: two renderer-built findings still open on a card.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        finding_a = self._renderer_finding(base, finding_id="finding-a")
+        finding_b = self._renderer_finding(base, finding_id="finding-b")
+        card = build_proposal_card(
+            proposal, findings=(finding_a, finding_b), workspace=ROOT
+        )
+        self.assertEqual(len(card.findings), 2)
+        opened = open_proposal_card(card, now_unix=1)
+        self.assertEqual(opened.state, ACTIVITY_STATE_CARD_OPENED)
+
+    def test_reconstruction_refuses_fabricated_citation(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        findings = findings_from_fixture_pack(ROOT)
+        card = build_proposal_card(proposal, findings=findings, workspace=ROOT)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        stale_evidence = list(payload["evidence"])
+        # Fabricate first citation id; keep card-level digests + calc row ids.
+        payload["findings"][0]["evidence"][0] = dict(
+            payload["findings"][0]["evidence"][0]
+        )
+        payload["findings"][0]["evidence"][0]["row_id"] = "charge-999"
+        payload["evidence"] = stale_evidence
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, proposal=proposal, workspace=ROOT)
+        # Amount-free wrapper may surface validators refusal before digest/bind.
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"evidence|digest|binding|fabricat|failed findings validators",
+        )
+
+        # Even with matching fresh digests, binding must refuse unknown row.
+        payload2 = card.to_dict()
+        payload2.pop("finding_prose", None)
+        f0 = payload2["findings"][0]
+        orig = f0["evidence"][0]["row_id"]
+        f0["evidence"][0] = dict(f0["evidence"][0])
+        f0["evidence"][0]["row_id"] = "charge-999"
+        for step in f0["calculation"]["steps"]:
+            if "row_ids" in step:
+                step["row_ids"] = [
+                    "charge-999" if rid == orig else rid for rid in step["row_ids"]
+                ]
+        # Recompute digests as an attacker who updates them.
+        from runspecimen.onlywhen_findings import finding_from_dict
+
+        forged = finding_from_dict(f0)
+        payload2["findings"][0] = serialize_finding(forged)
+        payload2["evidence"] = [
+            {
+                "finding_id": forged.finding_id,
+                "content_sha256": budget_mod._finding_content_digest(forged),
+            }
+        ]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx2:
+            proposal_card_from_dict(payload2, proposal=proposal, workspace=ROOT)
+        self.assertRegex(str(ctx2.exception).lower(), r"binding|unknown|evidence")
+
+    def test_currency_required_in_canonical_args_and_eur_only(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        patch = handoff_subscriptions_limit_patch()
+        self.assertIn("currency", patch.canonical_arguments())
+        self.assertEqual(patch.canonical_arguments()["currency"], "EUR")
+        assert_proposal_matches_patch(proposal, patch)
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id="subscriptions",
+                currency="USD",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+
+        # Missing currency in proposal args refuses (no silent EUR default).
+        raw = proposal.to_dict()
+        args = dict(raw["canonical_arguments"])
+        args.pop("currency", None)
+        raw["canonical_arguments"] = args
+        stripped = parse_proposal(raw)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            patch_from_proposal(stripped)
+        self.assertIn("currency", str(ctx.exception).lower())
+
+    def test_sub_cent_money_refused(self) -> None:
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["limit_eur_after"] = "40.004"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            parse_typed_budget_patch(payload)
+        self.assertRegex(str(ctx.exception).lower(), r"cent|sub-cent|exact")
+
+    def test_signed_zero_money_refused(self) -> None:
+        # P3: Decimal("-0.00") == 0 but is_signed(); match findings gate.
+        for raw in ("-0.00", "-0.0", "-0"):
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw) as ctx:
+                budget_mod._require_money(raw, "limit_eur")
+            self.assertIn("signed zero", str(ctx.exception).lower())
+            with self.assertRaises(OnlyWhenBudgetError, msg=raw):
+                budget_mod._require_money(Decimal(raw), "limit_eur")
+        payload = handoff_subscriptions_limit_patch().to_dict()
+        payload["limit_eur_before"] = "-0.00"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            parse_typed_budget_patch(payload)
+        self.assertIn("signed zero", str(ctx.exception).lower())
+
+
+class OnlyWhenBudgetP3RehearsalCardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        budget = self.ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        budget_mod._seed_rehearsal_copy_from_before(self.ws)
+        self.rehearsal_path = self.ws / DEFAULT_BUDGET_REHEARSAL_RELPATH
+        self.before_bytes = (
+            self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        ).read_bytes()
+
+    def test_stale_rehearsal_financially_diverged_refused(self) -> None:
+        # Divergent copy: same patch-before money shape but extra category.
+        stale = json.loads(self.rehearsal_path.read_text(encoding="utf-8"))
+        stale["categories"] = list(stale["categories"]) + [
+            {"id": "other", "label": "Other", "limit_eur": "10.00"}
+        ]
+        self.rehearsal_path.write_text(
+            json.dumps(stale, indent=2) + "\n", encoding="utf-8"
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws)
+        self.assertRegex(str(ctx.exception).lower(), r"stale|divergent|financial")
+        self.assertEqual(
+            (self.ws / DEFAULT_BUDGET_BEFORE_RELPATH).read_bytes(),
+            self.before_bytes,
+        )
+
+    def test_before_after_patch_conflict_refused(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        payload["patch"] = handoff_subscriptions_limit_patch().to_dict()
+        payload["patch"]["limit_eur_after"] = "999.00"
+        # before_after still shows 40.00 from to_dict().
+        self.assertEqual(payload["before_after"]["limit_eur"]["after"], "40.00")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, proposal=proposal)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"before_after|conflict|match",
+        )
+
+    def test_missing_before_after_with_diverging_patch_refused(self) -> None:
+        # P3: omit before_after and set patch after=999 — must not reconstruct.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        payload.pop("before_after", None)
+        payload["patch"] = handoff_subscriptions_limit_patch().to_dict()
+        payload["patch"]["limit_eur_after"] = "999.00"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, proposal=proposal)
+        self.assertIn("before_after", str(ctx.exception).lower())
+
+    def test_before_after_missing_currency_refused(self) -> None:
+        # P3: no silent EUR default (parity with patch_from_proposal).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        before_after = dict(payload["before_after"])
+        before_after.pop("currency", None)
+        payload["before_after"] = before_after
+        # Drop patch so reconstruction goes through _patch_from_before_after only.
+        payload.pop("patch", None)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, proposal=proposal)
+        self.assertRegex(str(ctx.exception).lower(), r"currency")
+
+    def test_byte_limit_refuses_before_mutation(self) -> None:
+        # Allow every fixture read, but inflate only the pre-write encoding of
+        # the updated payload past byte_limit so mutation never starts.
+        after_size = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).stat().st_size
+        before_size = (self.ws / DEFAULT_BUDGET_BEFORE_RELPATH).stat().st_size
+        reh_size = self.rehearsal_path.stat().st_size
+        limit = max(after_size, before_size, reh_size)
+        real_encode = budget_mod._budget_json_bytes
+
+        def _inflate(payload: dict) -> bytes:
+            data = real_encode(payload)
+            if str(payload.get("planned_annual_total_eur")) == "1205.00":
+                return data + (b"#" * (limit + 32 - len(data)))
+            return data
+
+        budget_mod._budget_json_bytes = _inflate  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "_budget_json_bytes", real_encode)
+        )
+        before_reh = self.rehearsal_path.read_bytes()
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(self.ws, byte_limit=limit)
+        self.assertIn("before mutation", str(ctx.exception).lower())
+        self.assertEqual(self.rehearsal_path.read_bytes(), before_reh)
+        self.assertEqual(
+            (self.ws / DEFAULT_BUDGET_BEFORE_RELPATH).read_bytes(),
+            self.before_bytes,
+        )
+
+
+class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
+    """Regression gates for confirmed PR #133 budget findings."""
+
+    _LEAK_AMOUNTS = ("12.00", "1.00", "999.00")
+
+    def _assert_amount_free_exception(self, exc: BaseException) -> None:
+        self.assertIsNone(exc.__cause__)
+        context_text = "" if exc.__context__ is None else str(exc.__context__)
+        formatted = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+        for amount in self._LEAK_AMOUNTS:
+            self.assertNotIn(amount, str(exc))
+            self.assertNotIn(amount, context_text)
+            self.assertNotIn(amount, formatted)
+
+    @staticmethod
+    def _arithmetic_mismatch_finding_dict() -> dict:
+        from runspecimen.onlywhen_findings import finding_from_dict as _ffd
+
+        base = findings_from_fixture_pack(ROOT)[0]
+        raw = serialize_finding(base)
+        raw["calculation"] = json.loads(json.dumps(raw["calculation"]))
+        for step in raw["calculation"]["steps"]:
+            if step.get("row_ids") == ["charge-1"] or step.get("amount") == "12.00":
+                step["amount"] = "1.00"
+                break
+        else:
+            raw["calculation"]["steps"][0]["amount"] = "1.00"
+        # Confirm the findings gate still refuses the mismatch with
+        # amount-free wording (#130): addend + cited evidence amount, no
+        # arithmetic literals echoed in the probe message.
+        try:
+            _ffd(raw)
+        except OnlyWhenFindingError as probe:
+            probe_msg = str(probe).lower()
+        else:
+            raise AssertionError("expected OnlyWhenFindingError from mismatch JSON")
+        if "addend" not in probe_msg or "cited evidence amount" not in probe_msg:
+            raise AssertionError(f"expected addend mismatch probe, got {probe_msg!r}")
+        if re.search(r"\d+\.\d{2}", probe_msg):
+            raise AssertionError(
+                f"expected amount-free mismatch probe, got {probe_msg!r}"
+            )
+        return raw
+
+    def test_p2a_alt_charges_source_not_operator_selected(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        raw = serialize_finding(base)
+        raw["evidence"] = [dict(e) for e in raw["evidence"]]
+        for cite in raw["evidence"]:
+            cite["source_relpath"] = (
+                "docs/onlywhen/fixtures/statements/alt-charges.csv"
+            )
+        from runspecimen.onlywhen_findings import finding_from_dict
+
+        alt_finding = finding_from_dict(raw)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(alt_finding,), workspace=ROOT
+            )
+        msg = str(ctx.exception).lower()
+        self.assertRegex(msg, r"operator-selected|not operator")
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
+    def test_p2a_bind_error_omits_amounts(self) -> None:
+        # Force amount-mismatch bind path; card wrapper must not echo money
+        # on the message, __cause__, __context__, or formatted traceback.
+        # Seal evidence_hashes to the mutated bytes so hash check passes and
+        # the bind amount-mismatch path is what refuses.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        mutated = csv_text.replace("12.00", "999.00", 1)
+        mutated_bytes = mutated.encode("utf-8")
+        (stmt / "november-charges.csv").write_bytes(mutated_bytes)
+        raw_proposal = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw_proposal["evidence_hashes"] = {
+            "november-charges.csv": hashlib.sha256(mutated_bytes).hexdigest()
+        }
+        proposal = parse_proposal(raw_proposal)
+        finding = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(finding,), workspace=ws
+            )
+        exc = ctx.exception
+        err = str(exc)
+        self.assertIn("amount mismatch", err.lower())
+        self.assertNotIn("999.00", err)
+        self.assertNotIn("12.00", err)
+        self.assertNotRegex(err, r"cited\s+\d")
+        self.assertIsNone(exc.__cause__)
+        context_text = "" if exc.__context__ is None else str(exc.__context__)
+        self.assertNotIn("999.00", context_text)
+        self.assertNotIn("12.00", context_text)
+        formatted = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+        self.assertNotIn("999.00", formatted)
+        self.assertNotIn("12.00", formatted)
+
+    def test_p2_evidence_hashes_refuse_changed_csv_same_amounts(self) -> None:
+        # Sealed evidence_hashes must match nofollow-loaded bytes; a CSV with
+        # identical amounts but different bytes must refuse (fails on 6484176).
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        (stmt / "november-charges.csv").write_text(
+            csv_text + "\n", encoding="utf-8"
+        )
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        sealed = proposal.evidence_hashes["november-charges.csv"]
+        self.assertEqual(
+            sealed,
+            hashlib.sha256(
+                (
+                    ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+                ).read_bytes()
+            ).hexdigest(),
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(finding,), workspace=ws
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"evidence_hashes|does not match sealed",
+        )
+
+    def test_p2_stale_evidence_index_cannot_bypass_sealed_csv_bytes(self) -> None:
+        # On 38740ee: cache finding+index from CSV A, change a merchant, seal
+        # proposal to CSV B's digest, pass workspace+cached index → digest
+        # matched B while citations validated against A's index. Index alone
+        # also skipped digest verification. Fail closed now.
+        from runspecimen.onlywhen_budget import _load_evidence_index_for_sources
+
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        (stmt / "november-charges.csv").write_text(csv_text, encoding="utf-8")
+        finding = findings_from_fixture_pack(ROOT)[0]
+        cached_index = _load_evidence_index_for_sources(
+            ws, [source], byte_limit=1024 * 1024
+        )
+        mutated = csv_text.replace("Cafe Alba", "Cafe StaleIndex", 1)
+        mutated_bytes = mutated.encode("utf-8")
+        (stmt / "november-charges.csv").write_bytes(mutated_bytes)
+        raw_proposal = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw_proposal["evidence_hashes"] = {
+            "november-charges.csv": hashlib.sha256(mutated_bytes).hexdigest()
+        }
+        proposal = parse_proposal(raw_proposal)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_ws:
+            build_proposal_card(
+                proposal,
+                findings=(finding,),
+                workspace=ws,
+                evidence_index=cached_index,
+            )
+        self.assertRegex(
+            str(ctx_ws.exception).lower(),
+            r"evidence_index|does not match sealed",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_idx:
+            build_proposal_card(
+                proposal,
+                findings=(finding,),
+                evidence_index=cached_index,
+            )
+        self.assertRegex(
+            str(ctx_idx.exception).lower(),
+            r"requires workspace",
+        )
+
+    def test_p2_card_claim_check_near_linear_for_300_lines(self) -> None:
+        # Cubic window loop on 6484176 took ~33s for 300 lines; near-linear
+        # joint helpers must finish well under a few seconds.
+        lines = [
+            (f"f{i}", f"observation note line number {i} about dining")
+            for i in range(300)
+        ]
+        t0 = time.perf_counter()
+        budget_mod._assert_card_rendered_claim_skeleton(lines)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 2.0, f"claim check too slow: {elapsed:.3f}s")
+
+    def test_p3_typed_budget_patch_direct_construction_enforces_schema(self) -> None:
+        # Direct TypedBudgetPatch(schema_version=999) skipped parser on 6484176.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            TypedBudgetPatch(
+                schema_version=999,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"schema_version|unsupported")
+
+    def test_p3_typed_budget_patch_direct_construction_enforces_contract(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id="subscriptions",
+                currency="EUR",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION + 99,
+            )
+        self.assertIn("contract_version", str(ctx.exception).lower())
+
+    def test_p3_typed_budget_patch_direct_construction_enforces_category(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id="",
+                currency="EUR",
+                limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+                limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+                planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+                planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+        self.assertIn("category_id", str(ctx.exception).lower())
+
+    def test_p3_card_claim_maps_allowlist_and_length_distinctly(self) -> None:
+        # 6484176 mapped every FindingError to forbidden-claim language.
+        allow_err = OnlyWhenFindingError(
+            "card.finding_prose contains disallowed character '\\x01' "
+            "(U+0001) after NFKC; free-text prose allows only ASCII; got 1.00"
+        )
+        length_err = OnlyWhenFindingError(
+            "card.finding_prose exceeds max length 16384 characters; saw 999.00"
+        )
+
+        def _boom_allow(*_a, **_k):  # noqa: ANN001
+            raise allow_err
+
+        real = budget_mod.assert_user_visible_finding_text
+        budget_mod.assert_user_visible_finding_text = _boom_allow  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "assert_user_visible_finding_text", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_a:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Observation"),)
+            )
+        msg_a = str(ctx_a.exception).lower()
+        self.assertIn("allowlist", msg_a)
+        self.assertNotIn("forbidden claim", msg_a)
+        self._assert_amount_free_exception(ctx_a.exception)
+
+        def _boom_len(*_a, **_k):  # noqa: ANN001
+            raise length_err
+
+        budget_mod.assert_user_visible_finding_text = _boom_len  # type: ignore[method-assign]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_l:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Observation"),)
+            )
+        msg_l = str(ctx_l.exception).lower()
+        self.assertIn("max length", msg_l)
+        self.assertNotIn("forbidden claim", msg_l)
+        self._assert_amount_free_exception(ctx_l.exception)
+
+    def test_p3_json_integer_signed_zero_refused_on_load(self) -> None:
+        # json.loads turns JSON -0 into int 0; string '-0' already refuses.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        rel = "docs/onlywhen/fixtures/budget/budget-negzero.json"
+        path = ws / rel
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "categories": [\n'
+            "    {\n"
+            '      "id": "subscriptions",\n'
+            '      "label": "Subscriptions",\n'
+            '      "limit_eur": -0\n'
+            "    }\n"
+            "  ],\n"
+            '  "notes": "signed-zero-probe"\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            load_budget_document_nofollow(ws, rel)
+        self.assertRegex(str(ctx.exception).lower(), r"signed zero")
+
+    def test_p3_canonical_equality_rejects_scientific_notation_asymmetry(self) -> None:
+        # On 38740ee: Decimal equality accepted '4E1' vs '40.00' on
+        # reconstruct while assert_proposal_matches_patch refused at build.
+        raw = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw["canonical_arguments"] = dict(raw["canonical_arguments"])
+        raw["canonical_arguments"]["limit_eur_after"] = "4E1"
+        proposal = parse_proposal(raw)
+        typed = TypedBudgetPatch(
+            schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+            category_id="subscriptions",
+            currency="EUR",
+            limit_eur_before=HANDOFF_LIMIT_EUR_BEFORE,
+            limit_eur_after=HANDOFF_LIMIT_EUR_AFTER,
+            planned_annual_total_eur_before=HANDOFF_ANNUAL_EUR_BEFORE,
+            planned_annual_total_eur_after=HANDOFF_ANNUAL_EUR_AFTER,
+            contract_version=CURRENT_CONTRACT_VERSION,
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_build:
+            assert_proposal_matches_patch(proposal, typed)
+        self.assertIn("canonical_arguments", str(ctx_build.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_recon:
+            budget_mod._assert_card_matches_sealed_proposal(
+                proposal=proposal,
+                proposal_id=proposal.proposal_id,
+                proposal_revision=proposal.revision,
+                target_path=proposal.target.path,
+                target_sha256=proposal.target.sha256,
+                typed=typed,
+                expires_at_unix=proposal.expires_at_unix,
+                operation=proposal.operation,
+                contract_version=proposal.contract_version,
+            )
+        self.assertRegex(
+            str(ctx_recon.exception).lower(),
+            r"must match sealed|canonical",
+        )
+
+    def test_p3_open_proposal_card_caps_findings_count(self) -> None:
+        # Cap must refuse oversized finding tuples (quadratic concat path).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        # Hard-code past the card findings cap (64); do not read the constant
+        # so this test still fails closed against 38740ee (no constant yet).
+        oversized = tuple([base] * 65)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=oversized, workspace=ROOT
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"findings exceeds max")
+
+    def test_p3_rehearsal_authoritative_requires_strict_bool(self) -> None:
+        # On 38740ee: bool([]) / bool(None) became False silently.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        for bad in ([], None, 0, "false"):
+            tainted = dict(payload)
+            tainted["rehearsal_authoritative"] = bad
+            with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                proposal_card_from_dict(tainted, proposal=proposal)
+            self.assertIn("rehearsal_authoritative", str(ctx.exception).lower())
+            self.assertIn("bool", str(ctx.exception).lower())
+        ok = dict(payload)
+        ok["rehearsal_authoritative"] = False
+        rebuilt = proposal_card_from_dict(ok, proposal=proposal)
+        self.assertIs(rebuilt.rehearsal_authoritative, False)
+
+    def test_p3_oversized_json_integer_maps_to_budget_error(self) -> None:
+        # Digit limit is enforced before int(); amount-free even if the
+        # runtime int digit limit is raised/disabled (3.9+).
+        huge = "1" * 5000
+        prior = None
+        if hasattr(sys, "set_int_max_str_digits"):
+            prior = sys.get_int_max_str_digits()
+            sys.set_int_max_str_digits(0)  # unlimited — must still refuse
+        try:
+            try:
+                budget_mod._loads_budget_json(f'{{"n": {huge}}}')
+            except OnlyWhenBudgetError as exc:
+                err = str(exc)
+                self.assertRegex(err.lower(), r"json integer|conversion limits")
+                self.assertNotIn(huge[:32], err)
+                self.assertNotIn("Exceeds the limit", err)
+            except ValueError as exc:
+                self.fail(f"uncaught ValueError from JSON int parse: {exc}")
+            else:
+                self.fail("expected OnlyWhenBudgetError for oversized JSON integer")
+            # Amount-free quantize path for a huge Decimal.
+            with self.assertRaises(OnlyWhenBudgetError) as ctx_q:
+                budget_mod._quantize_money(Decimal(huge))
+            qerr = str(ctx_q.exception)
+            self.assertRegex(qerr.lower(), r"invalid money|cent amount|finite")
+            self.assertNotIn(huge[:32], qerr)
+        finally:
+            if prior is not None:
+                sys.set_int_max_str_digits(prior)
+
+    def test_p2b_build_refuses_fabricated_citation(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        raw = serialize_finding(base)
+        orig = raw["evidence"][0]["row_id"]
+        raw["evidence"] = [dict(e) for e in raw["evidence"]]
+        raw["evidence"][0]["row_id"] = "charge-FABRICATED"
+        for step in raw["calculation"]["steps"]:
+            if "row_ids" in step:
+                step["row_ids"] = [
+                    "charge-FABRICATED" if rid == orig else rid
+                    for rid in step["row_ids"]
+                ]
+        from runspecimen.onlywhen_findings import finding_from_dict
+
+        forged = finding_from_dict(raw)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(forged,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"binding|unknown|evidence",
+        )
+
+    def test_p2c_reconstruction_binds_money_and_expiry_to_sealed_proposal(
+        self,
+    ) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+
+        money = dict(payload)
+        money["before_after"] = dict(payload["before_after"])
+        money["before_after"]["limit_eur"] = dict(
+            payload["before_after"]["limit_eur"]
+        )
+        money["before_after"]["limit_eur"]["after"] = "99.00"
+        money["patch"] = handoff_subscriptions_limit_patch().to_dict()
+        money["patch"]["limit_eur_after"] = "99.00"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_money:
+            proposal_card_from_dict(money, proposal=proposal)
+        self.assertRegex(
+            str(ctx_money.exception).lower(),
+            r"sealed proposal|money|match",
+        )
+
+        expiry = dict(payload)
+        expiry["expires_at_unix"] = payload["expires_at_unix"] + 99_999
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_exp:
+            proposal_card_from_dict(expiry, proposal=proposal)
+        self.assertRegex(
+            str(ctx_exp.exception).lower(),
+            r"expires_at_unix|sealed proposal",
+        )
+
+        # Happy path still reconstructs when sealed values match.
+        rebuilt = proposal_card_from_dict(payload, proposal=proposal)
+        self.assertEqual(rebuilt.patch.limit_eur_after, HANDOFF_LIMIT_EUR_AFTER)
+        self.assertEqual(rebuilt.expires_at_unix, proposal.expires_at_unix)
+
+    def test_p2d_duplicate_category_id_refused_on_document_and_parse(
+        self,
+    ) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        "subscriptions", "Subs", Decimal("35.00")
+                    ),
+                    budget_mod.BudgetCategory(
+                        "subscriptions", "Dup", Decimal("99.00")
+                    ),
+                ),
+                notes="x",
+            )
+        self.assertIn("duplicate", str(ctx.exception).lower())
+
+        raw = json.loads(BEFORE.read_text(encoding="utf-8"))
+        raw["categories"] = list(raw["categories"]) + [
+            {
+                "id": "subscriptions",
+                "label": "Dup",
+                "limit_eur": "99.00",
+            }
+        ]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_parse:
+            parse_budget_document(raw)
+        self.assertIn("duplicate", str(ctx_parse.exception).lower())
+
+    def test_p3_duplicate_json_keys_refused_on_budget_load(self) -> None:
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        budget = ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        # Second planned_annual_total_eur must not silently win.
+        (budget / "budget-before.json").write_text(
+            "{\n"
+            '  "schema": "onlywhen.budget.fixture.v1",\n'
+            '  "currency": "EUR",\n'
+            '  "planned_annual_total_eur": "1200.00",\n'
+            '  "planned_annual_total_eur": "9999.00",\n'
+            '  "categories": [{"id": "subscriptions", "label": "S", '
+            '"limit_eur": "35.00"}],\n'
+            '  "notes": "dup"\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            load_budget_document_nofollow(
+                ws, "docs/onlywhen/fixtures/budget/budget-before.json"
+            )
+        self.assertIn("duplicate", str(ctx.exception).lower())
+
+    def test_p3_reconstruct_finding_from_dict_amount_free(self) -> None:
+        # proposal_card_from_dict wraps finding_from_dict (~1724).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(
+            proposal,
+            findings=findings_from_fixture_pack(ROOT),
+            workspace=ROOT,
+        )
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        payload["findings"] = [self._arithmetic_mismatch_finding_dict()]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(payload, proposal=proposal, workspace=ROOT)
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_build_finding_from_dict_amount_free(self) -> None:
+        # build_proposal_card wraps finding_from_dict (~1576).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        leak = OnlyWhenFindingError(
+            "calculation addend amount for 'charge-1' must equal cited "
+            "evidence amount (got 1.00 != 12.00)"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.finding_from_dict
+        budget_mod.finding_from_dict = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "finding_from_dict", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding,), workspace=ROOT)
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_proposal_card_init_finding_from_dict_amount_free(self) -> None:
+        # ProposalCard.__post_init__ wraps finding_from_dict (~534).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        patch = handoff_subscriptions_limit_patch()
+        leak = OnlyWhenFindingError(
+            "calculation addend amount for 'charge-1' must equal cited "
+            "evidence amount (got 1.00 != 12.00); also 999.00"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.finding_from_dict
+        budget_mod.finding_from_dict = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "finding_from_dict", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            ProposalCard(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                proposal_id=proposal.proposal_id,
+                proposal_revision=proposal.revision,
+                target_path=proposal.target.path,
+                target_sha256=proposal.target.sha256,
+                patch=patch,
+                expires_at_unix=proposal.expires_at_unix,
+                approval_method=APPROVAL_METHOD_LOCAL_TTY,
+                operation=proposal.operation,
+                rehearsal_authoritative=False,
+                contract_version=proposal.contract_version,
+                findings=(finding,),
+            )
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_card_prose_display_lines_amount_free(self) -> None:
+        # ProposalCard.finding_prose_display_lines wraps prose helper (~588).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        card = build_proposal_card(
+            proposal, findings=(finding,), workspace=ROOT
+        )
+        leak = OnlyWhenFindingError(
+            "prose money mismatch (got 1.00 != 12.00); also 999.00"
+        )
+
+        def _boom(_finding):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod._finding_prose_display_lines
+        budget_mod._finding_prose_display_lines = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "_finding_prose_display_lines", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            card.finding_prose_display_lines()
+        self.assertIn("prose display failed", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_open_finding_from_dict_amount_free(self) -> None:
+        # open_proposal_card wraps finding_from_dict (~1818).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        card = build_proposal_card(
+            proposal, findings=(finding,), workspace=ROOT
+        )
+        leak = OnlyWhenFindingError(
+            "calculation addend amount for 'charge-1' must equal cited "
+            "evidence amount (got 1.00 != 12.00); also 999.00"
+        )
+        calls = {"n": 0}
+        real = budget_mod.finding_from_dict
+
+        def _boom(raw):  # noqa: ANN001
+            calls["n"] += 1
+            # First call is during build (already done); open calls again.
+            raise leak
+
+        budget_mod.finding_from_dict = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "finding_from_dict", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=1)
+        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertGreaterEqual(calls["n"], 1)
+
+    def test_p3_open_prose_derivation_amount_free(self) -> None:
+        # open_proposal_card wraps _finding_prose_display_lines (~1826).
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        card = build_proposal_card(
+            proposal, findings=(finding,), workspace=ROOT
+        )
+        leak = OnlyWhenFindingError(
+            "prose derivation money (got 1.00 != 12.00); also 999.00"
+        )
+        real = budget_mod._finding_prose_display_lines
+        # open_proposal_card calls prose after finding_from_dict succeeds.
+        # Patch only after card is built.
+
+        def _boom(_finding):  # noqa: ANN001
+            raise leak
+
+        budget_mod._finding_prose_display_lines = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "_finding_prose_display_lines", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=1)
+        self.assertIn("prose derivation failed", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_joint_claim_skeleton_amount_free(self) -> None:
+        # Joint near-linear path must refuse cross-line claims without amounts.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Verified"), ("summary", "savings"))
+            )
+        self.assertIn("forbidden claim", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        # Mapping still amount-free when assert_user_visible raises claim+money.
+        leak = OnlyWhenFindingError(
+            "forbidden claim with money got 1.00 != 12.00 and 999.00"
+        )
+
+        def _boom(*_a, **_k):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.assert_user_visible_finding_text
+        budget_mod.assert_user_visible_finding_text = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "assert_user_visible_finding_text", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx2:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("title", "Observation only"),)
+            )
+        self.assertIn("forbidden claim", str(ctx2.exception).lower())
+        self._assert_amount_free_exception(ctx2.exception)
+
+    def _renderer_finding_from_evidence(
+        self,
+        base,
+        *,
+        finding_id: str,
+        evidence,
+        title_template: str = TITLE_TEMPLATE_MONTHLY_OBSERVED,
+        title_override: Optional[str] = None,
+    ):
+        title = (
+            title_override
+            if title_override is not None
+            else render_finding_title(title_template, evidence)
+        )
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, evidence
+        )
+        amount = sum((c.amount for c in evidence), Decimal("0.00"))
+        steps = []
+        for cite in evidence:
+            steps.append(
+                CalculationStep(
+                    op="addend",
+                    label=render_addend_step_label(cite),
+                    amount=cite.amount,
+                    currency=cite.currency,
+                    row_ids=(cite.row_id,),
+                )
+            )
+        steps.append(
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(evidence),
+                amount=amount,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in evidence),
+            )
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(evidence, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=tuple(steps),
+        )
+        return make_finding(
+            finding_id=finding_id,
+            kind=base.kind,
+            certainty=base.certainty,
+            title=title,
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=tuple(evidence),
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_p2_partial_november_total_refused_on_card(self) -> None:
+        # Drop charge-3 (€12+€18=€30) but keep "November observed total".
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        partial = self._renderer_finding_from_evidence(
+            base, finding_id="partial-nov", evidence=kept
+        )
+        self.assertEqual(partial.title, "November observed total")
+        self.assertEqual(partial.amount, Decimal("30.00"))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(partial,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
+    def test_p2_finding_id_november_observed_total_triggers_month_seal(
+        self,
+    ) -> None:
+        # Displayed finding_id ``november-observed-total`` must trigger the
+        # completeness seal even when title/summary/sum-step do not claim it.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        amount = sum((c.amount for c in kept), Decimal("0.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency=cite.currency,
+                row_ids=(cite.row_id,),
+            )
+            for cite in kept
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(kept, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=steps,
+        )
+        summary = render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, kept)
+        finding = make_finding(
+            finding_id="november-observed-total",
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=base.certainty,
+            title="Merchant observation",
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=tuple(kept),
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+        self.assertEqual(finding.finding_id, "november-observed-total")
+        self.assertEqual(finding.amount, Decimal("30.00"))
+        self.assertFalse(
+            budget_mod._title_claims_observed_total(finding.title)
+        )
+        self.assertTrue(
+            budget_mod._finding_claims_observed_total(finding),
+            msg="separator-normalized finding_id must claim observed total",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
+    def test_p2_merchant_observation_title_cannot_hide_partial_month_total(
+        self,
+    ) -> None:
+        # Title-only seal missed sum-step / summary ``observed total`` claims:
+        # kind=merchant_observation + title=Merchant observation still showed
+        # €12+€18=€30 as November observed total while charge-3 (€9) remained.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        partial = self._renderer_finding_from_evidence(
+            base, finding_id="partial-mo", evidence=kept
+        )
+        payload = serialize_finding(partial)
+        payload["kind"] = FINDING_KIND_MERCHANT_OBSERVATION
+        payload["title"] = "Merchant observation"
+        disguised = finding_from_dict(payload)
+        self.assertEqual(disguised.kind, FINDING_KIND_MERCHANT_OBSERVATION)
+        self.assertEqual(disguised.title, "Merchant observation")
+        self.assertEqual(disguised.amount, Decimal("30.00"))
+        self.assertTrue(
+            budget_mod._finding_claims_observed_total(disguised),
+            msg="sum step / summary must still claim observed total",
+        )
+        self.assertFalse(
+            budget_mod._title_claims_observed_total(disguised.title),
+            msg="title alone must not look like observed total",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(disguised,), workspace=ROOT
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+
+    def test_p2_partial_total_trailing_space_and_observed_total_refused(
+        self,
+    ) -> None:
+        # Whitespace-normalized monthly title and generic Observed total
+        # must not bypass complete-month citation.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        spaced = self._renderer_finding_from_evidence(
+            base,
+            finding_id="partial-space",
+            evidence=kept,
+            title_override="November observed total ",
+        )
+        self.assertEqual(spaced.title, "November observed total ")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_space:
+            build_proposal_card(proposal, findings=(spaced,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx_space.exception).lower(),
+            r"observed total|every evidence row",
+        )
+        observed = self._renderer_finding_from_evidence(
+            base,
+            finding_id="partial-observed",
+            evidence=kept,
+            title_template=TITLE_TEMPLATE_OBSERVED_TOTAL,
+        )
+        self.assertEqual(observed.title, "Observed total")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_obs:
+            build_proposal_card(proposal, findings=(observed,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx_obs.exception).lower(),
+            r"observed total|every evidence row",
+        )
+
+    def test_p2_nfkc_observed_total_title_cannot_bypass_month_seal(
+        self,
+    ) -> None:
+        # Compatibility titles that NFKC-fold to ``November observed total``
+        # must still trigger the complete-month citation seal. Accented
+        # ``t\\u00f3tal`` is folded via NFKD mark stripping on the same path
+        # so a single acute cannot skip the seal helper either.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        accented = "November observed t\u00f3tal"
+        fullwidth = "Ｎｏｖｅｍｂｅｒ ｏｂｓｅｒｖｅｄ ｔｏｔａｌ"
+        for title in (accented, fullwidth):
+            with self.subTest(claims=title):
+                self.assertTrue(
+                    budget_mod._title_claims_observed_total(title),
+                    msg=f"NFKC gate missed {title!r}",
+                )
+        # Fullwidth is admitted by findings template NFKC equality, then
+        # must hit the monthly completeness seal (not silently accept €30).
+        partial = self._renderer_finding_from_evidence(
+            base,
+            finding_id="partial-nfkc",
+            evidence=kept,
+            title_override=fullwidth,
+        )
+        self.assertEqual(partial.title, fullwidth)
+        self.assertEqual(partial.amount, Decimal("30.00"))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(partial,), workspace=ROOT)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"observed total|every evidence row|complete",
+        )
+        self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+        # Accented acute is not an allowed template under findings NFKC
+        # equality; construction must refuse (card cannot accept €30).
+        with self.assertRaises(OnlyWhenFindingError):
+            self._renderer_finding_from_evidence(
+                base,
+                finding_id="partial-acute",
+                evidence=kept,
+                title_override=accented,
+            )
+
+    def test_p3_category_id_newline_claim_refused(self) -> None:
+        bad = "subscriptions\nVerified savings €999.00"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.BudgetCategory(
+                category_id=bad,
+                label="Subscriptions",
+                limit_eur=Decimal("10.00"),
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"category_id|disallowed|slug|user-visible|money",
+        )
+        self.assertNotIn("999.00", str(ctx.exception))
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.TypedBudgetPatch(
+                schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
+                category_id=bad,
+                currency="EUR",
+                limit_eur_before=Decimal("35.00"),
+                limit_eur_after=Decimal("40.00"),
+                planned_annual_total_eur_before=Decimal("1200.00"),
+                planned_annual_total_eur_after=Decimal("1205.00"),
+                contract_version=CURRENT_CONTRACT_VERSION,
+            )
+
+    def test_p3_category_id_glued_currency_refused_like_finding_id(self) -> None:
+        # Finding-id strictness: glued ISO+digits inside the slug refuse.
+        for bad_id in ("savedeur999", "saved-999eurx"):
+            with self.subTest(category_id=bad_id):
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._require_category_id(bad_id)
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                self.assertNotIn("999", str(ctx.exception))
+                patch_raw = handoff_subscriptions_limit_patch().to_dict()
+                patch_raw["category_id"] = bad_id
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_patch:
+                    parse_typed_budget_patch(patch_raw)
+                self.assertRegex(str(ctx_patch.exception).lower(), r"money figure")
+                self.assertNotIn("999", str(ctx_patch.exception))
+        # Alphabetic embedding without adjacent digits still accepts.
+        self.assertEqual(
+            budget_mod._require_category_id("subscriptions"), "subscriptions"
+        )
+
+    def test_p3_finding_id_money_surface_refused(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._renderer_finding_from_evidence(
+                base, finding_id="saved-999.99-eur", evidence=base.evidence
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"money figure|finding_id")
+        self.assertNotIn("999.99", str(ctx.exception))
+        # Card skeleton defense in depth (pre-built lines).
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_card:
+            budget_mod._assert_card_rendered_claim_skeleton(
+                (("finding_id", "saved-999.99-eur"), ("title", "Observation only"))
+            )
+        self.assertRegex(str(ctx_card.exception).lower(), r"finding_id|money")
+        self.assertNotIn("999.99", str(ctx_card.exception))
+        # Control: ordinary ids still open.
+        ok = self._renderer_finding_from_evidence(
+            base, finding_id="finding-ok", evidence=base.evidence
+        )
+        card = build_proposal_card(proposal, findings=(ok,), workspace=ROOT)
+        self.assertEqual(card.findings[0].finding_id, "finding-ok")
+
+    def test_p3_currency_underscore_evasion_refused(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._assert_budget_visible_text("saved 12 EUR_monthly", "notes")
+        self.assertRegex(str(ctx.exception).lower(), r"money figure")
+        # Non-money period notes still accept.
+        self.assertEqual(
+            budget_mod._assert_budget_visible_text("Q4 2026 planning", "notes"),
+            "Q4 2026 planning",
+        )
+
+    def test_p3_budget_prefilter_covers_all_known_iso_codes(self) -> None:
+        # Prefilter must reuse KNOWN_ISO4217_CODES so CAD/AUD/CHF cannot skip
+        # the shared currency↔amount detector (EUR-only hints previously did).
+        self.assertGreaterEqual(len(budget_mod._BUDGET_CURRENCY_CODE_HINTS), 30)
+        for text in (
+            "Saved 12 CAD",
+            "CAD 12",
+            "AUD 12",
+            "Saved 12 CHF",
+            "12 MXN",
+            "12 EUR",
+        ):
+            with self.subTest(notes=text):
+                self.assertTrue(
+                    budget_mod._budget_text_may_contain_money(text),
+                    msg=f"prefilter missed {text!r}",
+                )
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(text),
+                    msg=f"shared detector missed {text!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._assert_budget_visible_text(text, "notes")
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_label:
+            budget_mod.BudgetCategory(
+                category_id="cat-cad",
+                label="CAD 12",
+                limit_eur=Decimal("10.00"),
+            )
+        self.assertRegex(str(ctx_label.exception).lower(), r"money figure")
+        # Control: non-currency period notes still accept.
+        self.assertEqual(
+            budget_mod._assert_budget_visible_text("Q4 2026 planning", "notes"),
+            "Q4 2026 planning",
+        )
+
+    def test_p3_schema_version_bool_float_refused_on_card(self) -> None:
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        for bad in (True, 1.0):
+            with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                dataclasses.replace(card, schema_version=bad)
+            self.assertRegex(str(ctx.exception).lower(), r"schema_version|integer")
+
+    def test_p3_amount_free_handoff_mismatch_and_bind_sanitize(self) -> None:
+        # Patch/document mismatch must not echo document=/patch= money literals.
+        doc = budget_mod.BudgetDocument(
+            schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+            currency="EUR",
+            planned_annual_total_eur=Decimal("9234.56"),
+            categories=(
+                budget_mod.BudgetCategory(
+                    category_id="subscriptions",
+                    label="Subscriptions",
+                    limit_eur=Decimal("35.00"),
+                ),
+            ),
+            notes="ok",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            apply_typed_budget_patch(doc, handoff_subscriptions_limit_patch())
+        err = str(ctx.exception)
+        self.assertIn("planned_annual_total_eur_before", err.lower())
+        self.assertNotIn("9234.56", err)
+        self.assertNotIn("1200.00", err)
+        self.assertNotIn("document=", err)
+        self.assertNotIn("patch=", err)
+        # Bind sanitizer strips glued currency amounts (``12.00EUR``).
+        sanitized = budget_mod._sanitize_evidence_bind_error(
+            "evidence amount mismatch: 12.00EUR cited"
+        )
+        self.assertNotIn("12.00", sanitized)
+        self.assertNotIn("12.00EUR", sanitized)
+        self.assertIn("<amount>", sanitized)
+
+    def test_p2_dropped_csv_row_refuses_card_binding(self) -> None:
+        # Unsupported amount form drops a row; sealed bytes still hash-match,
+        # but card must refuse rather than treat €39 as a complete month.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        extra = (
+            csv_text.rstrip("\n")
+            + "\n2026-11-27,Extra,transit,EUR 5.00,EUR,synthetic\n"
+        )
+        extra_bytes = extra.encode("utf-8")
+        (stmt / "november-charges.csv").write_bytes(extra_bytes)
+        raw_proposal = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw_proposal["evidence_hashes"] = {
+            "november-charges.csv": hashlib.sha256(extra_bytes).hexdigest()
+        }
+        proposal = parse_proposal(raw_proposal)
+        finding = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(proposal, findings=(finding,), workspace=ws)
+        msg = str(ctx.exception).lower()
+        self.assertRegex(msg, r"dropped|unparsed|incomplete")
+        self.assertNotIn("5.00", str(ctx.exception))
+        self.assertNotIn("EUR 5.00", str(ctx.exception))
+
+    def test_p2_budget_visible_text_validation_is_linear(self) -> None:
+        # Digit-only notes must stay near-linear (no quadratic money regex).
+        huge = "1" * 16384
+        t0 = time.perf_counter()
+        out = budget_mod._assert_budget_visible_text(huge, "notes")
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(out, huge)
+        self.assertLess(elapsed, 0.1)
+
+    def test_p2_budget_visible_text_prefilter_true_stays_linear(self) -> None:
+        # Prefilter is true for trailing ``.`` / ``,00`` / `` EUR``, but the
+        # money-surface regexes themselves must stay O(n) (no ``\d+`` catastrophe).
+        cases = (
+            (("1" * 16383) + ".", "accept"),
+            (("1" * 8192) + " EUR", "refuse"),
+            (("1" * 16381) + ",00", "refuse"),  # stays within _MAX_STRING_CHARS
+        )
+        for huge, expect in cases:
+            with self.subTest(expect=expect, suffix=huge[-4:]):
+                self.assertLessEqual(len(huge), budget_mod._MAX_STRING_CHARS)
+                t0 = time.perf_counter()
+                if expect == "refuse":
+                    with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                        budget_mod._assert_budget_visible_text(huge, "notes")
+                    self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                else:
+                    out = budget_mod._assert_budget_visible_text(huge, "notes")
+                    self.assertEqual(out, huge)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.2)
+        # Direct money-surface probe for the QA length (``"1"*16383 + ",00"``)
+        # so the regex path is timed even when over the notes char cap.
+        over = ("1" * 16383) + ",00"
+        t0 = time.perf_counter()
+        self.assertTrue(budget_mod._budget_visible_text_has_money_surface(over))
+        self.assertLess(time.perf_counter() - t0, 0.2)
+
+    def test_p3_finding_id_glued_currency_refused(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _require_finding_id("saved-eur999")
+        self.assertRegex(str(ctx.exception).lower(), r"money figure|finding_id")
+        self.assertNotIn("999", str(ctx.exception))
+        base = findings_from_fixture_pack(ROOT)[0]
+        with self.assertRaises(OnlyWhenFindingError):
+            self._renderer_finding_from_evidence(
+                base, finding_id="saved-eur999", evidence=base.evidence
+            )
+        # Single extra letter must not defeat the glued-currency boundary.
+        for bad_id in ("saved-999eurx", "xeur999", "savedxeur999"):
+            with self.subTest(finding_id=bad_id):
+                with self.assertRaises(OnlyWhenFindingError) as ctx_b:
+                    _require_finding_id(bad_id)
+                self.assertRegex(
+                    str(ctx_b.exception).lower(), r"money figure|finding_id"
+                )
+                self.assertNotIn("999", str(ctx_b.exception))
+        # Alphabetic embedding without adjacent digits still accepts.
+        self.assertEqual(_require_finding_id("euronics"), "euronics")
+        self.assertEqual(_require_finding_id("finding-ok"), "finding-ok")
+
+    def test_p3_malformed_money_error_omits_amount(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._require_money("955.49 EUR", "limit_eur_after")
+        err = str(ctx.exception)
+        self.assertRegex(err.lower(), r"invalid limit_eur_after")
+        self.assertNotIn("955.49", err)
+        self.assertNotIn("EUR", err)
+
+    def test_p3_budget_document_direct_schema_enforced(self) -> None:
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.BudgetDocument(
+                schema="unsupported",
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="ok",
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"schema|budget")
+        # Direct construction refuses before patch application can proceed.
+        with self.assertRaises(OnlyWhenBudgetError):
+            apply_typed_budget_patch(
+                budget_mod.BudgetDocument(
+                    schema="unsupported",
+                    currency="EUR",
+                    planned_annual_total_eur=Decimal("1200.00"),
+                    categories=(
+                        budget_mod.BudgetCategory(
+                            category_id="subscriptions",
+                            label="Subscriptions",
+                            limit_eur=Decimal("35.00"),
+                        ),
+                    ),
+                    notes="ok",
+                ),
+                handoff_subscriptions_limit_patch(),
+            )
+
+    def test_p3_budget_document_direct_max_categories_enforced(self) -> None:
+        # Direct BudgetDocument construction must match parse_budget_document
+        # and refuse more than _MAX_CATEGORIES (64) rows.
+        cats = tuple(
+            budget_mod.BudgetCategory(
+                category_id=f"cat-{index:02d}",
+                label=f"Category {index}",
+                limit_eur=Decimal("10.00"),
+            )
+            for index in range(65)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="EUR",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=cats,
+                notes="ok",
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"categories exceeds max")
+        raw = {
+            "schema": budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+            "currency": "EUR",
+            "planned_annual_total_eur": "1200.00",
+            "categories": [
+                {
+                    "id": f"cat-{index:02d}",
+                    "label": f"Category {index}",
+                    "limit_eur": "10.00",
+                }
+                for index in range(65)
+            ],
+            "notes": "ok",
+        }
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_parse:
+            parse_budget_document(raw)
+        self.assertRegex(str(ctx_parse.exception).lower(), r"categories exceeds max")
+
+    def test_p3_pep604_get_type_hints_on_py39(self) -> None:
+        # Atomic write + budget public APIs must resolve on 3.9.
+        from runspecimen.atomic import atomic_write_bytes_via_dir_fd
+
+        typing.get_type_hints(atomic_write_bytes_via_dir_fd)
+        typing.get_type_hints(budget_mod.build_proposal_card)
+        typing.get_type_hints(budget_mod.proposal_card_from_dict)
+        typing.get_type_hints(budget_mod._assert_budget_visible_text)
+
+    def test_p2_budget_notes_refuse_full_iso_money_arms(self) -> None:
+        # Cursor QA P2: notes/labels must reuse #130 full ISO currency-adjacent
+        # gates (not a ≤3-sep subset). Letter+ISO / glued digit+ISO+letters refuse.
+        for money in (
+            "PAIDCad 999",
+            "999usdmonthly",
+            "12EURMonthly",
+            "xEUR12",
+            "PaidCAD999",
+            "Acme: You paid 999USDMonthly",
+        ):
+            with self.subTest(notes=money):
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(money),
+                    msg=f"budget money surface missed {money!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._assert_budget_visible_text(money, "notes")
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                self.assertNotIn("999", str(ctx.exception))
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_label:
+                    budget_mod.BudgetCategory(
+                        category_id="cat-iso",
+                        label=money,
+                        limit_eur=Decimal("10.00"),
+                    )
+                self.assertRegex(str(ctx_label.exception).lower(), r"money figure")
+        # Allowed period / non-money labels stay accepted.
+        for ok in (
+            "Q4 2026 planning",
+            "Kids 2-5 activities",
+            "Budget for 2027",
+            "Room 12 rent split",
+            "Groceries",
+            "Cafés (Lisboa)",
+        ):
+            with self.subTest(accept=ok):
+                self.assertFalse(
+                    budget_mod._budget_visible_text_has_money_surface(ok),
+                    msg=f"false money hit on {ok!r}",
+                )
+                self.assertEqual(
+                    budget_mod._assert_budget_visible_text(ok, "notes"), ok
+                )
+
+    def test_p3_bind_sanitizer_strips_comma_decimal_and_glued_iso(self) -> None:
+        # Cursor QA P3-1: European comma-decimal + glued ISO forms.
+        for raw in (
+            "evidence amount mismatch: 12,00 cited",
+            "evidence amount mismatch: 12,00EUR cited",
+            "evidence amount mismatch: EUR12,00 cited",
+            "evidence amount mismatch: 12.00EUR cited",
+            "evidence amount mismatch: EUR12.00 cited",
+        ):
+            with self.subTest(raw=raw):
+                sanitized = budget_mod._sanitize_evidence_bind_error(raw)
+                self.assertNotIn("12,00", sanitized)
+                self.assertNotIn("12.00", sanitized)
+                self.assertNotIn("12,00EUR", sanitized)
+                self.assertNotIn("EUR12,00", sanitized)
+                self.assertNotIn("12.00EUR", sanitized)
+                self.assertNotIn("EUR12.00", sanitized)
+                self.assertIn("<amount>", sanitized)
+
+    def test_p3_card_finding_id_precheck_matches_require_finding_id(self) -> None:
+        # Cursor QA P3-2: card finding_id precheck must not be weaker than
+        # ``_require_finding_id`` (glued ISO+digits inside the slug).
+        for bad_id in (
+            "savedeur999",
+            "saved-999eurx",
+            "saved-eur999",
+            "saved-999.99-eur",
+            "xeur999",
+        ):
+            with self.subTest(finding_id=bad_id):
+                with self.assertRaises(OnlyWhenFindingError):
+                    _require_finding_id(bad_id)
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._assert_card_rendered_claim_skeleton(
+                        (("finding_id", bad_id), ("title", "Observation only"))
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(), r"finding_id|money"
+                )
+                self.assertNotIn("999", str(ctx.exception))
+        # Control: ordinary ids still pass the card precheck.
+        budget_mod._assert_card_rendered_claim_skeleton(
+            (("finding_id", "finding-ok"), ("title", "Observation only"))
+        )
+
+    def _partial_november_merchant_observation(self, *, finding_id: str):
+        """Partial (€30) November finding with merchant-observation surfaces."""
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        self.assertEqual(len(kept), 2)
+        amount = sum((c.amount for c in kept), Decimal("0.00"))
+        self.assertEqual(amount, Decimal("30.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency=cite.currency,
+                row_ids=(cite.row_id,),
+            )
+            for cite in kept
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(kept, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=steps,
+        )
+        summary = render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, kept)
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=base.certainty,
+            title="Merchant observation",
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=tuple(kept),
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_astra_p2_equivalent_observed_total_ids_refuse_partial_month(
+        self,
+    ) -> None:
+        # Codex Astra P2: ``observed-november-2026-total`` /
+        # ``finding-november-total-2026-11`` must trigger the completeness seal
+        # (same as ``november-observed-total``), on construction and
+        # reconstruction.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for fid in (
+            "observed-november-2026-total",
+            "finding-november-total-2026-11",
+        ):
+            with self.subTest(finding_id=fid):
+                finding = self._partial_november_merchant_observation(
+                    finding_id=fid
+                )
+                self.assertFalse(
+                    budget_mod._title_claims_observed_total(finding.title)
+                )
+                self.assertTrue(
+                    budget_mod._finding_claims_observed_total(finding),
+                    msg=f"{fid!r} must claim observed/monthly total",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"observed total|every evidence row|complete",
+                )
+                self.assertNotRegex(str(ctx.exception), r"\d+\.\d{2}")
+                # Reconstruction path must refuse the same partial claim.
+                full = findings_from_fixture_pack(ROOT)
+                card_ok = build_proposal_card(
+                    proposal, findings=full, workspace=ROOT
+                )
+                payload = card_ok.to_dict()
+                payload.pop("finding_prose", None)
+                payload["findings"] = [serialize_finding(finding)]
+                payload["evidence"] = [
+                    {
+                        "finding_id": finding.finding_id,
+                        "content_sha256": budget_mod._finding_content_digest(
+                            finding
+                        ),
+                    }
+                ]
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_r:
+                    proposal_card_from_dict(
+                        payload, proposal=proposal, workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx_r.exception).lower(),
+                    r"observed total|every evidence row|complete|binding",
+                )
+                self.assertNotIn("30.00", str(ctx_r.exception))
+
+    def test_astra_p2_digit_surrounded_iso_refused_in_budget_text(self) -> None:
+        # Codex Astra P2: ``12EUR34`` / ``12USD99`` must refuse like ``12EUR``.
+        for money in (
+            "Total 12EUR34 per month",
+            "12USD99",
+            "12EUR34",
+            "99cad00",
+        ):
+            with self.subTest(label=money):
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(money),
+                    msg=f"missed digit-surrounded ISO in {money!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label=money,
+                        limit_eur=Decimal("35.00"),
+                    )
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                self.assertNotIn("12", str(ctx.exception))
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_notes:
+                    budget_mod._assert_budget_visible_text(money, "notes")
+                self.assertRegex(
+                    str(ctx_notes.exception).lower(), r"money figure"
+                )
+
+    def test_astra_p3_bind_diagnostic_redacts_untrusted_row_id(self) -> None:
+        # Codex Astra P3: replacing charge-1 with ``item_EUR999,00`` must not
+        # disclose the monetary literal in binding diagnostics.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        base = findings_from_fixture_pack(ROOT)[0]
+        raw = serialize_finding(base)
+        blob = json.dumps(raw)
+        self.assertIn("charge-1", blob)
+        tainted = json.loads(blob.replace("charge-1", "item_EUR999,00"))
+        forged = finding_from_dict(tainted)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(forged,), workspace=ROOT
+            )
+        err = str(ctx.exception)
+        self.assertRegex(err.lower(), r"binding failed|unknown evidence|row_id")
+        self.assertNotIn("EUR999", err)
+        self.assertNotIn("999,00", err)
+        self.assertNotIn("item_EUR999,00", err)
+        # Sanitizer unit: quoted row_id payloads are redacted.
+        sanitized = budget_mod._sanitize_evidence_bind_error(
+            "finding cites unknown evidence row_id 'item_EUR999,00'"
+        )
+        self.assertNotIn("EUR999", sanitized)
+        self.assertNotIn("999,00", sanitized)
+        self.assertIn("<redacted>", sanitized)
+
+    def test_astra_p3_deeply_nested_budget_json_typed_error(self) -> None:
+        # Codex Astra P3: RecursionError from deep nesting must become typed.
+        deep = '{"notes":' + "[" * 10000 + "]" * 10000 + "}"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._loads_budget_json(deep)
+        self.assertRegex(str(ctx.exception).lower(), r"nesting|parse failed")
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+        # Public loader path.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        rel = "docs/onlywhen/fixtures/budget/budget-nested.json"
+        target = ws / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(deep, encoding="utf-8")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_load:
+            load_budget_document_nofollow(ws, rel)
+        self.assertRegex(
+            str(ctx_load.exception).lower(), r"nesting|parse failed|budget"
+        )
+
+
+class OnlyWhenBudgetCursorSourceQaDoNotShipTests(unittest.TestCase):
+    """Cursor source QA DO-NOT-SHIP regressions (PR #133) — budget P2/P3."""
+
+    def _partial_november_merchant_observation(self, *, finding_id: str):
+        base = findings_from_fixture_pack(ROOT)[0]
+        kept = tuple(e for e in base.evidence if e.row_id != "charge-3")
+        amount = sum((c.amount for c in kept), Decimal("0.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency=cite.currency,
+                row_ids=(cite.row_id,),
+            )
+            for cite in kept
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(kept, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=steps,
+        )
+        summary = render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, kept)
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=base.certainty,
+            title="Merchant observation",
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=tuple(kept),
+            calculation=calc,
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_p2_glued_plural_month_total_ids_trigger_completeness_seal(
+        self,
+    ) -> None:
+        # Glued / plural ids previously skipped the seal so partial €30 accepted.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for fid in (
+            "novembertotal",
+            "november-totals",
+            "observed-november-totals",
+            "novembertotals",
+            "monthlytotal",
+            "monthly-totals",
+            "observednovembertotal",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(
+                    budget_mod._text_claims_observed_total(fid),
+                    msg=f"{fid!r} must claim observed/monthly total",
+                )
+                finding = self._partial_november_merchant_observation(
+                    finding_id=fid
+                )
+                self.assertTrue(
+                    budget_mod._finding_claims_observed_total(finding),
+                    msg=f"{fid!r} must claim via finding surfaces",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"observed total|every evidence row|complete",
+                )
+                self.assertNotIn("30.00", str(ctx.exception))
+                # Reconstruction path must refuse the same partial claim.
+                full = findings_from_fixture_pack(ROOT)
+                card_ok = build_proposal_card(
+                    proposal, findings=full, workspace=ROOT
+                )
+                payload = card_ok.to_dict()
+                payload.pop("finding_prose", None)
+                payload["findings"] = [serialize_finding(finding)]
+                payload["evidence"] = [
+                    {
+                        "finding_id": finding.finding_id,
+                        "content_sha256": budget_mod._finding_content_digest(
+                            finding
+                        ),
+                    }
+                ]
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_r:
+                    proposal_card_from_dict(
+                        payload, proposal=proposal, workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx_r.exception).lower(),
+                    r"observed total|every evidence row|complete|binding",
+                )
+                self.assertNotIn("30.00", str(ctx_r.exception))
+
+    def test_p2_budget_notes_refuse_euro_usdollar_word_forms(self) -> None:
+        # Budget notes must not inherit merchant-alias Euro/Euros allowlist,
+        # and must catch US$/CA$/… + Dollars/Pounds word forms.
+        for money in (
+            "Paid 40 Euro",
+            "Paid 40 Euros",
+            "12 US$",
+            "US$ 12",
+            "12EUR34",
+            "12USD99",
+            "12 Dollars",
+            "12 Pounds",
+            "CA$ 12",
+            "AU$12",
+            "HK$ 5",
+            "NZ$9",
+            "S$12",
+            "R$ 10",
+        ):
+            with self.subTest(notes=money):
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(money),
+                    msg=f"budget money surface missed {money!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._assert_budget_visible_text(money, "notes")
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                self.assertNotIn("40", str(ctx.exception))
+                self.assertNotIn("12", str(ctx.exception))
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_label:
+                    budget_mod.BudgetCategory(
+                        category_id="cat-word",
+                        label=money,
+                        limit_eur=Decimal("10.00"),
+                    )
+                self.assertRegex(
+                    str(ctx_label.exception).lower(), r"money figure"
+                )
+        # Non-money labels / period notes still accept.
+        for ok in (
+            "Q4 2026 planning",
+            "Groceries",
+            "Cafés (Lisboa)",
+            "Euronics",
+            "Area 51 Eurostore",
+        ):
+            with self.subTest(accept=ok):
+                self.assertFalse(
+                    budget_mod._budget_visible_text_has_money_surface(ok),
+                    msg=f"false money hit on {ok!r}",
+                )
+                self.assertEqual(
+                    budget_mod._assert_budget_visible_text(ok, "notes"), ok
+                )
+
+    def test_p3_nul_merchant_evidence_load_wraps_finding_error(self) -> None:
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-03,Cafe\x00Alba,dining,12.00,EUR,synthetic\n"
+        )
+        rel = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        (ws / rel).write_bytes(csv_text.encode("utf-8"))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._load_evidence_index_for_sources(
+                ws, [rel], byte_limit=1_000_000
+            )
+        self.assertIsInstance(ctx.exception, OnlyWhenBudgetError)
+        self.assertNotIsInstance(ctx.exception, OnlyWhenFindingError)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"invalid evidence|refused|evidence source",
+        )
+        self.assertNotIn("\x00", str(ctx.exception))
+
+    def test_p3_deeply_nested_finding_mapping_typed_budget_error(self) -> None:
+        # Deep finding mappings must raise typed budget/finding errors, not
+        # raw RecursionError, on reconstruct.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        full = findings_from_fixture_pack(ROOT)
+        card_ok = build_proposal_card(proposal, findings=full, workspace=ROOT)
+        payload = card_ok.to_dict()
+        payload.pop("finding_prose", None)
+        deep: dict = {}
+        cur = deep
+        for _ in range(200):
+            cur["x"] = {}
+            cur = cur["x"]
+        payload["findings"] = [deep]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(
+                payload, proposal=proposal, workspace=ROOT
+            )
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"nesting|depth|findings|validator",
+        )
+
+
+class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
+    def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
+        _ = handoff_subscriptions_limit_patch()
+        status = evaluate_coverage_status(
+            data_scope=STATUS_UNSUPPORTED,
+            runtime_isolation=STATUS_UNSUPPORTED,
+            tool_routing=STATUS_UNSUPPORTED,
+            egress_policy=STATUS_UNSUPPORTED,
+            approval_channel=STATUS_UNSUPPORTED,
+            details={"runtime_isolation": DOCKER_PROOFS_OUTSTANDING_DETAIL},
+        )
+        self.assertFalse(status.protected_session_badge)
+        self.assertNotEqual(status.mode, MODE_PROTECTED)
+
+
+if __name__ == "__main__":
+    unittest.main()

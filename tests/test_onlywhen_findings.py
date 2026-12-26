@@ -9528,6 +9528,76 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
         serialize_finding(finding)
 
 
+class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
+    """Cursor QA P3-3: nested ``\\d+(?:[.,]\\d+)*`` must not remain in code↔amount."""
+
+    def test_p3_alias_currency_code_amount_regex_is_linear(self) -> None:
+        import time
+
+        from runspecimen.onlywhen_findings import (
+            _ALIAS_CURRENCY_CODE_AMOUNT_RE,
+            _alias_has_disallowed_currency_code_amount,
+        )
+
+        # Adversarial shapes that catastrophic-backtracked under nested
+        # ``\\d+(?:[.,]\\d+)*`` must stay near-linear and keep detection.
+        # Merchant-alias allowlists (``1 Euro Shop`` / ``Eurostore``) may
+        # still *match* the shared regex; money vs ordinary is decided by
+        # ``_alias_has_disallowed_currency_code_amount`` (PR #130 filter).
+        adversarial = (
+            (("1" * 5000) + ("." * 5000), False),
+            (("1" * 16383) + ",00", False),
+            (("1" * 16383) + ",00EUR", True),
+            (("1" * 16384) + "EUR", True),
+            ("999usdmonthly", True),
+            ("999 USDMonthly", True),
+            ("12EURMonthly", True),
+            ("PAIDCad 999", True),
+            ("xEUR12", True),
+            ("1 Euro Shop", False),
+            ("Area 51 Eurostore", False),
+            ("Euronics", False),
+        )
+        for text, expect_hit in adversarial:
+            with self.subTest(text=text[:24], expect_hit=expect_hit):
+                t0 = time.perf_counter()
+                # Exercise the linear regex path even when the filter decides.
+                _ = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text)
+                hit = _alias_has_disallowed_currency_code_amount(text)
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(hit, expect_hit)
+                self.assertLess(elapsed, 0.1)
+
+    def test_p3_alias_currency_code_amount_pattern_has_no_nested_digit_groups(self) -> None:
+        from runspecimen.onlywhen_findings import _ALIAS_CURRENCY_CODE_AMOUNT_RE
+
+        pattern = _ALIAS_CURRENCY_CODE_AMOUNT_RE.pattern
+        self.assertNotIn(r"\d+(?:[.,]\d+)*", pattern)
+        self.assertIn(r"(?<=\d)", pattern)
+
+    def test_astra_p2_digit_surrounded_iso_codes_match(self) -> None:
+        # Codex Astra P2: ISO codes immediately surrounded by digits
+        # (``12EUR34`` / ``12USD99``) must hit the shared detector. Ordinary
+        # merchant stems are decided by the #130 filter (not raw search).
+        from runspecimen.onlywhen_findings import (
+            _alias_has_disallowed_currency_code_amount,
+        )
+
+        for text, expect in (
+            ("12EUR34", True),
+            ("12USD99", True),
+            ("Total 12EUR34 per month", True),
+            ("12EUR", True),
+            ("EUR34", True),
+            ("1 Euro Shop", False),
+            ("Euronics", False),
+            ("12EURMonthly", True),
+        ):
+            with self.subTest(text=text):
+                hit = _alias_has_disallowed_currency_code_amount(text)
+                self.assertEqual(hit, expect)
+
+
 class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
     """Codex Astra DO-NOT-SHIP regressions vs fdf2c55 (PR #130) — 5 P2 + 3 P3."""
 
@@ -10325,6 +10395,40 @@ class OnlyWhenCursorSourceQaTitlecaseTldDoNotShipTests(unittest.TestCase):
                     ).merchant_alias,
                     alias,
                 )
+
+
+class OnlyWhenFindingCursorSourceQaNestedMappingTests(unittest.TestCase):
+    """Cursor source QA DO-NOT-SHIP (PR #133) — deep finding mappings."""
+
+    def test_p3_deeply_nested_finding_from_dict_typed_error(self) -> None:
+        deep: dict = {}
+        cur = deep
+        for _ in range(200):
+            cur["x"] = {}
+            cur = cur["x"]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(deep)
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+        self.assertRegex(str(ctx.exception).lower(), r"nesting|depth")
+        # Merchant-alias Euro allowlist from #130 must stay intact.
+        for alias in (
+            "1 Euro Shop",
+            "Eurostore",
+            "Area 51 Eurostore",
+            "Euronics",
+        ):
+            with self.subTest(accept=alias):
+                cite = EvidenceCitation(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias=alias,
+                    date="2026-11-03",
+                    source_relpath=(
+                        "docs/onlywhen/fixtures/statements/november-charges.csv"
+                    ),
+                )
+                self.assertEqual(cite.merchant_alias, alias)
 
 
 class OnlyWhenCursorSourceQaP3ResidualTests(unittest.TestCase):

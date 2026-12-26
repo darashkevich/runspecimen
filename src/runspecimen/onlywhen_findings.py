@@ -31,16 +31,18 @@ Template / enum claim fields still pass through the allowlist + alphanumeric
 \"verified savings\" refuse even when split across fields. Joint checks
 (construct / serialize / deserialize): (1) each non-evidence string alone;
 (2) full payload-walk concat; (3) prose-only concat in **canonical render
-order** (``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
-step labels) plus every contiguous sliding window of that list; (4) ordered
-pairs over the payload-walk strings **in both concat directions**.
-Renderers must display prose in that canonical order. Reassembly across
-3+ non-adjacent, out-of-render-order fields is an accepted residual.
-Mentions such as \"Not verified savings\" are intentionally refused.
-Digits-for-letters obfuscation is a documented non-goal. Evidence-derived
-citation strings (merchant names, dates, row ids) are exempt from the
-allowlist because they are bound to source rows and are not free prose;
-merchant aliases still fail closed on template-injection shapes.
+order** (``finding_id``, ``title``, ``summary``, ``labels``,
+``expression``, step labels) plus every contiguous sliding window of that
+list; (4) ordered pairs over the payload-walk strings **in both concat
+directions**. Renderers must display prose in that canonical order via
+``finding_prose_display_lines`` / ``FINDING_PROSE_DISPLAY_ORDER``.
+Reassembly across 3+ non-adjacent, out-of-render-order fields is an
+accepted residual. Mentions such as \"Not verified savings\" are
+intentionally refused. Digits-for-letters obfuscation is a documented
+non-goal. Evidence-derived citation strings (merchant names, dates, row
+ids) are exempt from the allowlist because they are bound to source rows
+and are not free prose; merchant aliases still fail closed on
+template-injection shapes.
 
 Parser-independent digit allowlist (prose money backstop)
 ---------------------------------------------------------
@@ -266,8 +268,11 @@ _ALIAS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "observation only",
 )
 # One or two fractional digits (``18.0`` / ``18.00``); integers alone stay
-# allowed for digit merchants (``3M``, ``Coiffeur 24``).
-_ALIAS_MONEY_AMOUNT_RE = re.compile(r"\d+[.,]\d{1,2}")
+# allowed for digit merchants (``3M``, ``Coiffeur 24``). Anchor on the
+# separator (``(?<=\d)[.,]\d{1,2}``) so unanchored search stays O(n) — the
+# prior ``\d+[.,]\d{1,2}`` form is quadratic on ``"1"*n + "."`` under
+# ``.search``.
+_ALIAS_MONEY_AMOUNT_RE = re.compile(r"(?<=\d)[.,]\d{1,2}")
 # ISO 4217 alphabetic codes accepted by Finding.currency (first-pack subset).
 # Defined before the alias money gate so the code↔amount regex covers every
 # known code (not a hardcoded subset that leaves CAD/AUD/… ungated).
@@ -389,6 +394,13 @@ _ALIAS_EURO_MERCHANT_NOUNS: frozenset[str] = frozenset(
 _ALIAS_EURO_MERCHANT_NOUN_AFTER_RE = re.compile(
     r"\s+([A-Za-z]+)\s*\Z", re.UNICODE
 )
+# Linear-time digit↔ISO adjacency: lookbehind + at most one ``[.,]\d{1,2}``
+# fractional group (no nested ``\d+(?:[.,]\d+)*`` backtracking). Digit + ISO
+# + trailing letters use named groups so
+# ``_alias_has_disallowed_currency_code_amount`` can keep ordinary merchant
+# stems (``12 Cadence`` / ``1 Euro Shop`` / ``Eurostore``) while refusing
+# money / billing suffixes. Digit-surrounded ISO (``12EUR34``) is a separate
+# arm for budget / raw detectors.
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
@@ -398,7 +410,7 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
     # Bare ISO after digits (no trailing letters). Keeps ``USD Cafe`` intact.
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
     # Digit + ISO + trailing letters (separated or glued). Filtered in
     # ``_alias_has_disallowed_currency_code_amount``: fail-closed by default;
@@ -406,10 +418,13 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # words (``12 Cadence`` / ``9 Audible`` / ``Eurostore``) stays intact.
     # Money surfaces (``999 Usdmonthly`` / ``999 UsdMonthlyFee`` /
     # ``999USDMonthly`` / ``999 Euro`` / ``999 Euros``) refuse.
-    rf"\d+(?:[.,]\d+)*"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?"
     rf"(?P<iso_sep>[^A-Za-z0-9]*)"
     rf"(?P<iso_code>{_ALIAS_CURRENCY_CODES_ALT})"
-    rf"(?P<iso_suffix>[A-Za-z]+)"
+    rf"(?P<iso_suffix>[A-Za-z]+)|"
+    # Digit-surrounded ISO (``12EUR34`` / ``12USD99``): neither end-boundary
+    # nor letter-continuation matches when digits follow the code.
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=\d)"
     rf")",
     re.IGNORECASE,
 )
@@ -417,7 +432,7 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
 _ALIAS_CURRENCY_SYMBOL_CLASS = r"€$£¥₹₩"
 _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
     rf"(?:[{_ALIAS_CURRENCY_SYMBOL_CLASS}]{_ALIAS_CURRENCY_SEP}\d|"
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_SEP}[{_ALIAS_CURRENCY_SYMBOL_CLASS}])"
+    rf"(?<=\d)(?:[.,]\d+)?{_ALIAS_CURRENCY_SEP}[{_ALIAS_CURRENCY_SYMBOL_CLASS}])"
 )
 _ALIAS_CURRENCY_SYMBOLS = frozenset("€$£¥₹₩")
 
@@ -636,6 +651,9 @@ _MAX_STEPS = 256
 _MAX_LABELS = 32
 _MAX_ROW_IDS_PER_STEP = 256
 _MAX_GENERIC_LIST = 256
+# Bound nested mapping / list depth so finding_from_dict raises a typed
+# OnlyWhenFindingError instead of an unwrapped RecursionError.
+_MAX_MAPPING_DEPTH = 64
 # Bound prose money integer digits before Decimal ops (P3-3: no figure leak).
 _MAX_PROSE_MONEY_INT_DIGITS = 18
 # Joint skeleton work is near-linear (full concat + banned-skeleton
@@ -6900,11 +6918,15 @@ def _assert_string_length(value: Any, label: str) -> None:
 
 
 def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
-    """Enforce list/string bounds before joint or skeleton scans."""
+    """Enforce list/string/depth bounds before joint or skeleton scans."""
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
 
-    def _walk(node: Any, *, label: str, list_limit: int) -> None:
+    def _walk(node: Any, *, label: str, list_limit: int, depth: int) -> None:
+        if depth > _MAX_MAPPING_DEPTH:
+            raise OnlyWhenFindingError(
+                f"{label} nesting exceeds max depth {_MAX_MAPPING_DEPTH}"
+            )
         if isinstance(node, str):
             _assert_string_length(node, label)
             return
@@ -6922,7 +6944,12 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                     child_limit = _MAX_STEPS
                 elif key == "row_ids":
                     child_limit = _MAX_ROW_IDS_PER_STEP
-                _walk(value, label=key_label, list_limit=child_limit)
+                _walk(
+                    value,
+                    label=key_label,
+                    list_limit=child_limit,
+                    depth=depth + 1,
+                )
             return
         if isinstance(node, list):
             if len(node) > list_limit:
@@ -6934,10 +6961,11 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                     item,
                     label=f"{label}[{index}]",
                     list_limit=_MAX_GENERIC_LIST,
+                    depth=depth + 1,
                 )
             return
 
-    _walk(obj, label="finding", list_limit=_MAX_GENERIC_LIST)
+    _walk(obj, label="finding", list_limit=_MAX_GENERIC_LIST, depth=0)
 
 
 def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> None:
@@ -6999,13 +7027,36 @@ def _require_currency_code(obj: Any, label: str = "currency") -> str:
     return value
 
 
+# Finding ids refuse currency codes glued to digits even inside a longer
+# alnum token (``saved-999eurx`` / ``xeur999`` / ``savedxeur999``). Merchant
+# aliases keep non-alnum edges so ``Euronics`` stays; finding ids are
+# stricter because a single extra letter must not defeat the boundary.
+# Alphabetic embeddings without adjacent digits (``euronics``) still pass.
+_FINDING_ID_GLUED_CURRENCY_AMOUNT_RE = re.compile(
+    rf"(?:{_ALIAS_CURRENCY_CODES_ALT}\d|\d{_ALIAS_CURRENCY_CODES_ALT})",
+    re.IGNORECASE,
+)
+
+
 def _require_finding_id(obj: Any, label: str = "finding_id") -> str:
-    """Require a path-safe lowercase finding id (length-capped)."""
+    """Require a path-safe lowercase finding id (length-capped).
+
+    Explicit money surfaces (``\\d+[.,]\\d{2}``), currency-adjacent digit forms,
+    and currency codes glued to digits (``saved-eur999``) are refused so ids
+    cannot render as card prose money claims.
+    """
     value = _require_id(obj, label)
     if not _FINDING_ID_RE.fullmatch(value):
         raise OnlyWhenFindingError(
-            f"{label} must match {_FINDING_ID_RE.pattern} (got {value!r})"
+            f"{label} must match {_FINDING_ID_RE.pattern}"
         )
+    if (
+        _ALIAS_MONEY_AMOUNT_RE.search(value) is not None
+        or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(value) is not None
+        or _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(value) is not None
+        or _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE.search(value) is not None
+    ):
+        raise OnlyWhenFindingError(f"{label} must not contain money figures")
     return value
 
 
@@ -7328,8 +7379,19 @@ def _iter_non_evidence_payload_strings(
     collected: list[str] = []
     total_chars = 0
 
-    def _walk(obj: Any, *, under_evidence_item: bool, parent_key: Optional[str]) -> None:
+    def _walk(
+        obj: Any,
+        *,
+        under_evidence_item: bool,
+        parent_key: Optional[str],
+        depth: int,
+    ) -> None:
         nonlocal total_chars
+        if depth > _MAX_MAPPING_DEPTH:
+            raise OnlyWhenFindingError(
+                "finding payload nesting exceeds max depth "
+                f"{_MAX_MAPPING_DEPTH}"
+            )
         if isinstance(obj, str):
             if under_evidence_item and parent_key in _EVIDENCE_SKELETON_EXEMPT_KEYS:
                 return
@@ -7355,6 +7417,7 @@ def _iter_non_evidence_payload_strings(
                     value,
                     under_evidence_item=under_evidence_item,
                     parent_key=key_s,
+                    depth=depth + 1,
                 )
             return
         if isinstance(obj, (list, tuple)):
@@ -7366,9 +7429,10 @@ def _iter_non_evidence_payload_strings(
                     item,
                     under_evidence_item=nested_evidence,
                     parent_key=parent_key,
+                    depth=depth + 1,
                 )
 
-    _walk(payload, under_evidence_item=False, parent_key=None)
+    _walk(payload, under_evidence_item=False, parent_key=None, depth=0)
     return collected
 
 
@@ -7448,6 +7512,65 @@ def serialize_finding(finding: Finding) -> dict[str, Any]:
 def finding_to_json(finding: Finding, *, indent: Optional[int] = 2) -> str:
     """JSON text of a finding; inherits serializer forbidden-phrase rules."""
     return json.dumps(serialize_finding(finding), indent=indent, sort_keys=True)
+
+
+# Canonical T13 / OW-M1-05 prose display order for renderers and dashboards.
+# Labels and step labels expand as ordered entries under their group keys.
+# Kept for OW-M1-06 proposal-card call sites (display is derived, never stored).
+FINDING_PROSE_DISPLAY_ORDER: tuple[str, ...] = (
+    "finding_id",
+    "title",
+    "summary",
+    "labels",
+    "expression",
+    "step_labels",
+)
+
+
+def finding_prose_display_lines(
+    finding: Finding,
+) -> tuple[tuple[str, str], ...]:
+    """Return prose ``(field_key, text)`` lines in canonical render order.
+
+    Re-validates through ``serialize_finding`` so callers cannot bypass the
+    allowlist / claim-skeleton gates. Threat-model T13 requires UI renderers
+    to show prose in this order (``finding_id`` → ``title`` → ``summary`` →
+    ``labels`` → ``expression`` → step labels).
+    """
+    payload = serialize_finding(finding)
+    lines: list[tuple[str, str]] = [
+        ("finding_id", str(payload["finding_id"])),
+        ("title", str(payload["title"])),
+        ("summary", str(payload["summary"])),
+    ]
+    for lab in payload.get("labels") or ():
+        lines.append(("labels", str(lab)))
+    calc = payload.get("calculation")
+    if not isinstance(calc, Mapping):
+        raise OnlyWhenFindingError("finding calculation missing for display")
+    lines.append(("expression", str(calc["expression"])))
+    for step in calc.get("steps") or ():
+        if isinstance(step, Mapping):
+            lines.append(("step_labels", str(step["label"])))
+    return tuple(lines)
+
+
+# Alias retained for OW-M1-06 call sites that named the sequence helper first.
+def finding_prose_render_sequence(
+    finding: Finding,
+) -> tuple[tuple[str, str], ...]:
+    """Alias of ``finding_prose_display_lines`` (T13 order)."""
+    return finding_prose_display_lines(finding)
+
+
+def assert_user_visible_finding_text(text: str, *, label: str = "text") -> str:
+    """Validate free-text that will appear as finding/card prose.
+
+    Reuses the OW-M1-05 allowlist + claim-skeleton gates. Prefer attaching
+    full ``Finding`` objects via ``serialize_finding`` /
+    ``finding_prose_display_lines`` when possible.
+    """
+    return _assert_prose_text(text, label)
 
 
 def _require_source_relpath(source_relpath: Any) -> str:
@@ -9096,6 +9219,16 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     """Validate a finding mapping (unknown fields fail closed)."""
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
+    try:
+        return _finding_from_dict_unguarded(obj)
+    except RecursionError as exc:
+        raise OnlyWhenFindingError(
+            f"finding nesting exceeds max depth {_MAX_MAPPING_DEPTH}"
+        ) from exc
+
+
+def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
+    """Inner finding deserialize (bounds + typed errors; no RecursionError)."""
     # Bounds BEFORE joint/skeleton scans (labels/steps/row_ids/strings).
     _assert_finding_mapping_bounds(obj)
     _reject_unknown(obj, _FINDING_ALLOWED_KEYS, "finding")
