@@ -9596,6 +9596,11 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
             "Acme: You paid 999 UsdMonthly",
             "Acme: You paid 999 usdmonthly",
             "Acme: You paid 999USDMonthly",
+            # Mixed casings that are neither ALLCAPS / lowercase / Titlecase.
+            "Acme: You paid 999 UsDMonthly",
+            "Acme: You paid 999 uSdMonthly",
+            "Acme: You paid 999 USdMonthly",
+            "Acme: You paid 999 EuRMonthly",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -9628,7 +9633,13 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
                         source_relpath=self.source,
                         candidate_alias=alias,
                     )
-        for alias in ("USD Cafe", "1 Euro Shop", "Area 51 Eurostore", "Euronics"):
+        for alias in (
+            "USD Cafe",
+            "1 Euro Shop",
+            "Eurostore",
+            "Area 51 Eurostore",
+            "Euronics",
+        ):
             with self.subTest(accept=alias):
                 self.assertEqual(
                     EvidenceCitation(
@@ -9843,7 +9854,11 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
         """P2-5: glued ``!``/``.`` sentence claims refuse; dotted merchants accept."""
         for alias in (
             "Acme!All charges were refunded",
+            "Acme!ALL CHARGES WERE REFUNDED",
             "Acme.All charges were refunded",
+            "Acme.ALL charges were refunded",
+            "Acme.ALL CHARGES WERE REFUNDED",
+            "Acme. All charges were refunded",
         ):
             with self.subTest(refuse=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -9872,13 +9887,27 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
                         source_relpath=self.source,
                         candidate_alias=alias,
                     )
-        # Dotted initials / TLDs / domains still ACCEPT.
+        # Dotted initials / TLDs / domains / honorifics still ACCEPT.
         for alias in (
             "Amazon.com",
+            "Amazon.Com",
+            "Shop.COM",
+            "Shop.Com",
+            "Shop.org",
+            "Foo.net",
+            "Bar.io",
+            "Baz.co",
+            "Qux.ai",
             "J.Crew",
             "U.S. Bank",
             "A.B Corp",
-            "Shop.COM",
+            "St. Louis",
+            "Dr. Pepper",
+            "Mr. Smith",
+            "Mrs. Smith",
+            "Ms. Smith",
+            "Mt. Everest",
+            "Ft. Worth",
         ):
             with self.subTest(accept=alias):
                 self.assertEqual(
