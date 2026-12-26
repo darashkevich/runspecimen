@@ -9205,6 +9205,12 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
             "Acme: You paid 999USDMonthly",
             "Acme: You paid 999usdmonthly",
             "Acme: You paid 999UsdMonthly",
+            # Compound / plural money suffixes (fail-closed; not exact-set).
+            "999 UsdMonthlyFee",
+            "999 Usdmonthlys",
+            "999 Cadfees",
+            "999 Usdplans",
+            "Acme 999 UsdMonthlyFee",
         ):
             with self.subTest(alias=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -10414,6 +10420,374 @@ class OnlyWhenFindingCursorSourceQaNestedMappingTests(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(cite.merchant_alias, alias)
+
+
+class OnlyWhenCursorSourceQaP3ResidualTests(unittest.TestCase):
+    """Cursor source QA P3 residuals on PR #130 — honorific / Euro / ISO stem."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+
+    def test_p3_honorific_financial_tokens_refused(self) -> None:
+        """P3: honorific carve-out must refuse financial/claim keywords."""
+        for alias in (
+            "Dr. Observed Total",
+            "Dr. All Charges",
+            # Cursor source QA P3 — expanded honorific financial denylist.
+            "Dr. Estimated",
+            "Dr. Estimate",
+            "Dr. Note",
+            "Dr. Cost",
+            "Dr. Plan",
+            "Dr. Payment Plan",
+            "Dr. Statement Note",
+            "Dr. Estimated Cost",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                self.assertIn("sentence", str(ctx.exception).lower())
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("12.00"),
+                        "EUR",
+                        "synthetic",
+                        "12.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        for alias in (
+            "Dr. Pepper",
+            "St. Louis",
+            "Mt. Hood",
+            "Ft. Worth",
+            "Mr. Coffee",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+    def test_p3_bare_euro_amount_refused_merchant_euro_accepted(self) -> None:
+        """P3: bare ``999 Euro(s)`` refuse; ``1 Euro Shop`` / brands accept."""
+        for alias in (
+            "999 Euros",
+            "999 Euro",
+            # Cursor source QA P2 — Euro carve-out must not fail open.
+            "999 Euro Total",
+            "999 Euro Charges",
+            "999 Euro Observed",
+            "999 Euros Total",
+            "50 Euro Refund",
+            "999 Euro Monthly Fee",
+            "999 Euro\xa0Total",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+        for alias in (
+            "1 Euro Shop",
+            "Eurostore",
+            "Euronics",
+            "Area 51 Eurostore",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+    def test_p3_titlecase_iso_ordinary_stems_accepted(self) -> None:
+        """P3: ``Cadence`` / ``Audible`` accept; money-surface ISO suffixes refuse."""
+        for alias in (
+            "999 USDMonthly",
+            "999 UsdMonthly",
+            "999 Usdmonthly",
+            "999 usdmonthly",
+            "999 Cadmonthly",
+            "999 Eurmonthly",
+            "999 UsDMonthly",
+            "999 EuRMonthly",
+            "999USDMonthly",
+            "999usdmonthly",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("18.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+        for alias in (
+            "12 Cadence",
+            "9 Audible",
+            "1 Euro Shop",
+            "Eurostore",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+
+class OnlyWhenCursorSourceQaEuroHonorificDoNotShipTests(unittest.TestCase):
+    """Cursor source QA DO-NOT-SHIP (PR #130) — Euro carve-out P2 + honorific P3."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+
+    def _refuse_money_or_alias(self, alias: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg or "money surface" in msg or "sentence" in msg,
+            msg=str(ctx.exception),
+        )
+
+    def _accept_alias(self, alias: str) -> None:
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            alias,
+        )
+
+    def test_p2_euro_merchant_noun_carve_out_fail_closed(self) -> None:
+        """P2: never exempt ``Euros``; singular ``Euro`` only + retail noun EOA."""
+        for alias in (
+            "999 Euro Total",
+            "999 Euro Charges",
+            "999 Euro Observed",
+            "999 Euros Total",
+            "50 Euro Refund",
+            "999 Euro Monthly Fee",
+            "999 Euro\xa0Total",
+            "999 Euro",
+            "999 Euros",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_money_or_alias(alias)
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("12.00"),
+                        "EUR",
+                        "synthetic",
+                        "12.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        for alias in ("1 Euro Shop", "Eurostore", "Euronics"):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+
+    def test_p3_honorific_expanded_financial_denylist(self) -> None:
+        """P3: honorific carve-out refuses expanded financial/claim tokens."""
+        for alias in (
+            "Dr. Estimated",
+            "Dr. Estimate",
+            "Dr. Note",
+            "Dr. Cost",
+            "Dr. Plan",
+            "Dr. Payment Plan",
+            "Dr. Statement Note",
+            "Dr. Estimated Cost",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                self.assertIn("sentence", str(ctx.exception).lower())
+        for alias in (
+            "Dr. Pepper",
+            "St. Louis",
+            "Mt. Hood",
+            "Ft. Worth",
+            "Mr. Coffee",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+
+
+class OnlyWhenCursorSourceQaFinalP3BillingDenylistTests(unittest.TestCase):
+    """Final Cursor source QA P3 residuals — honorific + digit+ISO billing."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+
+    def _refuse(self, alias: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg
+            or "money surface" in msg
+            or "sentence" in msg,
+            msg=str(ctx.exception),
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            row = ChargeRow(
+                "r1",
+                "2026-11-03",
+                alias,
+                "cat",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            )
+            build_uncertain_merchant_match_finding(
+                (row,),
+                source_relpath=self.source,
+                candidate_alias=alias,
+            )
+
+    def _accept(self, alias: str) -> None:
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            alias,
+        )
+
+    def test_p3_honorific_billing_vocabulary_refused(self) -> None:
+        """P3: honorific denylist covers billing/financial proper-noun tokens."""
+        for alias in (
+            "Dr. Overcharge",
+            "Dr. Premium",
+            "Dr. Deductible",
+            "Dr. Expense",
+            "Dr. Expenses",
+            "Dr. Surcharge",
+            "Dr. Reimbursement",
+            "Dr. Payable",
+            "Dr. Receivable",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse(alias)
+        for alias in (
+            "Dr. Pepper",
+            "St. Louis",
+            "Mt. Hood",
+            "Ft. Worth",
+            "Mr. Coffee",
+        ):
+            with self.subTest(accept=alias):
+                self._accept(alias)
+
+    def test_p3_digit_iso_stem_trailing_claim_tokens_refused(self) -> None:
+        """P3: allowlisted digit+ISO stems refuse trailing claim/billing tokens."""
+        for alias in (
+            "12 Cadence Total",
+            "999 Cadence Fee",
+            "9 Audible Monthly",
+            "51 Eurostore Total",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse(alias)
+        for alias in (
+            "12 Cadence",
+            "9 Audible",
+            "1 Euro Shop",
+            "Eurostore",
+            "Euronics",
+        ):
+            with self.subTest(accept=alias):
+                self._accept(alias)
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

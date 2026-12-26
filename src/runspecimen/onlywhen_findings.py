@@ -347,12 +347,52 @@ _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 # Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
 _ALIAS_CURRENCY_ANY_SEP = r"[^A-Za-z0-9]*"
-# Exact Titlecase ordinary-word allowlist for separated digit+ISO+letters.
-# Generic ``[A-Z][a-z]+`` previously carved out ``Usdmonthly`` / ``Eurmonthly``
-# / ``Cadmonthly``. Only complete ``Euro`` / ``Euros`` / ``Eurostore`` /
-# ``Euronics`` words stay intact (``1 Euro Shop``, ``Area 51 Eurostore``).
-_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD = (
-    r"(?-i:(?:Euros?|Eurostore|Euronics))(?![A-Za-z])"
+# Exact ordinary non-currency merchant words (casefolded) that may follow a
+# digit amount as Titlecase ISO + lowercase letter tail. Fail-closed: any
+# other digit+ISO+letters surface refuses (incl. compounds/plurals like
+# ``UsdMonthlyFee`` / ``Cadfees`` / ``Usdplans``).
+_ALIAS_ISO_ORDINARY_MERCHANT_WORDS: frozenset[str] = frozenset(
+    {
+        "cadence",
+        "audible",
+        "audio",
+        "audit",
+        "audience",
+        "cadillac",
+        "cadet",
+        "eurostore",
+        "euronics",
+    }
+)
+# Bare currency-name tokens after a digit amount (``999 Euro`` / ``999 Euros``).
+# Plural ``Euros`` after a digit always refuses. Singular ``Euro`` after a
+# digit refuses unless followed only by an explicit small retail/venue noun
+# from ``_ALIAS_EURO_MERCHANT_NOUNS`` (``1 Euro Shop``). Compounds like
+# ``Eurostore`` / ``Euronics`` use ``_ALIAS_ISO_ORDINARY_MERCHANT_WORDS``.
+_ALIAS_BARE_CURRENCY_NAME_WORDS: frozenset[str] = frozenset({"euro", "euros"})
+# Explicit retail/venue nouns that may follow singular ``Euro`` after a digit.
+# Fail-closed: any other trailing token (``Total`` / ``Charges`` / ``Refund`` /
+# ``Monthly Fee``) or bare ``Euro`` refuses. Whitespace includes Unicode Zs
+# (``\xa0``) via ``\s``.
+_ALIAS_EURO_MERCHANT_NOUNS: frozenset[str] = frozenset(
+    {
+        "shop",
+        "store",
+        "market",
+        "mart",
+        "outlet",
+        "cafe",
+        "bakery",
+        "bar",
+        "grill",
+        "hotel",
+        "inn",
+        "park",
+        "star",
+    }
+)
+_ALIAS_EURO_MERCHANT_NOUN_AFTER_RE = re.compile(
+    r"\s+([A-Za-z]+)\s*\Z", re.UNICODE
 )
 # Linear-time digit↔ISO adjacency: lookbehind + at most one ``[.,]\d{1,2}``
 # fractional group (no nested ``\d+(?:[.,]\d+)*`` backtracking).
@@ -364,22 +404,19 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # ``(?-i:…)`` keeps variant spelling case-sensitive under IGNORECASE.
     rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
-    # Suffix: digit then ISO. Classic non-alnum boundary keeps ``USD Cafe`` /
-    # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
-    # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsDMonthly``.
-    # Separated digit + ISO + trailing letters is case-insensitive for every
-    # ISO casing (``999 USDMonthly`` / ``999 UsDMonthly`` / ``999 EuRMonthly``
-    # / ``999 Usdmonthly`` / ``999 Eurmonthly``) but carves out the exact
-    # ordinary-word allowlist so ``1 Euro Shop`` / ``Area 51 Eurostore`` stay
-    # intact. Digit-surrounded ISO (``12EUR34`` / ``12USD99``) is a separate
-    # arm: neither end-boundary nor letter-continuation matches when digits
-    # follow the code.
-    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_ANY_SEP}"
+    # Bare ISO after digits (no trailing letters). Keeps ``USD Cafe`` intact.
+    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]+(?!{_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD})"
-    rf"{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
-    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
-    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=\d)"
+    # Digit + ISO + trailing letters (separated or glued). Filtered in
+    # ``_alias_has_disallowed_currency_code_amount``: fail-closed by default;
+    # only an exact Titlecase+lowercase-tail allowlist of ordinary merchant
+    # words (``12 Cadence`` / ``9 Audible`` / ``Eurostore``) stays intact.
+    # Money surfaces (``999 Usdmonthly`` / ``999 UsdMonthlyFee`` /
+    # ``999USDMonthly`` / ``999 Euro`` / ``999 Euros``) refuse.
+    rf"\d+(?:[.,]\d+)*"
+    rf"(?P<iso_sep>[^A-Za-z0-9]*)"
+    rf"(?P<iso_code>{_ALIAS_CURRENCY_CODES_ALT})"
+    rf"(?P<iso_suffix>[A-Za-z]+)"
     rf")",
     re.IGNORECASE,
 )
@@ -7873,6 +7910,269 @@ _ALIAS_TLD_TRAILING_SKIP_CHARS = frozenset(" \t\r\n,.")
 # Short Titlecase proper-noun token after an honorific / place abbreviation.
 _ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(r"[A-Z][a-z]{0,23}$")
 _ALIAS_HONORIFIC_MAX_PROPER_NOUNS = 2
+# Month names appear in ``_PROSE_TOTAL_CLAIM_COMPLEMENTS`` as total-claim
+# continuations (``total for November``) but must not refuse honorific
+# proper nouns (``Dr. May`` / ``St. August``).
+_ALIAS_CLAIM_BILLING_MONTH_TOKENS: frozenset[str] = frozenset(
+    {
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    }
+)
+# Shared financial / claim / billing / period tokens refused after honorific
+# proper-noun carve-outs and after allowlisted digit+ISO merchant stems
+# (``12 Cadence Total`` / ``Dr. Overcharge``). Combines existing alias claim
+# stems + prose claim complements + billing vocabulary. Proper merchant
+# names (``Dr. Pepper`` / ``Mr. Coffee``) are not in this set.
+_ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS: frozenset[str] = (
+    _ALIAS_CLAIM_STEMS_EXACT
+    | _SAVE_CLAIM_WORDS
+    | _PROMISSORY_CLAIM_WORDS
+    | (_PROSE_TOTAL_CLAIM_COMPLEMENTS - _ALIAS_CLAIM_BILLING_MONTH_TOKENS)
+    | _PROSE_SUM_FAMILY
+    | _PROSE_SINGLE_TOTAL_LEMMAS
+    | frozenset(
+        {
+            # Existing honorific / evidence / claim nouns & adjectives.
+            "observed",
+            "total",
+            "totals",
+            "charge",
+            "charges",
+            "refund",
+            "refunds",
+            "refunded",
+            "credit",
+            "credits",
+            "debit",
+            "debits",
+            "balance",
+            "fee",
+            "fees",
+            "paid",
+            "billed",
+            "billing",
+            "saving",
+            "savings",
+            "save",
+            "all",
+            "summary",
+            "monthly",
+            "count",
+            "counts",
+            "amount",
+            "amounts",
+            "estimated",
+            "estimate",
+            "estimates",
+            "note",
+            "notes",
+            "cost",
+            "costs",
+            "plan",
+            "plans",
+            "payment",
+            "payments",
+            "statement",
+            "statements",
+            "price",
+            "prices",
+            "priced",
+            "pricing",
+            "rate",
+            "rates",
+            "bill",
+            "bills",
+            "invoice",
+            "invoices",
+            "invoiced",
+            "receipt",
+            "receipts",
+            "voucher",
+            "vouchers",
+            "due",
+            "owed",
+            "owing",
+            "spend",
+            "spending",
+            "spent",
+            "tax",
+            "taxes",
+            "vat",
+            "gst",
+            "discount",
+            "discounts",
+            "subscription",
+            "subscriptions",
+            "audit",
+            "report",
+            "verified",
+            "unverified",
+            "average",
+            "avg",
+            "mean",
+            "median",
+            "minimum",
+            "min",
+            "maximum",
+            "max",
+            "sum",
+            "subtotal",
+            "net",
+            "gross",
+            "pending",
+            "posted",
+            "settled",
+            "settlement",
+            "settlements",
+            "recurring",
+            "annual",
+            "yearly",
+            "quarterly",
+            "weekly",
+            "daily",
+            "hourly",
+            "budget",
+            "budgets",
+            "limit",
+            "limits",
+            "cap",
+            "caps",
+            "alert",
+            "alerts",
+            "warning",
+            "warnings",
+            "finding",
+            "findings",
+            "claim",
+            "claims",
+            "adjustment",
+            "adjustments",
+            # Billing / financial nouns (Cursor source QA P3 — honorific
+            # denylist + digit+ISO trailing claim tokens).
+            "overcharge",
+            "overcharges",
+            "premium",
+            "premiums",
+            "deductible",
+            "deductibles",
+            "expense",
+            "expenses",
+            "surcharge",
+            "surcharges",
+            "reimbursement",
+            "reimbursements",
+            "payable",
+            "payables",
+            "receivable",
+            "receivables",
+            "copay",
+            "coinsurance",
+            "penalty",
+            "penalties",
+            "fine",
+            "fines",
+            "levy",
+            "levies",
+            "interest",
+            "principal",
+            "dividend",
+            "dividends",
+            "payout",
+            "payouts",
+            "rebate",
+            "rebates",
+            "commission",
+            "commissions",
+            "tip",
+            "tips",
+            "gratuity",
+            "tuition",
+            "rent",
+            "mortgage",
+            "payroll",
+            "salary",
+            "wage",
+            "wages",
+            "bonus",
+            "bonuses",
+            "arrear",
+            "arrears",
+            "retainer",
+            "escrow",
+            "deposit",
+            "deposits",
+            "withdrawal",
+            "withdrawals",
+            "transfer",
+            "transfers",
+            "wire",
+            "remittance",
+            "royalty",
+            "royalties",
+            "tariff",
+            "tariffs",
+            "duty",
+            "duties",
+            "toll",
+            "tolls",
+            "fare",
+            "fares",
+            "quote",
+            "quotes",
+            "quoted",
+            "bid",
+            "bids",
+            "markup",
+            "markdown",
+            "spread",
+            "yield",
+            "margin",
+            "loss",
+            "losses",
+            "gain",
+            "gains",
+            "profit",
+            "profits",
+            "revenue",
+            "revenues",
+            "income",
+            "outlay",
+            "liability",
+            "liabilities",
+            "asset",
+            "assets",
+            "equity",
+            "deficit",
+            "surplus",
+            "shortfall",
+            "overage",
+            "pastdue",
+            "delinquent",
+            "unpaid",
+            "charged",
+            "charging",
+            "projected",
+            "actual",
+            "final",
+            "prorated",
+            "installment",
+            "installments",
+        }
+    )
+)
+# Backward-compatible name for honorific trailing checks.
+_ALIAS_HONORIFIC_FINANCIAL_TOKENS = _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS
 
 
 def _alias_tld_trailing_is_safe(text: str, after_tld: int) -> bool:
@@ -7905,7 +8205,10 @@ def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
 
     Accepts ``St. Louis`` / ``Dr. Pepper`` / ``Mt. Hood`` / ``Mr. Coffee``.
     Refuses clause / sentence structure (``Dr. All charges were refunded``,
-    ``St. You were overcharged``) and 3+ trailing words.
+    ``St. You were overcharged``), 3+ trailing words, and financial /
+    claim / billing / evidence keywords in proper-noun shape
+    (``Dr. Observed Total``, ``Dr. Overcharge``, ``Dr. Premium``,
+    ``Dr. Deductible``, ``Dr. Expense``).
     """
     rest = text[after_period:]
     if not rest:
@@ -7929,7 +8232,82 @@ def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
         core = token.rstrip(".,")
         if not core or _ALIAS_HONORIFIC_PROPER_NOUN_RE.fullmatch(core) is None:
             return False
+        if core.casefold() in _ALIAS_HONORIFIC_FINANCIAL_TOKENS:
+            return False
     return True
+
+
+def _alias_iso_spelling_is_titlecase(iso: str) -> bool:
+    """True for ``Usd`` / ``Cad`` / ``Eur`` (first upper, remaining lower)."""
+    return bool(iso) and iso[0].isupper() and iso[1:].islower()
+
+
+def _alias_trailing_has_claim_billing_token(after: str) -> bool:
+    """True when any whitespace token in *after* is a claim/billing keyword.
+
+    Used by allowlisted digit+ISO stems (``12 Cadence Total``) so trailing
+    financial / period / claim nouns refuse while bare stems stay intact.
+    """
+    for token in after.split():
+        core = token.rstrip(".,").casefold()
+        if core and core in _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS:
+            return True
+    return False
+
+
+def _alias_currency_letter_suffix_is_money(
+    iso: str, suffix: str, after: str
+) -> bool:
+    """True when digit+ISO+letters is a money surface, not ordinary merchant.
+
+    Fail-closed: refuse every digit+ISO+letters surface unless it is an
+    exact allowlisted ordinary merchant word with Titlecase ISO stem and
+    lowercase letter tail (``12 Cadence``, ``9 Audible``, ``Eurostore``).
+    Allowlisted stems still refuse when any trailing token is a financial /
+    claim / billing / period keyword (``12 Cadence Total`` / ``999 Cadence
+    Fee`` / ``9 Audible Monthly`` / ``51 Eurostore Total``). Plural
+    ``Euros`` after a digit always refuses. Singular ``Euro`` after a digit
+    refuses unless followed only by an explicit allowlisted retail/venue
+    noun at end-of-alias (``1 Euro Shop``). Arbitrary trailing words
+    (``999 Euro Total`` / ``999 Euro\\xa0Total`` / ``50 Euro Refund``)
+    refuse. Compounds / plurals / mixed casing (``UsdMonthlyFee``,
+    ``Cadfees``, ``USDMonthly``) always refuse.
+    """
+    word = f"{iso}{suffix}".casefold()
+    if word in _ALIAS_BARE_CURRENCY_NAME_WORDS:
+        # Plural ``Euros`` after a digit is always a money surface.
+        if word == "euros":
+            return True
+        # Singular ``Euro`` after a digit is money unless followed only by
+        # one allowlisted retail/venue noun (Unicode whitespace ok).
+        match = _ALIAS_EURO_MERCHANT_NOUN_AFTER_RE.fullmatch(after)
+        if match is None:
+            return True
+        return match.group(1).casefold() not in _ALIAS_EURO_MERCHANT_NOUNS
+    if (
+        _alias_iso_spelling_is_titlecase(iso)
+        and suffix.islower()
+        and word in _ALIAS_ISO_ORDINARY_MERCHANT_WORDS
+    ):
+        # Allowlisted ordinary merchant stems still refuse trailing
+        # claim / billing / period tokens (shared financial denylist).
+        return _alias_trailing_has_claim_billing_token(after)
+    return True
+
+
+def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
+    """True when *text* embeds a digit↔ISO money surface (not ordinary words)."""
+    for match in _ALIAS_CURRENCY_CODE_AMOUNT_RE.finditer(text):
+        iso = match.group("iso_code")
+        suffix = match.group("iso_suffix")
+        if iso is None or suffix is None:
+            # ISO↔digit arm without a trailing letter suffix.
+            return True
+        if _alias_currency_letter_suffix_is_money(
+            iso, suffix, text[match.end() :]
+        ):
+            return True
+    return False
 
 
 def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
@@ -8025,7 +8403,7 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
         )
     if (
         _ALIAS_MONEY_AMOUNT_RE.search(nfkc)
-        or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc)
+        or _alias_has_disallowed_currency_code_amount(nfkc)
         or _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc)
     ):
         raise OnlyWhenFindingError(
