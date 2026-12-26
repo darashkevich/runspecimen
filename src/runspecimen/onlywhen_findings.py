@@ -338,6 +338,15 @@ _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
         for variant in _iso4217_case_variants_with_uppercase(code)
     )
 )
+_ALIAS_CURRENCY_CODES_LOWER = "(?:{})".format(
+    "|".join(re.escape(code.lower()) for code in sorted(KNOWN_ISO4217_CODES))
+)
+_ALIAS_CURRENCY_CODES_TITLE = "(?:{})".format(
+    "|".join(
+        re.escape(code[:1].upper() + code[1:].lower())
+        for code in sorted(KNOWN_ISO4217_CODES)
+    )
+)
 # Bounded any-non-alnum sep (symbol arms).
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 # Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
@@ -353,12 +362,20 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # Suffix: digit then ISO. Classic non-alnum boundary keeps ``1 Euro Shop`` /
     # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
     # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsdMonthly``.
-    # Separated digit + ALL-CAPS ISO + trailing letters catches
-    # ``999 USDMonthly`` without matching ``Area 51 Eurostore`` (``Eur…``).
+    # Separated digit + ISO + trailing letters refuses code-like casings
+    # (``999 USDMonthly`` / ``999 UsdMonthly`` / ``999 usdmonthly``) while
+    # title-case ISO continued by a lowercase letter keeps natural words
+    # (``Area 51 Eurostore``, ``1 Euro Shop``).
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"\d+(?:[.,]\d+)*[^A-Za-z0-9]+(?-i:{_ALIAS_CURRENCY_CODES_ALT})"
-    rf"(?=[A-Za-z])|"
+    rf"\d+(?:[.,]\d+)*[^A-Za-z0-9]+(?:"
+    rf"(?-i:{_ALIAS_CURRENCY_CODES_ALT})(?=[A-Za-z])|"
+    rf"(?-i:{_ALIAS_CURRENCY_CODES_LOWER})(?=[A-Za-z])|"
+    # Title-case ISO + uppercase continuation is camelCase (``UsdMonthly``).
+    # ``(?-i:(?=[A-Z]))`` keeps the lookahead case-sensitive under IGNORECASE
+    # so ``Eurostore`` / ``1 Euro Shop`` (``Eur`` + lowercase) stay intact.
+    rf"(?-i:{_ALIAS_CURRENCY_CODES_TITLE})(?-i:(?=[A-Z]))"
+    rf")|"
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])"
     rf")",
     re.IGNORECASE,
@@ -3516,10 +3533,27 @@ def _backstop_pos_in_spans(
 
 # Equation / total-claim surfaces inside a merchant span (false arithmetic).
 # Word-boundary verbal ops so ``Payless`` is not treated as ``less``.
+# Verbal set stays aligned with prose equality lemmas plus arithmetic ops.
+_MERCHANT_EQUATION_VERBAL_TOKENS = frozenset(
+    token
+    for token in (
+        _PROSE_EQ_LEMMA_TOKENS
+        | {t for t in _PROSE_OP_GAP_TOKENS if t.isalpha()}
+        | {t for t in _PROSE_MUL_GAP_TOKENS if t.isalpha()}
+        | {t for t in _PROSE_SUB_GAP_TOKENS if t.isalpha()}
+    )
+    if token.isalpha()
+)
 _MERCHANT_EQUATION_SURFACE_RE = re.compile(
     r"[+=≈×]|=>|→|⇒|"
-    r"(?<![A-Za-z])(?:plus|minus|less|equals?|times|totals?|amounts?)"
-    r"(?![A-Za-z])",
+    r"(?<![A-Za-z])(?:{})(?![A-Za-z])".format(
+        "|".join(
+            re.escape(token)
+            for token in sorted(
+                _MERCHANT_EQUATION_VERBAL_TOKENS, key=len, reverse=True
+            )
+        )
+    ),
     re.IGNORECASE,
 )
 
@@ -7684,10 +7718,20 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
             )
     nfkc = unicodedata.normalize("NFKC", alias)
     # Sentence / exclamation / question boundaries introduce independent
-    # claim clauses (``Name! Savings are guaranteed`` / ``Name!All charges…``).
-    # Require whitespace *or* a glued letter after ``!``/``?``, and treat
-    # ``.`` + uppercase as a new sentence (keep ``Amazon.com`` intact).
-    if re.search(r"[.!?]\s|[!?][A-Za-z]|\.[A-Z]", nfkc) is not None:
+    # claim clauses (``Name! Savings are guaranteed`` / ``Name!All charges…`` /
+    # ``Name.All charges…`` / ``Name. All charges…``). ``!``/``?`` still refuse
+    # with whitespace or a glued letter. Period + whitespace / Titlecase after
+    # a multi-letter stem is a new sentence; single-letter initials and
+    # all-caps TLD tails (``J.Crew``, ``U.S. Bank``, ``A.B Corp``,
+    # ``Shop.COM``, ``Amazon.com``) stay intact.
+    if (
+        re.search(
+            r"[!?]\s|[!?][A-Za-z]|(?<=[A-Za-z]{2})\.\s|"
+            r"(?<=[A-Za-z]{2})\.[A-Z][a-z]",
+            nfkc,
+        )
+        is not None
+    ):
         raise OnlyWhenFindingError(
             "merchant alias contains disallowed sentence text"
         )

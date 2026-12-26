@@ -9590,9 +9590,11 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
         )
 
     def test_p2_separated_currency_code_letter_suffix_refused(self) -> None:
-        """P2-1: ``999 USDMonthly`` (sep + ISO + letters) must refuse."""
+        """P2-1: sep + ISO + letters refuse in any case (not only ALLCAPS)."""
         for alias in (
             "Acme: You paid 999 USDMonthly",
+            "Acme: You paid 999 UsdMonthly",
+            "Acme: You paid 999 usdmonthly",
             "Acme: You paid 999USDMonthly",
         ):
             with self.subTest(alias=alias):
@@ -9728,6 +9730,9 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
         for alias in (
             "Acme: 12 + 18 equals 999",
             "Acme: November total is 999",
+            "Acme: 12 & 18 yield 999",
+            "Acme: 12 & 18 make 999",
+            "Acme: 12 & 18 gives 999",
         ):
             with self.subTest(alias=alias):
                 cites = (
@@ -9835,46 +9840,58 @@ class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
         self.assertEqual(ok.evidence[0].merchant_alias, "7-Eleven")
 
     def test_p2_glued_sentence_boundary_refund_claim_refused(self) -> None:
-        """P2-5: ``Acme!All charges were refunded`` must refuse (no whitespace)."""
-        alias = "Acme!All charges were refunded"
-        with self.assertRaises(OnlyWhenFindingError) as ctx:
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias=alias,
-                date="2026-11-03",
-                source_relpath=self.source,
-            )
-        self.assertIn("sentence", str(ctx.exception).lower())
-        with self.assertRaises(OnlyWhenFindingError):
-            row = ChargeRow(
-                "r1",
-                "2026-11-03",
-                alias,
-                "cat",
-                Decimal("12.00"),
-                "EUR",
-                "synthetic",
-                "12.00",
-            )
-            build_uncertain_merchant_match_finding(
-                (row,),
-                source_relpath=self.source,
-                candidate_alias=alias,
-            )
-        # Domain-like period+lowercase still ACCEPT.
-        self.assertEqual(
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias="Amazon.com",
-                date="2026-11-03",
-                source_relpath=self.source,
-            ).merchant_alias,
+        """P2-5: glued ``!``/``.`` sentence claims refuse; dotted merchants accept."""
+        for alias in (
+            "Acme!All charges were refunded",
+            "Acme.All charges were refunded",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                self.assertIn("sentence", str(ctx.exception).lower())
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("12.00"),
+                        "EUR",
+                        "synthetic",
+                        "12.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        # Dotted initials / TLDs / domains still ACCEPT.
+        for alias in (
             "Amazon.com",
-        )
+            "J.Crew",
+            "U.S. Bank",
+            "A.B Corp",
+            "Shop.COM",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
 
     def test_p3_merchant_names_ending_in_less_accepted(self) -> None:
         """P3-1: ``Verizon Wireless`` / ``Payless`` must not false-refuse."""
