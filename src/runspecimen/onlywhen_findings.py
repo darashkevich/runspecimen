@@ -342,13 +342,53 @@ _ALIAS_CURRENCY_CODES_NONEMPTY_UPPER = "(?:{})".format(
 _ALIAS_CURRENCY_SEP = r"[^a-zA-Z0-9]{0,3}"
 # Unbounded any-non-alnum sep for code↔amount (empty / space / ``=`` / ``,`` / …).
 _ALIAS_CURRENCY_ANY_SEP = r"[^A-Za-z0-9]*"
-# Exact Titlecase ordinary-word allowlist for separated digit+ISO+letters.
-# Generic ``[A-Z][a-z]+`` previously carved out ``Usdmonthly`` / ``Eurmonthly``
-# / ``Cadmonthly``. Only complete ``Euro`` / ``Euros`` / ``Eurostore`` /
-# ``Euronics`` words stay intact (``1 Euro Shop``, ``Area 51 Eurostore``).
-_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD = (
-    r"(?-i:(?:Euros?|Eurostore|Euronics))(?![A-Za-z])"
+# Financial / billing / period / amount suffixes after a Titlecase ISO stem.
+# ``Usdmonthly`` / ``Cadmonthly`` refuse; ordinary stems like ``Cadence`` /
+# ``Audible`` / ``Eurostore`` / ``Euronics`` stay intact.
+_ALIAS_ISO_FINANCIAL_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "monthly",
+        "yearly",
+        "annual",
+        "weekly",
+        "daily",
+        "total",
+        "fee",
+        "charge",
+        "paid",
+        "billed",
+        "credit",
+        "debit",
+        "balance",
+        "plan",
+        "sub",
+        "subscription",
+        "cost",
+        "price",
+        "rate",
+        "tax",
+        "vat",
+        "refund",
+        "discount",
+        "saving",
+        "savings",
+        "payment",
+        "invoice",
+        "receipt",
+        "spent",
+        "spend",
+        "due",
+        "owed",
+        "amount",
+        "per",
+        "each",
+        "now",
+        "today",
+    }
 )
+# Bare currency-name tokens after a digit amount (``999 Euro`` / ``999 Euros``).
+# ``1 Euro Shop`` keeps a following merchant noun and is not bare.
+_ALIAS_BARE_CURRENCY_NAME_WORDS: frozenset[str] = frozenset({"euro", "euros"})
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
@@ -357,19 +397,19 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # ``(?-i:…)`` keeps variant spelling case-sensitive under IGNORECASE.
     rf"(?-i:(?<=[A-Za-z]){_ALIAS_CURRENCY_CODES_NONEMPTY_UPPER})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
-    # Suffix: digit then ISO. Classic non-alnum boundary keeps ``USD Cafe`` /
-    # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
-    # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsDMonthly``.
-    # Separated digit + ISO + trailing letters is case-insensitive for every
-    # ISO casing (``999 USDMonthly`` / ``999 UsDMonthly`` / ``999 EuRMonthly``
-    # / ``999 Usdmonthly`` / ``999 Eurmonthly``) but carves out the exact
-    # ordinary-word allowlist so ``1 Euro Shop`` / ``Area 51 Eurostore`` stay
-    # intact.
+    # Bare ISO after digits (no trailing letters). Keeps ``USD Cafe`` intact.
     rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
-    rf"\d+(?:[.,]\d+)*[^A-Za-z0-9]+(?!{_ALIAS_ISO_ORDINARY_WORD_LOOKAHEAD})"
-    rf"{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
-    rf"\d+(?:[.,]\d+)*{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])"
+    # Digit + ISO + trailing letters (separated or glued). Filtered in
+    # ``_alias_has_disallowed_currency_code_amount`` so Titlecase ordinary
+    # merchant words (``12 Cadence`` / ``9 Audible`` / ``Eurostore``) stay
+    # intact while money surfaces (``999 Usdmonthly`` / ``999USDMonthly`` /
+    # ``999 Euro`` / ``999 Euros``) refuse. ALLCAPS / mixed / lowercase ISO
+    # stems with any letter suffix always refuse.
+    rf"\d+(?:[.,]\d+)*"
+    rf"(?P<iso_sep>[^A-Za-z0-9]*)"
+    rf"(?P<iso_code>{_ALIAS_CURRENCY_CODES_ALT})"
+    rf"(?P<iso_suffix>[A-Za-z]+)"
     rf")",
     re.IGNORECASE,
 )
@@ -7755,6 +7795,36 @@ _ALIAS_TLD_TRAILING_SKIP_CHARS = frozenset(" \t\r\n,.")
 # Short Titlecase proper-noun token after an honorific / place abbreviation.
 _ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(r"[A-Z][a-z]{0,23}$")
 _ALIAS_HONORIFIC_MAX_PROPER_NOUNS = 2
+# Financial / claim / evidence keywords refused after honorific shape checks.
+# Shape alone previously accepted ``Dr. Observed Total`` / ``Dr. All Charges``.
+_ALIAS_HONORIFIC_FINANCIAL_TOKENS: frozenset[str] = frozenset(
+    {
+        "observed",
+        "total",
+        "totals",
+        "charge",
+        "charges",
+        "refund",
+        "refunded",
+        "credit",
+        "debit",
+        "balance",
+        "fee",
+        "fees",
+        "paid",
+        "billed",
+        "saving",
+        "savings",
+        "save",
+        "all",
+        "summary",
+        "monthly",
+        "count",
+        "counts",
+        "amount",
+        "amounts",
+    }
+)
 
 
 def _alias_tld_trailing_is_safe(text: str, after_tld: int) -> bool:
@@ -7787,7 +7857,9 @@ def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
 
     Accepts ``St. Louis`` / ``Dr. Pepper`` / ``Mt. Hood`` / ``Mr. Coffee``.
     Refuses clause / sentence structure (``Dr. All charges were refunded``,
-    ``St. You were overcharged``) and 3+ trailing words.
+    ``St. You were overcharged``), 3+ trailing words, and financial /
+    claim / evidence keywords in proper-noun shape (``Dr. Observed Total``,
+    ``Dr. All Charges``).
     """
     rest = text[after_period:]
     if not rest:
@@ -7811,7 +7883,51 @@ def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
         core = token.rstrip(".,")
         if not core or _ALIAS_HONORIFIC_PROPER_NOUN_RE.fullmatch(core) is None:
             return False
+        if core.casefold() in _ALIAS_HONORIFIC_FINANCIAL_TOKENS:
+            return False
     return True
+
+
+def _alias_iso_spelling_is_titlecase(iso: str) -> bool:
+    """True for ``Usd`` / ``Cad`` / ``Eur`` (first upper, remaining lower)."""
+    return bool(iso) and iso[0].isupper() and iso[1:].islower()
+
+
+def _alias_currency_letter_suffix_is_money(
+    iso: str, suffix: str, after: str
+) -> bool:
+    """True when digit+ISO+letters is a money surface, not ordinary merchant.
+
+    Titlecase ISO stems with a non-financial letter suffix stay intact
+    (``12 Cadence``, ``9 Audible``, ``Eurostore``). Bare ``Euro`` / ``Euros``
+    after an amount refuse unless a merchant noun follows (``1 Euro Shop``).
+    ALLCAPS / mixed / lowercase ISO stems with any letter suffix refuse.
+    """
+    word = f"{iso}{suffix}".casefold()
+    if word in _ALIAS_BARE_CURRENCY_NAME_WORDS:
+        # ``1 Euro Shop`` — whitespace + letter after the currency name.
+        return re.match(r"\s+[A-Za-z]", after) is None
+    if (
+        _alias_iso_spelling_is_titlecase(iso)
+        and suffix.casefold() not in _ALIAS_ISO_FINANCIAL_SUFFIXES
+    ):
+        return False
+    return True
+
+
+def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
+    """True when *text* embeds a digit↔ISO money surface (not ordinary words)."""
+    for match in _ALIAS_CURRENCY_CODE_AMOUNT_RE.finditer(text):
+        iso = match.group("iso_code")
+        suffix = match.group("iso_suffix")
+        if iso is None or suffix is None:
+            # ISO↔digit arm without a trailing letter suffix.
+            return True
+        if _alias_currency_letter_suffix_is_money(
+            iso, suffix, text[match.end() :]
+        ):
+            return True
+    return False
 
 
 def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
@@ -7907,7 +8023,7 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
         )
     if (
         _ALIAS_MONEY_AMOUNT_RE.search(nfkc)
-        or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(nfkc)
+        or _alias_has_disallowed_currency_code_amount(nfkc)
         or _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc)
     ):
         raise OnlyWhenFindingError(

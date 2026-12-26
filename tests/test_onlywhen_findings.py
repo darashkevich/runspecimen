@@ -10321,6 +10321,151 @@ class OnlyWhenCursorSourceQaTitlecaseTldDoNotShipTests(unittest.TestCase):
                 )
 
 
+class OnlyWhenCursorSourceQaP3ResidualTests(unittest.TestCase):
+    """Cursor source QA P3 residuals on PR #130 — honorific / Euro / ISO stem."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+
+    def test_p3_honorific_financial_tokens_refused(self) -> None:
+        """P3: honorific carve-out must refuse financial/claim keywords."""
+        for alias in (
+            "Dr. Observed Total",
+            "Dr. All Charges",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                self.assertIn("sentence", str(ctx.exception).lower())
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("12.00"),
+                        "EUR",
+                        "synthetic",
+                        "12.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        for alias in (
+            "Dr. Pepper",
+            "St. Louis",
+            "Mt. Hood",
+            "Ft. Worth",
+            "Mr. Coffee",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+    def test_p3_bare_euro_amount_refused_merchant_euro_accepted(self) -> None:
+        """P3: bare ``999 Euro(s)`` refuse; ``1 Euro Shop`` / brands accept."""
+        for alias in ("999 Euros", "999 Euro"):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+        for alias in (
+            "1 Euro Shop",
+            "Eurostore",
+            "Euronics",
+            "Area 51 Eurostore",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+    def test_p3_titlecase_iso_ordinary_stems_accepted(self) -> None:
+        """P3: ``Cadence`` / ``Audible`` accept; money-surface ISO suffixes refuse."""
+        for alias in (
+            "999 USDMonthly",
+            "999 UsdMonthly",
+            "999 Usdmonthly",
+            "999 usdmonthly",
+            "999 Cadmonthly",
+            "999 Eurmonthly",
+            "999 UsDMonthly",
+            "999 EuRMonthly",
+            "999USDMonthly",
+            "999usdmonthly",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("18.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+        for alias in (
+            "12 Cadence",
+            "9 Audible",
+            "1 Euro Shop",
+            "Eurostore",
+        ):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)
