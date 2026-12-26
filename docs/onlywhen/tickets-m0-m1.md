@@ -4,7 +4,9 @@
 Docker proofs outstanding); OW-M0-04 schema landed; OW-M1-01 schemas landed;
 OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
 ingestion landed; OW-M1-04 financial CSV fixture pack automation landed;
-OW-M1-05 evidence-backed finding objects landed  
+OW-M1-05 evidence-backed finding objects landed;
+OW-M1-10 Private Answers privacy defaults landed  
+
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
 banking/payments, no signing/publishing in these tickets. Agents never type
@@ -249,11 +251,13 @@ executing → executed → verified (+ terminal failures).
 
 **Deliverable:** Local minimization preview (aliases, field allowlist) without
 sending network in default tests.  
+**Module:** `src/runspecimen/onlywhen_private_answers.py`  
+**Doc:** [`m1/OW-M1-10-private-answers-privacy.md`](m1/OW-M1-10-private-answers-privacy.md)  
 **Acceptance**
 
-- [ ] Preview ≠ transmitted mark
-- [ ] Account identifiers absent from minimized fixture
-- [ ] Cloud mode requires explicit destination + field disclosure (fail if missing)
+- [x] Preview ≠ transmitted mark
+- [x] Account identifiers absent from minimized fixture
+- [x] Cloud mode requires explicit destination + field disclosure (fail if missing)
 
 **Size:** M · **Depends on:** OW-M1-05
 

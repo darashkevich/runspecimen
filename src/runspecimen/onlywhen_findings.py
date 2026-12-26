@@ -31,16 +31,18 @@ Template / enum claim fields still pass through the allowlist + alphanumeric
 \"verified savings\" refuse even when split across fields. Joint checks
 (construct / serialize / deserialize): (1) each non-evidence string alone;
 (2) full payload-walk concat; (3) prose-only concat in **canonical render
-order** (``finding_id``, ``title``, ``summary``, ``labels``, ``expression``,
-step labels) plus every contiguous sliding window of that list; (4) ordered
-pairs over the payload-walk strings **in both concat directions**.
-Renderers must display prose in that canonical order. Reassembly across
-3+ non-adjacent, out-of-render-order fields is an accepted residual.
-Mentions such as \"Not verified savings\" are intentionally refused.
-Digits-for-letters obfuscation is a documented non-goal. Evidence-derived
-citation strings (merchant names, dates, row ids) are exempt from the
-allowlist because they are bound to source rows and are not free prose;
-merchant aliases still fail closed on template-injection shapes.
+order** (``finding_id``, ``title``, ``summary``, ``labels``,
+``expression``, step labels) plus every contiguous sliding window of that
+list; (4) ordered pairs over the payload-walk strings **in both concat
+directions**. Renderers must display prose in that canonical order via
+``finding_prose_display_lines`` / ``FINDING_PROSE_DISPLAY_ORDER``.
+Reassembly across 3+ non-adjacent, out-of-render-order fields is an
+accepted residual. Mentions such as \"Not verified savings\" are
+intentionally refused. Digits-for-letters obfuscation is a documented
+non-goal. Evidence-derived citation strings (merchant names, dates, row
+ids) are exempt from the allowlist because they are bound to source rows
+and are not free prose; merchant aliases still fail closed on
+template-injection shapes.
 
 Parser-independent digit allowlist (prose money backstop)
 ---------------------------------------------------------
@@ -7443,6 +7445,46 @@ def serialize_finding(finding: Finding) -> dict[str, Any]:
         raise OnlyWhenFindingError("serialize_finding requires a Finding")
     # Defense in depth: full invariants even if construction was bypassed.
     return finding.to_dict()
+
+
+# Canonical T13 / OW-M1-05 prose display order for renderers and dashboards.
+# Labels and step labels expand as ordered entries under their group keys.
+FINDING_PROSE_DISPLAY_ORDER: tuple[str, ...] = (
+    "finding_id",
+    "title",
+    "summary",
+    "labels",
+    "expression",
+    "step_labels",
+)
+
+
+def finding_prose_display_lines(
+    finding: Finding,
+) -> tuple[tuple[str, str], ...]:
+    """Return prose ``(field_key, text)`` lines in canonical render order.
+
+    Re-validates through ``serialize_finding`` so callers cannot bypass the
+    allowlist / claim-skeleton gates. Threat-model T13 requires UI renderers
+    to show prose in this order (``finding_id`` → ``title`` → ``summary`` →
+    ``labels`` → ``expression`` → step labels).
+    """
+    payload = serialize_finding(finding)
+    lines: list[tuple[str, str]] = [
+        ("finding_id", str(payload["finding_id"])),
+        ("title", str(payload["title"])),
+        ("summary", str(payload["summary"])),
+    ]
+    for lab in payload.get("labels") or ():
+        lines.append(("labels", str(lab)))
+    calc = payload.get("calculation")
+    if not isinstance(calc, Mapping):
+        raise OnlyWhenFindingError("finding calculation missing for display")
+    lines.append(("expression", str(calc["expression"])))
+    for step in calc.get("steps") or ():
+        if isinstance(step, Mapping):
+            lines.append(("step_labels", str(step["label"])))
+    return tuple(lines)
 
 
 def finding_to_json(finding: Finding, *, indent: Optional[int] = 2) -> str:
