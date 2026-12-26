@@ -9522,6 +9522,613 @@ class OnlyWhenAstraEe594e5DoNotShipTests(unittest.TestCase):
         serialize_finding(finding)
 
 
+class OnlyWhenAstraFdf2c55DoNotShipTests(unittest.TestCase):
+    """Codex Astra DO-NOT-SHIP regressions vs fdf2c55 (PR #130) — 5 P2 + 3 P3."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.cafe = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Cafe Alba",
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        self.north = EvidenceCitation(
+            row_id="charge-2",
+            amount=Decimal("18.00"),
+            currency="EUR",
+            merchant_alias="Northline Transit",
+            date="2026-11-14",
+            source_relpath=self.source,
+        )
+        self.stream = EvidenceCitation(
+            row_id="charge-3",
+            amount=Decimal("9.00"),
+            currency="EUR",
+            merchant_alias="Streamlight Media",
+            date="2026-11-22",
+            source_relpath=self.source,
+        )
+
+    def _monthly_three(
+        self,
+        *,
+        finding_id: str,
+        cites: tuple,
+        summary: str,
+        amount: Decimal = Decimal("39.00"),
+        steps: Optional[tuple] = None,
+    ):
+        if steps is None:
+            steps = (
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label(cites),
+                    amount=amount,
+                    currency="EUR",
+                    row_ids=tuple(c.row_id for c in cites),
+                ),
+            )
+        return make_finding(
+            finding_id=finding_id,
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=summary,
+            currency="EUR",
+            amount=amount,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(cites, amount=amount),
+                result_amount=amount,
+                result_currency="EUR",
+                steps=steps,
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_p2_separated_currency_code_letter_suffix_refused(self) -> None:
+        """P2-1: ``999 USDMonthly`` (sep + ISO + letters) must refuse."""
+        for alias in (
+            "Acme: You paid 999 USDMonthly",
+            "Acme: You paid 999USDMonthly",
+        ):
+            with self.subTest(alias=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("18.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("18.00"),
+                        "EUR",
+                        "synthetic",
+                        "18.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+        for alias in ("USD Cafe", "1 Euro Shop", "Area 51 Eurostore", "Euronics"):
+            with self.subTest(accept=alias):
+                self.assertEqual(
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ).merchant_alias,
+                    alias,
+                )
+
+    def test_p2_allcaps_fused_save_claims_refused(self) -> None:
+        """P2-2: ``SAVENOW`` / ``YOUWILLSAVE50%`` refuse after skeleton collapse."""
+        for alias in (
+            "Acme: SAVENOW 50%",
+            "Acme: YOUWILLSAVE50% TODAY",
+            "SAVENOW",
+            "YOUWILLSAVE50%",
+        ):
+            with self.subTest(alias=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                _assert_claim_or_binder_refuse(
+                    self, ctx.exception, "merchant alias"
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    row = ChargeRow(
+                        "r1",
+                        "2026-11-03",
+                        alias,
+                        "cat",
+                        Decimal("12.00"),
+                        "EUR",
+                        "synthetic",
+                        "12.00",
+                    )
+                    build_uncertain_merchant_match_finding(
+                        (row,),
+                        source_relpath=self.source,
+                        candidate_alias=alias,
+                    )
+
+    def test_p2_zero_and_glued_count_noun_refused(self) -> None:
+        """P2-3: ``0 charges`` and ``100 observed charges`` must refuse."""
+        for alias in (
+            "Acme: You made 0 charges",
+            "Acme: 100 observed charges",
+        ):
+            with self.subTest(alias=alias):
+                cites = (
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("30.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-2",
+                        amount=Decimal("5.00"),
+                        currency="EUR",
+                        merchant_alias="Northline Transit",
+                        date="2026-11-14",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-3",
+                        amount=Decimal("4.00"),
+                        currency="EUR",
+                        merchant_alias="Streamlight Media",
+                        date="2026-11-22",
+                        source_relpath=self.source,
+                    ),
+                )
+                summary = render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+                )
+                self.assertIn("across 3 charges", summary)
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly_three(
+                        finding_id="finding-astra-count-glue",
+                        cites=cites,
+                        summary=summary,
+                    )
+                self.assertIn("count", str(ctx.exception).lower())
+
+    def test_p2_false_arithmetic_survives_merchant_masking_refused(self) -> None:
+        """P2-4: equation / residual digits inside merchant aliases must refuse."""
+        for alias in (
+            "Acme: 12 + 18 equals 999",
+            "Acme: November total is 999",
+        ):
+            with self.subTest(alias=alias):
+                cites = (
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ),
+                    self.north,
+                    self.stream,
+                )
+                steps = (
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(cites[0]),
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=("charge-1",),
+                    ),
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(cites[1]),
+                        amount=Decimal("18.00"),
+                        currency="EUR",
+                        row_ids=("charge-2",),
+                    ),
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(cites[2]),
+                        amount=Decimal("9.00"),
+                        currency="EUR",
+                        row_ids=("charge-3",),
+                    ),
+                    CalculationStep(
+                        op="sum",
+                        label=render_sum_step_label(cites),
+                        amount=Decimal("39.00"),
+                        currency="EUR",
+                        row_ids=tuple(c.row_id for c in cites),
+                    ),
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly_three(
+                        finding_id="finding-astra-arith-mask",
+                        cites=cites,
+                        summary=render_finding_summary(
+                            SUMMARY_TEMPLATE_TOTAL_ONLY, cites
+                        ),
+                        steps=steps,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "equation" in msg
+                    or "residual" in msg
+                    or "adjacent" in msg
+                    or "money figure" in msg,
+                    msg=str(ctx.exception),
+                )
+        # Legitimate digit-bearing merchants still ACCEPT.
+        seven = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="7-Eleven",
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        ok = make_finding(
+            finding_id="finding-astra-seven-ok",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (seven,)),
+            summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, (seven,)),
+            currency="EUR",
+            amount=Decimal("12.00"),
+            evidence=(seven,),
+            calculation=CalculationTrace(
+                expression=render_finding_expression(
+                    (seven,), amount=Decimal("12.00")
+                ),
+                result_amount=Decimal("12.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(seven),
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=("charge-1",),
+                    ),
+                    CalculationStep(
+                        op="sum",
+                        label=render_sum_step_label((seven,)),
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=("charge-1",),
+                    ),
+                ),
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+        self.assertEqual(ok.evidence[0].merchant_alias, "7-Eleven")
+
+    def test_p2_glued_sentence_boundary_refund_claim_refused(self) -> None:
+        """P2-5: ``Acme!All charges were refunded`` must refuse (no whitespace)."""
+        alias = "Acme!All charges were refunded"
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        self.assertIn("sentence", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenFindingError):
+            row = ChargeRow(
+                "r1",
+                "2026-11-03",
+                alias,
+                "cat",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            )
+            build_uncertain_merchant_match_finding(
+                (row,),
+                source_relpath=self.source,
+                candidate_alias=alias,
+            )
+        # Domain-like period+lowercase still ACCEPT.
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Amazon.com",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            "Amazon.com",
+        )
+
+    def test_p3_merchant_names_ending_in_less_accepted(self) -> None:
+        """P3-1: ``Verizon Wireless`` / ``Payless`` must not false-refuse."""
+        for alias in ("Verizon Wireless", "Payless"):
+            with self.subTest(alias=alias):
+                row = ChargeRow(
+                    "r1",
+                    "2026-11-03",
+                    alias,
+                    "cat",
+                    Decimal("12.00"),
+                    "EUR",
+                    "synthetic",
+                    "12.00",
+                )
+                finding = build_uncertain_merchant_match_finding(
+                    (row,),
+                    source_relpath=self.source,
+                    candidate_alias=alias,
+                )
+                self.assertIn(alias, finding.title)
+                payload = serialize_finding(finding)
+                finding_from_dict(payload)
+        # Real dangling ``less`` operator still refuses.
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-astra-less-op",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Observed total",
+                summary="Charges less",
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(self.cafe,),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (self.cafe,), amount=Decimal("12.00")
+                    ),
+                    result_amount=Decimal("12.00"),
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label((self.cafe,)),
+                            amount=Decimal("12.00"),
+                            currency="EUR",
+                            row_ids=("charge-1",),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION,),
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "equation" in msg or "template" in msg,
+            msg=str(ctx.exception),
+        )
+
+    def test_p3_cross_month_monthly_total_refused(self) -> None:
+        """P3-2: ``monthly_total`` spanning Oct+Nov must fail closed."""
+        cites = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-10-03",
+                source_relpath=self.source,
+            ),
+            self.north,
+            self.stream,
+        )
+        steps = (
+            CalculationStep(
+                op="addend",
+                label="Cafe Alba on 2026-10-03",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=("charge-1",),
+            ),
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cites[1]),
+                amount=Decimal("18.00"),
+                currency="EUR",
+                row_ids=("charge-2",),
+            ),
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cites[2]),
+                amount=Decimal("9.00"),
+                currency="EUR",
+                row_ids=("charge-3",),
+            ),
+            CalculationStep(
+                op="sum",
+                label="Observed total",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in cites),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                finding_id="finding-astra-cross-month",
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Observed total",
+                summary=render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, cites),
+                currency="EUR",
+                amount=Decimal("39.00"),
+                evidence=cites,
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        cites, amount=Decimal("39.00")
+                    ),
+                    result_amount=Decimal("39.00"),
+                    result_currency="EUR",
+                    steps=steps,
+                ),
+                labels=(LABEL_OBSERVATION,),
+            )
+        self.assertIn("year-month", str(ctx.exception).lower())
+        # Serialize / deserialize path also refuses.
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-10-03",
+                "Cafe Alba",
+                "dining",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            ),
+            ChargeRow(
+                "charge-2",
+                "2026-11-14",
+                "Northline Transit",
+                "transit",
+                Decimal("18.00"),
+                "EUR",
+                "synthetic",
+                "18.00",
+            ),
+            ChargeRow(
+                "charge-3",
+                "2026-11-22",
+                "Streamlight Media",
+                "media",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+        )
+        # Build a same-month finding then mutate dates via dict to hit
+        # finding_from_dict / assert_evidence_bound fail-closed.
+        same_month = (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+            self.north,
+            self.stream,
+        )
+        ok = make_finding(
+            finding_id="finding-astra-cross-dict",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, same_month),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY, same_month
+            ),
+            currency="EUR",
+            amount=Decimal("39.00"),
+            evidence=same_month,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(
+                    same_month, amount=Decimal("39.00")
+                ),
+                result_amount=Decimal("39.00"),
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(same_month[0]),
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        row_ids=("charge-1",),
+                    ),
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(same_month[1]),
+                        amount=Decimal("18.00"),
+                        currency="EUR",
+                        row_ids=("charge-2",),
+                    ),
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(same_month[2]),
+                        amount=Decimal("9.00"),
+                        currency="EUR",
+                        row_ids=("charge-3",),
+                    ),
+                    CalculationStep(
+                        op="sum",
+                        label=render_sum_step_label(same_month),
+                        amount=Decimal("39.00"),
+                        currency="EUR",
+                        row_ids=tuple(c.row_id for c in same_month),
+                    ),
+                ),
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+        payload = serialize_finding(ok)
+        payload["evidence"][0]["date"] = "2026-10-03"
+        payload["calculation"]["steps"][0]["label"] = "Cafe Alba on 2026-10-03"
+        with self.assertRaises(OnlyWhenFindingError) as dict_ctx:
+            finding_from_dict(payload)
+        self.assertIn("year-month", str(dict_ctx.exception).lower())
+        # Index from the cross-month CSV rows remains constructible; the
+        # finding gate above is the closed refusal path.
+        idx = evidence_index_from_charge_rows(rows, source_relpath=self.source)
+        self.assertTrue(idx)
+
+    def test_p3_november_aggregate_refusal_is_amount_free(self) -> None:
+        """P3-3: rejected aggregate must not disclose computed totals."""
+        csv_text = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic\n"
+            "2026-11-14,Northline Transit,transit,18.00,EUR,synthetic\n"
+            "2026-11-22,Streamlight Media,subscriptions,9.00,EUR,synthetic\n"
+            "2026-11-26,Another Cafe,dining,44.77,EUR,synthetic\n"
+        )
+        analysis = analyze_charges_csv_text(csv_text)
+        self.assertEqual(len(analysis.rows), 4)
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(
+                analysis, source_relpath=self.source
+            )
+        msg = str(ctx.exception)
+        self.assertNotIn("39", msg)
+        self.assertNotIn("83", msg)
+        self.assertNotIn("44.77", msg)
+        self.assertNotIn("83.77", msg)
+        _assert_exc_amount_free(self, ctx.exception, "39.00", "83.77", "44.77")
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)
