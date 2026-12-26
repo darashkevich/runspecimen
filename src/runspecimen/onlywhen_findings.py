@@ -360,11 +360,15 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     # Suffix: digit then ISO. Classic non-alnum boundary keeps ``1 Euro Shop`` /
     # ``Euronics`` intact. Glued digit+ISO+letters (empty sep, case-insensitive)
     # catches ``999USDMonthly`` / ``999usdmonthly`` / ``999UsdMonthly`` without
-    # matching spaced ``1 Euro Shop`` / ``Area 51 Eurostore``. Digit-surrounded
-    # ISO (``12EUR34`` / ``12USD99``) is a separate arm: neither end-boundary
-    # nor letter-continuation matches when digits follow the code.
+    # matching spaced ``1 Euro Shop`` / ``Area 51 Eurostore``. Separated digit +
+    # ALL-CAPS ISO + trailing letters catches ``999 USDMonthly`` without
+    # matching ``Area 51 Eurostore`` (``Eur…``). Digit-surrounded ISO
+    # (``12EUR34`` / ``12USD99``) is a separate arm: neither end-boundary nor
+    # letter-continuation matches when digits follow the code.
     rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_ANY_SEP}"
     rf"{_ALIAS_CURRENCY_CODES_ALT}(?![a-zA-Z0-9])|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]+(?-i:{_ALIAS_CURRENCY_CODES_ALT})"
+    rf"(?=[A-Za-z])|"
     rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=[A-Za-z])|"
     rf"(?<=\d)(?:[.,]\d{{1,2}})?{_ALIAS_CURRENCY_CODES_ALT}(?=\d)"
     rf")",
@@ -2023,9 +2027,11 @@ _PROSE_CHARGE_COUNT_NOUNS = frozenset(
     }
 )
 # Trailing/leading dangling arithmetic markers (P3-1).
+# Verbal ``less`` / ``plus`` / ``minus`` require a non-letter boundary so
+# merchant names like ``Payless`` / ``Wireless`` are not false-positive ops.
 _PROSE_DANGLING_OP_RE = re.compile(
     r"(?:^|(?<=\s))(?:\+|plus|minus|less)(?:\s*$|\s+)|"
-    r"(?:\+|plus|minus|less)\s*$",
+    r"\+\s*$|(?<![A-Za-z])(?:plus|minus|less)\s*$",
     re.IGNORECASE,
 )
 # Bare digit bodies used when scanning residual non-money equations.
@@ -3519,16 +3525,36 @@ def _backstop_pos_in_spans(
     return any(start <= pos < end for start, end in spans)
 
 
+# Equation / total-claim surfaces inside a merchant span (false arithmetic).
+# Word-boundary verbal ops so ``Payless`` is not treated as ``less``.
+_MERCHANT_EQUATION_SURFACE_RE = re.compile(
+    r"[+=≈×]|=>|→|⇒|"
+    r"(?<![A-Za-z])(?:plus|minus|less|equals?|times|totals?|amounts?)"
+    r"(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _merchant_span_has_equation_surface(span: str) -> bool:
+    """True when a merchant span embeds equation or total-claim digits."""
+    return _MERCHANT_EQUATION_SURFACE_RE.search(span) is not None
+
+
 def _merchant_span_digit_blankable(text: str, start: int, end: int) -> bool:
     """P2-5: blank merchants only when letterful and not after an id keyword.
 
     Digit-only aliases (``365``) and tokens after ``Invoice`` / ``Order`` /
-    ``#`` must not exempt residual digits from the invoice rule.
+    ``#`` must not exempt residual digits from the invoice rule. Spans that
+    embed equation / total-claim surfaces (``12 + 18 equals 999``,
+    ``November total is 999``) also stay unblankable so operands remain
+    visible to equation and residual-digit validation.
     """
     span = text[start:end]
     if not any(ch.isalpha() for ch in span):
         return False
     if _backstop_id_keyword_before(text, start):
+        return False
+    if _merchant_span_has_equation_surface(span):
         return False
     return True
 
@@ -3602,26 +3628,31 @@ def _next_letter_word(text: str, start: int) -> Optional[str]:
     return text[i:j].casefold()
 
 
-def _followed_by_count_noun(text: str, end: int) -> bool:
-    """True when a count noun follows ``end``, with optional template glue.
+def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
+    """Return the count noun after ``end``, allowing template glue words.
 
-    Allows ``13 charges`` and ``13 cited statement rows`` (bounded glue words
-    from ``_COUNT_NOUN_GLUE_WORDS`` before the count noun).
+    Allows ``13 charges`` and ``100 observed charges`` / ``13 cited statement
+    rows`` (bounded glue from ``_COUNT_NOUN_GLUE_WORDS`` before the noun).
     """
     pos = end
     for _ in range(1 + len(_COUNT_NOUN_GLUE_WORDS)):
         word = _next_letter_word(text, pos)
         if word is None:
-            return False
+            return None
         match = _LETTER_WORD_RE.search(text, pos)
         if match is None:
-            return False
+            return None
         if word in _PROSE_COUNT_NOUNS:
-            return True
+            return word
         if word not in _COUNT_NOUN_GLUE_WORDS:
-            return False
+            return None
         pos = match.end()
-    return False
+    return None
+
+
+def _followed_by_count_noun(text: str, end: int) -> bool:
+    """True when a count noun follows ``end``, with optional template glue."""
+    return _bound_count_noun_after(text, end) is not None
 
 
 def _run_inside_spans(
@@ -5802,9 +5833,13 @@ def _assert_count_templates_bound(
         if any(ch in ".," for ch in body):
             continue
         # Any digit length (``100 charges`` must refuse like ``99 charges``).
-        if not body.isdigit() or body[0] == "0":
+        # Bare ``0`` binds (``0 charges`` vs three cites). Leading-zero padded
+        # bodies (``01`` / ``007``) stay skipped as non-canonical counts.
+        if not body.isdigit():
             continue
-        noun = _next_letter_word(nfkc, end)
+        if body[0] == "0" and body != "0":
+            continue
+        noun = _bound_count_noun_after(nfkc, end)
         if noun is None:
             continue
         expected = _expected_count_for_noun(finding, noun)
@@ -6128,7 +6163,15 @@ def _collect_unified_equation_operands(
             continue
         if _span_overlaps(start, end, allowed_id_spans):
             continue
-        if _span_overlaps(start, end, merchant_spans):
+        # Skip only blankable merchant-name digits (``7-Eleven``). Spans that
+        # embed equation / total-claim surfaces stay as operands so
+        # ``12 + 18 equals 999`` cannot hide behind merchant masking.
+        if any(
+            span_start <= start
+            and end <= span_end
+            and _merchant_span_digit_blankable(nfkc, span_start, span_end)
+            for span_start, span_end in merchant_spans
+        ):
             continue
         if _prose_version_context_at(start, version_ends):
             continue
@@ -6345,10 +6388,20 @@ def _assert_no_dangling_equation_ops(
         end_atoms = ("+", "plus", "minus", "less", "=", "≈", "times")
         if which == "tail":
             end_atoms = end_atoms + ("equals", "equal")
-        if stripped.endswith(end_atoms):
+        # Token-aware trailing ops: ``Payless`` / ``Wireless`` end with the
+        # letters ``less`` but are not the operator token ``less``.
+        end_atom_set = frozenset(end_atoms)
+        tokens = stripped.split()
+        last = tokens[-1] if tokens else ""
+        if last in end_atom_set:
             raise OnlyWhenFindingError(
                 f"{label} contains an incomplete displayed money equation"
             )
+        for sym in ("+", "=", "≈", "=>", "→", "⇒"):
+            if sym in end_atom_set and stripped.endswith(sym) and last != sym:
+                raise OnlyWhenFindingError(
+                    f"{label} contains an incomplete displayed money equation"
+                )
         # ``… = 39 +`` / ``+ …`` with residual op tokens after stripping spaces.
         if _PROSE_DANGLING_OP_RE.search(fragment):
             # Only refuse when the fragment has no digit (pure dangling op).
@@ -6712,6 +6765,7 @@ def _assert_finding_invariants(finding: Finding) -> None:
     if finding.amount is not None:
         _require_money_amount(finding.amount, "amount")
     _assert_finding_arithmetic_invariant(finding)
+    _assert_monthly_total_shared_year_month(finding)
     # Claim fields are template/enum-only (fail-closed); binders below are
     # defense in depth.
     _assert_summary_is_allowed_template(finding)
@@ -6721,6 +6775,25 @@ def _assert_finding_invariants(finding: Finding) -> None:
     _assert_step_labels_are_allowed_templates(finding)
     _assert_prose_money_figures(finding)
     _assert_finding_prose_gates(finding)
+
+
+def _assert_monthly_total_shared_year_month(finding: Finding) -> None:
+    """Fail closed when ``monthly_total`` evidence spans multiple months."""
+    if finding.kind != FINDING_KIND_MONTHLY_TOTAL:
+        return
+    year_months: list[tuple[int, int]] = []
+    for cite in finding.evidence:
+        ym = _date_year_month(cite.date)
+        if ym is None:
+            raise OnlyWhenFindingError(
+                "monthly_total evidence dates must be real calendar "
+                "YYYY-MM-DD"
+            )
+        year_months.append(ym)
+    if len(set(year_months)) != 1:
+        raise OnlyWhenFindingError(
+            "monthly_total evidence must share one calendar year-month"
+        )
 
 
 def _parse_iso_calendar_date(value: str) -> Optional[calendar_date]:
@@ -7027,6 +7100,12 @@ def _alias_has_disallowed_claim_wording(text: str) -> Optional[str]:
         for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
             if stem in word:
                 return stem
+        # Per-token fused save before full-text skeleton collapse. Leading
+        # merchant prefixes (``AcmeSAVENOW`` / ``acmeyouwillsave``) destroy
+        # the ``(?:^|(?<=[^a-z]))`` boundary that full-skeleton matching needs.
+        digit_free_word = "".join(ch for ch in word if not ch.isdigit())
+        if digit_free_word and _ALIAS_FUSED_SAVE_RE.search(digit_free_word):
+            return "save"
     skeleton = claim_text_skeleton(nfkc)
     digit_free = "".join(ch for ch in skeleton if not ch.isdigit())
     for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
@@ -7698,8 +7777,10 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
             )
     nfkc = unicodedata.normalize("NFKC", alias)
     # Sentence / exclamation / question boundaries introduce independent
-    # claim clauses (``Name! Savings are guaranteed``).
-    if re.search(r"[.!?]\s", nfkc) is not None:
+    # claim clauses (``Name! Savings are guaranteed`` / ``Name!All charges…``).
+    # Require whitespace *or* a glued letter after ``!``/``?``, and treat
+    # ``.`` + uppercase as a new sentence (keep ``Amazon.com`` intact).
+    if re.search(r"[.!?]\s|[!?][A-Za-z]|\.[A-Z]", nfkc) is not None:
         raise OnlyWhenFindingError(
             "merchant alias contains disallowed sentence text"
         )
@@ -8322,9 +8403,9 @@ def build_november_total_finding(
             "november row amounts must be 12.00, 18.00, 9.00 for the handoff finding"
         )
     if _quantize_money(charges.total.amount) != HANDOFF_NOVEMBER_SUM_EUR:
+        # Amount-free refusal: do not disclose the computed statement total.
         raise OnlyWhenFindingError(
-            f"november total must be {HANDOFF_NOVEMBER_SUM_EUR}, "
-            f"got {charges.total.amount}"
+            "november total does not match the handoff finding amount"
         )
 
     source = _require_source_relpath(source_relpath)
