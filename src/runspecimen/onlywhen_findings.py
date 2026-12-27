@@ -9848,7 +9848,9 @@ def _alias_has_disallowed_colon_clause(text: str) -> bool:
     ``Acme: All charges were refunded``, ``Acme - All…``, ``Acme / all…``,
     ``Acme ; all…``, and ``Acme | all…`` refuse; ``Acme: 3 charges`` and
     ordinary ``Label: value`` merchants stay intact. Glued interior
-    hyphens/slashes (``t-mobile`` / ``A/B``) are not clause introducers.
+    hyphens/slashes (``t-mobile`` / ``A/B``) are not clause introducers
+    unless the tail after the separator is itself a financial claim
+    sentence (``Acme/all charges were refunded``).
     """
     for match in _ALIAS_CLAUSE_INTRODUCER_RE.finditer(text):
         after = match.end()
@@ -9859,13 +9861,18 @@ def _alias_has_disallowed_colon_clause(text: str) -> bool:
         # Glued compounds require alnum immediately on BOTH sides of the
         # separator character itself (``t-mobile`` / ``A/B``). Do not use
         # ``match.end()`` here — the pattern consumes trailing whitespace, so
-        # ``Acme/ all…`` / ``Acme- all…`` would falsely look glued.
+        # ``Acme/ all…`` / ``Acme- all…`` would falsely look glued. Still run
+        # the financial-clause check on the tail: no-space separator +
+        # multi-word refund prose (``Acme/all charges were refunded`` /
+        # ``Acme–all…`` / ``Acme—all…``) must refuse; genuine compounds are
+        # not financial sentences.
         if (
             boundary > 0
             and text[boundary - 1].isalnum()
             and intro in _ALIAS_CLAUSE_GLUED_INTRODUCERS
             and boundary + 1 < len(text)
             and text[boundary + 1].isalnum()
+            and not _alias_clause_is_financial_sentence(text[after:])
         ):
             continue
         if _alias_clause_is_financial_sentence(text[after:]):

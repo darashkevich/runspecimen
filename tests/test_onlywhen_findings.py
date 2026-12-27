@@ -12257,10 +12257,22 @@ class OnlyWhenCodexAstraRun18FindingsTests(unittest.TestCase):
             # not a glued compound (``t-mobile`` / ``A/B``).
             "Acme/ all charges were refunded",
             "Acme- all charges were refunded",
+            # No-space separator + multi-word financial clause must refuse
+            # even when both sides of the separator are alphanumeric.
+            "Acme/all charges were refunded",
+            "Acme-all charges were refunded",
+            "Acme–all charges were refunded",
+            "Acme—all charges were refunded",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
-        for ok_alias in ("www.t-mobile.com", "7-Eleven"):
+        for ok_alias in (
+            "www.t-mobile.com",
+            "7-Eleven",
+            "A/B",
+            "AC/DC",
+            "www.7-eleven.com",
+        ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
 
