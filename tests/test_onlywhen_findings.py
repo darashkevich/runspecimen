@@ -8906,7 +8906,7 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                     msg=str(ctx.exception),
                 )
         # Uniform-case letter runs that merely end in ISO letters are ordinary
-        # merchant words under the generalized P3-6 rule (not money embeds).
+        # merchant words only when they are real lexemes (not host+ISO embeds).
         for alias in (
             "Euronics",
             "USD Cafe",
@@ -8914,8 +8914,6 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
             "Promise Land",
             "Mall 24",
             "Pantry 24",
-            "SHOPEUR 12",
-            "ACMECAD 12",
             "CHEVRON 24",
             "FLEUR 24",
         ):
@@ -8930,6 +8928,23 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                         source_relpath=self.source,
                     ).merchant_alias,
                     alias,
+                )
+        # Fabricated host+ISO embeddings refuse even when uniform-case.
+        for alias in ("SHOPEUR 12", "ACMECAD 12"):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "merchant alias" in msg or "money surface" in msg,
+                    msg=str(ctx.exception),
                 )
 
     def test_p2_alias_single_decimal_money_refused(self) -> None:
@@ -11368,15 +11383,16 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
                 self._accept_alias(alias)
 
     def test_p3_6_uppercase_iso_suffix_merchants_accepted(self) -> None:
-        """P3-6: uniform-case ISO-suffix merchants accept; money verbs refuse."""
+        """P3-6: ordinary ISO-suffix merchants accept; host+ISO embeds refuse."""
         for alias in (
             "COIFFEUR 24",
             "Coiffeur 24",
-            # run16: generalize ordinary-word exception (not one-off allowlist).
             "CHEVRON 24",
             "FLEUR 24",
             "Chevron 24",
             "Fleur 24",
+            "CHAUFFEUR 24",
+            "TRAITEUR 24",
         ):
             with self.subTest(accept=alias):
                 self._accept_alias(alias)
@@ -11387,9 +11403,463 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "youpaidusd999",
             "ShopEUR 12",
             "xEUR 30",
+            # run17: fabricated uniform-case host+ISO embeds refuse.
+            "SHOPEUR 12",
+            "ACMECAD 12",
+            "Acme: YOUPAYUSD999",
+            "XEUR 30",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
+
+
+class OnlyWhenCodexAstraRun17FindingsTests(unittest.TestCase):
+    """Codex Astra run17 — close inherited P2/P3 findings on PR #130."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.csv_text = NOVEMBER.read_text(encoding="utf-8")
+        self.north = EvidenceCitation(
+            row_id="charge-2",
+            amount=Decimal("18.00"),
+            currency="EUR",
+            merchant_alias="Northline Transit",
+            date="2026-11-14",
+            source_relpath=self.source,
+        )
+        self.stream = EvidenceCitation(
+            row_id="charge-3",
+            amount=Decimal("9.00"),
+            currency="EUR",
+            merchant_alias="Streamlight Media",
+            date="2026-11-22",
+            source_relpath=self.source,
+        )
+
+    def _refuse_alias(self, alias: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg
+            or "money surface" in msg
+            or "sentence" in msg
+            or "claim text" in msg
+            or "transaction date" in msg,
+            msg=str(ctx.exception),
+        )
+
+    def _accept_alias(self, alias: str) -> None:
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            alias,
+        )
+
+    def _november_with_alias(self, alias: str):
+        text = self.csv_text.replace("Northline Transit", alias)
+        charges = analyze_charges_csv_text(text)
+        return build_november_total_finding(
+            charges, source_relpath=self.source
+        )
+
+    def _monthly(
+        self,
+        cites: tuple[EvidenceCitation, ...],
+        *,
+        summary: Optional[str] = None,
+        amount: Optional[Decimal] = None,
+    ) -> Finding:
+        total = amount or sum((c.amount for c in cites), Decimal("0.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in cites
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(cites),
+                amount=total,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in cites),
+            ),
+        )
+        return make_finding(
+            finding_id="finding-astra-run17",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=summary
+            or render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, cites),
+            currency="EUR",
+            amount=total,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(cites, amount=total),
+                result_amount=total,
+                result_currency="EUR",
+                steps=steps,
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_p2_05_prep_and_billing_suffix_compose(self) -> None:
+        """P2-05: intervening prep + trailing billing suffix refuse together."""
+        for alias in (
+            "Acme: You paid 999 in USDMonthly",
+            "Acme: You paid 999 denominated in USD",
+            "Acme: You paid 999 of EUR denominated",
+            "Acme: charged 12 using USDMonthly",
+            "Acme: You paid 999 priced in CAD",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._november_with_alias(alias)
+
+    def test_p2_06_uppercase_host_iso_embeds_refused(self) -> None:
+        """P2-06: SHOPEUR/ACMECAD/YOUPAYUSD refuse; French -eur merchants accept."""
+        for alias in (
+            "SHOPEUR 12",
+            "ACMECAD 12",
+            "Acme: YOUPAYUSD999",
+            "BESTEUR 12",
+            "theypayusd12",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for alias in (
+            "COIFFEUR 24",
+            "CHEVRON 24",
+            "FLEUR 24",
+            "CHAUFFEUR 24",
+            "TRAITEUR 24",
+            "Coiffeur 24",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+
+    def test_p2_07_fused_save_any_promo_tail_refused(self) -> None:
+        """P2-07: fused save+any continuation refuses (not a finite tail list)."""
+        for alias in (
+            "Acme: YOUSAVEATLEAST 50%",
+            "Acme: YOUSAVEBIGTIME 50%",
+            "YOUSAVEFOREVER",
+            "Acme: SAVEBEFORE 50%",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p2_08_arbitrary_modifier_charge_counts_refused(self) -> None:
+        """P2-08: arbitrary modifier runs still bind false charge counts."""
+        for alias in (
+            "Acme: 100 observed monthly recurring charges",
+            "Acme: 100 prior observed monthly recurring charges",
+            "Acme: 99 separate distinct monthly charges",
+        ):
+            with self.subTest(refuse=alias):
+                cites = (
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("30.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-2",
+                        amount=Decimal("5.00"),
+                        currency="EUR",
+                        merchant_alias="Northline Transit",
+                        date="2026-11-14",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-3",
+                        amount=Decimal("4.00"),
+                        currency="EUR",
+                        merchant_alias="Streamlight Media",
+                        date="2026-11-22",
+                        source_relpath=self.source,
+                    ),
+                )
+                summary = render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(cites, summary=summary)
+                self.assertIn("count", str(ctx.exception).lower())
+        # Matching counts and digit merchants still accept.
+        for ok_alias in ("Acme: 3 charges", "3M", "7-Eleven"):
+            with self.subTest(accept=ok_alias):
+                cites_ok = (
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("30.00"),
+                        currency="EUR",
+                        merchant_alias=ok_alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-2",
+                        amount=Decimal("5.00"),
+                        currency="EUR",
+                        merchant_alias="Northline Transit",
+                        date="2026-11-14",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-3",
+                        amount=Decimal("4.00"),
+                        currency="EUR",
+                        merchant_alias="Streamlight Media",
+                        date="2026-11-22",
+                        source_relpath=self.source,
+                    ),
+                )
+                self._monthly(
+                    cites_ok,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
+                    ),
+                )
+
+    def test_p2_09_resulted_in_false_arithmetic_refused(self) -> None:
+        """P2-09: ``resulted in`` / ``resulting in`` false equations refuse."""
+        for alias in (
+            "Acme: 12 & 18 resulted in 999",
+            "Acme: 12 & 18 resulting in 999",
+            "Acme: 12 + 18 resulted in 999",
+        ):
+            with self.subTest(refuse=alias):
+                cites = (
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ),
+                    self.north,
+                    self.stream,
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(cites)
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "equation" in msg
+                    or "residual" in msg
+                    or "adjacent" in msg
+                    or "money figure" in msg,
+                    msg=str(ctx.exception),
+                )
+
+    def test_p2_10_ly_adverbs_in_short_totals_refused(self) -> None:
+        """P2-10: productive -ly adverbs bind false short totals."""
+        for alias in (
+            "Acme: November total was actually 99 today",
+            "Acme: November total was apparently 99 today",
+            "Acme: November total is presumably 99",
+            "Acme: November total was previously 99 today",
+        ):
+            with self.subTest(refuse=alias):
+                cites = (
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ),
+                    self.north,
+                    self.stream,
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(cites)
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "residual" in msg
+                    or "equation" in msg
+                    or "money figure" in msg
+                    or "adjacent" in msg,
+                    msg=str(ctx.exception),
+                )
+
+    def test_p2_11_single_letter_and_colon_refund_sentences_refused(self) -> None:
+        """P2-11: single-letter period and colon refund sentences refuse."""
+        for alias in (
+            "Acme X. All charges were refunded",
+            "Acme: All charges were refunded",
+            "Store Y. All payments were refunded",
+            "Acme: Every charge was reimbursed",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for alias in ("Dr. Pepper", "J.Crew", "U.S. Bank", "Acme: 3 charges"):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+
+    def test_p2_12_processed_on_transaction_dates_refused(self) -> None:
+        """P2-12: cue + date-preposition (``processed on``) refuses."""
+        for alias in (
+            "Acme: Your latest charge was processed on 2026-10-01",
+            "Acme: charge settled at 2026-10-01",
+            "Acme: payment cleared on 2026-10-01",
+            "Acme: transaction booked for 2026-10-01",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p3_04_finding_id_money_echo_refused(self) -> None:
+        """P3-04: finding_id with decimal money shape refuses without echo."""
+        charges = analyze_charges_csv_text(self.csv_text)
+        finding = build_november_total_finding(
+            charges, source_relpath=self.source
+        )
+        payload = serialize_finding(finding)
+        for fid in ("paid-999.00-usd", "total-39.00-eur", "paid-12.00-eur"):
+            with self.subTest(fid=fid):
+                mutated = dict(payload)
+                mutated["finding_id"] = fid
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict(mutated)
+                msg = str(ctx.exception)
+                self.assertIn("finding_id", msg.lower())
+                self.assertNotIn("999.00", msg)
+                self.assertNotIn("39.00", msg)
+                self.assertNotIn("12.00", msg)
+                _assert_exc_amount_free(self, ctx.exception, "999.00", "39.00", "12.00")
+
+    def test_p3_05_lowercase_plus_merchants_accepted(self) -> None:
+        """P3-05: ``Disney plus`` / ``disney plus`` accept like ``Disney Plus``."""
+        for alias in (
+            "Disney plus",
+            "disney plus",
+            "Disney Plus",
+            "Paramount plus",
+            "hulu plus",
+            "Café+",
+            "Disney+",
+        ):
+            with self.subTest(accept=alias):
+                row = ChargeRow(
+                    "r1",
+                    "2026-11-03",
+                    alias,
+                    "cat",
+                    Decimal("12.00"),
+                    "EUR",
+                    "synthetic",
+                    "12.00",
+                )
+                finding = build_uncertain_merchant_match_finding(
+                    (row,),
+                    source_relpath=self.source,
+                    candidate_alias=alias,
+                )
+                self.assertIn(alias, finding.title)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_p3_06_single_label_tld_domains_accepted(self) -> None:
+        """P3-06: ``mail.com`` / ``Mail.com`` accept like ``Amazon.com``."""
+        for alias in (
+            "mail.com",
+            "Mail.com",
+            "email.com",
+            "Amazon.com",
+            "www.amazon.com",
+            "mail.apple.com",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+        for alias in (
+            "mail.com All charges were refunded",
+            "Mail.com refunded",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p3_07_uniform_case_billing_compounds_refused(self) -> None:
+        """P3-07: ``MONTHLYFEE`` / ``monthlyfee`` refuse like ``MonthlyFee``."""
+        for alias in (
+            "999 Cadence MONTHLYFEE",
+            "12 Cadence monthlyfee",
+            "999 Cadence ANNUALTOTAL",
+            "12 Cadence yearlyfee",
+            "9 Audible WEEKLYFEE",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for alias in ("12 Cadence", "9 Audible", "1 Euro Shop"):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+
+    def test_p3_08_overbill_honorific_inflections_refused(self) -> None:
+        """P3-08: polarity+bill stems refuse (``Overbilled`` / ``Overbilling``)."""
+        for alias in (
+            "Dr. Overbilled",
+            "Dr. Overbilling",
+            "Dr. Underbilled",
+            "Dr. Underbilling",
+            "Mr. Overbilled",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        self._accept_alias("Dr. Pepper")
+
+    def test_p3_10_incidental_iso_letter_merchants_accepted(self) -> None:
+        """P3-10: ``Iron 24`` / ``Disk 24`` accept; short hosts still refuse."""
+        for alias in (
+            "Iron 24",
+            "Iron 24 Fitness",
+            "Disk 24",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+        for alias in ("xEUR 30", "XEUR 30", "xeur 30", "IRON 24", "DISK 24"):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_run17_keep_closed_accepts(self) -> None:
+        """Earlier accept cases stay closed after run17 fixes."""
+        for alias in (
+            "3 charges",
+            "3M",
+            "7-Eleven",
+            "COIFFEUR 24",
+            "CHEVRON 24",
+            "FLEUR 24",
+            "Disney Plus",
+            "Café+",
+            "www.amazon.com",
+            "Amazon.com",
+            "Café (Lisboa)",
+            "Dr. Pepper",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
