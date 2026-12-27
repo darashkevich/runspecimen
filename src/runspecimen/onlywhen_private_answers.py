@@ -25,6 +25,7 @@ echo rejected free-text values (merchant / email / path).
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import unicodedata
@@ -155,6 +156,11 @@ _IBAN_STANDALONE_RE = re.compile(
     r"(?<![A-Z0-9])([A-Z]{2}\d{2}[A-Z0-9]{11,30})(?![A-Z0-9])",
     re.IGNORECASE,
 )
+# Ordinary calendar years glued into prose must not become false IBANs after
+# separator fold (``In 2026, …`` / ``My 2026 recurring…``).
+_CALENDAR_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+# Trailing sentence punctuation that can defeat the email TLD boundary.
+_EMAIL_TRAILING_SENTENCE_PUNCT_RE = re.compile(r"[.,;:!?]+(?=\s|$)|[.,;:!?]+$")
 # Defence-in-depth for free-text envelope fields (preview_id / query / …).
 _EMAIL_RE = re.compile(
     r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![A-Z0-9._%+-])",
@@ -197,11 +203,18 @@ _RECURRING_PURCHASE_CATEGORIES = frozenset(
 CLOUD_ALLOWED_QUERIES = frozenset({DEFAULT_RECURRING_QUERY})
 # ASCII digits only — Unicode / full-width digits must not fullmatch.
 CLOUD_PERIOD_LABEL_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
-# Opaque cloud preview ids only (generated / allowlisted shape); refuse
-# merchant names, paths, and other free text on cloud intent + disclosure.
-CLOUD_PREVIEW_ID_RE = re.compile(r"^pa-[a-z0-9]+(?:-[a-z0-9]+)*$")
+# Opaque cloud preview ids only: allowlisted handoff id, or ``pa-<hex>``.
+# Hyphenated dictionary words (``pa-cafe-alba``, ``pa-alba``) are refused so
+# merchant-derived tokens cannot reach serialized cloud previews / disclosures.
+CLOUD_PREVIEW_ID_RE = re.compile(r"^pa-[a-f0-9]{8,64}$")
 CLOUD_ALLOWED_PREVIEW_IDS = frozenset({DEFAULT_NOVEMBER_PREVIEW_ID})
 DEFAULT_CLOUD_DESTINATION_LABEL = "Example Cloud Model"
+# Private Answers finding ids are opaque ``finding-…`` refs (OW-M1-05 path-safe
+# plus required prefix) so bare merchant tokens like ``alba`` cannot serialize.
+_PRIVATE_ANSWERS_FINDING_ID_RE = re.compile(
+    r"^finding-[a-z0-9][a-z0-9._-]{0,55}$"
+)
+_MERCHANT_TOKEN_RE = re.compile(r"[a-z0-9]{3,}", re.IGNORECASE)
 # Closed destination labels for cloud intent (no merchant/email free text).
 CLOUD_ALLOWED_DESTINATION_LABELS = frozenset(
     {
@@ -491,24 +504,40 @@ def _normalize_for_account_scan(text: str) -> str:
     return "".join(out)
 
 
+def _email_scan_text(text: str) -> str:
+    """Strip trailing sentence punctuation that can defeat the email TLD check."""
+    return _EMAIL_TRAILING_SENTENCE_PUNCT_RE.sub("", text)
+
+
 def text_looks_like_account_identifier(text: str) -> bool:
     """Defence-in-depth account-id detector (typed fields are the primary gate)."""
     if not isinstance(text, str) or not text:
         return False
-    if _EMAIL_RE.search(text):
+    if _EMAIL_RE.search(text) or _EMAIL_RE.search(_email_scan_text(text)):
         return True
     normalized = _normalize_for_account_scan(text)
     # Drop separators; refuse any run of 8+ digits (letters may remain).
     no_seps = normalized.replace("-", "")
     if re.search(r"\d{8,}", no_seps):
         return True
-    if _IBAN_LABELED_RE.search(no_seps) or _IBAN_STANDALONE_RE.search(no_seps):
+    # Labeled IBAN after separator fold (``Show IBAN RO77…``).
+    if _IBAN_LABELED_RE.search(no_seps):
+        return True
+    # Standalone IBAN with separator boundaries preserved so prose like
+    # ``Show RO77AAAA…`` still matches (``Show-`` bounds the body) while
+    # year queries do not glue into a false IBAN on this form.
+    if _IBAN_STANDALONE_RE.search(normalized):
+        return True
+    # Spaced IBANs need the compacted form; strip ordinary 19xx/20xx years so
+    # ``In 2026, what did I spend?`` / ``My 2026 recurring charges`` stay clean.
+    year_stripped = _CALENDAR_YEAR_RE.sub("", no_seps)
+    if year_stripped and _IBAN_STANDALONE_RE.search(year_stripped):
         return True
     return False
 
 
 def _require_cloud_preview_id(preview_id: str, *, label: str = "preview_id") -> str:
-    """Cloud preview_id must be opaque (allowlisted or ``pa-…`` closed form)."""
+    """Cloud preview_id must be opaque (allowlisted or ``pa-<hex>``)."""
     value = _require_str(preview_id, label)
     if value in CLOUD_ALLOWED_PREVIEW_IDS:
         return value
@@ -519,21 +548,67 @@ def _require_cloud_preview_id(preview_id: str, *, label: str = "preview_id") -> 
     return value
 
 
+def _merchant_alias_tokens(alias: str) -> frozenset[str]:
+    """NFKC/casefold alphanumeric tokens (≥3 chars) from a merchant alias."""
+    if not isinstance(alias, str) or not alias:
+        return frozenset()
+    text = unicodedata.normalize("NFKC", alias).casefold()
+    return frozenset(_MERCHANT_TOKEN_RE.findall(text))
+
+
+def _finding_id_embeds_merchant_token(
+    finding_id: str, merchant_tokens: frozenset[str]
+) -> bool:
+    """True when finding_id (or a segment) equals a raw merchant token."""
+    if not merchant_tokens or not isinstance(finding_id, str) or not finding_id:
+        return False
+    fid = finding_id.casefold()
+    segments: set[str] = {fid}
+    segments.update(part for part in re.split(r"[._-]+", fid) if part)
+    if fid.startswith("finding-"):
+        suffix = fid[len("finding-") :]
+        if suffix:
+            segments.add(suffix)
+            segments.update(part for part in re.split(r"[._-]+", suffix) if part)
+    return bool(merchant_tokens.intersection(segments))
+
+
+def _assert_finding_id_not_merchant_derived(
+    finding_id: str,
+    merchant_tokens: frozenset[str],
+    *,
+    label: str = "finding_id",
+) -> None:
+    if _finding_id_embeds_merchant_token(finding_id, merchant_tokens):
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must not embed merchant tokens; value refused"
+        )
+
+
 def _require_private_answers_finding_id(
     obj: Any, label: str = "finding_id"
 ) -> str:
-    """Path-safe finding id via findings gate; never echo rejected values."""
+    """Opaque path-safe finding id; never echo rejected values.
+
+    Requires the OW-M1-05 path-safe gate plus a ``finding-`` prefix so bare
+    merchant tokens (e.g. ``alba``) cannot serialize on the preview wire.
+    """
     failed = False
+    value: Optional[str] = None
     try:
-        return _require_finding_id(obj, label)
+        value = _require_finding_id(obj, label)
     except OnlyWhenFindingError:
         # Capture only; findings messages interpolate the rejected id.
         failed = True
-    if failed:
+    if failed or value is None:
         raise OnlyWhenPrivateAnswersError(
             f"{label} must be a path-safe finding id; value refused"
         )
-    raise AssertionError("unreachable")  # pragma: no cover
+    if _PRIVATE_ANSWERS_FINDING_ID_RE.fullmatch(value) is None:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must be an opaque finding id; value refused"
+        )
+    return value
 
 
 def _assert_finding_not_cloud_bound(
@@ -892,6 +967,14 @@ class PrivateAnswerPreview:
                     "value refused"
                 )
             resolved_finding_id = attached_id
+            evidence_tokens: set[str] = set()
+            for cite in self.finding.evidence:
+                evidence_tokens |= _merchant_alias_tokens(cite.merchant_alias)
+            _assert_finding_id_not_merchant_derived(
+                resolved_finding_id,
+                frozenset(evidence_tokens),
+                label="finding.finding_id",
+            )
         elif resolved_finding_id is not None:
             resolved_finding_id = _require_private_answers_finding_id(
                 resolved_finding_id, "finding_id"
@@ -1238,24 +1321,62 @@ def _category_is_unrelated_purchase(category: str) -> bool:
     return False
 
 
+def _normalized_text_has_unrelated_signal(text: str) -> bool:
+    """True when normalized free text embeds an unrelated-purchase token.
+
+    Used for charge ``note`` fields (e.g. ``one-off birthday dinner`` on a
+    dining row) so category allowlisting alone cannot disclose one-offs.
+    """
+    key = _normalize_category_token(text)
+    if not key:
+        return False
+    if key in _UNRELATED_PURCHASE_CATEGORIES:
+        return True
+    padded = f"-{key}-"
+    for token in _UNRELATED_PURCHASE_CATEGORIES:
+        if f"-{token}-" in padded:
+            return True
+    return False
+
+
+def _row_is_unrelated_purchase(row: ChargeRow) -> bool:
+    """True when the charge must stay local (category and/or note signals)."""
+    if _category_is_unrelated_purchase(row.category):
+        return True
+    if isinstance(row.note, str) and row.note.strip():
+        if _normalized_text_has_unrelated_signal(row.note):
+            return True
+    return False
+
+
 def _filter_rows_for_period_label(
     rows: Sequence[ChargeRow], period_label: str
 ) -> tuple[ChargeRow, ...]:
-    """When period_label is YYYY-MM, keep only rows dated in that month.
+    """When period_label is YYYY-MM, keep only rows with a real date in that month.
 
-    Out-of-period rows stay local as ``unrelated_purchases`` (not disclosed).
-    Free-text local period labels do not filter (account-scanned only).
+    Invalid calendar dates (e.g. ``2026-11-31``) and out-of-period rows stay
+    local as ``unrelated_purchases`` (not disclosed). Free-text local period
+    labels do not filter (account-scanned only).
     """
     if CLOUD_PERIOD_LABEL_RE.fullmatch(period_label) is None:
         return tuple(rows)
-    prefix = period_label + "-"
+    try:
+        period_year = int(period_label[0:4])
+        period_month = int(period_label[5:7])
+    except ValueError:
+        return tuple(rows)
     kept: list[ChargeRow] = []
     for row in rows:
         if not isinstance(row, ChargeRow):
             raise OnlyWhenPrivateAnswersError("rows must be ChargeRow values")
-        if isinstance(row.date, str) and (
-            row.date == period_label or row.date.startswith(prefix)
-        ):
+        if not isinstance(row.date, str) or not row.date:
+            continue
+        try:
+            row_date = datetime.date.fromisoformat(row.date)
+        except ValueError:
+            # Non-ISO or impossible calendar dates stay local.
+            continue
+        if row_date.year == period_year and row_date.month == period_month:
             kept.append(row)
     return tuple(kept)
 
@@ -1263,12 +1384,12 @@ def _filter_rows_for_period_label(
 def _filter_unrelated_purchase_rows(
     rows: Sequence[ChargeRow],
 ) -> tuple[ChargeRow, ...]:
-    """Drop one-off / gift categories so they stay local (not Monthly items)."""
+    """Drop one-off / gift / note-marked purchases so they stay local."""
     kept: list[ChargeRow] = []
     for row in rows:
         if not isinstance(row, ChargeRow):
             raise OnlyWhenPrivateAnswersError("rows must be ChargeRow values")
-        if _category_is_unrelated_purchase(row.category):
+        if _row_is_unrelated_purchase(row):
             continue
         kept.append(row)
     return tuple(kept)
@@ -1282,13 +1403,18 @@ def minimize_charge_rows(
     """Build allowlisted disclosure items with stable Merchant A/B/C aliases.
 
     Aliases bind to merchant identity (NFKC + casefold), not row position, so
-    a second row for the same merchant reuses the same alias.
+    a second row for the same merchant reuses the same alias. Unrelated /
+    one-off purchases (category denylist, non-allowlisted categories, or
+    note signals such as ``one-off birthday dinner``) are excluded here — not
+    only in preview builders — so direct callers cannot disclose them as
+    Monthly items.
     """
     if not isinstance(rows, (list, tuple)):
         raise OnlyWhenPrivateAnswersError("rows must be a sequence of ChargeRow")
     if len(rows) > _MAX_ITEMS:
         raise OnlyWhenPrivateAnswersError(f"rows exceeds max length {_MAX_ITEMS}")
     period = _require_period_kind(period_kind, "period_kind")
+    rows = _filter_unrelated_purchase_rows(rows)
     alias_by_merchant: dict[str, str] = {}
     next_index = 0
     items: list[MinimizedDisclosureItem] = []
@@ -1329,17 +1455,25 @@ def build_local_preview(
     allowed on the preview object only as disclosure intent; transmission
     still requires ``build_cloud_disclosure`` and never sets ``transmitted``.
 
-    When ``period_label`` is ``YYYY-MM``, only charge rows dated in that month
-    are disclosed. One-off / gift categories stay local under
-    ``unrelated_purchases`` even when dated in-month.
+    When ``period_label`` is ``YYYY-MM``, only charge rows with a real calendar
+    date in that month are disclosed. One-off / gift categories and notes that
+    signal unrelated purchases (e.g. ``one-off birthday dinner``) stay local
+    under ``unrelated_purchases`` even when dated in-month.
     """
     if isinstance(rows, ChargesAnalysis):
-        charge_rows: Sequence[ChargeRow] = rows.rows
+        source_rows: Sequence[ChargeRow] = rows.rows
     else:
-        charge_rows = rows
+        source_rows = rows
+    if not isinstance(source_rows, (list, tuple)):
+        raise OnlyWhenPrivateAnswersError("rows must be a sequence of ChargeRow")
+    merchant_tokens: set[str] = set()
+    for source_row in source_rows:
+        if not isinstance(source_row, ChargeRow):
+            raise OnlyWhenPrivateAnswersError("rows must be ChargeRow values")
+        merchant_tokens |= _merchant_alias_tokens(source_row.merchant_alias)
     period = _require_str(period_label, "period_label")
-    charge_rows = _filter_rows_for_period_label(charge_rows, period)
-    charge_rows = _filter_unrelated_purchase_rows(charge_rows)
+    charge_rows = _filter_rows_for_period_label(source_rows, period)
+    # minimize_charge_rows also filters unrelated rows (public API contract).
     items = minimize_charge_rows(charge_rows, period_kind=period_kind)
     disclosed_fields = tuple(sorted(DISCLOSABLE_ITEM_FIELDS))
     if isinstance(kept_local, tuple):
@@ -1361,6 +1495,18 @@ def build_local_preview(
     finding_id_for_cloud = (
         None if finding is None else finding.finding_id
     )
+    if finding is not None:
+        # Opaque ``finding-…`` shape first; then refuse merchant-token embeds.
+        _require_private_answers_finding_id(
+            finding.finding_id, "finding.finding_id"
+        )
+        for cite in finding.evidence:
+            merchant_tokens |= _merchant_alias_tokens(cite.merchant_alias)
+        _assert_finding_id_not_merchant_derived(
+            finding.finding_id,
+            frozenset(merchant_tokens),
+            label="finding.finding_id",
+        )
     _assert_finding_not_cloud_bound(
         finding=finding,
         finding_id=finding_id_for_cloud,

@@ -785,7 +785,7 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         # Construction with full disclosed_fields satisfies the gate.
         preview = build_local_preview(
             charges,
-            preview_id="pa-cloud-ok",
+            preview_id="pa-a1b2c3d4",
             period_label="2026-11",
             query=DEFAULT_RECURRING_QUERY,
             model_destination=dest,
@@ -796,7 +796,7 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             build_local_preview(
                 charges,
-                preview_id="pa-cloud-pan-label",
+                preview_id="pa-a1b2c3d4",
                 period_label="2026-11",
                 model_destination=ModelDestination(
                     kind="cloud",
@@ -812,7 +812,7 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             build_local_preview(
                 charges,
-                preview_id="pa-cloud-query",
+                preview_id="pa-a1b2c3d4",
                 period_label="2026-11",
                 query=merchant_query,
                 model_destination=dest,
@@ -825,7 +825,7 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
             build_local_preview(
                 charges,
-                preview_id="pa-cloud-period",
+                preview_id="pa-a1b2c3d4",
                 period_label=free_period,
                 query=DEFAULT_RECURRING_QUERY,
                 model_destination=dest,
@@ -869,7 +869,7 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             build_local_preview(
                 charges,
-                preview_id="pa-cloud-unicode-period",
+                preview_id="pa-a1b2c3d4",
                 period_label=arabic_indic,
                 query=DEFAULT_RECURRING_QUERY,
                 model_destination=dest,
@@ -885,7 +885,7 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             build_local_preview(
                 charges,
-                preview_id="pa-cloud-merchant-label",
+                preview_id="pa-a1b2c3d4",
                 period_label="2026-11",
                 query=DEFAULT_RECURRING_QUERY,
                 model_destination=ModelDestination(
@@ -1091,7 +1091,7 @@ class PrivateAnswersCloudDisclosureTests(unittest.TestCase):
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             build_local_preview(
                 charges,
-                preview_id="pa-cloud-finding",
+                preview_id="pa-a1b2c3d4",
                 period_label="2026-11",
                 model_destination=ModelDestination(
                     kind="cloud", label="Example Cloud Model"
@@ -1205,23 +1205,36 @@ class PrivateAnswersAstraQaRegressionTests(unittest.TestCase):
         gift = ChargeRow(
             row_id="charge-gift",
             date="2026-11-24",
-            merchant_alias="Merchant D",
+            merchant_alias="Gift shop",
             category="one-off",
             amount=Decimal("87.00"),
             currency="EUR",
             note="",
             raw_amount="87.00",
         )
-        mixed = list(charges.rows) + [gift]
+        # Out-of-month recurring-category row: period filter must drop it.
+        december_sub = ChargeRow(
+            row_id="charge-dec-sub",
+            date="2026-12-01",
+            merchant_alias="Winter Stream",
+            category="subscriptions",
+            amount=Decimal("42.00"),
+            currency="EUR",
+            note="",
+            raw_amount="42.00",
+        )
+        mixed = list(charges.rows) + [gift, december_sub]
         preview = build_november_recurring_preview(mixed)
         self.assertEqual(len(preview.items), 3)
         amounts = [item.amount for item in preview.items]
         self.assertNotIn(Decimal("87.00"), amounts)
+        self.assertNotIn(Decimal("42.00"), amounts)
         self.assertIn("unrelated_purchases", preview.kept_local)
         blob = json.dumps(preview.to_dict())
         self.assertNotIn("87.00", blob)
-        self.assertNotIn("Merchant D", blob)
+        self.assertNotIn("42.00", blob)
         self.assertNotIn("Gift shop", blob)
+        self.assertNotIn("Winter Stream", blob)
 
     def test_p3_merchant_aliases_stable_by_identity(self) -> None:
         charges = _november_charges()
@@ -1403,7 +1416,12 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
         charges = _november_charges()
         dest = ModelDestination(kind="cloud", label="Example Cloud Model")
         fields = sorted(DISCLOSABLE_ITEM_FIELDS)
-        for free_id in ("Cafe Alba", "statements/november-charges.csv"):
+        for free_id in (
+            "Cafe Alba",
+            "statements/november-charges.csv",
+            "pa-cafe-alba",
+            "pa-alba",
+        ):
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
                 build_local_preview(
                     charges,
@@ -1416,6 +1434,8 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
             self.assertIn("opaque cloud preview id", msg)
             self.assertNotIn("Cafe Alba", msg)
             self.assertNotIn("november-charges", msg)
+            self.assertNotIn("cafe-alba", msg)
+            self.assertNotIn("pa-alba", msg)
         # Opaque id: both preview and disclosure serialize cleanly.
         preview = build_local_preview(
             charges,
@@ -1481,17 +1501,25 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
             build_november_recurring_preview(charges, finding=bad_finding)
 
     def test_p3_ordinary_year_query_not_iban_false_positive(self) -> None:
-        query = "What are my 2026 recurring charges?"
-        self.assertFalse(text_looks_like_account_identifier(query))
-        preview = build_local_preview(
-            _november_charges(),
-            preview_id="pa-year-query",
-            period_label="2026",
-            query=query,
+        queries = (
+            "What are my 2026 recurring charges?",
+            "In 2026, what did I spend?",
+            "My 2026 recurring charges",
         )
-        self.assertEqual(preview.query, query)
-        blob = json.dumps(preview.to_dict())
-        self.assertIn("2026 recurring", blob)
+        for query in queries:
+            self.assertFalse(
+                text_looks_like_account_identifier(query),
+                msg=repr(query),
+            )
+            preview = build_local_preview(
+                _november_charges(),
+                preview_id="pa-year-query",
+                period_label="2026",
+                query=query,
+            )
+            self.assertEqual(preview.query, query)
+            blob = json.dumps(preview.to_dict())
+            self.assertIn("2026", blob)
 
     def test_p3_omitted_optional_keys_fail_closed(self) -> None:
         raw = _base_preview_dict()
@@ -1510,6 +1538,205 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
         wire = restored.to_dict()
         self.assertIsNone(wire["model_destination"])
         self.assertIsNone(wire["finding"])
+
+
+class PrivateAnswersAstraQa8FindingsTests(unittest.TestCase):
+    """Codex Astra QA closures: 5 P2 + 3 P3 on OW-M1-10 tip."""
+
+    def test_p2_1_dining_one_off_note_and_minimize_exclude_unrelated(self) -> None:
+        """Dining/transit rows with one-off notes stay local; minimize filters too."""
+        charges = _november_charges()
+        party = ChargeRow(
+            row_id="charge-party",
+            date="2026-11-24",
+            merchant_alias="Party Cafe",
+            category="dining",
+            amount=Decimal("87.00"),
+            currency="EUR",
+            note="one-off birthday dinner",
+            raw_amount="87.00",
+        )
+        gift = ChargeRow(
+            row_id="charge-gift-direct",
+            date="2026-11-24",
+            merchant_alias="Gift shop",
+            category="one-off",
+            amount=Decimal("55.00"),
+            currency="EUR",
+            note="",
+            raw_amount="55.00",
+        )
+        # Public minimize API must not classify unrelated rows as Monthly.
+        self.assertEqual(minimize_charge_rows([party, gift]), ())
+        mixed = list(charges.rows) + [party, gift]
+        local = build_november_recurring_preview(mixed)
+        self.assertEqual(len(local.items), 3)
+        self.assertNotIn(Decimal("87.00"), [i.amount for i in local.items])
+        self.assertIn("unrelated_purchases", local.kept_local)
+        local_blob = json.dumps(local.to_dict())
+        self.assertNotIn("87.00", local_blob)
+        self.assertNotIn("Party Cafe", local_blob)
+        self.assertNotIn("Gift shop", local_blob)
+
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        cloud = build_local_preview(
+            mixed,
+            preview_id="pa-november-recurring-2026",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
+        self.assertEqual(len(cloud.items), 3)
+        cloud_blob = json.dumps(cloud.to_dict())
+        self.assertNotIn("87.00", cloud_blob)
+        self.assertNotIn("Party Cafe", cloud_blob)
+
+    def test_p2_2_cloud_preview_id_refuses_merchant_derived_tokens(self) -> None:
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        for bad_id in ("pa-cafe-alba", "pa-alba"):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                build_local_preview(
+                    charges,
+                    preview_id=bad_id,
+                    period_label="2026-11",
+                    query=DEFAULT_RECURRING_QUERY,
+                    model_destination=dest,
+                )
+            msg = str(ctx.exception)
+            self.assertIn("opaque cloud preview id", msg)
+            self.assertNotIn("cafe", msg.casefold())
+            self.assertNotIn("alba", msg.casefold())
+        ok = build_local_preview(
+            charges,
+            preview_id="pa-deadbeef",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
+        disclosure = build_cloud_disclosure(
+            ok,
+            destination=dest,
+            disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
+        )
+        for blob in (json.dumps(ok.to_dict()), json.dumps(disclosure.to_dict())):
+            self.assertIn("pa-deadbeef", blob)
+            self.assertNotIn("Cafe Alba", blob)
+
+    def test_p2_3_standalone_iban_in_ordinary_prose_refused(self) -> None:
+        prose = "Show RO77AAAAAB12CD34EF56GH78"
+        self.assertTrue(text_looks_like_account_identifier(prose))
+        charges = _november_charges()
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-iban-prose",
+                period_label="2026-11",
+                query=prose,
+            )
+        self.assertNotIn("RO77", str(ctx.exception))
+        payload = build_november_recurring_preview(charges).to_dict()
+        payload["query"] = prose
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(payload)
+
+    def test_p2_4_trailing_sentence_punct_still_detects_email(self) -> None:
+        bare = "Show charges for user@example.org"
+        dotted = "Show charges for user@example.org."
+        self.assertTrue(text_looks_like_account_identifier(bare))
+        self.assertTrue(text_looks_like_account_identifier(dotted))
+        charges = _november_charges()
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-email-punct",
+                period_label="2026-11",
+                query=dotted,
+            )
+        self.assertNotIn("user@example.org", str(ctx.exception))
+        ok = build_november_recurring_preview(charges).to_dict()
+        ok["query"] = dotted
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(ok)
+
+    def test_p2_5_finding_id_refuses_raw_merchant_token(self) -> None:
+        csv_text = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "alba")
+        charges = analyze_charges_csv_text(csv_text)
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        bare = dataclasses.replace(finding, finding_id="alba")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_november_recurring_preview(charges, finding=bare)
+        self.assertNotIn("alba", str(ctx.exception))
+        self.assertIn("opaque finding id", str(ctx.exception).casefold())
+
+        prefixed = dataclasses.replace(finding, finding_id="finding-alba")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            build_november_recurring_preview(charges, finding=prefixed)
+        self.assertNotIn("alba", str(ctx2.exception))
+        self.assertIn("merchant", str(ctx2.exception).casefold())
+
+        raw = _base_preview_dict()
+        raw["finding"] = {"finding_id": "alba"}
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx3:
+            preview_from_dict(raw)
+        self.assertNotIn("alba", str(ctx3.exception))
+
+    def test_p3_1_year_period_queries_do_not_false_positive(self) -> None:
+        charges = _november_charges()
+        for query in (
+            "In 2026, what did I spend?",
+            "My 2026 recurring charges",
+        ):
+            self.assertFalse(text_looks_like_account_identifier(query), msg=query)
+            preview = build_local_preview(
+                charges,
+                preview_id="pa-year-ok",
+                period_label="2026",
+                query=query,
+            )
+            self.assertEqual(preview.period_label, "2026")
+            self.assertEqual(preview.query, query)
+
+    def test_p3_2_invalid_calendar_date_excluded_from_period(self) -> None:
+        charges = _november_charges()
+        synthetic = ChargeRow(
+            row_id="charge-nov31",
+            date="2026-11-31",
+            merchant_alias="Example",
+            category="subscriptions",
+            amount=Decimal("87.00"),
+            currency="EUR",
+            note="synthetic",
+            raw_amount="87.00",
+        )
+        preview = build_november_recurring_preview(list(charges.rows) + [synthetic])
+        self.assertEqual(len(preview.items), 3)
+        self.assertNotIn(Decimal("87.00"), [i.amount for i in preview.items])
+        blob = json.dumps(preview.to_dict())
+        self.assertNotIn("87.00", blob)
+        self.assertNotIn("Example", blob)
+
+    def test_p3_3_out_of_month_subscription_excluded_from_november(self) -> None:
+        charges = _november_charges()
+        december = ChargeRow(
+            row_id="charge-dec",
+            date="2026-12-15",
+            merchant_alias="Gift shop",
+            category="subscriptions",
+            amount=Decimal("99.00"),
+            currency="EUR",
+            note="",
+            raw_amount="99.00",
+        )
+        preview = build_november_recurring_preview(list(charges.rows) + [december])
+        self.assertEqual(len(preview.items), 3)
+        self.assertNotIn(Decimal("99.00"), [i.amount for i in preview.items])
+        blob = json.dumps(preview.to_dict())
+        self.assertNotIn("99.00", blob)
+        self.assertNotIn("Gift shop", blob)
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
