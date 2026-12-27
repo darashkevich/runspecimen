@@ -10962,7 +10962,7 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
                 self._refuse_alias(alias)
 
     def test_p2_3_contradictory_charge_counts_refused(self) -> None:
-        """P2-3: zero-padded and period-modified false counts refuse."""
+        """P2-3: zero-padded and arbitrarily modified false counts refuse."""
         for alias in (
             "Acme: You made 09 charges",
             "Acme: 100 monthly charges",
@@ -10978,6 +10978,31 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "Acme: 100 distinct charges",
             "Acme: 50 additional charges",
             "Acme: 12 repeated charges",
+            # Structural: any ordinary intervening modifier binds the count
+            # (not an adjective allowlist).
+            "Acme: 100 successful charges",
+            "Acme: 100 unsuccessful charges",
+            "Acme: 100 failed charges",
+            "Acme: 100 pending charges",
+            "Acme: 100 approved charges",
+            "Acme: 100 completed charges",
+            "Acme: 100 processed charges",
+            "Acme: 100 authorized charges",
+            "Acme: 100 declined charges",
+            "Acme: 100 previous charges",
+            "Acme: 100 prior charges",
+            "Acme: 100 new charges",
+            "Acme: 100 old charges",
+            "Acme: 100 fake charges",
+            "Acme: 100 bogus charges",
+            "Acme: 100 consecutive charges",
+            "Acme: 100 semi-annual charges",
+            "Acme: 12 bogus bills",
+            "Acme: 99 prior debits",
+            "Acme: 100 fabricated entries",
+            "Acme: 99 prior payments",
+            "Acme: 100 new entries",
+            "Acme: 50 fake items",
         ):
             with self.subTest(refuse=alias):
                 cites = (
@@ -11012,40 +11037,48 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._monthly(cites, summary=summary)
                 self.assertIn("count", str(ctx.exception).lower())
-        # Matching count still accepts.
-        ok_alias = "Acme: You made 3 charges"
-        cites_ok = (
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("30.00"),
-                currency="EUR",
-                merchant_alias=ok_alias,
-                date="2026-11-03",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-2",
-                amount=Decimal("5.00"),
-                currency="EUR",
-                merchant_alias="Northline Transit",
-                date="2026-11-14",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-3",
-                amount=Decimal("4.00"),
-                currency="EUR",
-                merchant_alias="Streamlight Media",
-                date="2026-11-22",
-                source_relpath=self.source,
-            ),
-        )
-        self._monthly(
-            cites_ok,
-            summary=render_finding_summary(
-                SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
-            ),
-        )
+        # Matching counts still accept; digit-bearing merchants stay unbound.
+        for ok_alias in (
+            "Acme: You made 3 charges",
+            "Acme: 3 charges",
+            "Acme: 3 successful charges",
+            "3M",
+            "7-Eleven",
+            "Coiffeur 24",
+        ):
+            with self.subTest(accept=ok_alias):
+                cites_ok = (
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("30.00"),
+                        currency="EUR",
+                        merchant_alias=ok_alias,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-2",
+                        amount=Decimal("5.00"),
+                        currency="EUR",
+                        merchant_alias="Northline Transit",
+                        date="2026-11-14",
+                        source_relpath=self.source,
+                    ),
+                    EvidenceCitation(
+                        row_id="charge-3",
+                        amount=Decimal("4.00"),
+                        currency="EUR",
+                        merchant_alias="Streamlight Media",
+                        date="2026-11-22",
+                        source_relpath=self.source,
+                    ),
+                )
+                self._monthly(
+                    cites_ok,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
+                    ),
+                )
 
     def test_p2_4_false_arithmetic_inflections_refused(self) -> None:
         """P2-4: ``added up to`` / ``worked out to`` false equations refuse."""
@@ -11256,7 +11289,7 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
                 serialize_finding(finding)
 
     def test_p3_4_billing_token_punctuation_refused(self) -> None:
-        """P3-4: ``(Fee)`` / ``Monthly-Fee`` refuse like bare ``Fee``."""
+        """P3-4: ``(Fee)`` / ``Fee2`` / ``Monthly-Fee`` refuse like bare ``Fee``."""
         for alias in (
             "999 Cadence (Fee)",
             "12 Cadence Monthly-Fee",
@@ -11268,10 +11301,32 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "999 Cadence (T.O.T.A.L.)",
             "12 Cadence (AnnualTotal)",
             "9 Audible (Fee)",
+            # Trailing digits on alphabetic billing stems.
+            "999 Cadence Fee2",
+            "999 Cadence Fee22",
+            "999 Cadence (Fee2)",
+            "12 Cadence Fee2",
+            "999 Cadence Billing2",
+            "999 Cadence Charge2",
+            "12 Cadence (Billing22)",
+            "9 Audible Fee2",
+            "999 Cadence MonthlyFee2",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
-        for alias in ("12 Cadence", "9 Audible", "1 Euro Shop"):
+        for alias in (
+            "12 Cadence",
+            "9 Audible",
+            "1 Euro Shop",
+            "3M",
+            "7-Eleven",
+            "COIFFEUR 24",
+            "CHEVRON 24",
+            "FLEUR 24",
+            "CHAUFFEUR 24",
+            "TRAITEUR 24",
+            "Coiffeur 24",
+        ):
             with self.subTest(accept=alias):
                 self._accept_alias(alias)
 

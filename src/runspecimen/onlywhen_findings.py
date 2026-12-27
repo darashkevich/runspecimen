@@ -1731,56 +1731,21 @@ _PROSE_COUNT_NOUNS = frozenset(
         # Cited-rows / statement-row count templates.
         "row",
         "rows",
+        "entry",
+        "entries",
+        "debit",
+        "debits",
+        "bill",
+        "bills",
+        "invoice",
+        "invoices",
     }
 )
-# Optional glue words between a count digit and its count noun
-# (``13 cited statement rows`` / ``100 monthly charges`` /
-# ``100 duplicate charges`` / ``99 separate charges``).
-_COUNT_NOUN_GLUE_WORDS = frozenset(
-    {
-        "cited",
-        "statement",
-        "observed",
-        "estimated",
-        "total",
-        # Period / cadence modifiers (Codex Astra P2-3).
-        "monthly",
-        "annual",
-        "yearly",
-        "weekly",
-        "daily",
-        "quarterly",
-        "recurring",
-        "hourly",
-        # Qualitative / cardinality modifiers (Codex Astra run16 P2-3).
-        "duplicate",
-        "duplicates",
-        "duplicated",
-        "separate",
-        "separated",
-        "separately",
-        "distinct",
-        "additional",
-        "extra",
-        "multiple",
-        "repeated",
-        "repeating",
-        "individual",
-        "single",
-        "unique",
-        "concurrent",
-        "simultaneous",
-        "unauthorized",
-        "fraudulent",
-        "unexpected",
-        "identical",
-        "matching",
-        "similar",
-        "related",
-        "associated",
-        "corresponding",
-    }
-)
+# Max ordinary alphabetic / hyphenated modifiers between a count digit and
+# its count noun (``100 successful charges`` / ``13 cited statement rows`` /
+# ``100 semi-annual charges``). Not an adjective allowlist — any ordinary
+# letter word (or hyphenated compound) counts as one modifier.
+_COUNT_NOUN_MODIFIER_MAX = 2
 # D1(c)/E5: money–money safe connectors (optional articles). ``and`` is
 # list-only; ``per``/``then`` removed (E5). ``from``/``to`` need same-merchant
 # evidence for both amounts (E5). ``across`` stays for count-template prose.
@@ -2176,6 +2141,14 @@ _PROSE_CHARGE_COUNT_NOUNS = frozenset(
         "services",
         "row",
         "rows",
+        "entry",
+        "entries",
+        "debit",
+        "debits",
+        "bill",
+        "bills",
+        "invoice",
+        "invoices",
     }
 )
 # Trailing/leading dangling arithmetic markers (P3-1).
@@ -3814,30 +3787,65 @@ def _next_letter_word(text: str, start: int) -> Optional[str]:
     return text[i:j].casefold()
 
 
-def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
-    """Return the count noun after ``end``, allowing template glue words.
+def _next_count_phrase_word(text: str, start: int) -> Optional[tuple[str, int]]:
+    """Next alphabetic / hyphenated word after only whitespace from ``start``.
 
-    Allows ``13 charges`` and ``100 observed charges`` / ``13 cited statement
-    rows`` (bounded glue from ``_COUNT_NOUN_GLUE_WORDS`` before the noun).
+    Count phrases are whitespace-separated (``100 successful charges``).
+    Punctuation / digits break the phrase so clause text after a merchant
+    number (``COIFFEUR 24, but the merchant…``) cannot bind as a count claim.
+    Hyphenated modifiers (``semi-annual``) count as one word. Separator scans
+    are capped so dense digit fields stay near-linear.
+    """
+    n = len(text)
+    i = start
+    while i < n and text[i].isspace():
+        if i - start >= _PROSE_NEXT_WORD_SEP_CAP:
+            return None
+        i += 1
+    if i >= n:
+        return None
+    if text[i].isdigit() or not text[i].isalpha():
+        return None
+    j = i
+    while j < n:
+        if text[j].isalpha():
+            j += 1
+            continue
+        # Single hyphen inside a compound modifier (``semi-annual``).
+        if text[j] == "-" and j + 1 < n and text[j + 1].isalpha():
+            j += 1
+            continue
+        break
+    if j == i:
+        return None
+    return text[i:j].casefold(), j
+
+
+def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
+    """Return the count noun after ``end``, allowing 1–2 ordinary modifiers.
+
+    Recognizes ``13 charges``, ``100 successful charges``, ``13 cited statement
+    rows``, and hyphenated modifiers (``100 semi-annual charges``). Any ordinary
+    alphabetic / hyphenated word may intervene (not an adjective allowlist);
+    at most ``_COUNT_NOUN_MODIFIER_MAX`` modifiers are consumed before the noun.
+    Only whitespace may separate phrase words, so digit-bearing merchants
+    (``3M``, ``7-Eleven``, ``Coiffeur 24``) and clause text after a trailing
+    merchant number stay unbound.
     """
     pos = end
-    for _ in range(1 + len(_COUNT_NOUN_GLUE_WORDS)):
-        word = _next_letter_word(text, pos)
-        if word is None:
+    for _ in range(1 + _COUNT_NOUN_MODIFIER_MAX):
+        nxt = _next_count_phrase_word(text, pos)
+        if nxt is None:
             return None
-        match = _LETTER_WORD_RE.search(text, pos)
-        if match is None:
-            return None
+        word, word_end = nxt
         if word in _PROSE_COUNT_NOUNS:
             return word
-        if word not in _COUNT_NOUN_GLUE_WORDS:
-            return None
-        pos = match.end()
+        pos = word_end
     return None
 
 
 def _followed_by_count_noun(text: str, end: int) -> bool:
-    """True when a count noun follows ``end``, with optional template glue."""
+    """True when a count noun follows ``end``, with optional ordinary modifiers."""
     return _bound_count_noun_after(text, end) is not None
 
 
@@ -3863,10 +3871,11 @@ def _backstop_small_integer_allowed(
 
     A1: when the field contains any money figure or equation span, a bare
     1–3 digit integer outside those equation spans is admitted only when
-    followed by an allowlisted count noun (optional template glue words
-    allowed). Digits inside a validated equation span are already checked
-    by the equation pass. Fields with neither money nor equations keep the
-    prior letter-word separation behaviour for 1–2 digit runs only.
+    followed by an allowlisted count noun (optional 1–2 ordinary alphabetic
+    / hyphenated modifiers allowed). Digits inside a validated equation span
+    are already checked by the equation pass. Fields with neither money nor
+    equations keep the prior letter-word separation behaviour for 1–2 digit
+    runs only.
     """
     run = original[start:end]
     if not (1 <= len(run) <= 3):
@@ -8562,27 +8571,70 @@ def _alias_token_matches_financial_stem(folded: str, stem: str) -> bool:
     return False
 
 
-def _alias_token_is_claim_billing_financial(token: str) -> bool:
-    """True when *token* is an exact or inflected claim/billing financial word."""
+def _alias_strip_trailing_digits(token: str) -> str:
+    """Strip trailing digits from an alphabetic stem (``Fee2`` → ``Fee``).
+
+    Pure digit tokens and digit-leading fragments (``3M``, ``24``) are
+    unchanged so ordinary merchants stay intact.
+    """
+    if not token:
+        return token
+    i = len(token)
+    while i > 0 and token[i - 1].isdigit():
+        i -= 1
+    if i == 0 or i == len(token):
+        return token
+    prefix = token[:i]
+    if prefix.isalpha():
+        return prefix
+    return token
+
+
+def _alias_financial_token_candidates(token: str) -> tuple[str, ...]:
+    """Casefolded stems for claim/billing checks, including digit-stripped."""
     folded = token.casefold()
     if not folded:
-        return False
+        return ()
+    candidates = [folded]
+    stripped = _alias_strip_trailing_digits(folded)
+    if stripped != folded and stripped:
+        candidates.append(stripped)
+    # Preserve order; drop duplicates.
+    seen: set[str] = set()
+    out: list[str] = []
+    for cand in candidates:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return tuple(out)
+
+
+def _alias_folded_is_claim_billing_financial(folded: str) -> bool:
+    """True when a casefolded stem is an exact/inflected claim/billing word."""
     if folded in _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS:
         return True
     if folded in _ALIAS_FINANCIAL_IRREGULAR_FORMS:
         return True
-    # CamelCase compounds (``MonthlyFee`` / ``AnnualTotal``).
-    for part in _split_camel_case_word(token):
-        if part in _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS:
-            return True
-        if part in _ALIAS_FINANCIAL_IRREGULAR_FORMS:
-            return True
-        for stem in _ALIAS_FINANCIAL_INFLECTABLE_STEMS:
-            if _alias_token_matches_financial_stem(part, stem):
-                return True
     for stem in _ALIAS_FINANCIAL_INFLECTABLE_STEMS:
         if _alias_token_matches_financial_stem(folded, stem):
             return True
+    return False
+
+
+def _alias_token_is_claim_billing_financial(token: str) -> bool:
+    """True when *token* is an exact or inflected claim/billing financial word.
+
+    Trailing digits on alphabetic stems are stripped (``Fee2`` / ``Billing22`` /
+    ``Charge2``) so digit-suffixed billing tokens refuse like bare ``Fee``.
+    """
+    for cand in _alias_financial_token_candidates(token):
+        if _alias_folded_is_claim_billing_financial(cand):
+            return True
+    # CamelCase compounds (``MonthlyFee`` / ``AnnualTotal`` / ``MonthlyFee2``).
+    for part in _split_camel_case_word(token):
+        for cand in _alias_financial_token_candidates(part):
+            if _alias_folded_is_claim_billing_financial(cand):
+                return True
     return False
 
 
@@ -8601,10 +8653,11 @@ def _alias_collapse_dotted_initialism(text: str) -> str:
 def _alias_trailing_has_claim_billing_token(after: str) -> bool:
     """True when any token in *after* is a claim/billing keyword.
 
-    Tokenizes on punctuation / hyphens / parentheses so ``(Fee)`` and
-    ``Monthly-Fee`` refuse like bare ``Fee`` (P3-4). Also collapses dotted
-    initialisms (``(F.E.E.)`` → ``fee``) and CamelCase compounds
-    (``MonthlyFee``).
+    Tokenizes on punctuation / hyphens / parentheses so ``(Fee)`` /
+    ``(Fee2)`` and ``Monthly-Fee`` refuse like bare ``Fee`` (P3-4). Also
+    collapses dotted initialisms (``(F.E.E.)`` → ``fee``) and CamelCase
+    compounds (``MonthlyFee``), and strips trailing digits on alphabetic
+    stems (``Fee2`` / ``Billing2`` / ``Charge2``).
     """
     collapsed = _alias_collapse_dotted_initialism(after)
     for token in _ALIAS_TRAILING_TOKEN_SPLIT_RE.findall(collapsed):
