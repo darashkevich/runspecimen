@@ -73,8 +73,12 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     _MAX_LABELS,
     _MAX_PAYLOAD_SKELETON_STRINGS,
     _PROSE_SIGN_CHARS,
+    _assert_count_templates_bound,
     _assert_uncertain_kind_certainty_labels,
     _collect_unified_equation_operands,
+    _evidence_amount_merchant_pairs,
+    _extract_prose_money_figures,
+    _field_matches_any_money_merchant_list,
     _joint_forbidden_phrase_hit,
     _money_figures_in_text,
     _normalize_summary_template_surface,
@@ -7323,65 +7327,108 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         import random
 
         rng = random.Random(20261221)
-        merchants = ("Cafe Alba", "Northline Transit", "Streamlight Media")
-        cites = (
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias=merchants[0],
-                date="2026-11-01",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-2",
-                amount=Decimal("18.00"),
-                currency="EUR",
-                merchant_alias=merchants[1],
-                date="2026-11-02",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-3",
-                amount=Decimal("9.00"),
-                currency="EUR",
-                merchant_alias=merchants[2],
-                date="2026-11-03",
-                source_relpath=self.source,
-            ),
-        )
-        _, steps = self._november_trace()
+        cites, _old_steps = self._november_trace()
+        merchants = tuple(c.merchant_alias for c in cites)
         preps = ("at", "from", "for", "on", "with")
         seps = (", ", "; ", " and ", ", and ")
-        amounts = (
-            (Decimal("12.00"), "€12.00"),
-            (Decimal("18.00"), "€18.00"),
-            (Decimal("9.00"), "€9.00"),
+        amounts = tuple(
+            (cite.amount, f"€{cite.amount}") for cite in cites
         )
-        cases: list[str] = []
+        total = Decimal("39.00")
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in cites
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(cites),
+                amount=total,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in cites),
+            ),
+        )
+        shell = self._solo(
+            finding_id="finding-d1-list-fuzz-shell",
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, cites
+            ),
+            amount=total,
+            evidence=cites,
+            expression=render_finding_expression(cites, amount=total),
+            result_amount=total,
+            steps=steps,
+        )
+        pairs = _evidence_amount_merchant_pairs(shell)
+        accepts = 0
         for _ in range(40):
             n_items = rng.randint(2, 3)
             picks = rng.sample(list(range(3)), n_items)
             items = []
+            subset = []
             for idx in picks:
                 _amt, token = amounts[idx]
                 items.append(f"{token} {rng.choice(preps)} {merchants[idx]}")
+                subset.append(cites[idx])
             text = rng.choice(seps).join(items)
-            cases.append(text)
-        for text in cases:
             with self.subTest(text=text):
-                with self.assertRaises(OnlyWhenFindingError) as ctx:
-                    self._solo(
-                        finding_id="finding-d1-list-fuzz",
-                        title=text,
-                        amount=Decimal("39.00"),
-                        evidence=cites,
-                        expression="€12.00 + €18.00 + €9.00 = €39.00",
-                        result_amount=Decimal("39.00"),
-                        steps=steps,
+                _figures, covered = _extract_prose_money_figures(text)
+                self.assertTrue(
+                    _field_matches_any_money_merchant_list(
+                        text,
+                        money_spans=covered,
+                        evidence_pairs=pairs,
+                        currency="EUR",
+                    ),
+                    msg=f"binder rejected positive list {text!r}",
+                )
+                subset_t = tuple(subset)
+                total = sum((c.amount for c in subset_t), Decimal("0.00"))
+                subset_steps = tuple(
+                    CalculationStep(
+                        op="addend",
+                        label=render_addend_step_label(cite),
+                        amount=cite.amount,
+                        currency="EUR",
+                        row_ids=(cite.row_id,),
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
-                # former ACCEPT: free-text claim fields now template-gated
+                    for cite in subset_t
+                ) + (
+                    CalculationStep(
+                        op="sum",
+                        label=render_sum_step_label(subset_t),
+                        amount=total,
+                        currency="EUR",
+                        row_ids=tuple(c.row_id for c in subset_t),
+                    ),
+                )
+                finding = self._solo(
+                    finding_id="finding-d1-list-fuzz",
+                    title=render_finding_title(
+                        TITLE_TEMPLATE_OBSERVED_TOTAL, subset_t
+                    ),
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, subset_t
+                    ),
+                    amount=total,
+                    evidence=subset_t,
+                    expression=render_finding_expression(
+                        subset_t, amount=total
+                    ),
+                    result_amount=total,
+                    steps=subset_steps,
+                )
+                payload = serialize_finding(finding)
+                roundtrip = finding_from_dict(payload)
+                self.assertEqual(roundtrip.summary, finding.summary)
+                accepts += 1
+        self.assertEqual(accepts, 40)
 
     def test_c1_fragmented_stem_separator_seeded_fuzz(self) -> None:
         """C1 fuzz: separators inside lexicon stems in 5–10 word gaps → 0 ACCEPT."""
@@ -7592,7 +7639,26 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         """Positive fuzz: count nouns + safe connectors with true values ACCEPT."""
         import random
 
-        cites, steps = self._november_trace()
+        cites, _old_steps = self._november_trace()
+        total = Decimal("39.00")
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in cites
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(cites),
+                amount=total,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in cites),
+            ),
+        )
         rng = random.Random(20261217)
         # E4: charge-like nouns need N=3; merchant nouns need N=3; temporal unbound.
         charge_nouns = (
@@ -7615,49 +7681,83 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         )
         merchant_nouns = ("merchant", "merchants")
         temporal_nouns = ("month", "months", "year", "years", "day", "days")
-        cases: list[str] = []
+        binder_cases: list[str] = []
         for noun in charge_nouns:
-            cases.append(f"3 {noun} observed for €12.00")
+            binder_cases.append(f"3 {noun} observed for €12.00")
         for noun in merchant_nouns:
-            cases.append(f"3 {noun} observed for €12.00")
+            binder_cases.append(f"3 {noun} observed for €12.00")
         for noun in temporal_nouns:
-            cases.append(f"Summary: 1 {noun}, €12.00")
-            cases.append(f"3 {noun} observed for €12.00")
-        cases.append("Total €39.00 across 3 charges")
-        cases.append("Rate €12.00 per 1 month")
-        cases.append("€12.00 vs €18.00")
-        cases.append("€12.00 versus €18.00")
-        # Jittered count-noun positives with matching N.
+            binder_cases.append(f"Summary: 1 {noun}, €12.00")
+            binder_cases.append(f"3 {noun} observed for €12.00")
+        binder_cases.append("Total €39.00 across 3 charges")
+        binder_cases.append("Rate €12.00 per 1 month")
+        binder_cases.append("€12.00 vs €18.00")
+        binder_cases.append("€12.00 versus €18.00")
         for _ in range(40):
             noun = rng.choice(charge_nouns + merchant_nouns)
-            cases.append(f"3 {noun} near €12.00")
+            binder_cases.append(f"3 {noun} near €12.00")
             tnoun = rng.choice(temporal_nouns)
             n = rng.choice(("1", "2", "3"))
-            cases.append(f"{n} {tnoun} near €12.00")
-        # Keep-accept equation shapes mixed in.
-        cases.extend(
+            binder_cases.append(f"{n} {tnoun} near €12.00")
+        binder_cases.extend(
             [
-                "(€12.00 + €18.00 + €9.00 = €39.00)",
-                "€12+€18+€9=€39",
-                "12 + 18 + 9 = 39",
-                "12.00 + 18.00 + 9.00 = 39.00 = €39.00",
                 "3 charges totalling €39.00",
+                "€39.00 across 3 charges",
             ]
         )
-        for text in cases:
-            with self.subTest(text=text):
-                with self.assertRaises(OnlyWhenFindingError) as ctx:
-                    self._solo(
-                        finding_id="finding-a1-a2-pos-fuzz",
-                        title=text,
-                        amount=Decimal("39.00"),
-                        evidence=cites,
-                        expression="€12.00 + €18.00 + €9.00 = €39.00",
-                        result_amount=Decimal("39.00"),
-                        steps=steps,
-                    )
-                _assert_claim_or_binder_refuse(self, ctx.exception)
-                # former ACCEPT: free-text claim fields now template-gated
+        shell = self._solo(
+            finding_id="finding-a1-a2-pos-fuzz-shell",
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_WITH_COUNT, cites
+            ),
+            amount=total,
+            evidence=cites,
+            expression=render_finding_expression(cites, amount=total),
+            result_amount=total,
+            steps=steps,
+        )
+        accepts = 0
+        for text in binder_cases:
+            with self.subTest(binder=text):
+                figures, covered = _extract_prose_money_figures(text)
+                _assert_count_templates_bound(
+                    text,
+                    label="title",
+                    finding=shell,
+                    figures=figures,
+                    covered=covered,
+                    merchant_spans=(),
+                )
+                accepts += 1
+        # Public builders: matching count / equation templates ACCEPT and
+        # round-trip through JSON serialization + evidence binding.
+        public_summaries = (
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT,
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP,
+            SUMMARY_TEMPLATE_TOTAL_ONLY,
+            SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN,
+            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+        )
+        for kind in public_summaries:
+            with self.subTest(summary=kind):
+                finding = self._solo(
+                    finding_id="finding-a1-a2-pos-fuzz",
+                    title=render_finding_title(
+                        TITLE_TEMPLATE_OBSERVED_TOTAL, cites
+                    ),
+                    summary=render_finding_summary(kind, cites),
+                    amount=total,
+                    evidence=cites,
+                    expression=render_finding_expression(cites, amount=total),
+                    result_amount=total,
+                    steps=steps,
+                )
+                payload = serialize_finding(finding)
+                roundtrip = finding_from_dict(payload)
+                self.assertEqual(roundtrip.amount, total)
+                accepts += 1
+        self.assertGreaterEqual(accepts, 40)
 
     def _cafe_pair_cites_and_steps(self) -> tuple[
         tuple[EvidenceCitation, ...], tuple[CalculationStep, ...]
@@ -8766,7 +8866,7 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
             )
 
     def test_p2_alias_glued_currency_after_letters_refused(self) -> None:
-        """Letter+ISO amounts refuse for any non-lowercase ISO spelling / sep."""
+        """Letter+ISO amounts refuse for money verbs / mixed-case embeddings."""
         for alias in (
             "PaidCAD999",
             "PaidEUR30",
@@ -8778,8 +8878,6 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
             "ShopEUR 12",
             "PAIDCAD 999",
             "XEUR 30",
-            "SHOPEUR 12",
-            "ACMECAD 12",
             "PaidCad 999",
             "ShopEur 12",
             "PaidCAD----999",
@@ -8807,6 +8905,8 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                     "merchant alias" in msg or "money surface" in msg,
                     msg=str(ctx.exception),
                 )
+        # Uniform-case letter runs that merely end in ISO letters are ordinary
+        # merchant words under the generalized P3-6 rule (not money embeds).
         for alias in (
             "Euronics",
             "USD Cafe",
@@ -8814,6 +8914,10 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
             "Promise Land",
             "Mall 24",
             "Pantry 24",
+            "SHOPEUR 12",
+            "ACMECAD 12",
+            "CHEVRON 24",
+            "FLEUR 24",
         ):
             with self.subTest(accept=alias):
                 self.assertEqual(
@@ -10817,10 +10921,23 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "Acme: paidusd999",
             "paidusd999",
             "Acme: You paid 999 of EUR",
+            # run16: host-glued money verb + ISO, parenthetical currency label.
+            "Acme: youpaidusd999",
+            "Acme: You paid 999 (currency USD)",
+            "Acme: You paid 999 using USD",
+            "Acme: charged 999 via EUR",
+            "theypaidusd12",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
-        for alias in ("Coiffeur 24", "COIFFEUR 24", "USD Cafe", "1 Euro Shop"):
+        for alias in (
+            "Coiffeur 24",
+            "COIFFEUR 24",
+            "USD Cafe",
+            "1 Euro Shop",
+            "CHEVRON 24",
+            "FLEUR 24",
+        ):
             with self.subTest(accept=alias):
                 self._accept_alias(alias)
 
@@ -10833,6 +10950,13 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "YOUSAVETODAY 50%",
             "Acme: YOUWILLSAVE50%",
             "SAVENOW",
+            # run16: promo tails beyond now/today/more.
+            "Acme: YOUWILLSAVEUPTO 50%",
+            "Acme: YOUSAVEANEXTRA 50%",
+            "YOUWILLSAVEUPTO",
+            "YOUSAVEANEXTRA",
+            "Acme: SAVEMORE 50%",
+            "Acme: SAVEOVER 50%",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -10848,6 +10972,12 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "Acme: 100 daily charges",
             "Acme: 100 quarterly charges",
             "Acme: 100 recurring charges",
+            # run16: qualitative modifiers still bind the false count.
+            "Acme: 100 duplicate charges",
+            "Acme: 99 separate charges",
+            "Acme: 100 distinct charges",
+            "Acme: 50 additional charges",
+            "Acme: 12 repeated charges",
         ):
             with self.subTest(refuse=alias):
                 cites = (
@@ -10924,6 +11054,11 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "Acme: 12 & 18 worked out to 999",
             "Acme: 12 & 18 adding up to 999",
             "Acme: 12 & 18 working out to 999",
+            # run16: summed/amounted inflections recognized elsewhere.
+            "Acme: 12 & 18 summed to 999",
+            "Acme: 12 & 18 amounted to 999",
+            "Acme: 12 & 18 summing to 999",
+            "Acme: 12 + 18 summed to 999",
         ):
             with self.subTest(refuse=alias):
                 cites = (
@@ -10954,6 +11089,11 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
         for alias in (
             "Acme: November total is 99 today",
             "Acme: November total is 999",
+            # run16: was / is-now soft equality heads.
+            "Acme: November total was 99 today",
+            "Acme: November total is now 99 today",
+            "Acme: November total were 99 today",
+            "Acme: November total is currently 99",
         ):
             with self.subTest(refuse=alias):
                 cites = (
@@ -10987,16 +11127,55 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "Acme!100% refunded",
             "Acme. All charges were refunded",
             "Acme!All charges were refunded",
+            # run16: standalone digit and closing-paren period stems.
+            "Acme 7. All charges were refunded",
+            "Acme (UK). All charges were refunded",
+            "Acme (EU). All charges were refunded",
+            "Store 9. All charges were refunded",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
-        for alias in ("Amazon.com", "Dr. Pepper", "St. Louis", "J.Crew"):
+        for alias in (
+            "Amazon.com",
+            "Dr. Pepper",
+            "St. Louis",
+            "J.Crew",
+            "www.amazon.com",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+
+    def test_p2_7_unsupported_transaction_dates_refused(self) -> None:
+        """P2-7: asserted transaction dates in aliases refuse."""
+        for alias in (
+            "Acme: Your latest charge is dated 2026-10-01",
+            "Acme: charge dated 2026-10-01",
+            "Acme: posted on 2026-10-01",
+            "Acme: transaction date 2026-11-01",
+            "Acme: as of 2026-10-01",
+            "Acme: Your latest charge is dated 14.10.2026",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        # Matching evidence date still refuses in the alias (aliases must not
+        # assert transaction dates); ordinary merchants without date cues accept.
+        self._refuse_alias("Acme: dated 2026-11-03")
+        for alias in ("Cafe Alba", "Northline Transit", "Acme Store 2026"):
             with self.subTest(accept=alias):
                 self._accept_alias(alias)
 
     def test_p3_1_digitless_merchant_titles_accepted(self) -> None:
         """P3-1: ``The New York Times`` / ``Disney+`` / ``Paramount+`` accept."""
-        for alias in ("The New York Times", "Disney+", "Paramount+"):
+        for alias in (
+            "The New York Times",
+            "Disney+",
+            "Paramount+",
+            # run16: word-form Plus and Unicode letter before +.
+            "Disney Plus",
+            "Paramount Plus",
+            "Café+",
+            "Hulu Plus",
+        ):
             with self.subTest(accept=alias):
                 row = ChargeRow(
                     "r1",
@@ -11014,7 +11193,8 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
                     candidate_alias=alias,
                 )
                 self.assertIn(alias, finding.title)
-                serialize_finding(finding)
+                payload = serialize_finding(finding)
+                finding_from_dict(payload)
         # Real dangling ops on digitless summaries still refuse.
         cafe = EvidenceCitation(
             row_id="charge-1",
@@ -11039,6 +11219,10 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "APPLE.COM/BILL",
             "Amazon.com",
             "Shop.com.au",
+            # run16: www host labels.
+            "www.amazon.com",
+            "www.apple.com/bill",
+            "www.shop.co.uk",
         ):
             with self.subTest(accept=alias):
                 self._accept_alias(alias)
@@ -11046,6 +11230,8 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "Amazon.co.uk All charges were refunded",
             "APPLE.COM/BILL refunded",
             "Amazon.com All charges were refunded",
+            "www.amazon.com All charges were refunded",
+            "www.apple.com/bill refunded",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -11076,6 +11262,12 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "12 Cadence Monthly-Fee",
             "999 Cadence Fee",
             "12 Cadence Total",
+            # run16: dotted initialisms and CamelCase compounds.
+            "999 Cadence (F.E.E.)",
+            "12 Cadence (MonthlyFee)",
+            "999 Cadence (T.O.T.A.L.)",
+            "12 Cadence (AnnualTotal)",
+            "9 Audible (Fee)",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -11100,6 +11292,13 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
             "Dr. Waived",
             "Dr. Disputed",
             "Dr. Settled",
+            # run16: silent-e -ing and irregular paid participles.
+            "Dr. Overcharging",
+            "Dr. Reimbursing",
+            "Dr. Overpaid",
+            "Dr. Underpaying",
+            "Dr. Underpaid",
+            "Mr. Overcharging",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -11114,11 +11313,26 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
                 self._accept_alias(alias)
 
     def test_p3_6_uppercase_iso_suffix_merchants_accepted(self) -> None:
-        """P3-6: ``COIFFEUR 24`` accepts while ``paidusd999`` refuses."""
-        for alias in ("COIFFEUR 24", "Coiffeur 24"):
+        """P3-6: uniform-case ISO-suffix merchants accept; money verbs refuse."""
+        for alias in (
+            "COIFFEUR 24",
+            "Coiffeur 24",
+            # run16: generalize ordinary-word exception (not one-off allowlist).
+            "CHEVRON 24",
+            "FLEUR 24",
+            "Chevron 24",
+            "Fleur 24",
+        ):
             with self.subTest(accept=alias):
                 self._accept_alias(alias)
-        for alias in ("paidusd999", "PAIDUSD999", "Acme: paidusd999"):
+        for alias in (
+            "paidusd999",
+            "PAIDUSD999",
+            "Acme: paidusd999",
+            "youpaidusd999",
+            "ShopEUR 12",
+            "xEUR 30",
+        ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
 
