@@ -36,7 +36,7 @@ if str(SRC) not in sys.path:
 
 from runspecimen.approve import CONFIRM_PHRASE, latest_approval_event  # noqa: E402
 from runspecimen.certificate import CertificateError  # noqa: E402
-from runspecimen.errors import ProvenanceError  # noqa: E402
+from runspecimen.errors import PathEscapeError, ProvenanceError  # noqa: E402
 from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
@@ -61,6 +61,8 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_STATE_PROPOSED,
     ACTIVITY_STATE_VERIFIED,
     ACTIVITY_VERIFY_STATES,
+    ActivityTransition,
+    CURRENT_ACTIVITY_SCHEMA_VERSION,
     OnlyWhenActivityError,
     _recheck_live_after_under_lease,
     activity_authorized,
@@ -86,6 +88,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     PROMOTE_STARTED_EVENT,
     OnlyWhenApproveError,
     prepare_budget_approve_binding,
+    promote_authorized_budget_patch,
     run_budget_patch_after_approval,
 )
 from runspecimen.paths import run_state_dir  # noqa: E402
@@ -1407,24 +1410,32 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
             card_opened=True,
             contract_version=CV,
             contract_hash="f" * 64,
+            campaign_id=DEFAULT_CAMPAIGN_ID,
+            run_id=DEFAULT_RUN_ID,
         )
         with self.assertRaises(OnlyWhenActivityError) as ctx:
             transition_record(awaiting, mismatched)
         self.assertIn("contract_hash", str(ctx.exception).lower())
 
-        executed = activity_executed(
-            binding, promote_completed_event_hash="a" * 64
+        # Astra P3-2: legal executed→verified pair with differing completion
+        # hashes must refuse on the identity-specific check (not a generic
+        # illegal-transition for executed→executed).
+        sealed = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
         )
+        self.assertEqual(sealed.state, ACTIVITY_STATE_VERIFIED)
         other_exec = activity_executed(
             binding, promote_completed_event_hash="b" * 64
         )
         with self.assertRaises(OnlyWhenActivityError) as promote_ctx:
-            # Illegal jump executed→executed is also refused; use authorized→executed
-            # with mismatched promote hashes via a custom previous executed view.
-            transition_record(executed, other_exec)
-        self.assertRegex(
+            transition_record(other_exec, sealed)
+        self.assertIn(
+            "promote_completed_event_hash",
             str(promote_ctx.exception).lower(),
-            r"promote_completed_event_hash|illegal activity transition",
+        )
+        self.assertNotIn(
+            "illegal activity transition",
+            str(promote_ctx.exception).lower(),
         )
 
     def test_p3_2_non_string_phase_reconciles(self) -> None:
@@ -1470,6 +1481,290 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
         self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(view.needs_reconciliation)
         self.assertFalse(activity_state_is_verified(view))
+
+
+class OnlyWhenActivityAstraRun17Tests(_OnlyWhenActivityWorkspace):
+    """Regressions for Codex Astra run17 DO-NOT-SHIP findings on #136."""
+
+    def test_p2_1_postflight_before_promote_is_executing_not_unknown(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        postflight(contract_path=contract_path, workspace=self.ws)
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_EXECUTING)
+        self.assertFalse(derived.needs_reconciliation)
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        # Promote-only resume → executed must be a legal transition.
+        result = promote_authorized_budget_patch(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(result.promoted)
+        executed = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 30
+        )
+        self.assertEqual(executed.state, ACTIVITY_STATE_EXECUTED)
+        rec = transition_record(derived, executed)
+        self.assertEqual(rec.from_state, ACTIVITY_STATE_EXECUTING)
+        self.assertEqual(rec.to_state, ACTIVITY_STATE_EXECUTED)
+
+    def test_p2_2_expired_approval_is_expired_not_awaiting_auth(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        authorized = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertEqual(authorized.state, ACTIVITY_STATE_AUTHORIZED)
+        expired = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 3600
+        )
+        self.assertEqual(expired.state, ACTIVITY_STATE_EXPIRED)
+        self.assertNotEqual(expired.state, ACTIVITY_STATE_AWAITING_AUTH)
+        # authorized → expired is legal (unlike authorized → awaiting_auth).
+        rec = transition_record(authorized, expired)
+        self.assertEqual(rec.to_state, ACTIVITY_STATE_EXPIRED)
+        with self.assertRaises(OnlyWhenActivityError):
+            assert_activity_transition_allowed(
+                ACTIVITY_STATE_AUTHORIZED, ACTIVITY_STATE_AWAITING_AUTH
+            )
+        # Both proposal and approval deadlines passed still yield expired.
+        both = derive_budget_activity_state(
+            self.ws,
+            binding,
+            proposal,
+            now_unix=max(binding.expires_at_unix, proposal.expires_at_unix) + 1,
+        )
+        self.assertEqual(both.state, ACTIVITY_STATE_EXPIRED)
+
+    def test_p2_3_contract_trailing_newline_keeps_completed(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        contract_path.write_bytes(contract_path.read_bytes() + b"\n")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_AWAITING_AUTH, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_p2_3_malformed_seal_keeps_completed_without_raise(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        (self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH).write_text("{", encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+
+    def test_p2_3_malformed_contract_keeps_completed_without_raise(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        (self.ws / DEFAULT_CONTRACT_RELPATH).write_text("{", encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+
+    def test_p2_4_provenance_path_escape_overflow_reconcile(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        with patch(
+            "runspecimen.onlywhen_approve.hash_source",
+            side_effect=ProvenanceError("source roots unavailable"),
+        ):
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+
+        with patch(
+            "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+            side_effect=PathEscapeError("refusing to follow a symlink: events"),
+        ):
+            derived_pe = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(derived_pe.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(derived_pe.needs_reconciliation)
+
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            side_effect=PathEscapeError("refusing to follow a symlink: events"),
+        ):
+            with patch(
+                "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+                side_effect=PathEscapeError("refusing lock I/O"),
+            ):
+                view_pe = verify_and_seal_budget_activity(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+                )
+        self.assertTrue(view_pe.needs_reconciliation)
+
+        with patch(
+            "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+            side_effect=OverflowError("cannot convert float infinity to integer"),
+        ):
+            derived_ov = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(derived_ov.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(derived_ov.needs_reconciliation)
+
+    def test_p2_5_final_lease_io_failure_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        with patch(
+            "runspecimen.onlywhen_activity.hold_workspace_lease",
+            side_effect=PermissionError("execution.lock unreadable"),
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+        with patch(
+            "runspecimen.onlywhen_activity.hold_workspace_lease",
+            side_effect=PathEscapeError("refusing lock target I/O"),
+        ):
+            view2 = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view2.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view2.needs_reconciliation)
+
+    def test_p3_1_verified_transition_requires_all_identities(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        sealed = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(activity_state_is_verified(sealed))
+        bare_executed = ActivityView(
+            schema_version=sealed.schema_version,
+            proposal_id=sealed.proposal_id,
+            state=ACTIVITY_STATE_EXECUTED,
+            verified=False,
+            card_opened=True,
+            needs_reconciliation=False,
+            contract_version=sealed.contract_version,
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            transition_record(bare_executed, sealed)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"contract_hash|promote_completed_event_hash|campaign_id|run_id",
+        )
+        # Conflicting run_id on the previous executed view must refuse.
+        wrong_prev = ActivityView(
+            schema_version=sealed.schema_version,
+            proposal_id=sealed.proposal_id,
+            state=ACTIVITY_STATE_EXECUTED,
+            verified=False,
+            card_opened=True,
+            needs_reconciliation=False,
+            contract_version=sealed.contract_version,
+            contract_hash=sealed.contract_hash,
+            campaign_id=sealed.campaign_id,
+            run_id="other-run",
+            promote_completed_event_hash=sealed.promote_completed_event_hash,
+        )
+        with self.assertRaises(OnlyWhenActivityError) as run_ctx:
+            transition_record(wrong_prev, sealed)
+        self.assertIn("run_id", str(run_ctx.exception).lower())
+
+    def test_p3_3_transition_invariants_and_no_previous_verified(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        sealed = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            transition_record(None, sealed)
+        self.assertRegex(str(ctx.exception).lower(), r"proposed|verified")
+        with self.assertRaises(OnlyWhenActivityError):
+            ActivityTransition(
+                schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+                proposal_id=sealed.proposal_id,
+                from_state=ACTIVITY_STATE_PROPOSED,
+                to_state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                needs_reconciliation=False,
+                contract_version=sealed.contract_version,
+            )
+        with self.assertRaises(OnlyWhenActivityError):
+            ActivityTransition(
+                schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+                proposal_id=sealed.proposal_id,
+                from_state=ACTIVITY_STATE_EXECUTING,
+                to_state=ACTIVITY_STATE_OUTCOME_UNKNOWN,
+                verified=False,
+                needs_reconciliation=False,
+                contract_version=sealed.contract_version,
+            )
+
+    def test_p3_4_invalid_clock_refused_by_derive(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        for bad in (-1, True):
+            with self.assertRaises(OnlyWhenActivityError) as ctx:
+                derive_budget_activity_state(
+                    self.ws, binding, proposal, now_unix=bad  # type: ignore[arg-type]
+                )
+            self.assertIn("now_unix", str(ctx.exception).lower())
+            with self.assertRaises(OnlyWhenActivityError):
+                verify_and_seal_budget_activity(
+                    self.ws, binding, proposal, now_unix=bad  # type: ignore[arg-type]
+                )
 
 
 class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):

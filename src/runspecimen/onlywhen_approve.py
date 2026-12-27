@@ -242,6 +242,8 @@ HANDOFF_ANNUAL_BEFORE = Decimal("1200.00")
 HANDOFF_ANNUAL_AFTER = Decimal("1205.00")
 # Match onlywhen_budget._MAX_JSON_INT_DIGITS (approve / #133 JSON gates).
 _MAX_JSON_INT_DIGITS = 4300
+# Match onlywhen_budget._MAX_JSON_NESTING_DEPTH (interpreter-independent).
+_MAX_JSON_NESTING_DEPTH = 64
 
 
 class _BudgetJsonGateError(Exception):
@@ -292,17 +294,59 @@ def _json_parse_float_refuse_signed_zero(token: str) -> float:
     return float(token)
 
 
+def _assert_budget_json_nesting_within_limit(text: str) -> None:
+    """Refuse JSON whose brace/bracket container nesting exceeds the max depth.
+
+    Linear scan; characters inside JSON string literals (backslash escapes
+    included) do not affect depth. Matches onlywhen_budget nesting gate.
+    """
+    if not isinstance(text, str):
+        raise _BudgetJsonGateError("budget JSON must be a string")
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if ch == "\\\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch == "{" or ch == "[":
+            depth += 1
+            if depth > _MAX_JSON_NESTING_DEPTH:
+                raise _BudgetJsonGateError(
+                    "budget JSON parse failed: nesting too deep"
+                )
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
 def _loads_budget_json(text: str) -> Any:
     """Parse budget JSON; refuse duplicate keys and signed-zero number tokens.
 
-    Same contract as ``runspecimen.onlywhen_budget._loads_budget_json``.
+    Same contract as runspecimen.onlywhen_budget._loads_budget_json.
     """
-    return json.loads(
-        text,
-        object_pairs_hook=_object_without_duplicate_keys,
-        parse_int=_json_parse_int_refuse_signed_zero,
-        parse_float=_json_parse_float_refuse_signed_zero,
-    )
+    _assert_budget_json_nesting_within_limit(text)
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_object_without_duplicate_keys,
+            parse_int=_json_parse_int_refuse_signed_zero,
+            parse_float=_json_parse_float_refuse_signed_zero,
+        )
+    except RecursionError as exc:
+        raise _BudgetJsonGateError(
+            "budget JSON parse failed: nesting too deep"
+        ) from exc
 
 
 def _load_live_budget_input_dict(raw: bytes) -> Dict[str, Any]:

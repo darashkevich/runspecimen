@@ -216,6 +216,10 @@ _PROTECTED_BUDGET_RELPATHS: frozenset[str] = frozenset(
 _MAX_STRING_CHARS = 16 * 1024
 _MAX_CATEGORIES = 64
 _MAX_CARD_FINDINGS = 64
+# Bound JSON container nesting before json.loads so deep payloads fail closed
+# on every interpreter (CPython 3.14 accepts ~80k levels before RecursionError).
+# Legitimate budget documents are shallow (root → categories[] → category ≈ 3).
+_MAX_JSON_NESTING_DEPTH = 64
 _BUDGET_DOC_FIELDS = frozenset(
     {
         "schema",
@@ -1692,14 +1696,63 @@ def _json_parse_float_refuse_signed_zero(token: str) -> float:
     return float(token)
 
 
+def _assert_budget_json_nesting_within_limit(text: str) -> None:
+    """Refuse JSON whose ``{`` / ``[`` container nesting exceeds the max depth.
+
+    Linear scan over ``text``. Characters inside JSON string literals (with
+    standard ``\\`` / ``\"`` escapes) do not affect depth, so notes that
+    contain many ``[`` / ``{`` glyphs stay accepted.
+    """
+    if not isinstance(text, str):
+        raise OnlyWhenBudgetError("budget JSON must be a string")
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch == "{" or ch == "[":
+            depth += 1
+            if depth > _MAX_JSON_NESTING_DEPTH:
+                raise OnlyWhenBudgetError(
+                    "budget JSON parse failed: nesting too deep"
+                )
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
 def _loads_budget_json(text: str) -> Any:
-    """Parse budget JSON; refuse duplicate keys and signed-zero number tokens."""
-    return json.loads(
-        text,
-        object_pairs_hook=_object_without_duplicate_keys,
-        parse_int=_json_parse_int_refuse_signed_zero,
-        parse_float=_json_parse_float_refuse_signed_zero,
-    )
+    """Parse budget JSON; refuse duplicate keys and signed-zero number tokens.
+
+    Enforce an interpreter-independent container nesting limit before
+    ``json.loads``. Deeply nested payloads can still raise ``RecursionError``
+    from the decoder on some runtimes; map that to a typed budget error so
+    callers never see a raw traceback.
+    """
+    _assert_budget_json_nesting_within_limit(text)
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_object_without_duplicate_keys,
+            parse_int=_json_parse_int_refuse_signed_zero,
+            parse_float=_json_parse_float_refuse_signed_zero,
+        )
+    except RecursionError as exc:
+        raise OnlyWhenBudgetError(
+            "budget JSON parse failed: nesting too deep"
+        ) from exc
 
 
 def _operator_selected_evidence_bindings(proposal: Proposal) -> dict[str, str]:
@@ -2158,6 +2211,11 @@ def load_budget_document_nofollow(
         payload = _loads_budget_json(text)
     except json.JSONDecodeError as exc:
         raise OnlyWhenBudgetError(f"budget JSON parse failed: {exc}") from exc
+    except RecursionError as exc:
+        # Defense in depth if a future loader path re-raises RecursionError.
+        raise OnlyWhenBudgetError(
+            "budget JSON parse failed: nesting too deep"
+        ) from exc
     except OnlyWhenBudgetError:
         raise
     if not isinstance(payload, dict):

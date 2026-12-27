@@ -2315,6 +2315,54 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 dataclasses.replace(card, schema_version=bad)
             self.assertRegex(str(ctx.exception).lower(), r"schema_version|integer")
 
+    def test_astra_p3_deeply_nested_budget_json_typed_error(self) -> None:
+        # Codex Astra P3: deep nesting must become typed (incl. CPython 3.14
+        # which accepts 10k+ levels without RecursionError).
+        deep = '{"notes":' + "[" * 10000 + "]" * 10000 + "}"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._loads_budget_json(deep)
+        self.assertRegex(str(ctx.exception).lower(), r"nesting|parse failed")
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        rel = "docs/onlywhen/fixtures/budget/budget-nested.json"
+        target = ws / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(deep, encoding="utf-8")
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_load:
+            load_budget_document_nofollow(ws, rel)
+        self.assertRegex(
+            str(ctx_load.exception).lower(), r"nesting|parse failed|budget"
+        )
+
+    def test_budget_json_nesting_depth_boundary(self) -> None:
+        limit = budget_mod._MAX_JSON_NESTING_DEPTH
+        at_limit = "[" * limit + "]" * limit
+        over_limit = "[" * (limit + 1) + "]" * (limit + 1)
+        expected: object = []
+        for _ in range(limit - 1):
+            expected = [expected]
+        self.assertEqual(budget_mod._loads_budget_json(at_limit), expected)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._loads_budget_json(over_limit)
+        self.assertRegex(str(ctx.exception).lower(), r"nesting|parse failed")
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+
+    def test_budget_json_nesting_ignores_brackets_inside_strings(self) -> None:
+        brackets = "[" * 200 + "{" * 200 + "]" * 200 + "}" * 200
+        escaped = 'quotes \\" and \\\\ and more [[[[[ {{{{{'
+        payload = (
+            '{"schema":"onlywhen.budget.fixture.v1","currency":"EUR",'
+            '"planned_annual_total_eur":"1200.00","categories":['
+            '{"id":"subscriptions","label":"Subscriptions",'
+            '"limit_eur":"35.00"}],'
+            '"notes":"' + brackets + " " + escaped + '"}'
+        )
+        loaded = budget_mod._loads_budget_json(payload)
+        self.assertIsInstance(loaded, dict)
+        self.assertIn("[", loaded["notes"])
+        self.assertIn("{", loaded["notes"])
+
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
