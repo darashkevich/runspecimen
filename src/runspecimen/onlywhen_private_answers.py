@@ -156,11 +156,19 @@ _IBAN_STANDALONE_RE = re.compile(
     r"(?<![A-Z0-9])([A-Z]{2}\d{2}[A-Z0-9]{11,30})(?![A-Z0-9])",
     re.IGNORECASE,
 )
-# Ordinary calendar years glued into prose must not become false IBANs after
-# separator fold (``In 2026, …`` / ``My 2026 recurring…``).
+# Ordinary calendar years / year-months glued into prose must not become false
+# IBANs after separator fold (``In 2026, …`` / ``In 2026-11, …``).
+_CALENDAR_YYYYMM_RE = re.compile(r"(?:19|20)\d{2}(?:0[1-9]|1[0-2])")
 _CALENDAR_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+# IBAN body without a left boundary (spaced IBANs glued to prose after fold).
+_IBAN_BODY_RE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", re.IGNORECASE)
 # Trailing sentence punctuation that can defeat the email TLD boundary.
 _EMAIL_TRAILING_SENTENCE_PUNCT_RE = re.compile(r"[.,;:!?]+(?=\s|$)|[.,;:!?]+$")
+# Quotes / parentheses wrapping an email so trailing punct before a closer
+# (``user@example.org.”`` / ``user@example.org.)``) still surfaces.
+_EMAIL_WRAPPER_CHARS_RE = re.compile(
+    r"[\u201c\u201d\u2018\u2019\"'\(\)\[\]\{\}<>]+"
+)
 # Defence-in-depth for free-text envelope fields (preview_id / query / …).
 _EMAIL_RE = re.compile(
     r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![A-Z0-9._%+-])",
@@ -214,7 +222,12 @@ DEFAULT_CLOUD_DESTINATION_LABEL = "Example Cloud Model"
 _PRIVATE_ANSWERS_FINDING_ID_RE = re.compile(
     r"^finding-[a-z0-9][a-z0-9._-]{0,55}$"
 )
-_MERCHANT_TOKEN_RE = re.compile(r"[a-z0-9]{3,}", re.IGNORECASE)
+# Merchant tokens include short names (``bp``); length-1 noise stays out.
+_MERCHANT_TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
+# Wire finding_id whose entire suffix is a single alphabetic token looks like
+# a raw merchant name (``finding-alba`` / ``finding-bp``) — refuse without
+# needing charge-row merchant context.
+_FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE = re.compile(r"^[a-z]+$", re.IGNORECASE)
 # Closed destination labels for cloud intent (no merchant/email free text).
 CLOUD_ALLOWED_DESTINATION_LABELS = frozenset(
     {
@@ -505,13 +518,29 @@ def _normalize_for_account_scan(text: str) -> str:
 
 
 def _email_scan_text(text: str) -> str:
-    """Strip trailing sentence punctuation that can defeat the email TLD check."""
-    return _EMAIL_TRAILING_SENTENCE_PUNCT_RE.sub("", text)
+    """Normalize wrappers / trailing punct so emails still match.
+
+    Strips curly/straight quotes and parentheses so
+    ``“user@example.org.”`` / ``(contact user@example.org.)`` surface, then
+    removes trailing sentence punctuation that defeats the TLD boundary.
+    """
+    unwrapped = _EMAIL_WRAPPER_CHARS_RE.sub(" ", text)
+    return _EMAIL_TRAILING_SENTENCE_PUNCT_RE.sub("", unwrapped)
+
+
+def _strip_calendar_periods_for_iban_scan(no_seps: str) -> str:
+    """Remove YYYYMM then YYYY so year-month prose is not a false IBAN."""
+    stripped = _CALENDAR_YYYYMM_RE.sub("", no_seps)
+    return _CALENDAR_YEAR_RE.sub("", stripped)
 
 
 def text_looks_like_account_identifier(text: str) -> bool:
     """Defence-in-depth account-id detector (typed fields are the primary gate)."""
     if not isinstance(text, str) or not text:
+        return False
+    # Opaque / allowlisted cloud preview ids are hex (or handoff) shapes —
+    # never treat them as IBAN / digit-run hits (``pa-ab12cd34…``).
+    if text in CLOUD_ALLOWED_PREVIEW_IDS or CLOUD_PREVIEW_ID_RE.fullmatch(text):
         return False
     if _EMAIL_RE.search(text) or _EMAIL_RE.search(_email_scan_text(text)):
         return True
@@ -528,10 +557,14 @@ def text_looks_like_account_identifier(text: str) -> bool:
     # year queries do not glue into a false IBAN on this form.
     if _IBAN_STANDALONE_RE.search(normalized):
         return True
-    # Spaced IBANs need the compacted form; strip ordinary 19xx/20xx years so
-    # ``In 2026, what did I spend?`` / ``My 2026 recurring charges`` stay clean.
-    year_stripped = _CALENDAR_YEAR_RE.sub("", no_seps)
-    if year_stripped and _IBAN_STANDALONE_RE.search(year_stripped):
+    # Spaced / prose-glued IBANs need the compacted form; strip YYYYMM then
+    # YYYY so ``In 2026-11, …`` / ``My 2026 recurring…`` stay clean while
+    # ``Show RO77 AAAA AB12 CD34 EF56 GH78`` still matches the IBAN body.
+    year_stripped = _strip_calendar_periods_for_iban_scan(no_seps)
+    if year_stripped and (
+        _IBAN_STANDALONE_RE.search(year_stripped)
+        or _IBAN_BODY_RE.search(year_stripped)
+    ):
         return True
     return False
 
@@ -549,28 +582,68 @@ def _require_cloud_preview_id(preview_id: str, *, label: str = "preview_id") -> 
 
 
 def _merchant_alias_tokens(alias: str) -> frozenset[str]:
-    """NFKC/casefold alphanumeric tokens (≥3 chars) from a merchant alias."""
+    """NFKC/casefold alphanumeric tokens (≥2 chars) from a merchant alias."""
     if not isinstance(alias, str) or not alias:
         return frozenset()
     text = unicodedata.normalize("NFKC", alias).casefold()
     return frozenset(_MERCHANT_TOKEN_RE.findall(text))
 
 
+def _id_segments_for_merchant_compare(value: str) -> frozenset[str]:
+    """Segments of an id (full value, split parts, and prefix-stripped suffix)."""
+    if not isinstance(value, str) or not value:
+        return frozenset()
+    text = value.casefold()
+    segments: set[str] = {text}
+    segments.update(part for part in re.split(r"[._-]+", text) if part)
+    for prefix in ("finding-", "pa-"):
+        if text.startswith(prefix):
+            suffix = text[len(prefix) :]
+            if suffix:
+                segments.add(suffix)
+                segments.update(
+                    part for part in re.split(r"[._-]+", suffix) if part
+                )
+    return frozenset(segments)
+
+
+def _id_embeds_merchant_token(
+    value: str, merchant_tokens: frozenset[str]
+) -> bool:
+    """True when an id equals, segments to, or prefixes a raw merchant token.
+
+    Exact segment equality catches ``finding-alba`` / ``pa-decafcafe``. Prefix
+    match inside a segment catches ``finding-alba2026`` (token ``alba``).
+    """
+    if not merchant_tokens or not isinstance(value, str) or not value:
+        return False
+    segments = _id_segments_for_merchant_compare(value)
+    if merchant_tokens.intersection(segments):
+        return True
+    for segment in segments:
+        for token in merchant_tokens:
+            # Token as whole prefix of a longer segment (``alba`` in ``alba2026``).
+            if len(segment) > len(token) and segment.startswith(token):
+                return True
+    return False
+
+
 def _finding_id_embeds_merchant_token(
     finding_id: str, merchant_tokens: frozenset[str]
 ) -> bool:
-    """True when finding_id (or a segment) equals a raw merchant token."""
-    if not merchant_tokens or not isinstance(finding_id, str) or not finding_id:
+    """True when finding_id embeds a raw merchant token (see privacy wire rule)."""
+    return _id_embeds_merchant_token(finding_id, merchant_tokens)
+
+
+def _finding_id_suffix_looks_merchant_shaped(finding_id: str) -> bool:
+    """True when suffix after ``finding-`` is a single alphabetic merchant name."""
+    if not isinstance(finding_id, str) or not finding_id:
         return False
     fid = finding_id.casefold()
-    segments: set[str] = {fid}
-    segments.update(part for part in re.split(r"[._-]+", fid) if part)
-    if fid.startswith("finding-"):
-        suffix = fid[len("finding-") :]
-        if suffix:
-            segments.add(suffix)
-            segments.update(part for part in re.split(r"[._-]+", suffix) if part)
-    return bool(merchant_tokens.intersection(segments))
+    if not fid.startswith("finding-"):
+        return False
+    suffix = fid[len("finding-") :]
+    return bool(suffix) and _FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE.fullmatch(suffix) is not None
 
 
 def _assert_finding_id_not_merchant_derived(
@@ -585,6 +658,18 @@ def _assert_finding_id_not_merchant_derived(
         )
 
 
+def _assert_preview_id_not_merchant_derived(
+    preview_id: str,
+    merchant_tokens: frozenset[str],
+    *,
+    label: str = "preview_id",
+) -> None:
+    if _id_embeds_merchant_token(preview_id, merchant_tokens):
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must not embed merchant tokens; value refused"
+        )
+
+
 def _require_private_answers_finding_id(
     obj: Any, label: str = "finding_id"
 ) -> str:
@@ -592,6 +677,8 @@ def _require_private_answers_finding_id(
 
     Requires the OW-M1-05 path-safe gate plus a ``finding-`` prefix so bare
     merchant tokens (e.g. ``alba``) cannot serialize on the preview wire.
+    Single alphabetic suffixes (``finding-alba``) are refused as merchant-shaped
+    even when charge-row merchant tokens are unavailable (wire parse path).
     """
     failed = False
     value: Optional[str] = None
@@ -607,6 +694,10 @@ def _require_private_answers_finding_id(
     if _PRIVATE_ANSWERS_FINDING_ID_RE.fullmatch(value) is None:
         raise OnlyWhenPrivateAnswersError(
             f"{label} must be an opaque finding id; value refused"
+        )
+    if _finding_id_suffix_looks_merchant_shaped(value):
+        raise OnlyWhenPrivateAnswersError(
+            f"{label} must not embed merchant tokens; value refused"
         )
     return value
 
@@ -1283,8 +1374,11 @@ def _normalize_category_token(category: str) -> str:
     """Normalize a charge category for unrelated / recurring matching.
 
     After NFKC + casefold: strip format/control (Cf/Cc) and soft hyphen,
-    map Unicode dashes (Pd), minus (U+2212), whitespace, and ``_`` to ``-``,
-    then collapse repeated hyphens. Empty / noise-only results stay empty.
+    map Unicode dashes (Pd), minus (U+2212), whitespace, ``_``, and other
+    punctuation (``()`` / ``:`` / ``.`` / quotes) to ``-``, then collapse
+    repeated hyphens. Empty / noise-only results stay empty. Punctuation
+    folding lets note signals like ``birthday dinner (one-off)``,
+    ``one-off: birthday dinner``, and ``non-recurring.`` match the denylist.
     """
     if not isinstance(category, str) or not category:
         return ""
@@ -1296,6 +1390,11 @@ def _normalize_category_token(category: str) -> str:
             out.append("-")
             continue
         if cat in {"Cf", "Cc"}:
+            continue
+        # Po/Ps/Pe/Pi/Pf (and any other P*) become separators so punctuated
+        # note tokens still hyphen-delimit for unrelated-signal matching.
+        if cat.startswith("P"):
+            out.append("-")
             continue
         out.append(ch)
     key = "".join(out).strip("-")
@@ -1407,14 +1506,16 @@ def minimize_charge_rows(
     one-off purchases (category denylist, non-allowlisted categories, or
     note signals such as ``one-off birthday dinner``) are excluded here — not
     only in preview builders — so direct callers cannot disclose them as
-    Monthly items.
+    Monthly items. Filtering runs before the 64-row limit so excluded gift /
+    one-off rows do not consume preview capacity.
     """
     if not isinstance(rows, (list, tuple)):
         raise OnlyWhenPrivateAnswersError("rows must be a sequence of ChargeRow")
+    period = _require_period_kind(period_kind, "period_kind")
+    # Filter unrelated first so excluded rows do not burn the max-length budget.
+    rows = _filter_unrelated_purchase_rows(rows)
     if len(rows) > _MAX_ITEMS:
         raise OnlyWhenPrivateAnswersError(f"rows exceeds max length {_MAX_ITEMS}")
-    period = _require_period_kind(period_kind, "period_kind")
-    rows = _filter_unrelated_purchase_rows(rows)
     alias_by_merchant: dict[str, str] = {}
     next_index = 0
     items: list[MinimizedDisclosureItem] = []
@@ -1495,16 +1596,17 @@ def build_local_preview(
     finding_id_for_cloud = (
         None if finding is None else finding.finding_id
     )
+    merchant_token_set = frozenset(merchant_tokens)
     if finding is not None:
         # Opaque ``finding-…`` shape first; then refuse merchant-token embeds.
         _require_private_answers_finding_id(
             finding.finding_id, "finding.finding_id"
         )
         for cite in finding.evidence:
-            merchant_tokens |= _merchant_alias_tokens(cite.merchant_alias)
+            merchant_token_set |= _merchant_alias_tokens(cite.merchant_alias)
         _assert_finding_id_not_merchant_derived(
             finding.finding_id,
-            frozenset(merchant_tokens),
+            merchant_token_set,
             label="finding.finding_id",
         )
     _assert_finding_not_cloud_bound(
@@ -1525,6 +1627,12 @@ def build_local_preview(
             destination_label=dest.label,
             preview_id=preview_id,
             label="build_local_preview",
+        )
+        # Hex-shaped ``pa-decafcafe`` still embeds merchant tokens — refuse.
+        _assert_preview_id_not_merchant_derived(
+            preview_id,
+            merchant_token_set,
+            label="preview_id",
         )
 
     preview = PrivateAnswerPreview(

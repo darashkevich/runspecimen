@@ -1519,7 +1519,10 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
             )
             self.assertEqual(preview.query, query)
             blob = json.dumps(preview.to_dict())
-            self.assertIn("2026", blob)
+            # Exact serialized query (not a weakened ``"2026"`` substring).
+            self.assertIn(query, blob)
+            if "2026 recurring" in query:
+                self.assertIn("2026 recurring", blob)
 
     def test_p3_omitted_optional_keys_fail_closed(self) -> None:
         raw = _base_preview_dict()
@@ -1737,6 +1740,215 @@ class PrivateAnswersAstraQa8FindingsTests(unittest.TestCase):
         blob = json.dumps(preview.to_dict())
         self.assertNotIn("99.00", blob)
         self.assertNotIn("Gift shop", blob)
+
+
+class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
+    """Codex Astra run16: broader remaining P2 + three new P3 regressions."""
+
+    def test_p2_1_punctuated_unrelated_purchase_notes_stay_local(self) -> None:
+        charges = _november_charges()
+        notes = (
+            "birthday dinner (one-off)",
+            "one-off: birthday dinner",
+            "non-recurring.",
+        )
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        for note in notes:
+            party = ChargeRow(
+                row_id="charge-party-punct",
+                date="2026-11-24",
+                merchant_alias="Party Cafe",
+                category="dining",
+                amount=Decimal("87.00"),
+                currency="EUR",
+                note=note,
+                raw_amount="87.00",
+            )
+            self.assertEqual(minimize_charge_rows([party]), ())
+            mixed = list(charges.rows) + [party]
+            local = build_november_recurring_preview(mixed)
+            self.assertEqual(len(local.items), 3)
+            self.assertNotIn(Decimal("87.00"), [i.amount for i in local.items])
+            local_blob = json.dumps(local.to_dict())
+            self.assertNotIn("87.00", local_blob)
+            self.assertNotIn("Party Cafe", local_blob)
+            cloud = build_local_preview(
+                mixed,
+                preview_id="pa-november-recurring-2026",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+            self.assertEqual(len(cloud.items), 3)
+            cloud_blob = json.dumps(cloud.to_dict())
+            self.assertNotIn("87.00", cloud_blob)
+            self.assertNotIn("Party Cafe", cloud_blob)
+
+    def test_p2_2_cloud_preview_id_refuses_hex_shaped_merchant_token(self) -> None:
+        csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+            "Cafe Alba", "decafcafe"
+        )
+        charges = analyze_charges_csv_text(csv_text)
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-decafcafe",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("merchant", msg.casefold())
+        self.assertNotIn("decafcafe", msg.casefold())
+
+    def test_p2_3_grouped_iban_in_prose_refused(self) -> None:
+        grouped = "Show RO77 AAAA AB12 CD34 EF56 GH78"
+        compact = "Show RO77AAAAAB12CD34EF56GH78"
+        bare_spaced = "RO77 AAAA AB12 CD34 EF56 GH78"
+        for prose in (grouped, compact, bare_spaced):
+            self.assertTrue(
+                text_looks_like_account_identifier(prose), msg=repr(prose)
+            )
+        charges = _november_charges()
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-iban-grouped",
+                period_label="2026-11",
+                query=grouped,
+            )
+        self.assertNotIn("RO77", str(ctx.exception))
+        payload = build_november_recurring_preview(charges).to_dict()
+        payload["query"] = grouped
+        with self.assertRaises(OnlyWhenPrivateAnswersError):
+            preview_from_dict(payload)
+
+    def test_p2_4_email_punctuation_inside_quotes_or_parens(self) -> None:
+        quoted = "Show charges for \u201cuser@example.org.\u201d"
+        paren = "Show charges (contact user@example.org.)"
+        bare_dotted = "Show charges for user@example.org."
+        for prose in (quoted, paren, bare_dotted):
+            self.assertTrue(
+                text_looks_like_account_identifier(prose), msg=repr(prose)
+            )
+        charges = _november_charges()
+        for prose in (quoted, paren):
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                build_local_preview(
+                    charges,
+                    preview_id="pa-email-wrap",
+                    period_label="2026-11",
+                    query=prose,
+                )
+            self.assertNotIn("user@example.org", str(ctx.exception))
+
+    def test_p2_5_finding_refs_containing_merchant_names_refused(self) -> None:
+        # Short merchant ``bp`` must not serialize as finding-bp.
+        csv_bp = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "bp")
+        charges_bp = analyze_charges_csv_text(csv_bp)
+        finding_bp = build_november_total_finding(
+            charges_bp,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        bad_bp = dataclasses.replace(finding_bp, finding_id="finding-bp")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_bp:
+            build_november_recurring_preview(charges_bp, finding=bad_bp)
+        self.assertNotIn(" finding-bp", f" {str(ctx_bp.exception)}")
+        self.assertNotIn('"bp"', str(ctx_bp.exception))
+        self.assertIn("merchant", str(ctx_bp.exception).casefold())
+
+        # Prefixed merchant + trailing digits still embeds the token.
+        csv_alba = NOVEMBER.read_text(encoding="utf-8").replace(
+            "Cafe Alba", "alba"
+        )
+        charges_alba = analyze_charges_csv_text(csv_alba)
+        finding_alba = build_november_total_finding(
+            charges_alba,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        bad_alba = dataclasses.replace(
+            finding_alba, finding_id="finding-alba2026"
+        )
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_alba:
+            build_november_recurring_preview(charges_alba, finding=bad_alba)
+        self.assertNotIn("alba", str(ctx_alba.exception))
+        self.assertIn("merchant", str(ctx_alba.exception).casefold())
+
+        # Wire parser refuses merchant-shaped finding-alba without row context.
+        raw = _base_preview_dict()
+        raw["finding"] = {"finding_id": "finding-alba"}
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
+            preview_from_dict(raw)
+        self.assertNotIn("alba", str(ctx_wire.exception))
+        self.assertIn("merchant", str(ctx_wire.exception).casefold())
+
+    def test_p3_1_year_month_queries_do_not_false_positive(self) -> None:
+        charges = _november_charges()
+        for query in (
+            "In 2026-11, what did I spend?",
+            "My 2026-11 recurring charges",
+        ):
+            self.assertFalse(
+                text_looks_like_account_identifier(query), msg=query
+            )
+            preview = build_local_preview(
+                charges,
+                preview_id="pa-year-month-ok",
+                period_label="2026-11",
+                query=query,
+            )
+            self.assertEqual(preview.period_label, "2026-11")
+            self.assertEqual(preview.query, query)
+            self.assertIn(query, json.dumps(preview.to_dict()))
+
+    def test_p3_2_excluded_purchases_do_not_consume_preview_limit(self) -> None:
+        charges = _november_charges()
+        gifts = [
+            ChargeRow(
+                row_id=f"charge-gift-{i}",
+                date="2026-11-24",
+                merchant_alias=f"Gift shop {i}",
+                category="gift",
+                amount=Decimal("1.00"),
+                currency="EUR",
+                note="",
+                raw_amount="1.00",
+            )
+            for i in range(62)
+        ]
+        mixed = list(charges.rows) + gifts
+        self.assertEqual(len(mixed), 65)
+        # 62 excluded gifts must not burn the 64-row budget before the 3 qualify.
+        items = minimize_charge_rows(mixed)
+        self.assertEqual(len(items), 3)
+        preview = build_november_recurring_preview(mixed)
+        self.assertEqual(len(preview.items), 3)
+
+    def test_p3_4_opaque_hex_cloud_preview_id_accepted(self) -> None:
+        opaque = "pa-ab12cd34ef56ab78cd90ef12ab34cd56"
+        self.assertFalse(text_looks_like_account_identifier(opaque))
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        preview = build_local_preview(
+            charges,
+            preview_id=opaque,
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
+        self.assertEqual(preview.preview_id, opaque)
+        disclosure = build_cloud_disclosure(
+            preview,
+            destination=dest,
+            disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
+        )
+        self.assertEqual(disclosure.preview_id, opaque)
+        for blob in (
+            json.dumps(preview.to_dict()),
+            json.dumps(disclosure.to_dict()),
+        ):
+            self.assertIn(opaque, blob)
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
