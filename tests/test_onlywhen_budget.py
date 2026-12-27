@@ -3057,6 +3057,7 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
 
     def test_astra_p3_deeply_nested_budget_json_typed_error(self) -> None:
         # Codex Astra P3: RecursionError from deep nesting must become typed.
+        # Also fails closed via the explicit nesting depth limit (3.14+).
         deep = '{"notes":' + "[" * 10000 + "]" * 10000 + "}"
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             budget_mod._loads_budget_json(deep)
@@ -3074,6 +3075,62 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.assertRegex(
             str(ctx_load.exception).lower(), r"nesting|parse failed|budget"
         )
+
+    def test_budget_json_nesting_depth_boundary(self) -> None:
+        # Exact max container depth accepts; max+1 raises OnlyWhenBudgetError.
+        limit = budget_mod._MAX_JSON_NESTING_DEPTH
+        at_limit = "[" * limit + "]" * limit
+        over_limit = "[" * (limit + 1) + "]" * (limit + 1)
+        expected: object = []
+        for _ in range(limit - 1):
+            expected = [expected]
+        self.assertEqual(budget_mod._loads_budget_json(at_limit), expected)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._loads_budget_json(over_limit)
+        self.assertRegex(str(ctx.exception).lower(), r"nesting|parse failed")
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+        # Object nesting boundary (root object counts as depth 1).
+        obj_at = "{" + '"a":{' * (limit - 1) + "}" * limit
+        obj_over = "{" + '"a":{' * limit + "}" * (limit + 1)
+        budget_mod._loads_budget_json(obj_at)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_obj:
+            budget_mod._loads_budget_json(obj_over)
+        self.assertRegex(str(ctx_obj.exception).lower(), r"nesting|parse failed")
+
+    def test_budget_json_nesting_ignores_brackets_inside_strings(self) -> None:
+        # Many `[` / `{` inside string literals (incl. escapes) must not trip depth.
+        brackets = "[" * 200 + "{" * 200 + "]" * 200 + "}" * 200
+        escaped = 'quotes \\" and \\\\ and more [[[[[ {{{{{'
+        payload = (
+            '{"schema":"onlywhen.budget.fixture.v1","currency":"EUR",'
+            '"planned_annual_total_eur":"1200.00","categories":['
+            '{"id":"subscriptions","label":"Subscriptions",'
+            '"limit_eur":"35.00"}],'
+            '"notes":"' + brackets + " " + escaped + '"}'
+        )
+        loaded = budget_mod._loads_budget_json(payload)
+        self.assertIsInstance(loaded, dict)
+        self.assertIn("[", loaded["notes"])
+        self.assertIn("{", loaded["notes"])
+        self.assertIn('"', loaded["notes"])
+        self.assertIn("\\", loaded["notes"])
+
+    def test_budget_json_deep_nesting_deterministic_typed_error(self) -> None:
+        # 10k-deep array/object must raise OnlyWhenBudgetError on every Python.
+        for deep in (
+            "[" * 10000 + "]" * 10000,
+            "{" + '"k":{' * 9999 + "}" * 10000,
+            '{"notes":' + "[" * 10000 + "]" * 10000 + "}",
+        ):
+            with self.subTest(prefix=deep[:12]):
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod._loads_budget_json(deep)
+                self.assertRegex(
+                    str(ctx.exception).lower(), r"nesting|parse failed"
+                )
+                self.assertNotIsInstance(ctx.exception, RecursionError)
+                self.assertNotIn("/", str(ctx.exception))
+                self.assertNotIn("\\", str(ctx.exception))
 
 
 class OnlyWhenBudgetCursorSourceQaDoNotShipTests(unittest.TestCase):
