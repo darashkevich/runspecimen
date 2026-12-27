@@ -40,6 +40,7 @@ from runspecimen.errors import (
     CertificateError,
     ContractError,
     LeaseError,
+    PathEscapeError,
     ProvenanceError,
     RunSpecimenError,
 )
@@ -1207,9 +1208,10 @@ def _bound_promote_is_engine_trailing_trail(
         return False
 
     log = EventLog.for_state_dir(state_dir)
-    # I/O errors (e.g. EIO on exists/stat) after a completed promote must not
-    # escape seal — caller maps False → executed + needs_reconciliation
-    # (OW-M1-08). Keep exists()/verify_chain()/read_all() inside one handler.
+    # I/O errors after a completed promote must not escape seal — caller maps
+    # False → executed + needs_reconciliation (OW-M1-08). Event-log lock
+    # validation wraps OSError from is_symlink/stat as PathEscapeError
+    # (filelock.assert_lock_target_safe); catch both here.
     try:
         if not log.path.exists():
             return False
@@ -1217,7 +1219,7 @@ def _bound_promote_is_engine_trailing_trail(
         if not ok:
             return False
         records = log.read_all()
-    except OSError:
+    except (OSError, PathEscapeError):
         return False
     issued_idx: Optional[int] = None
     for i, rec in enumerate(records):

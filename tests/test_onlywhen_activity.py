@@ -579,8 +579,8 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
 
         OW-M1-08: verify failure after a complete promote trail returns
         ``executed`` with ``needs_reconciliation=True`` (never raises / seals).
-        Includes Path.stat EIO on the pre-verify ``exists()`` check so
-        filesystem errors cannot escape the public seal operation.
+        Includes Path.exists EIO and lock ``is_symlink`` OSError wrapped as
+        PathEscapeError so filesystem errors cannot escape the public seal.
         """
         from runspecimen.onlywhen_activity import (
             _bound_promote_is_engine_trailing_trail,
@@ -604,17 +604,19 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             str(event_log_path),
             str(event_log_path.resolve()),
         }
-        real_stat = Path.stat
+        # Patch Path.exists (not Path.stat): Python 3.14 exists() uses
+        # os.path.exists and no longer calls Path.stat.
+        real_exists = Path.exists
 
-        def _stat_eio_on_event_log(self: Path, *args: object, **kwargs: object):
+        def _exists_eio_on_event_log(self: Path, *args: object, **kwargs: object):
             """Raise EIO only for the run event log; other paths keep working."""
             # Compare via str only — Path.resolve() would re-enter this patch.
             if str(self) in event_log_names:
                 raise OSError(errno.EIO, "I/O error")
-            return real_stat(self, *args, **kwargs)
+            return real_exists(self, *args, **kwargs)
 
-        # Case 0: Path.stat EIO during log.path.exists() → helper False (not raise).
-        with patch.object(Path, "stat", new=_stat_eio_on_event_log):
+        # Case 0: Path.exists EIO → helper False (not raise).
+        with patch.object(Path, "exists", new=_exists_eio_on_event_log):
             self.assertFalse(
                 _bound_promote_is_engine_trailing_trail(
                     state_dir, cert, started=started, completed=completed
@@ -646,18 +648,45 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
                     )
                 )
 
-        # Public seal: inject Path.stat EIO only inside the trailing-trail
+        # Case 3: lock-target is_symlink OSError wraps as PathEscapeError
+        # (filelock.assert_lock_target_safe) during read_all → helper False.
+        from runspecimen.errors import PathEscapeError
+
+        lock_path = EventLog.for_state_dir(state_dir).append_lock_path
+        lock_names = {str(lock_path), lock_path.name}
+        real_is_symlink = Path.is_symlink
+
+        def _is_symlink_eio_on_append_lock(self: Path, *args: object, **kwargs: object):
+            if str(self) in lock_names or self.name in lock_names:
+                raise OSError(errno.EIO, "I/O error")
+            return real_is_symlink(self)
+
+        with patch.object(Path, "exists", return_value=True):
+            with patch.object(Path, "is_symlink", new=_is_symlink_eio_on_append_lock):
+                # Direct lock check raises PathEscapeError caused by OSError.
+                with self.assertRaises(PathEscapeError) as lock_ctx:
+                    from runspecimen.filelock import assert_lock_target_safe
+
+                    assert_lock_target_safe(lock_path)
+                self.assertIsInstance(lock_ctx.exception.__cause__, OSError)
+                self.assertFalse(
+                    _bound_promote_is_engine_trailing_trail(
+                        state_dir, cert, started=started, completed=completed
+                    )
+                )
+
+        # Public seal: inject Path.exists EIO only inside the trailing-trail
         # helper (after verify_run_receipt) so exists() I/O maps to
         # executed + needs_reconciliation and never raises from seal.
         real_helper = _bound_promote_is_engine_trailing_trail
 
-        def _helper_with_event_log_stat_eio(*args: object, **kwargs: object):
-            with patch.object(Path, "stat", new=_stat_eio_on_event_log):
+        def _helper_with_event_log_exists_eio(*args: object, **kwargs: object):
+            with patch.object(Path, "exists", new=_exists_eio_on_event_log):
                 return real_helper(*args, **kwargs)
 
         with patch(
             "runspecimen.onlywhen_activity._bound_promote_is_engine_trailing_trail",
-            side_effect=_helper_with_event_log_stat_eio,
+            side_effect=_helper_with_event_log_exists_eio,
         ):
             view = verify_and_seal_budget_activity(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
@@ -666,6 +695,25 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertTrue(view.needs_reconciliation)
         self.assertFalse(view.verified)
         self.assertFalse(activity_state_is_verified(view))
+
+        # Public seal: lock is_symlink EIO → PathEscapeError must also map to
+        # executed + needs_reconciliation (never raise after completed promote).
+        def _helper_with_lock_symlink_eio(*args: object, **kwargs: object):
+            with patch.object(Path, "exists", return_value=True):
+                with patch.object(Path, "is_symlink", new=_is_symlink_eio_on_append_lock):
+                    return real_helper(*args, **kwargs)
+
+        with patch(
+            "runspecimen.onlywhen_activity._bound_promote_is_engine_trailing_trail",
+            side_effect=_helper_with_lock_symlink_eio,
+        ):
+            view_lock = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 21
+            )
+        self.assertEqual(view_lock.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view_lock.needs_reconciliation)
+        self.assertFalse(view_lock.verified)
+        self.assertFalse(activity_state_is_verified(view_lock))
 
     def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
