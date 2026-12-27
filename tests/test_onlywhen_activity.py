@@ -37,6 +37,7 @@ if str(SRC) not in sys.path:
 
 from runspecimen.approve import CONFIRM_PHRASE, latest_approval_event  # noqa: E402
 from runspecimen.certificate import CertificateError  # noqa: E402
+from runspecimen.errors import ProvenanceError  # noqa: E402
 from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
@@ -52,8 +53,11 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_STATE_AUTHORIZED,
     ACTIVITY_STATE_AWAITING_AUTH,
     ACTIVITY_STATE_CARD_OPENED,
+    ACTIVITY_STATE_CONFLICTED,
     ACTIVITY_STATE_EXECUTED,
     ACTIVITY_STATE_EXECUTING,
+    ACTIVITY_STATE_EXPIRED,
+    ACTIVITY_STATE_FAILED,
     ACTIVITY_STATE_OUTCOME_UNKNOWN,
     ACTIVITY_STATE_PROPOSED,
     ACTIVITY_STATE_VERIFIED,
@@ -81,6 +85,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
+    OnlyWhenApproveError,
     prepare_budget_approve_binding,
     run_budget_patch_after_approval,
 )
@@ -311,7 +316,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         )
 
     def test_verify_budget_parse_refuse_is_amount_free(self) -> None:
-        """Corrupt live budget after promote: Outcome Check refuse stays amount-free."""
+        """Corrupt live after promote: executed + reconciliation (A6), amount-free."""
         proposal, binding = self._prepare_approve_and_promote()
         # Plant amount-bearing invalid JSON that budget parse would echo if re-wrapped.
         self.live_path.write_text(
@@ -320,15 +325,14 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             '"categories":[]}',
             encoding="utf-8",
         )
-        with self.assertRaises(OnlyWhenActivityError) as ctx:
-            verify_and_seal_budget_activity(
-                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
-            )
-        self._assert_amount_free_exception(ctx.exception)
-        self.assertRegex(
-            str(ctx.exception).lower(),
-            r"budget|outcome check|refuse|validation",
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
         )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
 
     def test_derive_executed_after_promote_without_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
@@ -379,7 +383,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             },
         )
         with patch(
-            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
             return_value=(None, completed),
         ):
             derived = derive_budget_activity_state(
@@ -454,6 +458,10 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             view = verify_and_seal_budget_activity(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
+        with patch(
+            "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+            return_value=(started, None),
+        ):
             derived = derive_budget_activity_state(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
@@ -686,8 +694,20 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         )
         self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
         self.assertFalse(activity_state_is_verified(view))
-        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        # Astra P2: duplicates are not clean executed.
         self.assertTrue(view.needs_reconciliation)
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTED, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
 
     def test_missing_promote_trail_refuses_to_seal(self) -> None:
         proposal = self._proposal_for_live_budget()
@@ -862,6 +882,747 @@ class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):
 
         self.assertIn("APPROVE", mod.__doc__ or "")
         self.assertIn("never", (mod.__doc__ or "").lower())
+
+
+class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
+    """Regressions for Codex Astra DO-NOT-SHIP findings on #136."""
+
+    def test_changed_money_cannot_seal_verified(self) -> None:
+        # P1: Activity must bind to approval-bound canonical arguments.
+        proposal, binding = self._prepare_approve_and_promote()
+        # Same id/revision/target as the approved proposal; only money changes.
+        raw = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw["target"] = {
+            "path": proposal.target.path,
+            "sha256": proposal.target.sha256,
+        }
+        args = dict(proposal.canonical_arguments)
+        args["limit_eur_after"] = "99.00"
+        args["planned_annual_total_eur_after"] = "1264.00"
+        raw["canonical_arguments"] = args
+        raw["proposal_id"] = proposal.proposal_id
+        raw["revision"] = proposal.revision
+        changed = parse_proposal(raw)
+        self.assertEqual(changed.proposal_id, proposal.proposal_id)
+        self.assertEqual(changed.revision, proposal.revision)
+        self.assertEqual(changed.target.sha256, proposal.target.sha256)
+        self.assertNotEqual(
+            changed.canonical_arguments.get("limit_eur_after"),
+            proposal.canonical_arguments.get("limit_eur_after"),
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, changed, now_unix=NOW_UNIX + 20
+            )
+        self.assertIn("approval-bound seal", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        derived = derive_budget_activity_state(
+            self.ws, binding, changed, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
+        self.assertFalse(activity_state_is_verified(derived))
+
+    def test_expired_approval_does_not_hide_executed_or_unknown(self) -> None:
+        # P2: TTL expiry after promote must not rewrite to awaiting_auth.
+        proposal, binding = self._prepare_approve_and_promote()
+        expired = NOW_UNIX + 3601
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=expired
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+
+        # Started-only trail remains outcome_unknown under expiry.
+        class _FakeRec:
+            def __init__(self, event_hash: str) -> None:
+                self.event_hash = event_hash
+
+        with patch(
+            "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+            return_value=(_FakeRec("a" * 64), None),
+        ):
+            unknown = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=expired
+            )
+        self.assertEqual(unknown.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(unknown.needs_reconciliation)
+
+    def test_failed_phase_is_not_awaiting_auth(self) -> None:
+        # P2: failed/abandoned must not fall through to awaiting_auth.
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        from runspecimen.state import update_state
+
+        update_state(state_dir, phase="failed", run_result="failed")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_FAILED)
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_AWAITING_AUTH)
+
+    def test_wrong_before_digest_never_seals_verified(self) -> None:
+        # P2: matching after_digest with forged before_digest must not verify.
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+        after_digest = _sha256_file(self.live_path)
+        body = {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "proposal_seal_sha256": seal_bytes_sha256,
+            "before_digest": "0" * 64,
+            "after_digest": after_digest,
+        }
+        # Replace trail by appending a forged completed pair after wiping is
+        # not possible; plant via lookup mock returning forged bodies.
+        class _FakeRec:
+            def __init__(self, event_hash: str, body: dict) -> None:
+                self.event_hash = event_hash
+                self.body = body
+                self.prev_hash = "p" * 64
+
+        started = _FakeRec("a" * 64, dict(body))
+        completed = _FakeRec("b" * 64, dict(body))
+        completed.prev_hash = started.event_hash
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            return_value=(started, completed),
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertTrue(view.needs_reconciliation)
+
+    def test_reversed_promote_pair_not_clean_executed(self) -> None:
+        # P2: completed-before-started must not derive as clean executed.
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+        body = {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "proposal_seal_sha256": seal_bytes_sha256,
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": _sha256_file(self.live_path),
+        }
+        log = EventLog.for_state_dir(state_dir)
+        # Append reversed extras after the real trail → invalid ordering.
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTED, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+
+    def test_malformed_certificate_reconciles(self) -> None:
+        # P3: garbage certificate.json must not raise JSONDecodeError.
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        cert_path = state_dir / "certificate.json"
+        cert_path.write_text("{", encoding="utf-8")
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+
+
+class OnlyWhenActivityAstraRun10Tests(_OnlyWhenActivityWorkspace):
+    """Regressions for Codex Astra run10 DO-NOT-SHIP on #136."""
+
+    def test_issue_live_verify_grant_refuses_out_of_band(self) -> None:
+        # P3 residual: ungated grant issuer + docstring overclaim.
+        # Direct / impostor callers must not obtain a live verify grant.
+        import runspecimen.onlywhen_budget as budget_mod
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._issue_live_verify_grant()
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"live verify grant|verify_and_seal_budget_activity",
+        )
+
+        def verify_and_seal_budget_activity() -> object:
+            # Same name, wrong module file — must still refuse.
+            return budget_mod._issue_live_verify_grant()
+
+        with self.assertRaises(OnlyWhenBudgetError) as impostor_ctx:
+            verify_and_seal_budget_activity()
+        self.assertRegex(
+            str(impostor_ctx.exception).lower(),
+            r"live verify grant|verify_and_seal_budget_activity",
+        )
+
+        # Out-of-band grant must not unlock mint with invented digests.
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._mint_live_outcome_token(object())
+
+    def test_issue_live_verify_grant_refuses_spoofed_name_and_filename(self) -> None:
+        # Astra P2-1: code-object identity gate — matching co_name + path
+        # suffix must not mint a live grant.
+        import importlib.util
+        import runspecimen.onlywhen_budget as budget_mod
+        import textwrap
+
+        spoof_dir = self.ws / "spoof_pkg"
+        spoof_dir.mkdir()
+        spoof_path = spoof_dir / "onlywhen_activity.py"
+        spoof_path.write_text(
+            textwrap.dedent(
+                """\
+                def verify_and_seal_budget_activity():
+                    import runspecimen.onlywhen_budget as budget_mod
+                    return budget_mod._issue_live_verify_grant()
+                """
+            ),
+            encoding="utf-8",
+        )
+        spec = importlib.util.spec_from_file_location(
+            "spoof_onlywhen_activity", spoof_path
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(
+            mod.verify_and_seal_budget_activity.__code__.co_filename.replace(
+                "\\", "/"
+            ).endswith("/onlywhen_activity.py")
+        )
+        self.assertEqual(
+            mod.verify_and_seal_budget_activity.__code__.co_name,
+            "verify_and_seal_budget_activity",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            mod.verify_and_seal_budget_activity()
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"live verify grant|verify_and_seal_budget_activity",
+        )
+
+    def test_mint_helpers_refuse_without_live_verify_grant(self) -> None:
+        # P2-1: invented digests via moved helpers must not seal verified.
+        import runspecimen.onlywhen_activity as activity_mod
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            activity_mod._mint_live_outcome_check_success(
+                live_verify_grant=object(),
+                proposal_id="prop-budget-subs-limit",
+                verify_receipt_sha256="c" * 64,
+                promote_completed_event_hash="d" * 64,
+                contract_hash="e" * 64,
+                campaign_id=DEFAULT_CAMPAIGN_ID,
+                run_id=DEFAULT_RUN_ID,
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"live|grant|invented")
+
+        # Missing grant kwarg must not be callable as the old signature.
+        with self.assertRaises(TypeError):
+            activity_mod._mint_live_outcome_check_success(  # type: ignore[call-arg]
+                proposal_id="prop-budget-subs-limit",
+                verify_receipt_sha256="c" * 64,
+                promote_completed_event_hash="d" * 64,
+                contract_hash="e" * 64,
+                campaign_id=DEFAULT_CAMPAIGN_ID,
+                run_id=DEFAULT_RUN_ID,
+            )
+
+    def test_live_sealed_view_replace_and_unregistered_seal_type(self) -> None:
+        # P3: genuine sealed-view replace + empty real seal type refuse.
+        import dataclasses
+
+        proposal, binding = self._prepare_approve_and_promote()
+        sealed = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(activity_state_is_verified(sealed))
+
+        with self.assertRaises(OnlyWhenBudgetError):
+            dataclasses.replace(sealed, proposal_id="forged-other-id")
+
+        real_seal = sealed._outcome_seal
+        forged_empty = type(real_seal)()
+        with self.assertRaises(OnlyWhenBudgetError) as seal_ctx:
+            ActivityView(
+                schema_version=sealed.schema_version,
+                proposal_id=sealed.proposal_id,
+                state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                card_opened=True,
+                contract_version=sealed.contract_version,
+                verify_receipt_sha256=sealed.verify_receipt_sha256,
+                promote_completed_event_hash=sealed.promote_completed_event_hash,
+                contract_hash=sealed.contract_hash,
+                campaign_id=sealed.campaign_id,
+                run_id=sealed.run_id,
+                _outcome_seal=forged_empty,
+            )
+        self.assertIn("sealed", str(seal_ctx.exception).lower())
+        # Original live-sealed view remains verified.
+        self.assertTrue(activity_state_is_verified(sealed))
+
+    def test_stale_contract_binding_is_not_authorized(self) -> None:
+        # P2-2: prepare at expiry-600 then expiry-590; approve only second.
+        proposal = self._proposal_for_live_budget()
+        expires = int(proposal.expires_at_unix)
+        binding_a = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=expires - 600
+        )
+        hash_a = binding_a.contract_hash.lower()
+        binding_b = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=expires - 590
+        )
+        hash_b = binding_b.contract_hash.lower()
+        self.assertNotEqual(hash_a, hash_b)
+        self.assertEqual(binding_a.proposal_seal_sha256, binding_b.proposal_seal_sha256)
+
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(expires - 590))
+        derived = derive_budget_activity_state(
+            self.ws, binding_a, proposal, now_unix=expires - 580
+        )
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_AUTHORIZED)
+        self.assertFalse(activity_state_is_verified(derived))
+        # Must not advertise the stale binding's contract hash as authorized.
+        if derived.contract_hash is not None:
+            self.assertNotEqual(
+                (derived.state, derived.contract_hash.lower()),
+                (ACTIVITY_STATE_AUTHORIZED, hash_a),
+            )
+
+    def test_mismatched_after_digest_requires_reconciliation(self) -> None:
+        # P2-3: started.after != completed.after (completed matches live).
+        proposal, binding = self._prepare_approve_and_promote()
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+
+        class _FakeRec:
+            def __init__(self, event_hash: str, body: dict, prev_hash: str = "") -> None:
+                self.event_hash = event_hash
+                self.body = body
+                self.prev_hash = prev_hash
+
+        after_digest = _sha256_file(self.live_path)
+        before = binding.live_input_sha256.lower()
+        base = {
+            "before_digest": before,
+            "proposal_seal_sha256": seal_bytes_sha256,
+        }
+        started_body = {**base, "after_digest": "a" * 64}
+        completed_body = {**base, "after_digest": after_digest}
+        started = _FakeRec("1" * 64, started_body)
+        completed = _FakeRec("2" * 64, completed_body, prev_hash=started.event_hash)
+        with patch(
+            "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+            return_value=(started, completed),
+        ):
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(derived.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            return_value=(started, completed),
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_unavailable_event_log_after_promote_reconciles(self) -> None:
+        # P2-4: lookup failure with postflighted must not be clean executing.
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        from runspecimen.state import update_state
+
+        update_state(state_dir, phase="postflighted")
+        with patch(
+            "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+            side_effect=OnlyWhenApproveError("event log chain invalid before promote"),
+        ):
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTING, False),
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+
+    def test_cleanup_pending_requires_reconciliation(self) -> None:
+        # P3: cleanup_pending (lease held) must not be clean awaiting_auth.
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        from runspecimen.state import update_state
+
+        update_state(state_dir, phase="cleanup_pending", cleanup_confirmed=False)
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_AWAITING_AUTH)
+
+    def test_malformed_state_json_array_reconciles(self) -> None:
+        # P3: state.json '[]' must not raise AttributeError past Outcome Check.
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        (state_dir / "state.json").write_text("[]", encoding="utf-8")
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(derived.needs_reconciliation)
+
+
+class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
+    """Regressions for all 11 Codex Astra QA findings (8 P2 + 3 P3) on #136."""
+
+    def test_p2_2_fresh_prepare_is_awaiting_auth_not_unknown(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_AWAITING_AUTH)
+        self.assertFalse(derived.needs_reconciliation)
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+
+    def test_p2_3_expired_or_stale_target_not_authorized(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+
+        # Changed live target digest after approval — execution would refuse.
+        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
+        stale = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertNotEqual(stale.state, ACTIVITY_STATE_AUTHORIZED)
+        self.assertEqual(stale.state, ACTIVITY_STATE_CONFLICTED)
+
+        # Explicit proposal/binding expiry must not display authorized either.
+        with patch(
+            "runspecimen.onlywhen_activity._approve._require_valid_approval",
+            return_value={"confirm_channel": binding.approval_method},
+        ):
+            expired = derive_budget_activity_state(
+                self.ws,
+                binding,
+                proposal,
+                now_unix=binding.expires_at_unix + 1,
+            )
+        self.assertNotEqual(expired.state, ACTIVITY_STATE_AUTHORIZED)
+        self.assertEqual(expired.state, ACTIVITY_STATE_EXPIRED)
+
+    def test_p2_4_unreadable_contract_after_promote_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        (self.ws / DEFAULT_CONTRACT_RELPATH).write_text("{", encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_AWAITING_AUTH, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+
+    def test_p2_4_unreadable_seal_after_promote_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        (self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH).write_text("{", encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_AWAITING_AUTH, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+
+    def test_p2_5_corrupt_event_log_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        log_path = state_dir / "events.jsonl"
+        log_path.write_bytes(log_path.read_bytes()[:-20])
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_p2_5_corrupt_approval_doc_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        (state_dir / "approval.json").write_text("[]", encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_p2_6_approval_expiry_during_live_verify_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        expired = NOW_UNIX + 3601
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=expired
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+        class _FakeRec:
+            def __init__(self, event_hash: str) -> None:
+                self.event_hash = event_hash
+                self.body = {}
+
+        with patch(
+            "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
+            side_effect=OnlyWhenApproveError("approval expired (stale)"),
+        ):
+            with patch(
+                "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
+                return_value=(_FakeRec("a" * 64), None),
+            ):
+                unknown = verify_and_seal_budget_activity(
+                    self.ws, binding, proposal, now_unix=expired
+                )
+        self.assertEqual(unknown.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(unknown.needs_reconciliation)
+
+    def test_p2_7_provenance_and_certificate_io_reconcile(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        with patch(
+            "runspecimen.onlywhen_activity.verify_run_receipt",
+            side_effect=ProvenanceError("executable not found on PATH"),
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+        with patch(
+            "runspecimen.onlywhen_activity.load_certificate",
+            side_effect=PermissionError("certificate unreadable"),
+        ):
+            view2 = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view2.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view2.needs_reconciliation)
+
+    def test_p2_8_promote_before_postflight_not_clean_in_derive(self) -> None:
+        # Promote pair before postflight — verification reconciles; derive must too.
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+        body = {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "proposal_seal_sha256": seal_bytes_sha256,
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": after_digest,
+        }
+        log = EventLog.for_state_dir(state_dir)
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+        postflight(contract_path=contract_path, workspace=self.ws)
+        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
+
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(derived.needs_reconciliation)
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+
+    def test_p2_8_extra_event_after_promote_pair_not_clean_in_derive(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        log = EventLog.for_state_dir(state_dir)
+        log.append("noise_after_promote", {"note": "extra"})
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTED, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+
+    def test_p3_1_transition_record_requires_contract_and_promote_identity(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        awaiting = activity_awaiting_auth(binding)
+        other = activity_authorized(binding)
+        # Force a different contract hash on the next view.
+        from runspecimen.onlywhen_budget import ActivityView as AV
+        from runspecimen.onlywhen_schemas import CURRENT_CONTRACT_VERSION as CV
+
+        mismatched = AV(
+            schema_version=other.schema_version,
+            proposal_id=other.proposal_id,
+            state=ACTIVITY_STATE_AUTHORIZED,
+            verified=False,
+            card_opened=True,
+            contract_version=CV,
+            contract_hash="f" * 64,
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            transition_record(awaiting, mismatched)
+        self.assertIn("contract_hash", str(ctx.exception).lower())
+
+        executed = activity_executed(
+            binding, promote_completed_event_hash="a" * 64
+        )
+        other_exec = activity_executed(
+            binding, promote_completed_event_hash="b" * 64
+        )
+        with self.assertRaises(OnlyWhenActivityError) as promote_ctx:
+            # Illegal jump executed→executed is also refused; use authorized→executed
+            # with mismatched promote hashes via a custom previous executed view.
+            transition_record(executed, other_exec)
+        self.assertRegex(
+            str(promote_ctx.exception).lower(),
+            r"promote_completed_event_hash|illegal activity transition",
+        )
+
+    def test_p3_2_non_string_phase_reconciles(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        (state_dir / "state.json").write_text(
+            json.dumps({"phase": []}), encoding="utf-8"
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(derived.needs_reconciliation)
+
+        (state_dir / "state.json").write_text(
+            json.dumps({"phase": {}}), encoding="utf-8"
+        )
+        derived2 = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertEqual(derived2.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertTrue(derived2.needs_reconciliation)
+
+    def test_p3_3_non_hex_certificate_id_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        with patch(
+            "runspecimen.onlywhen_activity.verify_run_receipt",
+            return_value={"ok": True, "certificate_id": "g" * 64},
+        ):
+            with patch(
+                "runspecimen.onlywhen_activity.load_certificate",
+                return_value={"certificate_id": "g" * 64},
+            ):
+                view = verify_and_seal_budget_activity(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+                )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
 
 
 class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):

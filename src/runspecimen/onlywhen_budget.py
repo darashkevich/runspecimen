@@ -24,6 +24,7 @@ import json
 import os
 import re
 import stat
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -241,6 +242,7 @@ _PATCH_FIELDS = frozenset(
 
 def _install_outcome_check_auth() -> tuple[
     Callable[[], object],
+    Callable[[object], object],
     Callable[[object], bool],
     Callable[["OutcomeCheckSuccess"], object],
     Callable[..., bool],
@@ -251,12 +253,27 @@ def _install_outcome_check_auth() -> tuple[
     identity. There are **no** importable shared markers: importing former
     names (``_OUTCOME_SEAL_MARKER``, ``_LIVE_OUTCOME_MARKER``, a seal
     dataclass) cannot forge a live ``OutcomeCheckSuccess`` or a sealed
-    ``ActivityView``. Same-process residual: a caller that can inspect this
-    function's ``__closure__`` cells (or otherwise mutate process memory)
+    ``ActivityView``.
+
+    Live tokens require a one-shot ``live verify grant``.
+    ``issue_live_verify_grant`` refuses unless its immediate caller frame
+    is the real ``verify_and_seal_budget_activity`` code object in
+    ``onlywhen_activity`` (``f_code`` / ``f_globals`` identity — not
+    forgeable name or filename strings). That public path places the grant
+    call after engine verify + pre-mint dirfd re-check; this helper does
+    not re-run verify. Mint helpers with invented digests or out-of-band
+    grants cannot register a verified view.
+
+    Same-process residual: a caller that can inspect this function's
+    ``__closure__`` cells, forge frames, or otherwise mutate process memory
     can still plant a registry entry — accepted residual.
     """
     import weakref
 
+    # One-shot grants; issuance is call-stack gated (see issue_live_verify_grant).
+    live_grants: weakref.WeakKeyDictionary[object, bool] = (
+        weakref.WeakKeyDictionary()
+    )
     # Live-mint tokens for OutcomeCheckSuccess (OW-M1-08 gate).
     live_tokens: weakref.WeakKeyDictionary[object, bool] = (
         weakref.WeakKeyDictionary()
@@ -268,13 +285,65 @@ def _install_outcome_check_auth() -> tuple[
         weakref.WeakKeyDictionary()
     )
 
+    class _LiveVerifyGrant:
+        __slots__ = ("__weakref__",)
+
     class _LiveOutcomeToken:
         __slots__ = ("__weakref__",)
 
     class _OutcomeCheckSeal:
         __slots__ = ("__weakref__",)
 
-    def mint_live_token() -> object:
+    def issue_live_verify_grant() -> object:
+        """Issue a one-shot grant under an unforgeable call-stack gate.
+
+        Refuses unless the immediate caller frame is the real
+        ``onlywhen_activity.verify_and_seal_budget_activity`` function:
+        ``caller.f_code is expected.__code__`` and
+        ``caller.f_globals is expected.__globals__``. Name or filename
+        string matching is not used — a spoofed function with the same
+        ``co_name`` / path suffix cannot mint a live grant.
+        """
+        try:
+            caller = sys._getframe(1)
+        except ValueError as exc:
+            raise OnlyWhenBudgetError(
+                "live verify grant may only be issued from "
+                "verify_and_seal_budget_activity"
+            ) from exc
+        # Lazy import avoids the onlywhen_activity ↔ onlywhen_budget cycle
+        # at module load; identity check is against the live function object.
+        from runspecimen import onlywhen_activity as _activity_mod
+
+        expected = _activity_mod.verify_and_seal_budget_activity
+        if (
+            caller.f_code is not expected.__code__
+            or caller.f_globals is not expected.__globals__
+        ):
+            raise OnlyWhenBudgetError(
+                "live verify grant may only be issued from "
+                "verify_and_seal_budget_activity"
+            )
+        grant = _LiveVerifyGrant()
+        live_grants[grant] = True
+        return grant
+
+    def mint_live_token(grant: object) -> object:
+        """Consume a live verify grant into a live OutcomeCheckSuccess token."""
+        if grant is None or not isinstance(grant, _LiveVerifyGrant):
+            raise OnlyWhenBudgetError(
+                "OutcomeCheckSuccess mint requires a live verify grant from "
+                "verify_and_seal_budget_activity; invented digests refused"
+            )
+        try:
+            granted = live_grants.pop(grant, None)
+        except TypeError:
+            granted = None
+        if granted is not True:
+            raise OnlyWhenBudgetError(
+                "OutcomeCheckSuccess mint requires a live verify grant from "
+                "verify_and_seal_budget_activity; invented digests refused"
+            )
         token = _LiveOutcomeToken()
         live_tokens[token] = True
         return token
@@ -354,10 +423,17 @@ def _install_outcome_check_auth() -> tuple[
             and sealed_run_id == run_id
         )
 
-    return mint_live_token, live_token_valid, mint_seal, seal_matches
+    return (
+        issue_live_verify_grant,
+        mint_live_token,
+        live_token_valid,
+        mint_seal,
+        seal_matches,
+    )
 
 
 (
+    _issue_live_verify_grant,
     _mint_live_outcome_token,
     _live_outcome_token_valid,
     _seal_outcome_check_success,
@@ -1107,11 +1183,11 @@ def activity_view_from_dict(raw: Mapping[str, Any]) -> ActivityView:
 class OutcomeCheckSuccess:
     """Live Outcome Check success (cannot forge with a bare digest or bool).
 
-    Construction requires a live token minted only by
-    ``_mint_live_outcome_check_success`` (closure registry) after engine
-    ``verify`` bound to ``promote_started`` / ``promote_completed``. Public
-    callers cannot mint verified Activity by inventing a digest or importing
-    former marker names (OW-M1-08 / T10).
+    Construction requires a live token minted only after
+    ``onlywhen_activity.verify_and_seal_budget_activity`` issues a one-shot
+    live-verify grant (post engine ``verify`` + pre-mint dirfd re-check).
+    Importing this type, calling activity mint helpers, or inventing digests
+    cannot mint verified Activity (OW-M1-08 / T10 / Astra P2).
     """
 
     proposal_id: str
@@ -2591,53 +2667,6 @@ def activity_state_is_verified(view: ActivityView) -> bool:
         campaign_id=view.campaign_id,
         run_id=view.run_id,
         require_live=True,
-    )
-
-
-def _mint_live_outcome_check_success(
-    *,
-    proposal_id: str,
-    verify_receipt_sha256: str,
-    promote_completed_event_hash: str,
-    contract_hash: str,
-    campaign_id: str,
-    run_id: str,
-    contract_version: int = CURRENT_CONTRACT_VERSION,
-) -> OutcomeCheckSuccess:
-    """Private: mint OutcomeCheckSuccess after a real live verify (OW-M1-08)."""
-    return OutcomeCheckSuccess(
-        proposal_id=proposal_id,
-        verify_receipt_sha256=verify_receipt_sha256,
-        promote_completed_event_hash=promote_completed_event_hash,
-        contract_hash=contract_hash,
-        campaign_id=campaign_id,
-        run_id=run_id,
-        contract_version=contract_version,
-        _live_token=_mint_live_outcome_token(),
-    )
-
-
-def _activity_view_from_live_outcome_check(
-    result: OutcomeCheckSuccess,
-    *,
-    card_opened: bool = True,
-) -> ActivityView:
-    """Private: seal verified Activity from a live-minted OutcomeCheckSuccess."""
-    seal = _seal_outcome_check_success(result)
-    return ActivityView(
-        schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
-        proposal_id=result.proposal_id,
-        state=ACTIVITY_STATE_VERIFIED,
-        verified=True,
-        card_opened=card_opened,
-        needs_reconciliation=False,
-        contract_version=result.contract_version,
-        contract_hash=result.contract_hash,
-        campaign_id=result.campaign_id,
-        run_id=result.run_id,
-        verify_receipt_sha256=result.verify_receipt_sha256,
-        promote_completed_event_hash=result.promote_completed_event_hash,
-        _outcome_seal=seal,
     )
 
 
