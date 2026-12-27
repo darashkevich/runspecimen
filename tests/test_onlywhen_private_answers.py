@@ -2366,6 +2366,135 @@ class PrivateAnswersAstraRun18FindingsTests(unittest.TestCase):
         )
 
 
+class PrivateAnswersAstraRun18ResidualP2Tests(unittest.TestCase):
+    """Remaining Astra run18 residual P2 closures (NEW-P2-A / NEW-P2-B)."""
+
+    def test_p2_a_cf_and_nonspace_cc_one_off_notes_stay_local(self) -> None:
+        """Cf / non-space Cc must delimit exclusion tokens, not glue them."""
+        charges = _november_charges()
+        notes = (
+            "one-off\u200bbirthday dinner",  # ZWSP
+            "one-off\x00birthday dinner",  # NUL
+            "one-off\ufeffbirthday dinner",  # BOM
+            "birthday\u200bone-off",
+            "one\u00adoff birthday",  # soft hyphen → delimiter
+        )
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        for note in notes:
+            party = ChargeRow(
+                row_id="charge-party-cf",
+                date="2026-11-24",
+                merchant_alias="Party Cafe",
+                category="dining",
+                amount=Decimal("87.00"),
+                currency="EUR",
+                note=note,
+                raw_amount="87.00",
+            )
+            self.assertEqual(minimize_charge_rows([party]), (), msg=repr(note))
+            mixed = list(charges.rows) + [party]
+            local = build_november_recurring_preview(mixed)
+            self.assertEqual(len(local.items), 3, msg=repr(note))
+            self.assertNotIn(Decimal("87.00"), [i.amount for i in local.items])
+            local_blob = json.dumps(local.to_dict())
+            self.assertNotIn("87.00", local_blob)
+            self.assertNotIn("Party Cafe", local_blob)
+            cloud = build_local_preview(
+                mixed,
+                preview_id="pa-november-recurring-2026",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+            self.assertEqual(len(cloud.items), 3, msg=repr(note))
+            cloud_blob = json.dumps(cloud.to_dict())
+            self.assertNotIn("87.00", cloud_blob)
+            self.assertNotIn("Party Cafe", cloud_blob)
+
+    def test_p2_b_short_merchant_digit_letter_and_hyphen_refused(
+        self,
+    ) -> None:
+        """Short merchant embeds refuse on construct and wire consistently."""
+        csv_bp = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "bp")
+        charges_bp = analyze_charges_csv_text(csv_bp)
+        finding_bp = build_november_total_finding(
+            charges_bp,
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        bad_ids = (
+            "finding-bp0a",
+            "finding-bp0x",
+            "finding-0bp",
+            "finding-bp-0",
+        )
+        for fid in bad_ids:
+            bad = dataclasses.replace(finding_bp, finding_id=fid)
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                build_november_recurring_preview(charges_bp, finding=bad)
+            msg = str(ctx.exception)
+            self.assertIn("merchant", msg.casefold(), msg=fid)
+            self.assertNotIn("bp", msg.casefold(), msg=fid)
+
+            raw = _base_preview_dict()
+            raw["finding"] = {"finding_id": fid}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
+                preview_from_dict(raw)
+            wire_msg = str(ctx_wire.exception)
+            self.assertIn("merchant", wire_msg.casefold(), msg=fid)
+            self.assertNotIn("bp", wire_msg.casefold(), msg=fid)
+
+            # Document reconstruction via PrivateAnswerPreview also refuses.
+            base = build_november_recurring_preview(charges_bp)
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_doc:
+                PrivateAnswerPreview(
+                    schema_version=base.schema_version,
+                    preview_id=base.preview_id,
+                    query=base.query,
+                    period_label=base.period_label,
+                    transmission_state=base.transmission_state,
+                    transmitted=False,
+                    disclosed_fields=base.disclosed_fields,
+                    kept_local=base.kept_local,
+                    items=base.items,
+                    model_destination=base.model_destination,
+                    finding=None,
+                    finding_id=fid,
+                )
+            doc_msg = str(ctx_doc.exception)
+            self.assertIn("merchant", doc_msg.casefold(), msg=fid)
+            self.assertNotIn("bp", doc_msg.casefold(), msg=fid)
+
+        # Opaque hex preview ids still accept short hex-charset merchants.
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        opaque = "pa-ab12cd34ef56ab78cd90ef12ab34cd56"
+        csv_ab = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "ab")
+        charges_ab = analyze_charges_csv_text(csv_ab)
+        ok = build_local_preview(
+            charges_ab,
+            preview_id=opaque,
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
+        self.assertEqual(ok.preview_id, opaque)
+        # Fixed prefixes stay non-colliding with merchant tokens.
+        for merchant in ("Pa", "Finding Co"):
+            csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+                "Cafe Alba", merchant
+            )
+            charges = analyze_charges_csv_text(csv_text)
+            preview = build_local_preview(
+                charges,
+                preview_id=opaque,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+            self.assertEqual(preview.preview_id, opaque)
+
+
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
     def test_november_preview_from_workspace_nofollow(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ow-pa-") as raw:

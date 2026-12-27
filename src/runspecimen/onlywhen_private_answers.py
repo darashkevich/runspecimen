@@ -181,7 +181,7 @@ DEFAULT_NOVEMBER_PERIOD_LABEL = "2026-11"
 DEFAULT_NOVEMBER_PREVIEW_ID = "pa-november-recurring-2026"
 
 # Categories kept local as unrelated purchases (not disclosed as Monthly).
-# Matched after ``_normalize_category_token`` (NFKC / Cf·Cc strip / Pd→``-``).
+# Matched after ``_normalize_category_token`` (NFKC / Cf·Cc→``-`` / Pd→``-``).
 _UNRELATED_PURCHASE_CATEGORIES = frozenset(
     {
         "one-off",
@@ -231,6 +231,13 @@ _MERCHANT_TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
 _FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE = re.compile(
     r"^[a-z]+[0-9]*$", re.IGNORECASE
 )
+# Opaque hex segment body (same charset/digit rule as cloud ``pa-<hex>``): short
+# merchant tokens must not false-positive inside these (``ab`` in ``ab12cd…``).
+_OPAQUE_HEX_SEGMENT_RE = re.compile(
+    r"^(?=[a-f0-9]*[0-9])[a-f0-9]{8,64}$", re.IGNORECASE
+)
+# Contiguous alphabetic runs inside a segment (for short merchant glue checks).
+_ALPHA_RUN_RE = re.compile(r"[a-z]+", re.IGNORECASE)
 # Structural id prefixes are not merchant content (``pa-…`` / ``finding-…``).
 _FIXED_ID_COMPONENT_SEGMENTS = frozenset({"pa", "finding"})
 # Closed destination labels for cloud intent (no merchant/email free text).
@@ -626,19 +633,74 @@ def _id_segments_for_merchant_compare(value: str) -> frozenset[str]:
     return frozenset(segments)
 
 
+def _segment_looks_opaque_hex(segment: str) -> bool:
+    """True when a segment is an opaque hex body (digit-bearing, length ≥ 8)."""
+    if not isinstance(segment, str) or not segment:
+        return False
+    return _OPAQUE_HEX_SEGMENT_RE.fullmatch(segment) is not None
+
+
+def _short_alpha_glued_to_digits(segment: str, token: str) -> bool:
+    """True when short alphabetic ``token`` is digit-glued inside ``segment``.
+
+    Catches ``bp0`` / ``bp0a`` / ``bp0x`` (prefix + digit-leading remainder) and
+    ``0bp`` (suffix + digit-ending prefix). Opaque hex segments are exempt so
+    ``ab`` inside ``ab12cd34…`` stays safe.
+    """
+    if (
+        not token.isalpha()
+        or len(token) < 2
+        or len(token) > 3
+        or len(segment) <= len(token)
+        or _segment_looks_opaque_hex(segment)
+    ):
+        return False
+    if segment.startswith(token):
+        remainder = segment[len(token) :]
+        if remainder and remainder[0].isdigit():
+            return True
+    if segment.endswith(token):
+        prefix = segment[: -len(token)]
+        if prefix and prefix[-1].isdigit():
+            return True
+    return False
+
+
+def _segment_has_short_digit_glued_alpha_run(segment: str) -> bool:
+    """True when a 2–3 letter run is glued to digits (``bp0a`` / ``0bp`` / ``bp0x``).
+
+    Used by the wire merchant-shape gate without charge-row merchant tokens.
+    Opaque hex segments are exempt.
+    """
+    if not isinstance(segment, str) or not segment:
+        return False
+    if _segment_looks_opaque_hex(segment):
+        return False
+    for match in _ALPHA_RUN_RE.finditer(segment):
+        run = match.group(0)
+        if len(run) < 2 or len(run) > 3:
+            continue
+        start, end = match.span()
+        left_digit = start > 0 and segment[start - 1].isdigit()
+        right_digit = end < len(segment) and segment[end].isdigit()
+        if left_digit or right_digit:
+            return True
+    return False
+
+
 def _id_embeds_merchant_token(
     value: str, merchant_tokens: frozenset[str]
 ) -> bool:
     """True when an id equals, segments to, or embeds a raw merchant token.
 
     Exact segment equality catches ``finding-alba`` / ``pa-decafcafe`` /
-    ``finding-bp``. Alphabetic tokens of length >= 4 also match as prefix,
-    suffix, or substring inside a segment (``alba`` in ``alba2026``, ``cafe``
-    in ``deadcafe``). Short (2–3) alphabetic tokens also match as a prefix
-    when the remainder is digits-only (``bp`` in ``bp0`` / ``bp2026``), but
-    not inside opaque hex (``ab`` in ``ab12cd34…``) where the remainder still
-    contains letters. Pure-digit tokens stay on exact segment equality so
-    static year segments (``2026``) do not false-positive on ``20``.
+    ``finding-bp`` / ``finding-bp-0``. Alphabetic tokens of length >= 4 also
+    match as prefix, suffix, or substring inside a segment (``alba`` in
+    ``alba2026``, ``cafe`` in ``deadcafe``). Short (2–3) alphabetic tokens
+    match when digit-glued as a prefix or suffix (``bp`` in ``bp0`` /
+    ``bp0a`` / ``0bp``), but not inside opaque hex (``ab`` in ``ab12cd34…``).
+    Pure-digit tokens stay on exact segment equality so static year segments
+    (``2026``) do not false-positive on ``20``.
     """
     if not merchant_tokens or not isinstance(value, str) or not value:
         return False
@@ -653,11 +715,9 @@ def _id_embeds_merchant_token(
                 # Pure-digit tokens: exact segment only (above).
                 continue
             if len(token) < 4:
-                # Short alphabetic: prefix + digit-only remainder (finding-bp0).
-                if token.isalpha() and segment.startswith(token):
-                    remainder = segment[len(token) :]
-                    if remainder.isdigit():
-                        return True
+                # Short alphabetic: digit-glued prefix/suffix (not opaque hex).
+                if _short_alpha_glued_to_digits(segment, token):
+                    return True
                 continue
             if token.isalpha():
                 # Prefix, suffix, or mid-segment alphabetic embed.
@@ -677,17 +737,40 @@ def _finding_id_embeds_merchant_token(
 
 
 def _finding_id_suffix_looks_merchant_shaped(finding_id: str) -> bool:
-    """True when suffix after ``finding-`` is a merchant name (+ optional digits)."""
+    """True when suffix after ``finding-`` looks like a merchant-derived slug.
+
+    Refuses without charge-row context:
+    - single alphabetic (+ trailing digits): ``alba`` / ``bp`` / ``bp0``
+    - short alpha glued to digits/letters: ``bp0a`` / ``bp0x`` / ``0bp``
+    - hyphenated short-alpha + digit segments: ``bp-0`` / ``0-bp``
+
+    Descriptive multi-word ids (``november-total-2026-11``) and opaque hex
+    segments stay accepted.
+    """
     if not isinstance(finding_id, str) or not finding_id:
         return False
     fid = finding_id.casefold()
     if not fid.startswith("finding-"):
         return False
     suffix = fid[len("finding-") :]
-    return (
-        bool(suffix)
-        and _FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE.fullmatch(suffix) is not None
-    )
+    if not suffix:
+        return False
+    if _FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE.fullmatch(suffix) is not None:
+        return True
+    parts = [part for part in re.split(r"[._-]+", suffix) if part]
+    if len(parts) == 1:
+        return _segment_has_short_digit_glued_alpha_run(parts[0])
+    alpha_parts = [part for part in parts if part.isalpha()]
+    other_parts = [part for part in parts if not part.isalpha()]
+    if not alpha_parts:
+        return False
+    # Hyphenated merchant slug: every alphabetic segment is short (2–3) and
+    # every non-alpha segment is digits-only (``bp-0`` / ``0-bp``).
+    if all(2 <= len(part) <= 3 for part in alpha_parts) and all(
+        part.isdigit() for part in other_parts
+    ):
+        return True
+    return False
 
 
 def _assert_finding_id_not_merchant_derived(
@@ -727,9 +810,10 @@ def _require_private_answers_finding_id(
 
     Requires the OW-M1-05 path-safe gate plus a ``finding-`` prefix so bare
     merchant tokens (e.g. ``alba``) cannot serialize on the preview wire.
-    Single alphabetic suffixes, optionally with trailing digits
-    (``finding-alba`` / ``finding-bp0``), are refused as merchant-shaped even
-    when charge-row merchant tokens are unavailable (wire parse path).
+    Merchant-shaped suffixes — single alphabetic (+ trailing digits), short
+    alpha glued to digits/letters (``finding-bp0a`` / ``finding-0bp``), or
+    hyphenated short-alpha + digit segments (``finding-bp-0``) — are refused
+    even when charge-row merchant tokens are unavailable (wire parse path).
     """
     failed = False
     value: Optional[str] = None
@@ -1425,36 +1509,33 @@ def _normalize_category_token(category: str) -> str:
     """Normalize a charge category for unrelated / recurring matching.
 
     After NFKC + casefold: map Unicode dashes (Pd), minus (U+2212),
-    whitespace (Z*), Cc whitespace (tab / newline / CR), ``_``, and other
-    punctuation (``()`` / ``:`` / ``.`` / quotes) to ``-``, strip soft hyphen
-    and remaining format/control (Cf / non-space Cc), then collapse repeated
+    whitespace (Z*), all Cc (tab / newline / NUL / …), Cf format controls
+    (ZWSP / BOM / soft hyphen / …), ``_``, and other punctuation
+    (``()`` / ``:`` / ``.`` / quotes) to ``-``, then collapse repeated
     hyphens. Empty / noise-only results stay empty.
 
-    Cc whitespace must become separators — not be deleted — so multiline /
-    tab-separated notes keep exclusion-token word boundaries
-    (``one-off\\nbirthday`` / ``birthday\\tone-off``). Punctuation folding
-    lets note signals like ``birthday dinner (one-off)``,
+    Control / format characters must become separators — not be deleted —
+    so exclusion-token word boundaries survive both whitespace
+    (``one-off\\nbirthday``) and invisible glue
+    (``one-off\\u200bbirthday`` / ``one-off\\x00birthday``). Punctuation
+    folding lets note signals like ``birthday dinner (one-off)``,
     ``one-off: birthday dinner``, and ``non-recurring.`` match the denylist.
     """
     if not isinstance(category, str) or not category:
         return ""
-    # Do not pre-strip Cc: tab/newline would glue neighboring words and hide
-    # exclusion tokens before word-boundary matching.
+    # Do not delete Cc/Cf: ZWSP / NUL / BOM would glue neighboring words and
+    # hide exclusion tokens before word-boundary matching.
     text = unicodedata.normalize("NFKC", category).casefold()
     out: list[str] = []
     for ch in text:
-        if ch == "\u00ad":  # soft hyphen
-            continue
         cat = unicodedata.category(ch)
         if (
             ch in {"_", "\u2212"}
             or cat == "Pd"
             or cat.startswith("Z")
-            or (cat == "Cc" and ch.isspace())
+            or cat in {"Cf", "Cc"}
         ):
             out.append("-")
-            continue
-        if cat in {"Cf", "Cc"}:
             continue
         # Po/Ps/Pe/Pi/Pf (and any other P*) become separators so punctuated
         # note tokens still hyphen-delimit for unrelated-signal matching.
