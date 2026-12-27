@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import sys
@@ -10,6 +11,8 @@ import traceback
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from types import TracebackType
+from typing import Iterator, Optional, Type
 from unittest import mock
 
 from tests.helpers import ROOT, SRC
@@ -18,11 +21,76 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 
-def _format_exception(exc: BaseException) -> str:
-    """Python 3.9-safe traceback text (single-arg form is 3.10+)."""
+def _format_exception(
+    exc: BaseException, tb: Optional[TracebackType] = None
+) -> str:
+    """Python 3.9-safe traceback text (single-arg form is 3.10+).
+
+    Pass ``tb`` captured while the exception is still being handled —
+    ``unittest.TestCase.assertRaises`` suppresses the exception, after which
+    CPython clears ``exc.__traceback__`` and format_exception cannot see the
+    frames (or chained cause/context text) the regression claims to cover.
+    """
     return "".join(
-        traceback.format_exception(type(exc), exc, exc.__traceback__)
+        traceback.format_exception(
+            type(exc),
+            exc,
+            tb if tb is not None else exc.__traceback__,
+        )
     )
+
+
+def _format_production_traceback(
+    exc: BaseException, tb: Optional[TracebackType] = None
+) -> str:
+    """Traceback text limited to onlywhen_private_answers.py frames + chains.
+
+    Test call sites that pass rejected needles as arguments must not
+    false-fail privacy regressions; production frames still prove the
+    traceback was not cleared and does not echo nested findings text.
+    """
+    parts: list[str] = [f"{type(exc).__name__}: {exc}"]
+    use_tb = tb if tb is not None else exc.__traceback__
+    for frame in traceback.extract_tb(use_tb):
+        path = frame.filename.replace("\\", "/")
+        # Require the src module path — not tests/test_onlywhen_private_answers.py.
+        if path.endswith("/runspecimen/onlywhen_private_answers.py"):
+            parts.append(f"{frame.filename}:{frame.lineno}:{frame.line or ''}")
+    if exc.__cause__ is not None:
+        parts.append(str(exc.__cause__))
+        parts.append(
+            _format_exception(exc.__cause__, exc.__cause__.__traceback__)
+        )
+    if exc.__context__ is not None and exc.__context__ is not exc.__cause__:
+        parts.append(str(exc.__context__))
+        parts.append(
+            _format_exception(exc.__context__, exc.__context__.__traceback__)
+        )
+    return "\n".join(parts)
+
+
+class _CapturedRaise:
+    """Exception + traceback text captured before assertRaises clears frames."""
+
+    exception: Optional[BaseException] = None
+    traceback_text: str = ""
+    production_traceback_text: str = ""
+
+
+@contextlib.contextmanager
+def _capture_raised(exc_type: Type[BaseException]) -> Iterator[_CapturedRaise]:
+    """Like assertRaises, but keep traceback text before CPython clears it."""
+    captured = _CapturedRaise()
+    try:
+        yield captured
+    except exc_type as exc:
+        captured.exception = exc
+        captured.traceback_text = _format_exception(exc, exc.__traceback__)
+        captured.production_traceback_text = _format_production_traceback(
+            exc, exc.__traceback__
+        )
+        return
+    raise AssertionError(f"{exc_type.__name__} not raised")
 
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
@@ -320,16 +388,26 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
 
     def test_currency_refusal_traceback_omits_rejected_code(self) -> None:
         """P2: nested findings currency errors must not appear in traceback."""
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+        with _capture_raised(OnlyWhenPrivateAnswersError) as ctx:
             MinimizedDisclosureItem(
                 disclosure_alias="Merchant A",
                 period_kind="Monthly",
                 amount=Decimal("12.00"),
                 currency="ZZZ",
             )
-        tb = _format_exception(ctx.exception)
-        self.assertNotIn("ZZZ", tb)
-        self.assertNotIn("unknown currency", tb.casefold())
+        assert ctx.exception is not None
+        tb = ctx.traceback_text
+        self.assertTrue(tb)
+        self.assertIsNotNone(
+            getattr(ctx.exception, "__traceback__", None)
+            or tb  # tb captured before clear; post-exit __traceback__ may be None
+        )
+        # Prove we formatted real frames (not a cleared-traceback stub).
+        self.assertIn("/runspecimen/onlywhen_private_answers.py", tb)
+        self.assertNotIn("ZZZ", ctx.production_traceback_text)
+        self.assertNotIn(
+            "unknown currency", ctx.production_traceback_text.casefold()
+        )
         self.assertIsNone(ctx.exception.__cause__)
         self.assertIsNone(ctx.exception.__context__)
         self.assertIn("value refused", str(ctx.exception))
@@ -337,33 +415,50 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
     def test_refusal_paths_clear_cause_context_and_needles(self) -> None:
         """P2-1: every wrap-site refusal has empty cause/context and no needle."""
 
-        def _assert_clean(exc: BaseException, *needles: str) -> None:
+        def _assert_clean(
+            exc: BaseException,
+            tb_text: str,
+            production_tb: str,
+            *needles: str,
+        ) -> None:
             self.assertIsNone(exc.__cause__)
             self.assertIsNone(exc.__context__)
-            blob = "".join(
-                (
-                    str(exc),
-                    repr(exc),
-                    _format_exception(exc),
-                )
+            self.assertTrue(tb_text)
+            self.assertIn("/runspecimen/onlywhen_private_answers.py", tb_text)
+            self.assertIn(
+                "/runspecimen/onlywhen_private_answers.py", production_tb
             )
+            blob = "".join((str(exc), repr(exc), production_tb))
             for needle in needles:
                 self.assertNotIn(needle, blob)
 
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_cur:
+        with _capture_raised(OnlyWhenPrivateAnswersError) as ctx_cur:
             MinimizedDisclosureItem(
                 disclosure_alias="Merchant A",
                 period_kind="Monthly",
                 amount=Decimal("12.00"),
                 currency="ZZZ",
             )
-        _assert_clean(ctx_cur.exception, "ZZZ", "unknown currency")
+        assert ctx_cur.exception is not None
+        _assert_clean(
+            ctx_cur.exception,
+            ctx_cur.traceback_text,
+            ctx_cur.production_traceback_text,
+            "ZZZ",
+            "unknown currency",
+        )
 
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_dec:
+        with _capture_raised(OnlyWhenPrivateAnswersError) as ctx_dec:
             from runspecimen.onlywhen_private_answers import _require_money_decimal
 
             _require_money_decimal("not-a-decimal@@", "amount")
-        _assert_clean(ctx_dec.exception, "not-a-decimal@@")
+        assert ctx_dec.exception is not None
+        _assert_clean(
+            ctx_dec.exception,
+            ctx_dec.traceback_text,
+            ctx_dec.production_traceback_text,
+            "not-a-decimal@@",
+        )
 
         charges = _november_charges()
         finding = build_november_total_finding(
@@ -377,7 +472,7 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
             "runspecimen.onlywhen_private_answers.serialize_finding",
             side_effect=leak,
         ):
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_att:
+            with _capture_raised(OnlyWhenPrivateAnswersError) as ctx_att:
                 PrivateAnswerPreview(
                     schema_version=1,
                     preview_id="pa-finding-context",
@@ -393,28 +488,46 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
                     ),
                     finding=finding,
                 )
+        assert ctx_att.exception is not None
         _assert_clean(
-            ctx_att.exception, "Cafe Alba", "/tmp/secret.csv", "merchant Cafe"
+            ctx_att.exception,
+            ctx_att.traceback_text,
+            ctx_att.production_traceback_text,
+            "Cafe Alba",
+            "/tmp/secret.csv",
+            "merchant Cafe",
         )
 
         with mock.patch(
             "runspecimen.onlywhen_private_answers.serialize_finding",
             side_effect=leak,
         ):
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_ren:
+            with _capture_raised(OnlyWhenPrivateAnswersError) as ctx_ren:
                 render_finding_for_private_answers(finding)
+        assert ctx_ren.exception is not None
         _assert_clean(
-            ctx_ren.exception, "Cafe Alba", "/tmp/secret.csv", "merchant Cafe"
+            ctx_ren.exception,
+            ctx_ren.traceback_text,
+            ctx_ren.production_traceback_text,
+            "Cafe Alba",
+            "/tmp/secret.csv",
+            "merchant Cafe",
         )
 
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_neg:
+        with _capture_raised(OnlyWhenPrivateAnswersError) as ctx_neg:
             MinimizedDisclosureItem(
                 disclosure_alias="Merchant A",
                 period_kind="Monthly",
                 amount=Decimal("-12.00"),
                 currency="EUR",
             )
-        _assert_clean(ctx_neg.exception, "-12.00")
+        assert ctx_neg.exception is not None
+        _assert_clean(
+            ctx_neg.exception,
+            ctx_neg.traceback_text,
+            ctx_neg.production_traceback_text,
+            "-12.00",
+        )
 
     def test_negative_amount_refused_via_findings_money_gate(self) -> None:
         """P3-1: typed amounts reuse findings non-negative money gate."""
@@ -698,7 +811,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             "runspecimen.onlywhen_private_answers.serialize_finding",
             side_effect=leak,
         ):
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            with _capture_raised(OnlyWhenPrivateAnswersError) as ctx:
                 PrivateAnswerPreview(
                     schema_version=1,
                     preview_id="pa-finding-cause",
@@ -714,7 +827,9 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
                     ),
                     finding=finding,
                 )
-        tb = _format_exception(ctx.exception)
+        assert ctx.exception is not None
+        tb = ctx.production_traceback_text
+        self.assertIn("/runspecimen/onlywhen_private_answers.py", tb)
         self.assertNotIn("Cafe Alba", tb)
         self.assertIsNone(ctx.exception.__cause__)
         self.assertIsNone(ctx.exception.__context__)
@@ -725,9 +840,11 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             "runspecimen.onlywhen_private_answers.serialize_finding",
             side_effect=leak,
         ):
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+            with _capture_raised(OnlyWhenPrivateAnswersError) as ctx2:
                 render_finding_for_private_answers(finding)
-        tb2 = _format_exception(ctx2.exception)
+        assert ctx2.exception is not None
+        tb2 = ctx2.production_traceback_text
+        self.assertIn("/runspecimen/onlywhen_private_answers.py", tb2)
         self.assertNotIn("Cafe Alba", tb2)
         self.assertIsNone(ctx2.exception.__cause__)
         self.assertIsNone(ctx2.exception.__context__)
@@ -930,14 +1047,16 @@ class PrivateAnswersDestinationInventoryTests(unittest.TestCase):
                 kind="cloud", label="Example Cloud Model"
             ),
         )
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
+        with _capture_raised(OnlyWhenPrivateAnswersError) as ctx2:
             build_cloud_disclosure(
                 preview,
                 destination=ModelDestination(kind="cloud", label=merchant_label),
                 disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
             )
+        assert ctx2.exception is not None
         self.assertNotIn("Cafe Alba", str(ctx2.exception))
-        blob = _format_exception(ctx2.exception)
+        blob = ctx2.production_traceback_text
+        self.assertIn("/runspecimen/onlywhen_private_answers.py", blob)
         self.assertNotIn("alice@example.com", blob)
         self.assertIsNone(ctx2.exception.__context__)
 
@@ -1490,12 +1609,14 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
             charges,
             source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
         )
-        bad_finding = dataclasses.replace(finding, finding_id="finding-20261103")
+        # Non-calendar 8+ digit run (calendar YYYYMMDD is stripped for ordinary
+        # date queries; account-like digit runs must still refuse).
+        bad_finding = dataclasses.replace(finding, finding_id="finding-41111111")
         base = build_november_recurring_preview(charges)
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             dataclasses.replace(base, finding=bad_finding)
         self.assertIn("account identifiers", str(ctx.exception))
-        self.assertNotIn("20261103", str(ctx.exception))
+        self.assertNotIn("41111111", str(ctx.exception))
         # Wire / to_dict path agrees (no construct-then-serialize split).
         with self.assertRaises(OnlyWhenPrivateAnswersError):
             build_november_recurring_preview(charges, finding=bad_finding)
@@ -1610,9 +1731,10 @@ class PrivateAnswersAstraQa8FindingsTests(unittest.TestCase):
             self.assertIn("opaque cloud preview id", msg)
             self.assertNotIn("cafe", msg.casefold())
             self.assertNotIn("alba", msg.casefold())
+        # Letter-only hex (deadbeef) is non-opaque; require ≥1 digit.
         ok = build_local_preview(
             charges,
-            preview_id="pa-deadbeef",
+            preview_id="pa-deadbeef01",
             period_label="2026-11",
             query=DEFAULT_RECURRING_QUERY,
             model_destination=dest,
@@ -1623,7 +1745,7 @@ class PrivateAnswersAstraQa8FindingsTests(unittest.TestCase):
             disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
         )
         for blob in (json.dumps(ok.to_dict()), json.dumps(disclosure.to_dict())):
-            self.assertIn("pa-deadbeef", blob)
+            self.assertIn("pa-deadbeef01", blob)
             self.assertNotIn("Cafe Alba", blob)
 
     def test_p2_3_standalone_iban_in_ordinary_prose_refused(self) -> None:
@@ -1799,7 +1921,9 @@ class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
                 model_destination=dest,
             )
         msg = str(ctx.exception)
-        self.assertIn("merchant", msg.casefold())
+        # Letter-only hex is refused as non-opaque (digit required) before
+        # merchant-token compare; message must not echo the rejected id.
+        self.assertIn("opaque", msg.casefold())
         self.assertNotIn("decafcafe", msg.casefold())
 
     def test_p2_3_grouped_iban_in_prose_refused(self) -> None:
@@ -1883,6 +2007,14 @@ class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
         self.assertNotIn("alba", str(ctx_wire.exception))
         self.assertIn("merchant", str(ctx_wire.exception).casefold())
 
+        # Short suffixed wire refs (finding-bp0) refuse without row context.
+        raw_bp0 = _base_preview_dict()
+        raw_bp0["finding"] = {"finding_id": "finding-bp0"}
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_bp0:
+            preview_from_dict(raw_bp0)
+        self.assertNotIn("bp0", str(ctx_bp0.exception).casefold())
+        self.assertIn("merchant", str(ctx_bp0.exception).casefold())
+
     def test_p3_1_year_month_queries_do_not_false_positive(self) -> None:
         charges = _november_charges()
         for query in (
@@ -1952,10 +2084,22 @@ class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
         )
         charges = analyze_charges_csv_text(csv_text)
         dest = ModelDestination(kind="cloud", label="Example Cloud Model")
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+        # Letter-only hex body is non-opaque; digit-bearing embed still hits
+        # the merchant-token gate (``cafe`` in ``deadcafe01``).
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_opaque:
             build_local_preview(
                 charges,
                 preview_id="pa-deadcafe",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+        self.assertIn("opaque", str(ctx_opaque.exception).casefold())
+        self.assertNotIn("deadcafe", str(ctx_opaque.exception).casefold())
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-deadcafe01",
                 period_label="2026-11",
                 query=DEFAULT_RECURRING_QUERY,
                 model_destination=dest,
@@ -2016,6 +2160,210 @@ class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
             json.dumps(disclosure.to_dict()),
         ):
             self.assertIn(opaque, blob)
+
+
+class PrivateAnswersAstraRun18FindingsTests(unittest.TestCase):
+    """Codex Astra run18 DO-NOT-SHIP closures (0 P1 / 4 P2 / 3 P3)."""
+
+    def test_p2_1_multiline_and_tab_one_off_notes_stay_local(self) -> None:
+        charges = _november_charges()
+        notes = (
+            "one-off\nbirthday dinner",
+            "birthday\tone-off",
+            "one-off\tbirthday dinner",
+            "non-recurring\ngift note",
+        )
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        for note in notes:
+            party = ChargeRow(
+                row_id="charge-party-ws",
+                date="2026-11-24",
+                merchant_alias="Party Cafe",
+                category="dining",
+                amount=Decimal("87.00"),
+                currency="EUR",
+                note=note,
+                raw_amount="87.00",
+            )
+            self.assertEqual(minimize_charge_rows([party]), (), msg=repr(note))
+            mixed = list(charges.rows) + [party]
+            local = build_november_recurring_preview(mixed)
+            self.assertEqual(len(local.items), 3)
+            self.assertNotIn(Decimal("87.00"), [i.amount for i in local.items])
+            local_blob = json.dumps(local.to_dict())
+            self.assertNotIn("87.00", local_blob)
+            self.assertNotIn("Party Cafe", local_blob)
+            cloud = build_local_preview(
+                mixed,
+                preview_id="pa-november-recurring-2026",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+            self.assertEqual(len(cloud.items), 3)
+            cloud_blob = json.dumps(cloud.to_dict())
+            self.assertNotIn("87.00", cloud_blob)
+
+    def test_p2_2_letter_only_hex_preview_id_refused_on_reconstruction(self) -> None:
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        opaque = "pa-ab12cd34ef56ab78cd90ef12ab34cd56"
+        preview = build_local_preview(
+            charges,
+            preview_id=opaque,
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
+        payload = preview.to_dict()
+        payload["preview_id"] = "pa-decafcafe"
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            preview_from_dict(payload)
+        msg = str(ctx.exception)
+        self.assertIn("opaque", msg.casefold())
+        self.assertNotIn("decafcafe", msg.casefold())
+
+        # CloudDisclosure reconstruction path also refuses letter-only hex.
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_disc:
+            CloudDisclosure(
+                schema_version=1,
+                destination=dest,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                preview_id="pa-decafcafe",
+            )
+        self.assertIn("opaque", str(ctx_disc.exception).casefold())
+        self.assertNotIn("decafcafe", str(ctx_disc.exception).casefold())
+
+    def test_p2_3_short_suffixed_finding_refs_refused_construct_and_wire(self) -> None:
+        csv_bp = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "bp")
+        charges_bp = analyze_charges_csv_text(csv_bp)
+        finding_bp = build_november_total_finding(
+            charges_bp,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        for fid in ("finding-bp0", "finding-bp2026"):
+            bad = dataclasses.replace(finding_bp, finding_id=fid)
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                build_november_recurring_preview(charges_bp, finding=bad)
+            self.assertIn("merchant", str(ctx.exception).casefold())
+            self.assertNotIn("bp", str(ctx.exception).casefold())
+
+            raw = _base_preview_dict()
+            raw["finding"] = {"finding_id": fid}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
+                preview_from_dict(raw)
+            self.assertIn("merchant", str(ctx_wire.exception).casefold())
+            self.assertNotIn("bp", str(ctx_wire.exception).casefold())
+
+    def test_p2_4_opaque_preview_id_still_faces_eight_digit_check(self) -> None:
+        # Digit-only hex body matches the opaque shape but must not skip the
+        # documented eight-digit account-id gate.
+        stuffed = "pa-12345678"
+        self.assertTrue(text_looks_like_account_identifier(stuffed))
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id=stuffed,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+        self.assertIn("account", str(ctx.exception).casefold())
+        self.assertNotIn("12345678", str(ctx.exception))
+
+        payload = build_local_preview(
+            charges,
+            preview_id="pa-ab12cd34ef56ab78cd90ef12ab34cd56",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        ).to_dict()
+        payload["preview_id"] = stuffed
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
+            preview_from_dict(payload)
+        self.assertIn("account", str(ctx_wire.exception).casefold())
+        self.assertNotIn("12345678", str(ctx_wire.exception))
+
+    def test_p3_1_ordinary_dated_spending_questions_do_not_false_positive(self) -> None:
+        charges = _november_charges()
+        for query in (
+            "What did I spend on 2024-01-15?",
+            "amount 99.00 on 2026-11-03",
+            "Show charges for 2026-11-01 through 2026-11-30",
+            "In 2026-11, what did I spend?",
+            "My 2026 recurring charges",
+        ):
+            self.assertFalse(
+                text_looks_like_account_identifier(query), msg=query
+            )
+            preview = build_local_preview(
+                charges,
+                preview_id="pa-dated-query-ok",
+                period_label="2026-11",
+                query=query,
+            )
+            self.assertEqual(preview.query, query)
+            self.assertIn(query, json.dumps(preview.to_dict()))
+        # Real eight-digit runs still refuse.
+        self.assertTrue(text_looks_like_account_identifier("12345678"))
+        self.assertTrue(
+            text_looks_like_account_identifier("Show account 41111111 details")
+        )
+
+    def test_p3_2_fixed_id_components_do_not_collide_with_merchant_tokens(self) -> None:
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        opaque = "pa-ab12cd34ef56ab78cd90ef12ab34cd56"
+        for merchant in ("Pa", "PA Gas", "Finding Co"):
+            csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+                "Cafe Alba", merchant
+            )
+            charges = analyze_charges_csv_text(csv_text)
+            preview = build_local_preview(
+                charges,
+                preview_id=opaque,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+            self.assertEqual(preview.preview_id, opaque)
+            disclosure = build_cloud_disclosure(
+                preview,
+                destination=dest,
+                disclosed_fields=sorted(DISCLOSABLE_ITEM_FIELDS),
+            )
+            self.assertEqual(disclosure.preview_id, opaque)
+            self.assertNotIn(merchant, json.dumps(preview.to_dict()))
+
+    def test_p3_3_traceback_capture_sees_real_frames(self) -> None:
+        with _capture_raised(OnlyWhenPrivateAnswersError) as ctx:
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("12.00"),
+                currency="ZZZ",
+            )
+        assert ctx.exception is not None
+        self.assertTrue(ctx.traceback_text)
+        self.assertIn(
+            "/runspecimen/onlywhen_private_answers.py", ctx.traceback_text
+        )
+        self.assertNotIn("ZZZ", ctx.production_traceback_text)
+        # After assertRaises-style suppress, __traceback__ is cleared — the
+        # helper must not rely on post-exit exc.__traceback__ alone.
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as cleared:
+            MinimizedDisclosureItem(
+                disclosure_alias="Merchant A",
+                period_kind="Monthly",
+                amount=Decimal("12.00"),
+                currency="ZZZ",
+            )
+        self.assertIsNone(cleared.exception.__traceback__)
+        stub = _format_exception(cleared.exception)
+        self.assertNotIn(
+            "/runspecimen/onlywhen_private_answers.py", stub
+        )
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
