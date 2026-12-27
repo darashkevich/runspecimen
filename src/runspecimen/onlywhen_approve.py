@@ -1314,8 +1314,15 @@ def _promote_body_matches_auth(
     contract: Contract,
     approval_event_hash: str,
     verified_seal_bytes_sha256: str,
+    require_seal_bytes: bool = True,
 ) -> bool:
-    return (
+    """True when a promote body binds to this authorization.
+
+    When ``require_seal_bytes`` is False, ``proposal_seal_sha256`` may differ
+    (seal file byte drift after promote). Callers that relax the seal check
+    must reconcile and must never mint verified from a drifted trail.
+    """
+    if not (
         body.get("campaign_id") == contract.campaign_id
         and body.get("run_id") == contract.run_id
         and body.get("approval_event_hash") == approval_event_hash
@@ -1323,7 +1330,12 @@ def _promote_body_matches_auth(
         and body.get("proposal_revision") == binding.proposal_revision
         and str(body.get("contract_hash", "")).lower()
         == binding.contract_hash.lower()
-        and str(body.get("proposal_seal_sha256", "")).lower()
+    ):
+        return False
+    if not require_seal_bytes:
+        return True
+    return (
+        str(body.get("proposal_seal_sha256", "")).lower()
         == verified_seal_bytes_sha256.lower()
     )
 
@@ -1353,30 +1365,16 @@ def _legacy_promote_body_has_bind_identity(body: Mapping[str, Any]) -> bool:
     return any(body.get(key) not in (None, "") for key in _LEGACY_PROMOTE_IDENTITY_KEYS)
 
 
-def _find_promote_events_for_auth(
-    state_dir: Path,
+def _scan_promote_events_for_auth(
+    log: EventLog,
     *,
     binding: BudgetApproveBinding,
     contract: Contract,
     approval_event_hash: str,
     verified_seal_bytes_sha256: str,
+    require_seal_bytes: bool,
 ) -> Tuple[Optional[Any], Optional[Any]]:
-    """Return (promote_started, promote_completed) for this authorization.
-
-    Accepts only a well-formed trail: at most one matching ``promote_started``
-    then at most one matching ``promote_completed`` (completed must hash-chain
-    to started). Duplicates, reversed order, or completed-without-started are
-    refused (``OnlyWhenApproveError``) so callers cannot treat a malformed
-    trail as clean execution (OW-M1-08 / Astra P2).
-
-    Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
-    identity fields must match those fields. Bodies that only record ``run_id``
-    (pre-identity schema) still match on ``run_id`` alone — a documented residual
-    that cannot be tightened further without rewriting historical event bodies.
-    """
-    log = _verified_event_log(state_dir)
-    if not log.path.exists():
-        return None, None
+    """Scan one event log for a well-formed promote trail matching auth."""
     started = None
     completed = None
     for rec in log.read_all():
@@ -1389,6 +1387,7 @@ def _find_promote_events_for_auth(
                     contract=contract,
                     approval_event_hash=approval_event_hash,
                     verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+                    require_seal_bytes=require_seal_bytes,
                 ):
                     # Legacy single-shot event counts as both started and completed.
                     return rec, rec
@@ -1404,6 +1403,7 @@ def _find_promote_events_for_auth(
             contract=contract,
             approval_event_hash=approval_event_hash,
             verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+            require_seal_bytes=require_seal_bytes,
         ):
             continue
         if rec.type == PROMOTE_STARTED_EVENT:
@@ -1427,6 +1427,56 @@ def _find_promote_events_for_auth(
                 )
             completed = rec
     return started, completed
+
+
+def _find_promote_events_for_auth(
+    state_dir: Path,
+    *,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    approval_event_hash: str,
+    verified_seal_bytes_sha256: str,
+) -> Tuple[Optional[Any], Optional[Any]]:
+    """Return (promote_started, promote_completed) for this authorization.
+
+    Accepts only a well-formed trail: at most one matching ``promote_started``
+    then at most one matching ``promote_completed`` (completed must hash-chain
+    to started). Duplicates, reversed order, or completed-without-started are
+    refused (``OnlyWhenApproveError``) so callers cannot treat a malformed
+    trail as clean execution (OW-M1-08 / Astra P2).
+
+    Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
+    identity fields must match those fields. Bodies that only record ``run_id``
+    (pre-identity schema) still match on ``run_id`` alone — a documented residual
+    that cannot be tightened further without rewriting historical event bodies.
+
+    When a strict seal-bytes match finds nothing, retries without the seal-bytes
+    pin so post-promote seal file drift cannot hide an existing trail (Astra P2).
+    Callers must reconcile (never mint verified) when the seal bytes drifted.
+    """
+    log = _verified_event_log(state_dir)
+    if not log.path.exists():
+        return None, None
+    started, completed = _scan_promote_events_for_auth(
+        log,
+        binding=binding,
+        contract=contract,
+        approval_event_hash=approval_event_hash,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+        require_seal_bytes=True,
+    )
+    if started is not None or completed is not None:
+        return started, completed
+    # Seal byte drift (e.g. trailing newline): still surface the auth-bound
+    # trail so Activity can reconcile instead of rewriting to awaiting_auth.
+    return _scan_promote_events_for_auth(
+        log,
+        binding=binding,
+        contract=contract,
+        approval_event_hash=approval_event_hash,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+        require_seal_bytes=False,
+    )
 
 
 def _promote_events_from_seal_and_log(
@@ -2262,8 +2312,16 @@ def _read_approval_bound_proposal_seal(
     bytes_digest = _sha256_hex(raw)
     load_failure: Optional[OnlyWhenApproveError] = None
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        # Depth-limit via shared budget JSON loader (64-level cap; Python 3.14
+        # does not raise RecursionError on deep nests — Astra P2).
+        text = raw.decode("utf-8")
+        doc = _loads_budget_json(text)
+    except RecursionError:
+        load_failure = OnlyWhenApproveError(
+            "approval-bound proposal seal is not valid JSON"
+        )
+        doc = None
+    except (UnicodeDecodeError, json.JSONDecodeError, OnlyWhenBudgetError, ValueError):
         load_failure = OnlyWhenApproveError(
             "approval-bound proposal seal is not valid JSON"
         )

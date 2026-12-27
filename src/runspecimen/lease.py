@@ -8,7 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
 from runspecimen.atomic import atomic_write_json, read_json_nofollow
 from runspecimen.errors import LeaseError, PathEscapeError
@@ -29,7 +29,7 @@ class LeaseMeta:
     created_ts: float
     holder: str
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self) -> dict:
         return {
             "created_ts": self.created_ts,
             "holder": self.holder,
@@ -37,7 +37,9 @@ class LeaseMeta:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, object]) -> LeaseMeta:
+    def from_dict(cls, data: dict) -> "LeaseMeta":
+        if not isinstance(data, dict):
+            raise TypeError("lease metadata must be a JSON object")
         return cls(
             pid=int(data["pid"]),
             created_ts=float(data["created_ts"]),
@@ -53,8 +55,8 @@ class Lease:
         self.lock_path = self.lock_dir / LEASE_FILENAME
         self.meta_path = self.lock_dir / LEASE_META_FILENAME
         self.holder = holder
-        self._fd: int | None = None
-        self.meta: LeaseMeta | None = None
+        self._fd: Optional[int] = None
+        self.meta: Optional[LeaseMeta] = None
 
     @classmethod
     def for_workspace(cls, workspace: Path, *, holder: str) -> Lease:
@@ -65,7 +67,7 @@ class Lease:
     def held(self) -> bool:
         return self._fd is not None
 
-    def fileno(self) -> int | None:
+    def fileno(self) -> Optional[int]:
         """Return the lock fd so a child can inherit the flock, or None."""
         return self._fd
 
@@ -83,14 +85,37 @@ class Lease:
             flock(fd, flags)
         except OSError as exc:
             os.close(fd)
-            existing = self.read_meta()
+            existing = None
+            try:
+                existing = self.read_meta()
+            except (LeaseError, PathEscapeError, OSError, ValueError, TypeError):
+                existing = None
             detail = ""
             if existing is not None:
                 detail = f" (held by pid={existing.pid} holder={existing.holder!r})"
             raise LeaseError(f"workspace execution lease unavailable{detail}") from exc
+        # Hold the fd only after flock succeeds; metadata failure must not
+        # leave the workspace lease stuck (Astra P2/P3).
         self._fd = fd
-        self.meta = LeaseMeta(pid=os.getpid(), created_ts=time.time(), holder=self.holder)
-        atomic_write_json(self.meta_path, self.meta.to_dict())
+        try:
+            self.meta = LeaseMeta(
+                pid=os.getpid(), created_ts=time.time(), holder=self.holder
+            )
+            atomic_write_json(self.meta_path, self.meta.to_dict())
+        except Exception as exc:
+            try:
+                try:
+                    self.meta_path.unlink()
+                except FileNotFoundError:
+                    pass
+                flock(self._fd, LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+                self.meta = None
+            raise LeaseError(
+                "workspace execution lease metadata failed"
+            ) from exc
 
     def release(self) -> None:
         if self._fd is None:
@@ -106,13 +131,23 @@ class Lease:
             self._fd = None
             self.meta = None
 
-    def read_meta(self) -> LeaseMeta | None:
+    def read_meta(self) -> Optional[LeaseMeta]:
         if not self.meta_path.exists():
             return None
         try:
-            return LeaseMeta.from_dict(read_json_nofollow(self.meta_path))
-        except PathEscapeError:
-            raise
+            raw = read_json_nofollow(self.meta_path)
+        except PathEscapeError as exc:
+            # Symlink / escape on the meta leaf is a lease refusal, not a
+            # silent miss — callers map this to LeaseError / reconciliation.
+            raise LeaseError(
+                f"refusing to follow a symlink: {self.meta_path}"
+            ) from exc
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return LeaseMeta.from_dict(raw)
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             return None
 

@@ -1767,6 +1767,322 @@ class OnlyWhenActivityAstraRun17Tests(_OnlyWhenActivityWorkspace):
                 )
 
 
+class OnlyWhenActivityAstraRun18Tests(_OnlyWhenActivityWorkspace):
+    """Regressions for Codex Astra run18 DO-NOT-SHIP findings on #136."""
+
+    def test_p2_1_contract_run_id_drift_keeps_completed(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        doc = json.loads(contract_path.read_text(encoding="utf-8"))
+        doc["run_id"] = "drifted-run-id"
+        contract_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_AWAITING_AUTH, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_p2_1_contract_campaign_id_drift_keeps_completed(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        doc = json.loads(contract_path.read_text(encoding="utf-8"))
+        doc["campaign_id"] = "drifted-campaign"
+        contract_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_AWAITING_AUTH, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_p2_2_proposal_seal_byte_drift_keeps_completed(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        seal_path.write_bytes(seal_path.read_bytes() + b"\n")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_AWAITING_AUTH, False),
+        )
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTING, False),
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertFalse(activity_state_is_verified(view))
+
+    def test_p2_3_postflight_expired_cannot_resume_is_expired(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        postflight(contract_path=contract_path, workspace=self.ws)
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 3600
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_EXPIRED)
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTING, False),
+        )
+
+    def test_p2_3_postflight_live_drift_cannot_resume_is_conflicted(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        postflight(contract_path=contract_path, workspace=self.ws)
+        self.live_path.write_text('{"broken": true}\n', encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(derived.state, ACTIVITY_STATE_CONFLICTED)
+        self.assertNotEqual(
+            (derived.state, derived.needs_reconciliation),
+            (ACTIVITY_STATE_EXECUTING, False),
+        )
+
+    def test_p2_4_lost_approval_evidence_not_awaiting_auth(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        authorized = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertEqual(authorized.state, ACTIVITY_STATE_AUTHORIZED)
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        (state_dir / "approval.json").unlink()
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_AWAITING_AUTH)
+        self.assertEqual(derived.state, ACTIVITY_STATE_CONFLICTED)
+        # authorized → conflicted is legal; authorized → awaiting_auth is not.
+        rec = transition_record(authorized, derived)
+        self.assertEqual(rec.to_state, ACTIVITY_STATE_CONFLICTED)
+        with self.assertRaises(OnlyWhenActivityError):
+            assert_activity_transition_allowed(
+                ACTIVITY_STATE_AUTHORIZED, ACTIVITY_STATE_AWAITING_AUTH
+            )
+
+    def test_p2_5_filesystem_exceptions_reconcile(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        for exc in (
+            IsADirectoryError("contract is a directory"),
+            FileNotFoundError("contract missing"),
+            PermissionError("contract unreadable"),
+        ):
+            with patch(
+                "runspecimen.onlywhen_activity._approve._read_leaf_bytes_dirfd",
+                side_effect=exc,
+            ):
+                derived = derive_budget_activity_state(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+                )
+                view = verify_and_seal_budget_activity(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+                )
+            self.assertTrue(derived.needs_reconciliation)
+            self.assertTrue(view.needs_reconciliation)
+            self.assertNotEqual(
+                (derived.state, derived.needs_reconciliation),
+                (ACTIVITY_STATE_AWAITING_AUTH, False),
+            )
+
+    def test_p2_6_deeply_nested_evidence_json_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        deep_obj = '{"a":1}'
+        for _ in range(70):
+            deep_obj = '{"n":' + deep_obj + "}"
+        (state_dir / "certificate.json").write_text(deep_obj, encoding="utf-8")
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+
+        deep = "1"
+        for _ in range(70):
+            deep = "[" + deep + "]"
+        (self.ws / DEFAULT_CONTRACT_RELPATH).write_text(deep, encoding="utf-8")
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        view2 = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertTrue(view2.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view2))
+
+    def test_p2_7_lease_metadata_failure_releases_lock(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        import runspecimen.lease as lease_mod
+        from runspecimen.lease import Lease
+
+        original = lease_mod.atomic_write_json
+
+        def _boom(*_args, **_kwargs):
+            raise OSError("lease metadata write failed")
+
+        lease_mod.atomic_write_json = _boom  # type: ignore[assignment]
+        try:
+            ok, reason = _recheck_live_after_under_lease(
+                self.ws,
+                completed_body={"after_digest": "a" * 64},
+                byte_limit=1_000_000,
+            )
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        finally:
+            lease_mod.atomic_write_json = original
+        self.assertFalse(ok)
+        self.assertIn("refused", (reason or "").lower())
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        probe = Lease.for_workspace(self.ws, holder="run18-probe")
+        self.assertFalse(probe.is_locked_by_other())
+
+    def test_p3_1_bare_verified_transition_requires_seal(self) -> None:
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            ActivityTransition(
+                schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+                proposal_id="prop-budget-subs-limit",
+                from_state=ACTIVITY_STATE_EXECUTED,
+                to_state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                needs_reconciliation=False,
+                contract_version=1,
+            )
+        self.assertIn("seal", str(ctx.exception).lower())
+        # Sealed views can still serialize a verified transition.
+        proposal, binding = self._prepare_approve_and_promote()
+        sealed = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        executed = ActivityView(
+            schema_version=sealed.schema_version,
+            proposal_id=sealed.proposal_id,
+            state=ACTIVITY_STATE_EXECUTED,
+            verified=False,
+            card_opened=True,
+            needs_reconciliation=False,
+            contract_version=sealed.contract_version,
+            contract_hash=sealed.contract_hash,
+            campaign_id=sealed.campaign_id,
+            run_id=sealed.run_id,
+            promote_completed_event_hash=sealed.promote_completed_event_hash,
+        )
+        rec = transition_record(executed, sealed)
+        self.assertTrue(rec.to_dict()["marks_activity_verified"])
+
+    def test_p3_2_promotion_recovery_from_outcome_unknown(self) -> None:
+        assert_activity_transition_allowed(
+            ACTIVITY_STATE_OUTCOME_UNKNOWN, ACTIVITY_STATE_EXECUTED
+        )
+        proposal, binding = self._prepare_approve_and_promote()
+        unknown = activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=DEFAULT_CAMPAIGN_ID,
+            run_id=DEFAULT_RUN_ID,
+        )
+        executed = activity_executed(
+            binding,
+            promote_completed_event_hash="a" * 64,
+            needs_reconciliation=False,
+        )
+        rec = transition_record(unknown, executed)
+        self.assertEqual(rec.from_state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
+        self.assertEqual(rec.to_state, ACTIVITY_STATE_EXECUTED)
+
+    def test_p3_3_malformed_lease_metadata_reconciles(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        import runspecimen.lease as lease_mod
+        from runspecimen.lease import Lease
+
+        original = lease_mod.atomic_write_json
+
+        def _boom(*_args, **_kwargs):
+            raise ValueError("malformed lease metadata")
+
+        lease_mod.atomic_write_json = _boom  # type: ignore[assignment]
+        try:
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        finally:
+            lease_mod.atomic_write_json = original
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertFalse(Lease.for_workspace(self.ws, holder="p3-3").is_locked_by_other())
+
+    def test_p3_4_docs_list_campaign_id_and_proposal_seal(self) -> None:
+        schema_doc = (
+            ROOT / "docs" / "SCHEMA_COMPATIBILITY.md"
+        ).read_text(encoding="utf-8")
+        m1_doc = (
+            ROOT
+            / "docs"
+            / "onlywhen"
+            / "m1"
+            / "OW-M1-08-outcome-check-activity.md"
+        ).read_text(encoding="utf-8")
+        for text in (schema_doc, m1_doc):
+            self.assertIn("campaign_id", text)
+            self.assertIn("proposal_seal_sha256", text)
+
+
 class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):
     """Every public activity callable/class must support ``get_type_hints`` on 3.9.
 

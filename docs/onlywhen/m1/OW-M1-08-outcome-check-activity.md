@@ -76,12 +76,17 @@ the matching `certificate_issued`, **only**:
 - exactly `promote_started`, or
 - exactly `promote_started` then `promote_completed`
 
-Each promote event must bind `run_id`, approval event hash, proposal id /
-revision, contract digest, and before/after digests. `promote_completed`
-must hash-chain-reference its `promote_started` with identical bindings.
-Refuse: extras/duplicates, reordered trail, legacy
+Each promote event must bind `campaign_id`, `run_id`, approval event hash,
+proposal id / revision, contract digest, `proposal_seal_sha256`
+(lease-verified seal bytes digest), and before/after digests.
+`promote_completed` must hash-chain-reference its `promote_started` with
+identical bindings. Refuse: extras/duplicates, reordered trail, legacy
 `onlywhen_budget_promoted`, foreign bindings, unknown fields, or any other
 type. OnlyWhen does **not** fork this checker — it calls the engine.
+
+Promotion recovery after `outcome_unknown` (for example an incomplete
+promote trail that later completes) is a legal Activity history edge:
+`outcome_unknown → executed`.
 
 ## Closed public mint (T10)
 
