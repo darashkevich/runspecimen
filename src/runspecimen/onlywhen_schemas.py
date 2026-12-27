@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional, Union
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.paths import validate_id
@@ -115,7 +115,7 @@ def _require_int(obj: Any, label: str) -> int:
     return obj
 
 
-def _require_optional_int(obj: Any, label: str) -> int | None:
+def _require_optional_int(obj: Any, label: str) -> Optional[int]:
     if obj is None:
         return None
     return _require_int(obj, label)
@@ -248,7 +248,7 @@ class ModelDestination:
         return {"kind": self.kind, "label": self.label}
 
 
-def _parse_model_destination(raw: Any, label: str) -> ModelDestination | None:
+def _parse_model_destination(raw: Any, label: str) -> Optional[ModelDestination]:
     if raw is None:
         return None
     obj = _require_dict(raw, label)
@@ -348,7 +348,7 @@ class DataGrant:
     origin: str
     permitted_operations: tuple[str, ...]
     sensitivity: str
-    row_limit: int | None
+    row_limit: Optional[int]
     byte_limit: int
     retention: str
     allowed_destinations: tuple[str, ...]
@@ -383,11 +383,11 @@ class Session:
     mode: str
     runtime_identity: str
     policy_revision: str
-    model_destination: ModelDestination | None
+    model_destination: Optional[ModelDestination]
     grant_ids: tuple[str, ...]
     started_at_unix: int
     expires_at_unix: int
-    revoked_at_unix: int | None
+    revoked_at_unix: Optional[int]
     contract_version: int
 
     def to_dict(self) -> dict[str, Any]:
@@ -556,7 +556,7 @@ _AUTH_REF_FIELDS = {
 }
 
 
-def parse_data_grant(raw: Mapping[str, Any] | dict[str, Any]) -> DataGrant:
+def parse_data_grant(raw: Union[Mapping[str, Any], dict[str, Any]]) -> DataGrant:
     """Parse and validate a DataGrant document (unknown fields fail closed)."""
     obj = _require_dict(raw, "data_grant")
     _reject_unknown(obj, _DATA_GRANT_FIELDS, "data_grant")
@@ -604,7 +604,7 @@ def parse_data_grant(raw: Mapping[str, Any] | dict[str, Any]) -> DataGrant:
     )
 
 
-def parse_session(raw: Mapping[str, Any] | dict[str, Any]) -> Session:
+def parse_session(raw: Union[Mapping[str, Any], dict[str, Any]]) -> Session:
     """Parse and validate a Session document (unknown fields fail closed)."""
     obj = _require_dict(raw, "session")
     _reject_unknown(obj, _SESSION_FIELDS, "session")
@@ -648,7 +648,7 @@ def parse_session(raw: Mapping[str, Any] | dict[str, Any]) -> Session:
     )
 
 
-def parse_proposal(raw: Mapping[str, Any] | dict[str, Any]) -> Proposal:
+def parse_proposal(raw: Union[Mapping[str, Any], dict[str, Any]]) -> Proposal:
     """Parse and validate a Proposal document (unknown fields fail closed)."""
     obj = _require_dict(raw, "proposal")
     _reject_unknown(obj, _PROPOSAL_FIELDS, "proposal")
@@ -699,7 +699,7 @@ def parse_proposal(raw: Mapping[str, Any] | dict[str, Any]) -> Proposal:
 
 
 def parse_authorization_reference(
-    raw: Mapping[str, Any] | dict[str, Any],
+    raw: Union[Mapping[str, Any], dict[str, Any]],
 ) -> AuthorizationReference:
     """Parse and validate an AuthorizationReference (unknown fields fail closed)."""
     obj = _require_dict(raw, "authorization_reference")
@@ -747,13 +747,13 @@ def parse_authorization_reference(
 def revise_proposal(
     proposal: Proposal,
     *,
-    canonical_arguments: Mapping[str, str] | None = None,
-    target: ProposalTarget | None = None,
-    input_hashes: Mapping[str, str] | None = None,
-    evidence_hashes: Mapping[str, str] | None = None,
-    expected_effects: tuple[str, ...] | None = None,
-    expires_at_unix: int | None = None,
-    idempotency_key: str | None = None,
+    canonical_arguments: Optional[Mapping[str, str]] = None,
+    target: Optional[ProposalTarget] = None,
+    input_hashes: Optional[Mapping[str, str]] = None,
+    evidence_hashes: Optional[Mapping[str, str]] = None,
+    expected_effects: Optional[tuple[str, ...]] = None,
+    expires_at_unix: Optional[int] = None,
+    idempotency_key: Optional[str] = None,
 ) -> Proposal:
     """Return a new proposal with ``revision + 1`` (invalidates prior auth refs).
 
@@ -856,7 +856,7 @@ def load_json_object(path: Path) -> dict[str, Any]:
     return _require_dict(raw, path.name)
 
 
-def round_trip_ok(obj: Session | DataGrant | Proposal | AuthorizationReference) -> bool:
+def round_trip_ok(obj: Union[Session, DataGrant, Proposal, AuthorizationReference]) -> bool:
     """Serialize → parse and require equality of ``to_dict()`` payloads."""
     payload = obj.to_dict()
     if isinstance(obj, Session):

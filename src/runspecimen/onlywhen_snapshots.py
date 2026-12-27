@@ -37,7 +37,7 @@ import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence, Union
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.onlywhen_schemas import (
@@ -162,7 +162,7 @@ def _relpath_or_snapshot_error(value: str, *, label: str) -> str:
 
 
 def parse_snapshot_selection(
-    raw: SnapshotFileSelection | Mapping[str, Any],
+    raw: Union[SnapshotFileSelection, Mapping[str, Any]],
 ) -> SnapshotFileSelection:
     if isinstance(raw, SnapshotFileSelection):
         resource_id = validate_id(raw.resource_id)
@@ -251,7 +251,7 @@ def _cloexec(flags: int) -> int:
     return flags
 
 
-def _close_quiet(fd: int | None) -> None:
+def _close_quiet(fd: Optional[int]) -> None:
     if fd is None:
         return
     try:
@@ -435,7 +435,7 @@ class CreatedStoreCopy:
     workspace: Path
     parent_rel_parts: tuple[str, ...]
     leaf_name: str
-    parent_fd: int | None
+    parent_fd: Optional[int]
     leaf_dev: int
     leaf_ino: int
     dest_path: Path
@@ -647,7 +647,7 @@ def _open_source_fd(
         raise OnlyWhenSnapshotError(f"{kind} path is empty")
     *dir_parts, leaf = parts
     abs_path = workspace.joinpath(*parts)
-    leaf_fd: int | None = None
+    leaf_fd: Optional[int] = None
     with _held_dir_walk(
         workspace, dir_parts, create=False, label=rel
     ) as (parent_fd, parent_path):
@@ -715,7 +715,7 @@ def _assert_relpath_under_workspace(workspace: Path, rel: str) -> Path:
 
 
 def read_workspace_relpath_bytes(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     relpath: str,
     *,
     byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
@@ -756,7 +756,7 @@ def read_workspace_relpath_bytes(
 
 
 def assert_proposal_target_path_safe(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     path_str: str,
     *,
     must_exist: bool = False,
@@ -842,7 +842,7 @@ def _copy_source_to_store_dirfd(
         store_root.relative_to(workspace).as_posix()
     ).parts + (resource_id,)
 
-    created: CreatedStoreCopy | None = None
+    created: Optional[CreatedStoreCopy] = None
     digest_hex = ""
     total = 0
 
@@ -1013,7 +1013,7 @@ def _unlink_verified_via_dirfd(
         ) from exc
 
 
-def _rollback_one_created(copy: CreatedStoreCopy) -> str | None:
+def _rollback_one_created(copy: CreatedStoreCopy) -> Optional[str]:
     """Remove one created leaf via held dir fd (or nofollow re-walk).
 
     Returns a report string when the orphan is left in place; ``None`` on
@@ -1075,9 +1075,9 @@ def _rollback_created(copies: Sequence[CreatedStoreCopy]) -> list[str]:
 
 
 def ingest_selected_snapshots(
-    workspace: Path | str,
+    workspace: Union[Path, str],
     session_id: str,
-    selections: Sequence[SnapshotFileSelection | Mapping[str, Any]],
+    selections: Sequence[Union[SnapshotFileSelection, Mapping[str, Any]]],
     *,
     byte_limit_per_file: int = DEFAULT_PER_FILE_BYTE_LIMIT,
     total_byte_limit: int = DEFAULT_TOTAL_BYTE_LIMIT,
@@ -1085,7 +1085,7 @@ def ingest_selected_snapshots(
     retention: str = "session",
     allowed_destinations: Sequence[str] = ("local",),
     permitted_operations: Sequence[str] = ("read_snapshot",),
-    row_limit: int | None = None,
+    row_limit: Optional[int] = None,
     schema_version: int = CURRENT_SNAPSHOT_SCHEMA_VERSION,
 ) -> SnapshotIngestResult:
     """Copy selected files into the session store; hash; emit grants.
