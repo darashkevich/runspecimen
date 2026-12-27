@@ -1017,13 +1017,29 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
 
     def test_wrong_before_digest_never_seals_verified(self) -> None:
         # P2: matching after_digest with forged before_digest must not verify.
+        # Use real promote event hashes so engine trailing-trail verification
+        # still passes; only the forged before_digest must force reconcile
+        # (Astra run19 — fake hashes would mask a removed before_digest check).
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
         proposal, binding = self._prepare_approve_and_promote()
         contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
         state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
         approval = latest_approval_event(state_dir)
         self.assertIsNotNone(approval)
+        real_started, real_completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(real_started)
+        self.assertIsNotNone(real_completed)
         seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         after_digest = _sha256_file(self.live_path)
+        forged_before = "0" * 64
+        self.assertNotEqual(forged_before, binding.live_input_sha256.lower())
         body = {
             "campaign_id": contract.campaign_id,
             "run_id": contract.run_id,
@@ -1032,20 +1048,26 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
             "proposal_revision": binding.proposal_revision,
             "contract_hash": binding.contract_hash.lower(),
             "proposal_seal_sha256": seal_bytes_sha256,
-            "before_digest": "0" * 64,
+            "before_digest": forged_before,
             "after_digest": after_digest,
         }
-        # Replace trail by appending a forged completed pair after wiping is
-        # not possible; plant via lookup mock returning forged bodies.
-        class _FakeRec:
-            def __init__(self, event_hash: str, body: dict) -> None:
-                self.event_hash = event_hash
-                self.body = body
-                self.prev_hash = "p" * 64
 
-        started = _FakeRec("a" * 64, dict(body))
-        completed = _FakeRec("b" * 64, dict(body))
-        completed.prev_hash = started.event_hash
+        class _ForgedBodyRec:
+            def __init__(self, real, body: dict) -> None:
+                self.event_hash = real.event_hash
+                self.body = body
+                self.prev_hash = getattr(real, "prev_hash", "")
+
+        started = _ForgedBodyRec(real_started, dict(body))
+        completed = _ForgedBodyRec(real_completed, dict(body))
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        # Trail check must pass — refusal must be the forged before_digest.
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
         with patch(
             "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
             return_value=(started, completed),
@@ -1053,6 +1075,7 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
             view = verify_and_seal_budget_activity(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
         self.assertFalse(activity_state_is_verified(view))
         self.assertTrue(view.needs_reconciliation)
@@ -1270,25 +1293,43 @@ class OnlyWhenActivityAstraRun10Tests(_OnlyWhenActivityWorkspace):
 
     def test_mismatched_after_digest_requires_reconciliation(self) -> None:
         # P2-3: started.after != completed.after (completed matches live).
+        # Seal path keeps real promote event hashes so trailing-trail
+        # verification passes; only the after_digest mismatch must reconcile
+        # (Astra run19 — fake hashes would mask a removed pair-equality check).
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
         proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        real_started, real_completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(real_started)
+        self.assertIsNotNone(real_completed)
         seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
 
-        class _FakeRec:
-            def __init__(self, event_hash: str, body: dict, prev_hash: str = "") -> None:
-                self.event_hash = event_hash
+        class _ForgedBodyRec:
+            def __init__(self, real, body: dict) -> None:
+                self.event_hash = real.event_hash
                 self.body = body
-                self.prev_hash = prev_hash
+                self.prev_hash = getattr(real, "prev_hash", "")
 
         after_digest = _sha256_file(self.live_path)
+        mismatched_started_after = "a" * 64
+        self.assertNotEqual(mismatched_started_after, after_digest.lower())
         before = binding.live_input_sha256.lower()
         base = {
             "before_digest": before,
             "proposal_seal_sha256": seal_bytes_sha256,
         }
-        started_body = {**base, "after_digest": "a" * 64}
+        started_body = {**base, "after_digest": mismatched_started_after}
         completed_body = {**base, "after_digest": after_digest}
-        started = _FakeRec("1" * 64, started_body)
-        completed = _FakeRec("2" * 64, completed_body, prev_hash=started.event_hash)
+        started = _ForgedBodyRec(real_started, started_body)
+        completed = _ForgedBodyRec(real_completed, completed_body)
         with patch(
             "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
             return_value=(started, completed),
@@ -1300,6 +1341,14 @@ class OnlyWhenActivityAstraRun10Tests(_OnlyWhenActivityWorkspace):
         self.assertTrue(derived.needs_reconciliation)
         self.assertFalse(activity_state_is_verified(derived))
 
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        # Trail check must pass — refusal must be the after_digest mismatch.
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
         with patch(
             "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
             return_value=(started, completed),
@@ -1656,18 +1705,43 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
         self.assertTrue(derived2.needs_reconciliation)
 
     def test_p3_3_non_hex_certificate_id_reconciles(self) -> None:
+        # Keep the real certificate for trailing-trail verification so a
+        # removed hex-id gate cannot hide behind certificate_id mismatch in
+        # the trail helper (Astra run19). Only verify_run_receipt returns
+        # the non-hex id under test.
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
         proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
+        non_hex_id = "g" * 64
+        self.assertEqual(len(non_hex_id), 64)
+        self.assertTrue(
+            any(ch not in "0123456789abcdef" for ch in non_hex_id.lower())
+        )
         with patch(
             "runspecimen.onlywhen_activity.verify_run_receipt",
-            return_value={"ok": True, "certificate_id": "g" * 64},
+            return_value={"ok": True, "certificate_id": non_hex_id},
         ):
-            with patch(
-                "runspecimen.onlywhen_activity.load_certificate",
-                return_value={"certificate_id": "g" * 64},
-            ):
-                view = verify_and_seal_budget_activity(
-                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
-                )
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
         self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(view.needs_reconciliation)
         self.assertFalse(activity_state_is_verified(view))
