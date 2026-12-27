@@ -3280,6 +3280,286 @@ class OnlyWhenBudgetCursorSourceQaDoNotShipTests(unittest.TestCase):
             r"nesting|depth|findings|validator",
         )
 
+    def test_astra_run16_p2_abbrev_and_total_before_month_ids_refuse_partial(
+        self,
+    ) -> None:
+        # P2-01: abbreviated months, total-before-month, numeric suffixes, and
+        # YYYY-MM-total must trigger the completeness seal.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for fid in (
+            "total-for-november-2026",
+            "nov-total-2026",
+            "november-total2026",
+            "2026-11-total",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(
+                    budget_mod._text_claims_observed_total(fid),
+                    msg=f"{fid!r} must claim observed/monthly total",
+                )
+                finding = self._partial_november_merchant_observation(
+                    finding_id=fid
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"observed total|every evidence row|complete|period",
+                )
+                self.assertNotIn("30.00", str(ctx.exception))
+                full = findings_from_fixture_pack(ROOT)
+                card_ok = build_proposal_card(
+                    proposal, findings=full, workspace=ROOT
+                )
+                payload = card_ok.to_dict()
+                payload.pop("finding_prose", None)
+                payload["findings"] = [serialize_finding(finding)]
+                payload["evidence"] = [
+                    {
+                        "finding_id": finding.finding_id,
+                        "content_sha256": budget_mod._finding_content_digest(
+                            finding
+                        ),
+                    }
+                ]
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_r:
+                    proposal_card_from_dict(
+                        payload, proposal=proposal, workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx_r.exception).lower(),
+                    r"observed total|every evidence row|complete|period|binding",
+                )
+
+    def test_astra_run16_p2_claimed_period_must_match_cited_evidence(
+        self,
+    ) -> None:
+        # P2-02: claimed calendar period must bind to cited evidence month.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        full = findings_from_fixture_pack(ROOT)[0]
+        for fid in (
+            "observed-december-2026-total",
+            "october-2026-total",
+            "november-2025-total",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(budget_mod._text_claims_observed_total(fid))
+                claimed = budget_mod._extract_claimed_year_months(fid)
+                self.assertTrue(claimed)
+                self.assertNotIn("2026-11", claimed)
+                finding = make_finding(
+                    finding_id=fid,
+                    kind=full.kind,
+                    certainty=full.certainty,
+                    title=full.title,
+                    summary=full.summary,
+                    currency=full.currency,
+                    amount=full.amount,
+                    evidence=full.evidence,
+                    calculation=full.calculation,
+                    labels=full.labels,
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                err = str(ctx.exception).lower()
+                self.assertRegex(err, r"period|year-month|observed total")
+                self.assertNotIn("39.00", str(ctx.exception))
+                card_ok = build_proposal_card(
+                    proposal,
+                    findings=findings_from_fixture_pack(ROOT),
+                    workspace=ROOT,
+                )
+                payload = card_ok.to_dict()
+                payload.pop("finding_prose", None)
+                payload["findings"] = [serialize_finding(finding)]
+                payload["evidence"] = [
+                    {
+                        "finding_id": finding.finding_id,
+                        "content_sha256": budget_mod._finding_content_digest(
+                            finding
+                        ),
+                    }
+                ]
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_r:
+                    proposal_card_from_dict(
+                        payload, proposal=proposal, workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx_r.exception).lower(),
+                    r"period|year-month|observed total|binding",
+                )
+                # Opening path: reconstruct already refuses, so a forged open
+                # of the bad card cannot succeed either.
+                with self.assertRaises(OnlyWhenBudgetError):
+                    open_proposal_card(
+                        proposal_card_from_dict(
+                            payload, proposal=proposal, workspace=ROOT
+                        )
+                    )
+
+    def test_astra_run16_p2_prefixed_dollar_casefold_and_a_dollar(self) -> None:
+        # P2-04: A$ / us$ / a$ must refuse like US$.
+        for money in (
+            "Paid 12 A$",
+            "Paid 12 us$",
+            "Paid 12 a$",
+            "Paid 12 Us$",
+            "12 a$",
+            "A$ 12",
+        ):
+            with self.subTest(label=money):
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(money),
+                    msg=f"missed prefixed dollar in {money!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label=money,
+                        limit_eur=Decimal("35.00"),
+                    )
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+                doc = {
+                    "schema": CURRENT_BUDGET_SCHEMA_VERSION,
+                    "currency": "EUR",
+                    "planned_annual_total_eur": "1200.00",
+                    "categories": [
+                        {
+                            "id": "subscriptions",
+                            "label": money,
+                            "limit_eur": "35.00",
+                        }
+                    ],
+                    "notes": "ok",
+                }
+                with self.assertRaises(OnlyWhenBudgetError):
+                    parse_budget_document(doc)
+
+    def test_astra_run16_p2_monthly_claim_matcher_is_linear(self) -> None:
+        # P2-05: long alphanumeric finding ids must not catastrophic-backtrack.
+        fid = "november-household-subscriptions-2026"
+        t0 = time.perf_counter()
+        for _ in range(50):
+            self.assertFalse(budget_mod._text_claims_observed_total(fid))
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.05)
+        # Card construction path previously took ~2s on this id.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = self._partial_november_merchant_observation(finding_id=fid)
+        t0 = time.perf_counter()
+        card = build_proposal_card(
+            proposal, findings=(finding,), workspace=ROOT
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(card.findings[0].finding_id, fid)
+
+    def test_astra_run16_p2_letter_heavy_budget_label_is_linear(self) -> None:
+        # P2-06: ``EUR `` + ``A``*n must stay near-linear (digitless prefilter).
+        for n in (256, 1024, 2048):
+            label = "EUR " + ("A" * n)
+            with self.subTest(n=n):
+                t0 = time.perf_counter()
+                self.assertFalse(
+                    budget_mod._budget_visible_text_has_money_surface(label)
+                )
+                cat = budget_mod.BudgetCategory(
+                    category_id="subscriptions",
+                    label=label,
+                    limit_eur=Decimal("35.00"),
+                )
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(cat.label, label)
+                self.assertLess(elapsed, 0.05)
+
+    def test_astra_run16_p3_escaped_quote_row_id_redacts_amount(self) -> None:
+        # P3-01: redaction must not stop at an escaped quote inside the id.
+        raw = r"finding cites unknown evidence row_id 'item_\'_EUR999,00'"
+        sanitized = budget_mod._sanitize_evidence_bind_error(raw)
+        self.assertNotIn("EUR999", sanitized)
+        self.assertNotIn("999,00", sanitized)
+        self.assertIn("<redacted>", sanitized)
+        self.assertRegex(sanitized, r"row_id\s+'<redacted>'")
+
+    def test_astra_run16_p3_source_selection_redacts_path_money(self) -> None:
+        # P3-02: monetary literals in source_relpath must not print in refusal.
+        finding = findings_from_fixture_pack(ROOT)[0]
+        tainted = dataclasses.replace(
+            finding.evidence[0],
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/invoice_EUR999.00.csv"
+            ),
+        )
+        forged = dataclasses.replace(
+            finding, evidence=(tainted,) + finding.evidence[1:]
+        )
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card(
+                proposal, findings=(forged,), workspace=ROOT
+            )
+        err = str(ctx.exception)
+        self.assertRegex(err.lower(), r"not operator-selected|evidence source")
+        self.assertNotIn("EUR999.00", err)
+        self.assertNotIn("999.00", err)
+
+    def test_astra_run16_p3_csv_header_amount_stays_out_of_budget_context(
+        self,
+    ) -> None:
+        # P3-03: budget wrapper must not retain amount-bearing CSV header errors.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        body = "\n".join(
+            (
+                ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+            )
+            .read_text(encoding="utf-8")
+            .splitlines()[1:]
+        )
+        rel = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        (ws / rel).write_text(
+            "date,merchant_alias,category,amount_eur,currency,note,EUR999.00\n"
+            + body,
+            encoding="utf-8",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._load_evidence_index_for_sources(
+                ws, [rel], byte_limit=1_000_000
+            )
+        err = str(ctx.exception)
+        self.assertNotIn("EUR999.00", err)
+        self.assertNotIn("999.00", err)
+        self.assertTrue(
+            ctx.exception.__suppress_context__
+            or ctx.exception.__context__ is None
+            or "999" not in str(ctx.exception.__context__)
+        )
+
+    def test_astra_run16_p3_rehearsal_byte_limit_is_budget_error(self) -> None:
+        # P3-04: input-size refusals must stay inside OnlyWhenBudgetError.
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            rehearse_budget_patch_on_copy(ROOT, byte_limit=10)
+        self.assertIsInstance(ctx.exception, OnlyWhenBudgetError)
+        self.assertNotIsInstance(ctx.exception, OnlyWhenSnapshotError)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertRegex(str(ctx.exception).lower(), r"byte_limit|refused")
+
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:

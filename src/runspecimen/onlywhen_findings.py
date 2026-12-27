@@ -7179,6 +7179,7 @@ def _require_finding_id(obj: Any, label: str = "finding_id") -> str:
     if (
         _ALIAS_MONEY_AMOUNT_RE.search(value) is not None
         or _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(value) is not None
+        or _alias_has_disallowed_currency_code_amount(value)
         or _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(value) is not None
         or _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE.search(value) is not None
     ):

@@ -120,6 +120,16 @@ _MONTHLY_CSV_KNOWN_COLUMNS = frozenset(
         "note",
     }
 )
+# Canonical + alias amount columns must not coexist (ambiguous / conflicting).
+_CHARGES_AMOUNT_COLUMN_ALIASES = ("amount_eur", "amount")
+_MONTHLY_TOTAL_COLUMN_ALIASES = ("total_eur", "total")
+# Header-only / note-only files must not yield a confident €0 total.
+_CHARGES_REQUIRED_COLUMNS = frozenset({"date", "merchant_alias", "currency"})
+_MONTHLY_REQUIRED_COLUMNS = frozenset({"month", "currency"})
+# Cent / glued-ISO literals that must not appear in header diagnostics.
+_CSV_HEADER_MONEY_LITERAL = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]{3})?[+-]?\d+[.,]\d{2}(?:[A-Za-z]{3})?(?!\d)"
+)
 
 
 class OnlyWhenCsvError(RunSpecimenError):
@@ -130,6 +140,17 @@ class _StrictExcelDialect(csv.excel):
     """Excel dialect with ``strict=True`` so unclosed quotes refuse."""
 
     strict = True
+
+
+def _csv_header_for_error(name: str) -> str:
+    """Return a header label safe for exceptions (money literals redacted)."""
+    redacted = _CSV_HEADER_MONEY_LITERAL.sub("<amount>", name)
+    if redacted != name:
+        return redacted
+    # Defense in depth for glued ISO+digit without a decimal (``EUR999``).
+    if re.search(r"(?i)(?:[A-Z]{3}\d|\d[A-Z]{3})", name):
+        return "<redacted>"
+    return name
 
 
 def _require_unique_csv_fieldnames(
@@ -153,14 +174,50 @@ def _require_unique_csv_fieldnames(
     for name in names:
         if not name.strip():
             raise OnlyWhenCsvError(f"{label} has empty header name")
+        safe = _csv_header_for_error(name)
         if name in seen:
-            raise OnlyWhenCsvError(f"{label} has duplicate header {name!r}")
+            raise OnlyWhenCsvError(f"{label} has duplicate header {safe!r}")
         if allowed is not None and name not in allowed:
             raise OnlyWhenCsvError(
-                f"{label} has unexpected header {name!r}"
+                f"{label} has unexpected header {safe!r}"
             )
         seen.add(name)
     return names
+
+
+def _refuse_ambiguous_amount_columns(
+    names: Sequence[str],
+    *,
+    label: str,
+    aliases: Sequence[str],
+) -> None:
+    """Refuse when canonical and alias amount/total columns coexist."""
+    present = [name for name in aliases if name in names]
+    if len(present) > 1:
+        raise OnlyWhenCsvError(
+            f"{label} has ambiguous amount columns {present[0]!r} and "
+            f"{present[1]!r}; refuse conflicting totals"
+        )
+
+
+def _require_financial_columns(
+    names: Sequence[str],
+    *,
+    label: str,
+    required: frozenset[str],
+    amount_aliases: Sequence[str],
+) -> None:
+    """Refuse header-only / incomplete schemas that would yield €0 confident."""
+    missing = sorted(col for col in required if col not in names)
+    if missing:
+        raise OnlyWhenCsvError(
+            f"{label} missing required column(s): {', '.join(missing)}"
+        )
+    if not any(col in names for col in amount_aliases):
+        raise OnlyWhenCsvError(
+            f"{label} missing required amount column "
+            f"({' or '.join(amount_aliases)})"
+        )
 
 
 def _strict_csv_dict_reader(
@@ -706,6 +763,18 @@ def analyze_charges_csv_text(
     reader = _strict_csv_dict_reader(
         text, label="charges csv", allowed=_CHARGES_CSV_KNOWN_COLUMNS
     )
+    fieldnames = tuple(reader.fieldnames or ())
+    _refuse_ambiguous_amount_columns(
+        fieldnames,
+        label="charges csv",
+        aliases=_CHARGES_AMOUNT_COLUMN_ALIASES,
+    )
+    _require_financial_columns(
+        fieldnames,
+        label="charges csv",
+        required=_CHARGES_REQUIRED_COLUMNS,
+        amount_aliases=_CHARGES_AMOUNT_COLUMN_ALIASES,
+    )
 
     rows: list[ChargeRow] = []
     warnings: list[CsvWarning] = []
@@ -795,6 +864,18 @@ def analyze_monthly_totals_csv_text(
 
     reader = _strict_csv_dict_reader(
         text, label="monthly totals csv", allowed=_MONTHLY_CSV_KNOWN_COLUMNS
+    )
+    fieldnames = tuple(reader.fieldnames or ())
+    _refuse_ambiguous_amount_columns(
+        fieldnames,
+        label="monthly totals csv",
+        aliases=_MONTHLY_TOTAL_COLUMN_ALIASES,
+    )
+    _require_financial_columns(
+        fieldnames,
+        label="monthly totals csv",
+        required=_MONTHLY_REQUIRED_COLUMNS,
+        amount_aliases=_MONTHLY_TOTAL_COLUMN_ALIASES,
     )
 
     rows: list[MonthlyTotalRow] = []

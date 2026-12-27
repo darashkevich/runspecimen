@@ -308,7 +308,9 @@ _BUDGET_CURRENCY_SYMBOL_HINTS = frozenset("€$£¥₹₩")
 # merchant-alias ordinary-word allowlist (``Euro`` / ``Euros`` / ``Eurostore`` /
 # ``Euronics``). Also catch prefixed dollars and word currency names that the
 # shared ISO/symbol gates miss (``12 US$``, ``Paid 40 Euro``, ``12 Dollars``).
-_BUDGET_PREFIXED_DOLLAR_ALT = r"(?:US|CA|AU|HK|NZ|S|R)\$"
+# Include ``A$`` (AUD) with the other prefixed dollars; case-insensitive so
+# ``us$`` / ``a$`` / ``Au$`` match the same as ``US$`` / ``A$`` / ``AU$``.
+_BUDGET_PREFIXED_DOLLAR_ALT = r"(?:US|CA|AU|HK|NZ|S|R|A)\$"
 _BUDGET_WORD_CURRENCY_ALT = r"(?:Euros?|Dollars?|Pounds?)"
 _BUDGET_PREFIXED_DOLLAR_AMOUNT_RE = re.compile(
     rf"(?:"
@@ -316,7 +318,8 @@ _BUDGET_PREFIXED_DOLLAR_AMOUNT_RE = re.compile(
     rf"[^A-Za-z0-9]*\d|"
     rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]*{_BUDGET_PREFIXED_DOLLAR_ALT}"
     rf"(?![A-Za-z0-9])"
-    rf")"
+    rf")",
+    re.IGNORECASE,
 )
 _BUDGET_WORD_CURRENCY_AMOUNT_RE = re.compile(
     rf"(?:"
@@ -346,13 +349,19 @@ def _budget_text_may_contain_money(text: str) -> bool:
     without running currency regexes. Code hints cover every
     ``KNOWN_ISO4217_CODES`` entry so CAD/AUD/CHF/… cannot bypass the shared
     detector. Word-currency / prefixed-dollar hints cover budget-only arms.
+
+    All budget money-amount detectors require at least one digit, so
+    digitless strings (``\"EUR \" + \"A\"*n``) return False after a linear
+    scan and never enter the ISO letter-prefix matcher.
     """
+    if not any(ch.isdigit() for ch in text):
+        return False
     if any(ch in _BUDGET_CURRENCY_SYMBOL_HINTS for ch in text):
         return True
     if "." in text or "," in text:
-        # Decimal money form ``\\d+[.,]\\d{2}`` needs a separator.
-        if any(ch.isdigit() for ch in text):
-            return True
+        # Decimal money form ``\\d+[.,]\\d{2}`` needs a separator + digit
+        # (digit presence already confirmed above).
+        return True
     lowered = text.casefold()
     for code in _BUDGET_CURRENCY_CODE_HINTS:
         if code in lowered:
@@ -1378,11 +1387,25 @@ _BIND_CENT_LITERAL = re.compile(
 )
 # Untrusted row_id / key quotes in Finding bind errors (may embed money
 # tokens such as ``item_EUR999,00`` that the cent-literal regex misses when
-# an underscore abuts the ISO code).
+# an underscore abuts the ISO code). Support backslash-escaped quotes so
+# ``row_id 'item_\'_EUR999,00'`` redacts through the closing quote.
 _BIND_ROW_ID_QUOTED = re.compile(
-    r"((?:row_id|key)\s+)(?P<q>['\"])(?P<val>.*?)(?P=q)",
+    r"((?:row_id|key)\s+)(?P<q>['\"])(?P<val>(?:\\.|(?!(?P=q)).)*)(?P=q)",
     re.IGNORECASE,
 )
+
+
+# Path / header diagnostics: treat underscore as a boundary so
+# ``invoice_EUR999.00.csv`` redacts (bind-error cent literal keeps ``_`` as
+# non-boundary so quoted row_id redaction owns ``item_EUR999,00``).
+_DIAGNOSTIC_MONEY_LITERAL = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]{3})?[+-]?\d+[.,]\d{2}(?:[A-Za-z]{3})?(?!\d)"
+)
+
+
+def _redact_diagnostic_money_literals(text: str) -> str:
+    """Replace cent / glued-ISO money literals in diagnostic strings."""
+    return _DIAGNOSTIC_MONEY_LITERAL.sub("<amount>", str(text))
 
 
 def _sanitize_evidence_bind_error(message: str) -> str:
@@ -1523,10 +1546,14 @@ def _assert_finding_sources_operator_selected(
     for index, finding in enumerate(findings):
         for cite in finding.evidence:
             if cite.source_relpath not in allowed:
-                # Amount-free: cite identity only (path), never money fields.
+                # Amount-free: redact money literals that may appear in the
+                # untrusted source_relpath (e.g. ``invoice_EUR999.00.csv``).
+                safe_path = _redact_diagnostic_money_literals(
+                    cite.source_relpath
+                )
                 raise OnlyWhenBudgetError(
                     f"findings[{index}] evidence source "
-                    f"{cite.source_relpath!r} is not operator-selected"
+                    f"{safe_path!r} is not operator-selected"
                 )
 
 
@@ -1558,34 +1585,94 @@ def _collapse_title_whitespace(title: str) -> str:
     return " ".join(folded.split())
 
 
-# English month names + ``monthly`` for monthly-total claim surfaces
-# (``finding-november-total-2026-11`` → ``finding november total 2026 11``).
-_MONTH_OR_MONTHLY_ALT = (
-    r"january|february|march|april|may|june|july|august|"
-    r"september|october|november|december|monthly"
+# English month names (full + common abbreviations) + ``monthly`` for
+# monthly-total claim surfaces. Longest-first so ``september`` wins over
+# ``sep`` / ``sept``. Abbreviations catch ``nov-total-2026``.
+_MONTH_NAME_TO_NUM: Mapping[str, str] = {
+    "january": "01",
+    "jan": "01",
+    "february": "02",
+    "feb": "02",
+    "march": "03",
+    "mar": "03",
+    "april": "04",
+    "apr": "04",
+    "may": "05",
+    "june": "06",
+    "jun": "06",
+    "july": "07",
+    "jul": "07",
+    "august": "08",
+    "aug": "08",
+    "september": "09",
+    "sept": "09",
+    "sep": "09",
+    "october": "10",
+    "oct": "10",
+    "november": "11",
+    "nov": "11",
+    "december": "12",
+    "dec": "12",
+}
+_MONTH_NAMES_ALT = "|".join(
+    sorted(_MONTH_NAME_TO_NUM, key=len, reverse=True)
 )
-# Separators optional so glued ids (``novembertotal`` / ``observednovembertotal``)
-# and hyphen/underscore/dot forms share one rule. ``totals?`` covers plural
-# ``november-totals`` / ``observed-november-totals``.
-_CLAIM_SEP = r"[\s\-_.]*"
+_MONTH_OR_MONTHLY_ALT = rf"(?:{_MONTH_NAMES_ALT}|monthly)"
+# Non-empty separators between intervening tokens keep matching linear
+# (empty-capable ``[\s\-_.]*`` before ``[a-z0-9]+`` caused catastrophic
+# backtracking on long ids like ``november-household-subscriptions-2026``).
+# Final ``(?:SEP+|ε)`` still allows glued ``novembertotal`` / ``observedtotal``.
+_CLAIM_SEP_PLUS = r"[\s\-_.]+"
+# ``total`` / ``totals`` with optional glued year suffix (``november-total2026``).
+_TOTAL_WORD = r"totals?(?:\d{4})?"
 # ``Observed total(s)`` / ``Observed {Month} total(s)`` / glued equivalents
 # across claim surfaces (title, summary, step labels, finding_id). Allow
 # multiple intervening alnum tokens (including year digits) so
 # ``observed-november-2026-total`` cannot skip the completeness seal.
 # Word-bounded so ``observation only`` does not false-trigger.
 _OBSERVED_TOTAL_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9])observed(?:{_CLAIM_SEP}[a-z0-9]+)*{_CLAIM_SEP}"
-    rf"totals?(?![a-z0-9])",
+    rf"(?<![a-z0-9])observed(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*"
+    rf"(?:{_CLAIM_SEP_PLUS}|){_TOTAL_WORD}(?![a-z0-9])",
     re.IGNORECASE,
 )
 # Equivalent monthly-total claims without the word ``observed``:
 # ``{Month} total(s)`` / ``monthly total(s)`` / ``novembertotal`` /
-# ``november total 2026``.
+# ``november total 2026`` / ``nov-total-2026``.
 _MONTHLY_TOTAL_CLAIM_RE = re.compile(
     rf"(?<![a-z0-9])(?:{_MONTH_OR_MONTHLY_ALT})"
-    rf"(?:{_CLAIM_SEP}[a-z0-9]+)*{_CLAIM_SEP}totals?(?![a-z0-9])",
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"{_TOTAL_WORD}(?![a-z0-9])",
     re.IGNORECASE,
 )
+# ``total-for-november-2026`` / ``total november`` (total before month).
+_TOTAL_THEN_MONTH_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9]){_TOTAL_WORD}"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"(?:{_MONTH_OR_MONTHLY_ALT})(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# ``2026-11-total`` / ``2026.11.total`` numeric calendar period + total.
+_NUMERIC_PERIOD_TOTAL_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9])\d{{4}}{_CLAIM_SEP_PLUS}\d{{1,2}}"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"{_TOTAL_WORD}(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# Fully glued ``observednovembertotal`` / ``observedtotal`` (no separators).
+_GLUED_OBSERVED_MONTH_TOTAL_RE = re.compile(
+    rf"(?<![a-z0-9])observed(?:{_MONTH_OR_MONTHLY_ALT})?{_TOTAL_WORD}"
+    rf"(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_CLAIM_YEAR_TOKEN_RE = re.compile(r"(?<![a-z0-9])(\d{4})(?![a-z0-9])")
+_CLAIM_MONTH_TOKEN_RE = re.compile(
+    rf"(?<![a-z0-9])({_MONTH_NAMES_ALT})(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_CLAIM_NUMERIC_YM_RE = re.compile(
+    rf"(?<![a-z0-9])(\d{{4}}){_CLAIM_SEP_PLUS}(\d{{1,2}})(?![a-z0-9])"
+)
+_CLAIM_LETTER_DIGIT_SPLIT_RE = re.compile(r"([A-Za-z])(\d)|(\d)([A-Za-z])")
 
 
 def _text_claims_observed_total(text: str) -> bool:
@@ -1600,7 +1687,85 @@ def _text_claims_observed_total(text: str) -> bool:
         return True
     if _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None:
         return True
-    return _MONTHLY_TOTAL_CLAIM_RE.search(collapsed) is not None
+    if _GLUED_OBSERVED_MONTH_TOTAL_RE.search(collapsed) is not None:
+        return True
+    if _MONTHLY_TOTAL_CLAIM_RE.search(collapsed) is not None:
+        return True
+    if _TOTAL_THEN_MONTH_CLAIM_RE.search(collapsed) is not None:
+        return True
+    return _NUMERIC_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None
+
+
+def _expand_glued_letter_digit_boundaries(text: str) -> str:
+    """Insert spaces at letter↔digit edges (``total2026`` → ``total 2026``)."""
+
+    def _split(match: Any) -> str:
+        if match.group(1) is not None:
+            return f"{match.group(1)} {match.group(2)}"
+        return f"{match.group(3)} {match.group(4)}"
+
+    return _CLAIM_LETTER_DIGIT_SPLIT_RE.sub(_split, text)
+
+
+def _extract_claimed_year_months(text: str) -> set[str]:
+    """Return ``YYYY-MM`` periods named on a claim surface (may be empty)."""
+    claimed: set[str] = set()
+    collapsed = _collapse_title_whitespace(text)
+    if not collapsed:
+        return claimed
+    candidates = (
+        collapsed,
+        _normalize_id_separators_for_claim(collapsed),
+        _expand_glued_letter_digit_boundaries(collapsed),
+        _expand_glued_letter_digit_boundaries(
+            _normalize_id_separators_for_claim(collapsed)
+        ),
+    )
+    for surface in candidates:
+        folded = surface.casefold()
+        for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
+            year = match.group(1)
+            month_num = int(match.group(2))
+            if 1 <= month_num <= 12:
+                claimed.add(f"{year}-{month_num:02d}")
+        years = [m.group(1) for m in _CLAIM_YEAR_TOKEN_RE.finditer(folded)]
+        months = [
+            _MONTH_NAME_TO_NUM[m.group(1).casefold()]
+            for m in _CLAIM_MONTH_TOKEN_RE.finditer(folded)
+            if m.group(1).casefold() in _MONTH_NAME_TO_NUM
+        ]
+        if years and months:
+            for year in years:
+                for month_num in months:
+                    claimed.add(f"{year}-{month_num}")
+    return claimed
+
+
+def _finding_period_claim_surfaces(finding: Finding) -> tuple[str, ...]:
+    """Surfaces that may name the claimed calendar period for a total.
+
+    Uses finding_id / title / summary / labels only. Expression and step
+    labels often embed cited ISO dates (``Cafe Alba on 2026-11-03``) and must
+    not widen the claimed period to whatever evidence was attached.
+    """
+    surfaces: list[str] = []
+    finding_id = str(getattr(finding, "finding_id", "") or "")
+    if finding_id:
+        surfaces.append(finding_id)
+        surfaces.append(_normalize_id_separators_for_claim(finding_id))
+    surfaces.append(str(getattr(finding, "title", "") or ""))
+    surfaces.append(str(getattr(finding, "summary", "") or ""))
+    for lab in getattr(finding, "labels", ()) or ():
+        surfaces.append(str(lab))
+    return tuple(surfaces)
+
+
+def _finding_claimed_year_months(finding: Finding) -> set[str]:
+    """Union of explicit calendar periods named on period-claim surfaces."""
+    claimed: set[str] = set()
+    for surface in _finding_period_claim_surfaces(finding):
+        claimed |= _extract_claimed_year_months(surface)
+    return claimed
 
 
 def _title_claims_observed_total(title: str) -> bool:
@@ -1686,6 +1851,12 @@ def _assert_monthly_observed_total_cites_complete_month(
             "shared evidence year-month"
         )
     month = next(iter(cited_months))
+    claimed_periods = _finding_claimed_year_months(finding)
+    if claimed_periods and claimed_periods != {month}:
+        raise OnlyWhenBudgetError(
+            f"findings[{finding_index}] observed total claimed period "
+            "does not match cited evidence year-month"
+        )
     expected_ids: set[str] = set()
     for row_id, raw in evidence_index.items():
         date = getattr(raw, "date", None)
@@ -2795,9 +2966,14 @@ def rehearse_budget_patch_on_copy(
     except OnlyWhenSnapshotError as exc:
         raise OnlyWhenBudgetError(f"path safety refused: {exc}") from exc
 
-    before_bytes = read_workspace_relpath_bytes(
-        ws, before, byte_limit=byte_limit
-    )
+    try:
+        before_bytes = read_workspace_relpath_bytes(
+            ws, before, byte_limit=byte_limit
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenBudgetError(
+            f"rehearsal input refused: {exc}"
+        ) from None
     before_digest = _sha256_hex(before_bytes)
 
     before_doc = load_budget_document_nofollow(
@@ -2837,9 +3013,14 @@ def rehearse_budget_patch_on_copy(
     _atomic_write_rehearsal_json(ws, out_payload, byte_limit=byte_limit)
 
     # Re-read before-file; must be unchanged.
-    after_before_bytes = read_workspace_relpath_bytes(
-        ws, before, byte_limit=byte_limit
-    )
+    try:
+        after_before_bytes = read_workspace_relpath_bytes(
+            ws, before, byte_limit=byte_limit
+        )
+    except OnlyWhenSnapshotError as exc:
+        raise OnlyWhenBudgetError(
+            f"rehearsal input refused: {exc}"
+        ) from None
     if after_before_bytes != before_bytes:
         raise OnlyWhenBudgetError(
             "real before-file changed during rehearsal (fail closed)"

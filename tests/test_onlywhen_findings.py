@@ -11227,6 +11227,41 @@ class OnlyWhenCodexAstraQaTwelveFindingsTests(unittest.TestCase):
                 self._refuse_alias(alias)
 
 
+class OnlyWhenAstraRun16FindingIdCurrencyTests(unittest.TestCase):
+    """Codex Astra run16 P3-05: finding ids need letter-prefix ISO detection."""
+
+    def test_astra_run16_p3_paidusd_hyphen_amount_refused(self) -> None:
+        # ``paidusd-999`` previously skipped glued/boundary detectors.
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            _onlywhen_findings._require_finding_id("paidusd-999")
+        self.assertRegex(str(ctx.exception).lower(), r"money figure|finding_id")
+        self.assertNotIn("999", str(ctx.exception))
+        base = findings_from_fixture_pack(ROOT)[0]
+        raw = serialize_finding(base)
+        raw["finding_id"] = "paidusd-999"
+        with self.assertRaises(OnlyWhenFindingError) as ctx_r:
+            finding_from_dict(raw)
+        self.assertRegex(str(ctx_r.exception).lower(), r"money figure|finding_id")
+        self.assertNotIn("999", str(ctx_r.exception))
+        with self.assertRaises(OnlyWhenFindingError):
+            make_finding(
+                finding_id="paidusd-999",
+                kind=base.kind,
+                certainty=base.certainty,
+                title=base.title,
+                summary=base.summary,
+                currency=base.currency,
+                amount=base.amount,
+                evidence=base.evidence,
+                calculation=base.calculation,
+                labels=base.labels,
+            )
+        # Ordinary embeddings without money-verb prefixes still accept.
+        self.assertEqual(
+            _onlywhen_findings._require_finding_id("euronics"), "euronics"
+        )
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)

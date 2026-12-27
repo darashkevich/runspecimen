@@ -614,6 +614,60 @@ class OnlyWhenCsvCursorSourceQaDoNotShipTests(unittest.TestCase):
             self.assertNotIn("EUR", w.message)
             self.assertRegex(w.message.lower(), r"unsupported.*form|no confident")
 
+    def test_astra_run16_p2_conflicting_amount_columns_refused(self) -> None:
+        # P2-03: canonical + alias amount columns must not coexist.
+        text = (
+            "date,merchant_alias,category,amount_eur,amount,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,99.00,EUR,synthetic\n"
+            "2026-11-14,Northline Transit,transit,18.00,18.00,EUR,synthetic\n"
+            "2026-11-22,Streamlight Media,subscriptions,9.00,9.00,EUR,synthetic\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        err = str(ctx.exception).lower()
+        self.assertRegex(err, r"ambiguous amount|conflict")
+        self.assertNotIn("39.00", str(ctx.exception))
+        self.assertNotIn("99.00", str(ctx.exception))
+        monthly = "month,total_eur,total,currency\n2026-11,39.00,999.00,EUR\n"
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(monthly)
+        self.assertRegex(
+            str(ctx_m.exception).lower(), r"ambiguous amount|conflict"
+        )
+        self.assertNotIn("999.00", str(ctx_m.exception))
+        self.assertNotIn("39.00", str(ctx_m.exception))
+
+    def test_astra_run16_p3_rejected_header_redacts_amount(self) -> None:
+        # P3-03: unexpected headers carrying money literals must not echo them.
+        body = "\n".join(NOVEMBER.read_text(encoding="utf-8").splitlines()[1:])
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note,EUR999.00\n"
+            + body
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        err = str(ctx.exception)
+        self.assertRegex(err.lower(), r"unexpected header")
+        self.assertNotIn("EUR999.00", err)
+        self.assertNotIn("999.00", err)
+
+    def test_astra_run16_p3_header_only_missing_financial_columns_refused(
+        self,
+    ) -> None:
+        # P3-06: header-only / note-only files must not yield confident €0.
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text("note\n")
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"missing required|amount column|financial",
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text("note\n")
+        self.assertRegex(
+            str(ctx_m.exception).lower(),
+            r"missing required|amount column|financial",
+        )
+
 
 class OnlyWhenCsvCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
