@@ -12206,12 +12206,53 @@ class OnlyWhenCodexAstraRun18FindingsTests(unittest.TestCase):
                     msg=str(ctx.exception),
                 )
 
+    def test_p2_new_1_short_total_state_level_predicate_synonyms(self) -> None:
+        """P2-NEW-1: sits/stays/remains/hit/topped short totals refuse."""
+        for alias in (
+            "Acme: November total sits at 99 today",
+            "Acme: November total sat at 99 today",
+            "Acme: November total stays at 99 today",
+            "Acme: November total stayed at 99 today",
+            "Acme: November total remains at 99 today",
+            "Acme: November total remained at 99 today",
+            "Acme: November total hit 99 today",
+            "Acme: November total hits 99 today",
+            "Acme: November total topped 99 today",
+            "Acme: November total tops 99 today",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(self._three_cites(alias))
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "residual" in msg
+                    or "equation" in msg
+                    or "money figure" in msg
+                    or "adjacent" in msg,
+                    msg=str(ctx.exception),
+                )
+
     def test_p2_6_unsupported_refund_sentence_shapes_refused(self) -> None:
         """P2-6: dash / paren / lowercase refund sentences refuse."""
         for alias in (
             "Acme - All charges were refunded",
             "Acme (all charges were refunded)",
             "Acme X. all charges were refunded",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p2_new_3_separator_refund_financial_clauses_refused(self) -> None:
+        """P2-NEW-3: slash / semicolon / pipe / bracket refund clauses refuse."""
+        for alias in (
+            "Acme / all charges were refunded",
+            "Acme / All charges were refunded",
+            "Acme ; all charges were refunded",
+            "Acme | all charges were refunded",
+            "Acme — all charges were refunded",
+            "Acme – all charges were refunded",
+            "Acme [all charges were refunded]",
+            "Acme {all charges were refunded}",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -12236,6 +12277,56 @@ class OnlyWhenCodexAstraRun18FindingsTests(unittest.TestCase):
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
+
+    def test_p2_new_2_word_form_promotional_percentages_refused(self) -> None:
+        """P2-NEW-2: percent / per cent / pct promotional claims refuse."""
+        for alias in (
+            "Acme: 100 percent cashback",
+            "Acme: 100 per cent cashback",
+            "Acme: 100 pct cashback",
+            "Acme: 50 percent off",
+            "Acme: you get 90 percent off",
+            "Acme: You get 90 per cent off",
+            "Acme: 25 percentage rebate",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p2_new_4_delimited_count_modifiers_refused(self) -> None:
+        """P2-NEW-4: bracketed / dash / slash count modifiers refuse."""
+        for alias in (
+            "Acme: 99[monthly] charges",
+            "Acme: 99 [monthly] charges",
+            "Acme: 99 - monthly - charges",
+            "Acme: 99 (monthly) / recurring charges",
+            "Acme: 99{monthly} charges",
+            "Acme: 99 {monthly} charges",
+        ):
+            with self.subTest(refuse=alias):
+                cites = self._three_cites(alias)
+                summary = render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(cites, summary=summary)
+                self.assertIn("count", str(ctx.exception).lower())
+        for ok_alias in (
+            "Acme: 3 charges",
+            "3M",
+            "3M Services",
+            "B2B Services",
+            "Office 365 Business Services",
+            "4G Mobile Services",
+            "7-Eleven",
+        ):
+            with self.subTest(accept=ok_alias):
+                cites_ok = self._three_cites(ok_alias)
+                self._monthly(
+                    cites_ok,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
+                    ),
+                )
 
     def test_p3_1_operator_like_merchants_accepted(self) -> None:
         """P3-1: Plus Fitness / Apple TV + / C++ accept."""

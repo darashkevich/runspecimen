@@ -1605,6 +1605,27 @@ _PROSE_EQ_LEMMA_TOKENS = frozenset(
         "stands",
         "stood",
         "standing",
+        # State / level verbs for soft short totals
+        # (``sits at`` / ``stays at`` / ``remains at`` / ``hit`` / ``topped``).
+        "sit",
+        "sits",
+        "sat",
+        "sitting",
+        "stay",
+        "stays",
+        "stayed",
+        "staying",
+        "remain",
+        "remains",
+        "remained",
+        "remaining",
+        "hit",
+        "hits",
+        "hitting",
+        "top",
+        "tops",
+        "topped",
+        "topping",
         "net",
         "nets",
         "so",
@@ -3760,7 +3781,8 @@ _MERCHANT_PAYMENT_AMOUNT_VERBS: frozenset[str] = frozenset(
         "payments",
     }
 )
-# Promotional percent claim tails (``100% cashback`` / ``90% off``).
+# Promotional percent claim tails (``100% cashback`` / ``90% off`` /
+# ``100 percent cashback``).
 _MERCHANT_PROMO_PERCENT_TAILS: frozenset[str] = frozenset(
     {
         "cashback",
@@ -3779,6 +3801,17 @@ _MERCHANT_PROMO_PERCENT_TAILS: frozenset[str] = frozenset(
         "bonus",
         "bonuses",
         "back",
+    }
+)
+# Word-form percent markers (``percent`` / ``pct``); ``per``+``cent`` is a
+# two-token British spelling handled in ``_span_has_percent_marker``.
+_MERCHANT_PERCENT_WORD_TOKENS: frozenset[str] = frozenset(
+    {
+        "percent",
+        "percentage",
+        "percentages",
+        "pct",
+        "pc",
     }
 )
 
@@ -3841,14 +3874,34 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
     return False
 
 
+def _span_has_percent_marker(span: str, tokens: Sequence[str]) -> bool:
+    """True when *span* embeds ``%`` / ``％`` or a word-form percent token.
+
+    Covers ``100%``, ``100％``, ``100 percent``, ``100 pct``, and the
+    two-word British spelling ``per cent``. Linear token scan only.
+    """
+    if "%" in span or "％" in span:
+        return True
+    if any(token in _MERCHANT_PERCENT_WORD_TOKENS for token in tokens):
+        return True
+    for index in range(len(tokens) - 1):
+        if tokens[index] == "per" and tokens[index + 1] == "cent":
+            return True
+    return False
+
+
 def _merchant_span_has_promotional_percent_surface(span: str) -> bool:
-    """True when *span* embeds a ``N%`` promotional / cashback claim."""
-    if "%" not in span and "％" not in span:
-        return False
+    """True when *span* embeds a promotional percent / cashback claim.
+
+    Handles both ``%`` / ``％`` and word-form markers (``percent`` /
+    ``per cent`` / ``pct``) with promo tails or get/will claim verbs.
+    """
     tokens = [word for word, _s, _e in _prose_letter_tokens(span)]
+    if not _span_has_percent_marker(span, tokens):
+        return False
     if any(token in _MERCHANT_PROMO_PERCENT_TAILS for token in tokens):
         return True
-    # Bare ``N%`` with get/will claim verbs still refuses.
+    # Bare ``N%`` / ``N percent`` with get/will claim verbs still refuses.
     return any(
         token in {"get", "gets", "getting", "got", "will", "receive", "receives"}
         for token in tokens
@@ -3966,15 +4019,29 @@ def _next_letter_word(text: str, start: int) -> Optional[str]:
     return text[i:j].casefold()
 
 
+# Bracket pairs skipped as delimited count modifiers
+# (``99 (monthly) charges`` / ``99[monthly] charges`` / ``99{monthly} charges``).
+_COUNT_PHRASE_BRACKET_PAIRS: tuple[tuple[str, str], ...] = (
+    ("(", ")"),
+    ("[", "]"),
+    ("{", "}"),
+)
+# Light separators between count modifiers (``99 (monthly) / recurring`` /
+# ``99 - monthly - charges``). Dashes are delimiters here; compound hyphens
+# inside a modifier word (``semi-annual``) stay in the word scan below.
+_COUNT_PHRASE_LIGHT_SEPS: frozenset[str] = frozenset("/|-–—")
+
+
 def _next_count_phrase_word(text: str, start: int) -> Optional[tuple[str, int]]:
-    """Next alphabetic / hyphenated word after only whitespace from ``start``.
+    """Next alphabetic / hyphenated word after light separators from ``start``.
 
     Count phrases are whitespace-separated (``100 successful charges``).
-    Parenthetical modifier groups (``99 (monthly) charges`` /
-    ``99 (duplicate) charges``) are skipped so the enclosed words do not
-    break the forward count scan. Other punctuation / digits break the phrase
-    so clause text after a merchant number (``COIFFEUR 24, but the
-    merchant…``) cannot bind as a count claim. Hyphenated modifiers
+    Bracketed modifier groups (``99 (monthly) charges`` /
+    ``99[monthly] charges`` / ``99{monthly} charges``) and light separators
+    (``/``, ``|``, ``-`` / ``–`` / ``—``) are skipped so delimited modifiers
+    do not break the forward count scan. Other punctuation / digits break
+    the phrase so clause text after a merchant number (``COIFFEUR 24, but
+    the merchant…``) cannot bind as a count claim. Hyphenated modifiers
     (``semi-annual``) count as one word. Separator scans are capped so dense
     digit fields stay near-linear.
     """
@@ -3988,20 +4055,31 @@ def _next_count_phrase_word(text: str, start: int) -> Optional[tuple[str, int]]:
             i += 1
             scanned += 1
             continue
-        # Skip balanced ``(…)`` modifier groups between count and noun.
-        if text[i] == "(":
+        # Skip balanced bracketed modifier groups between count and noun.
+        skipped_bracket = False
+        for open_ch, close_ch in _COUNT_PHRASE_BRACKET_PAIRS:
+            if text[i] != open_ch:
+                continue
             depth = 1
             j = i + 1
             while j < n and depth > 0 and (j - i) <= _PROSE_NEXT_WORD_SEP_CAP:
-                if text[j] == "(":
+                if text[j] == open_ch:
                     depth += 1
-                elif text[j] == ")":
+                elif text[j] == close_ch:
                     depth -= 1
                 j += 1
             if depth != 0:
                 return None
             scanned += j - i
             i = j
+            skipped_bracket = True
+            break
+        if skipped_bracket:
+            continue
+        # Skip light separators between modifiers (``/``, ``|``, dashes).
+        if text[i] in _COUNT_PHRASE_LIGHT_SEPS:
+            i += 1
+            scanned += 1
             continue
         break
     if i >= n:
@@ -4115,15 +4193,18 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
 
     Recognizes ``13 charges``, ``100 successful charges``, ``13 cited statement
     rows``, ``100 observed monthly recurring charges``, hyphenated modifiers
-    (``100 semi-annual charges``), and parenthetical modifiers
-    (``99 (monthly) charges``). Any ordinary alphabetic / hyphenated word may
+    (``100 semi-annual charges``), and delimited / bracketed modifiers
+    (``99 (monthly) charges`` / ``99[monthly] charges`` /
+    ``99 - monthly - charges`` / ``99 (monthly) / recurring charges`` /
+    ``99{monthly} charges``). Any ordinary alphabetic / hyphenated word may
     intervene (not an adjective allowlist). Walks until a count noun or phrase
     break; ``_COUNT_NOUN_MODIFIER_MAX`` is only a scan-cost cap. Only
-    whitespace / parenthetical groups may separate phrase words, so
-    digit-bearing merchants (``3M``, ``7-Eleven``, ``Coiffeur 24``) and clause
-    text after a trailing merchant number stay unbound. Modified counts that
-    continue a prior letter word (``Office 365 Business Services``) also stay
-    unbound; bare ``N <noun>`` counts after verbs/prepositions still bind.
+    whitespace / bracket groups / light separators may separate phrase words,
+    so digit-bearing merchants (``3M``, ``7-Eleven``, ``Coiffeur 24``) and
+    clause text after a trailing merchant number stay unbound. Modified
+    counts that continue a prior letter word (``Office 365 Business
+    Services``) also stay unbound; bare ``N <noun>`` counts after
+    verbs/prepositions still bind.
     """
     # Mid-token digits (``B2B``, ``3M``, ``4G``) are not count heads.
     if end < len(text) and text[end].isalpha():
@@ -4360,9 +4441,11 @@ def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> boo
     Closes false short totals that never extract as money figures
     (``November total is 99 today`` / ``November total was 99 today`` /
     ``November total was actually 99 today`` / ``November total reached 99`` /
-    ``November total stands at 99`` / ``November total has been 99``) while
-    leaving ordinary 1–2 digit identifiers alone when no total-claim equality
-    context is present.
+    ``November total stands at 99`` / ``November total sits at 99`` /
+    ``November total stays at 99`` / ``November total remains at 99`` /
+    ``November total hit 99`` / ``November total topped 99`` /
+    ``November total has been 99``) while leaving ordinary 1–2 digit
+    identifiers alone when no total-claim equality context is present.
     """
     left_tokens = [
         word for word, _start, _end in _prose_letter_tokens(text[:digit_start])
@@ -4373,8 +4456,8 @@ def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> boo
         {"to", "at", "has", "have", "had", "been", "being"}
     )
     # Walk back through soft adverbs / light prepositions so ``is now 99`` /
-    # ``was actually 99`` / ``stands at 99`` / ``has been 99`` bind like bare
-    # ``is 99`` / ``was 99``.
+    # ``was actually 99`` / ``stands at 99`` / ``sits at 99`` / ``has been 99``
+    # bind like bare ``is 99`` / ``was 99``.
     soft_skip = frozenset({"at", "to", "been", "being"})
     idx = len(left_tokens) - 1
     while idx >= 0 and (
@@ -9751,22 +9834,34 @@ def _alias_single_letter_period_clause_unsafe(text: str, after: int) -> bool:
     return _alias_clause_is_financial_sentence(stripped)
 
 
-def _alias_has_disallowed_colon_clause(text: str) -> bool:
-    """True when a colon/dash introduces a financial claim sentence clause.
+# Label / clause separators that introduce an independent financial claim
+# sentence after a merchant stem (``Acme: …`` / ``Acme / …`` / ``Acme | …``).
+_ALIAS_CLAUSE_INTRODUCER_RE = re.compile(r"[:\-–—/;|]\s*")
+# Separators that may glue alnum tokens (``t-mobile`` / ``A/B``) and must not
+# be treated as clause introducers when both sides are alphanumeric.
+_ALIAS_CLAUSE_GLUED_INTRODUCERS = frozenset("-–—/")
 
-    ``Acme: All charges were refunded`` and ``Acme - All charges were
-    refunded`` refuse; ``Acme: 3 charges`` and ordinary ``Label: value``
-    merchants stay intact.
+
+def _alias_has_disallowed_colon_clause(text: str) -> bool:
+    """True when a label separator introduces a financial claim sentence.
+
+    ``Acme: All charges were refunded``, ``Acme - All…``, ``Acme / all…``,
+    ``Acme ; all…``, and ``Acme | all…`` refuse; ``Acme: 3 charges`` and
+    ordinary ``Label: value`` merchants stay intact. Glued interior
+    hyphens/slashes (``t-mobile`` / ``A/B``) are not clause introducers.
     """
-    for match in re.finditer(r"[:\-–—]\s*", text):
+    for match in _ALIAS_CLAUSE_INTRODUCER_RE.finditer(text):
         after = match.end()
         if after >= len(text):
             continue
-        # Don't treat interior hyphens inside tokens (``t-mobile``) as clause
-        # introducers: require the dash/colon to follow a non-letter or start.
         boundary = match.start()
-        if boundary > 0 and text[boundary - 1].isalnum() and match.group(0)[0] in "-–—":
-            # Hyphen glued between alnum tokens — not a clause dash.
+        intro = match.group(0)[0]
+        if (
+            boundary > 0
+            and text[boundary - 1].isalnum()
+            and intro in _ALIAS_CLAUSE_GLUED_INTRODUCERS
+        ):
+            # Hyphen/slash glued between alnum tokens — not a clause separator.
             if after < len(text) and text[after].isalnum():
                 continue
         if _alias_clause_is_financial_sentence(text[after:]):
@@ -9775,17 +9870,28 @@ def _alias_has_disallowed_colon_clause(text: str) -> bool:
 
 
 def _alias_has_disallowed_parenthetical_financial_clause(text: str) -> bool:
-    """True when a parenthetical embeds a financial claim sentence.
+    """True when a bracketed group embeds a financial claim sentence.
 
-    ``Acme (all charges were refunded)`` refuses; ordinary parentheticals
-    (``Café (Lisboa)``) stay intact.
+    ``Acme (all charges were refunded)``, ``Acme [all charges were
+    refunded]``, and ``Acme {all charges were refunded}`` refuse; ordinary
+    parentheticals (``Café (Lisboa)``) stay intact.
     """
-    for match in re.finditer(r"\(([^)]*)\)", text):
-        inner = match.group(1).strip()
-        if not inner:
-            continue
-        if _alias_clause_is_financial_sentence(inner):
-            return True
+    for open_ch, close_ch in (("(", ")"), ("[", "]"), ("{", "}")):
+        # Linear scan: find each balanced pair without nested backtracking.
+        depth = 0
+        start = -1
+        for index, ch in enumerate(text):
+            if ch == open_ch:
+                if depth == 0:
+                    start = index
+                depth += 1
+            elif ch == close_ch and depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    inner = text[start + 1 : index].strip()
+                    if inner and _alias_clause_is_financial_sentence(inner):
+                        return True
+                    start = -1
     return False
 
 
@@ -9798,10 +9904,11 @@ def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
     (``Acme.All…`` / ``Acme 7. All…`` / ``Acme (UK). All…``). A period after
     a single letter refuses when it starts a multi-word claim clause
     (``Acme X. All charges were refunded``) while dotted initialisms
-    (``J.Crew``, ``U.S. Bank``) stay intact. Colon/dash-introduced financial
-    sentences (``Acme: All charges were refunded`` / ``Acme - All…``) and
-    parenthetical financial clauses also refuse. Domains, ``www.`` /
-    ``mail.`` host labels, and honorifics stay intact.
+    (``J.Crew``, ``U.S. Bank``) stay intact. Separator-introduced financial
+    sentences (``Acme: All…`` / ``Acme - All…`` / ``Acme / all…`` /
+    ``Acme ; all…`` / ``Acme | all…``) and bracketed financial clauses also
+    refuse. Domains, ``www.`` / ``mail.`` host labels, and honorifics stay
+    intact.
     """
     if _ALIAS_BANG_Q_BOUNDARY_RE.search(text) is not None:
         return True
