@@ -1925,6 +1925,73 @@ class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
         preview = build_november_recurring_preview(mixed)
         self.assertEqual(len(preview.items), 3)
 
+        # Cloud-intent: digit tokens from ``Gift shop {i}`` (e.g. ``20``) must
+        # not false-positive against allowlisted year segment ``2026``, and the
+        # same corpus must accept an opaque hex ``pa-…`` id.
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        allowlisted = "pa-november-recurring-2026"
+        opaque = "pa-ab12cd34ef56ab78cd90ef12ab34cd56"
+        for preview_id in (allowlisted, opaque):
+            cloud = build_local_preview(
+                mixed,
+                preview_id=preview_id,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+            self.assertEqual(len(cloud.items), 3)
+            self.assertEqual(cloud.preview_id, preview_id)
+            blob = json.dumps(cloud.to_dict())
+            self.assertIn(preview_id, blob)
+            self.assertNotIn("Gift shop", blob)
+
+    def test_p3_3_alphabetic_merchant_suffix_embed_refused(self) -> None:
+        """Suffix/substring embeds of alphabetic tokens (>=4) must refuse."""
+        csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+            "Cafe Alba", "cafe"
+        )
+        charges = analyze_charges_csv_text(csv_text)
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-deadcafe",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("merchant", msg.casefold())
+        self.assertNotIn("cafe", msg.casefold())
+        self.assertNotIn("deadcafe", msg.casefold())
+
+        # Same substring rule on finding ids (trailing digit keeps the suffix
+        # from matching the single-alpha merchant-shaped gate alone).
+        finding = build_november_total_finding(
+            charges,
+            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
+        )
+        bad = dataclasses.replace(finding, finding_id="finding-deadcafe0")
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_fid:
+            build_november_recurring_preview(charges, finding=bad)
+        fid_msg = str(ctx_fid.exception)
+        self.assertIn("merchant", fid_msg.casefold())
+        self.assertNotIn("cafe", fid_msg.casefold())
+        self.assertNotIn("deadcafe", fid_msg.casefold())
+
+        # Short 2–3 char tokens stay on segment equality so opaque hex is safe.
+        opaque = "pa-ab12cd34ef56ab78cd90ef12ab34cd56"
+        csv_ab = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "ab")
+        charges_ab = analyze_charges_csv_text(csv_ab)
+        ok = build_local_preview(
+            charges_ab,
+            preview_id=opaque,
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        )
+        self.assertEqual(ok.preview_id, opaque)
+
     def test_p3_4_opaque_hex_cloud_preview_id_accepted(self) -> None:
         opaque = "pa-ab12cd34ef56ab78cd90ef12ab34cd56"
         self.assertFalse(text_looks_like_account_identifier(opaque))

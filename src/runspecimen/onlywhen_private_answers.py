@@ -610,10 +610,14 @@ def _id_segments_for_merchant_compare(value: str) -> frozenset[str]:
 def _id_embeds_merchant_token(
     value: str, merchant_tokens: frozenset[str]
 ) -> bool:
-    """True when an id equals, segments to, or prefixes a raw merchant token.
+    """True when an id equals, segments to, or embeds a raw merchant token.
 
-    Exact segment equality catches ``finding-alba`` / ``pa-decafcafe``. Prefix
-    match inside a segment catches ``finding-alba2026`` (token ``alba``).
+    Exact segment equality catches ``finding-alba`` / ``pa-decafcafe`` /
+    ``finding-bp``. Alphabetic tokens of length >= 4 also match as prefix,
+    suffix, or substring inside a segment (``alba`` in ``alba2026``, ``cafe``
+    in ``deadcafe``). Shorter tokens and pure-digit tokens stay on exact
+    segment equality so opaque hex ids (``pa-ab12…``) and static year
+    segments (``2026``) do not false-positive on tokens like ``ab`` / ``20``.
     """
     if not merchant_tokens or not isinstance(value, str) or not value:
         return False
@@ -622,8 +626,17 @@ def _id_embeds_merchant_token(
         return True
     for segment in segments:
         for token in merchant_tokens:
-            # Token as whole prefix of a longer segment (``alba`` in ``alba2026``).
-            if len(segment) > len(token) and segment.startswith(token):
+            if len(segment) <= len(token):
+                continue
+            # Pure-digit / short (2–3) tokens: exact segment only (above).
+            if len(token) < 4 or token.isdigit():
+                continue
+            if token.isalpha():
+                # Prefix, suffix, or mid-segment alphabetic embed.
+                if token in segment:
+                    return True
+            elif segment.startswith(token):
+                # Longer alphanumeric tokens keep prefix-of-segment.
                 return True
     return False
 
@@ -664,6 +677,12 @@ def _assert_preview_id_not_merchant_derived(
     *,
     label: str = "preview_id",
 ) -> None:
+    # Static allowlisted cloud ids are fixed handoff canons (not merchant-
+    # derived). Skip the token gate so digit tokens like ``20`` from
+    # ``Gift shop 20`` cannot false-positive against year segments in
+    # ``pa-november-recurring-2026``.
+    if preview_id in CLOUD_ALLOWED_PREVIEW_IDS:
+        return
     if _id_embeds_merchant_token(preview_id, merchant_tokens):
         raise OnlyWhenPrivateAnswersError(
             f"{label} must not embed merchant tokens; value refused"
