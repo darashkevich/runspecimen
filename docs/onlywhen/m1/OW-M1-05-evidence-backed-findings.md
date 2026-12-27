@@ -124,8 +124,15 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   ``time``, ``account``, ``card``, plus pinned ``service``/``services``);
   a letter word alone is not enough (``€30.00 leaves 39`` refuses).
   ``Summary: 1 merchant, €12.00`` and counts like ``3 charges`` still
-  accept. Three-digit integers (``id 999``, ``999 charges``, ``12 + 987``)
-  refuse.
+  accept. Unbound three-digit integers (``id 999``, ``12 + 987``) refuse.
+  **Bound count templates are an intentional exception:** evidence-derived
+  count slots (``across {n} charges``, ``{n} cited statement rows``, via
+  ``SUMMARY_TEMPLATE_TOTAL_WITH_COUNT`` / ``…_AND_TOP``) may serialize
+  three-or-more-digit counts when the cited evidence actually has that
+  many rows (``across 100 charges``); those digits are count-bound, not
+  residual money. A free-prose ``999 charges`` that is not an
+  evidence-derived template fill still refuses when the count does not
+  match cited evidence.
   Id keywords (``order``, ``invoice``, ``inv``, ``ref``, ``reference``,
   ``receipt``, ``txn``, ``transaction``, ``no``, ``nr``, ``number``, ``id``,
   ``№``) may be separated from a following 1–2 digit run by any run of
@@ -174,13 +181,15 @@ arrow dashes in ``->`` / ``<-`` are not money signs. Formula prose
   count exclusion; ``N`` and totalling/across money bind to evidence).
   Anything else REFUSES. **D2:** a sentence boundary never makes a gap safe.
   Bare 1–2 digit ints followed by a count noun are A1 counts and are not
-  equation operands. Subtraction (spaced ``-`` / ``−``, ``minus``,
-  ``less``), unknown verbal operators, dangling operators, and incomplete
-  parses refuse. Validated **sub-sums** of the addend multiset may appear
-  as money figures. Operator listings without equality refuse. Separately,
-  one prose field must not show a validated money amount more times than
-  evidence citations, calculation-step amounts, and ``finding.amount``
-  together support.
+  equation operands. Evidence-derived bound count templates may also carry
+  3+ digit ``N`` values when the citation count warrants it (same intentional
+  exception as the digit allowlist). Subtraction (spaced ``-`` / ``−``,
+  ``minus``, ``less``), unknown verbal operators, dangling operators, and
+  incomplete parses refuse. Validated **sub-sums** of the addend multiset
+  may appear as money figures. Operator listings without equality refuse.
+  Separately, one prose field must not show a validated money amount more
+  times than evidence citations, calculation-step amounts, and
+  ``finding.amount`` together support.
 - **Intentional fail-closed residuals (pinned by tests):** short counts
   after id keywords refuse even when a cited money figure is also present
   (``Merchant id: 1 for €12.00``, ``There is no 12 here but €12.00``).

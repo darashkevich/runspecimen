@@ -12670,11 +12670,18 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
         )
 
     def test_p2_1_unsupported_currency_amounts_refused(self) -> None:
-        """P2-1: due-in / fee / Paymentusd currency amounts refuse."""
+        """P2-1: due-in / fee / Paymentusd / glued ISO+label amounts refuse."""
         for alias in (
             "Acme: 999 due in USD",
             "Acme: USD fee 999",
             "Acme: Paymentusd999",
+            "Acme: USDfee999",
+            "Acme: USDFee999",
+            "Acme: usdfee999",
+            "Acme: USDfee 999",
+            "Acme: USD fee999",
+            "Acme: EUR amount999",
+            "Acme: 999feeUSD",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -12700,6 +12707,11 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
             "Acme: You incurred 99 monthly charges",
             "Acme: 99charges",
             "Acme: Charges (99)",
+            "Acme: (99) charges",
+            "Acme: You incurred99 monthly charges",
+            "Acme: You had99 monthly charges",
+            "Acme: You posted99 charges",
+            "Acme: incurred99charges",
         ):
             with self.subTest(refuse=alias):
                 # Cite-safe (digits ride in the alias); count binder refuses
@@ -12711,7 +12723,15 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._monthly(cites, summary=summary)
                 self.assertIn("count", str(ctx.exception).lower())
-        for ok_alias in ("Acme: 3 charges", "3M", "7-Eleven"):
+        # Payment-amount verbs glued to digits refuse at alias construction
+        # (same root class, earlier gate).
+        for alias in (
+            "Acme: You billed99 charges",
+            "Acme: You charged99 charges",
+        ):
+            with self.subTest(alias_refuse=alias):
+                self._refuse_alias(alias)
+        for ok_alias in ("Acme: 3 charges", "3M", "7-Eleven", "Office 365 Services"):
             with self.subTest(accept=ok_alias):
                 cites_ok = self._three_cites(ok_alias)
                 self._monthly(
@@ -12740,10 +12760,31 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 )
 
     def test_p2_5_false_short_totals_rose_exceeded_refused(self) -> None:
-        """P2-5: rose to / exceeded short totals refuse."""
+        """P2-5: movement / comparison short totals refuse."""
         for alias in (
             "Acme: November total rose to 99 today",
             "Acme: November total exceeded 99 today",
+            "Acme: November total climbed to 99 today",
+            "Acme: November total fell to 99 today",
+            "Acme: November total grew to 99 today",
+            "Acme: November total jumped to 99 today",
+            "Acme: November total dropped to 99 today",
+            "Acme: November total dipped to 99 today",
+            "Acme: November total hit 99 today",
+            "Acme: November total reached 99 today",
+            "Acme: November total stood at 99 today",
+            "Acme: November total was 99 today",
+            "Acme: November total topped 99 today",
+            "Acme: November total surged to 99 today",
+            "Acme: November total spiked to 99 today",
+            "Acme: November total slipped to 99 today",
+            "Acme: November total declined to 99 today",
+            "Acme: November total sank to 99 today",
+            "Acme: November total came to 99 today",
+            "Acme: November total summed to 99 today",
+            "Acme: November total averaged 99 today",
+            "Acme: November total grew above 99 today",
+            "Acme: November total fell by 99 today",
         ):
             with self.subTest(refuse=alias):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -12798,15 +12839,40 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 self._refuse_alias(alias)
 
     def test_p2_10_unsupported_merchant_price_changes_refused(self) -> None:
-        """P2-10: cross-merchant price from/to claims refuse."""
+        """P2-10: from/to amount-change claims refuse with or without price."""
         for alias in (
             "Acme: Price increased from 12 to 18",
             "Acme: Price dropped from 18 to 12",
+            "Acme: Price went from 12 to 18",
+            "Acme: Price moved from 12 to 18",
+            "Acme: increased from 12 to 18",
+            "Acme: went from 12 to 18",
+            "Acme: moved from 12 to 18",
+            "Acme: changed from 12 to 18",
+            "Acme: shifted from 12 to 18",
+            "Acme: jumped from 12 to 18",
+            "Acme: climbed from 12 to 18",
+            "Acme: fell from 18 to 12",
+            "Acme: dropped from 18 to 12",
+            "Acme: rose from 12 to 18",
+            "Acme: decreased from 18 to 12",
+            "Acme: grew from 12 to 18",
+            "Acme: cut from 18 to 12",
+            "Acme: raised from 12 to 18",
+            "Acme: lowered from 18 to 12",
+            "Acme: up from 12 to 18",
+            "Acme: down from 18 to 12",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
                 with self.assertRaises(OnlyWhenFindingError):
                     self._monthly(self._three_cites(alias))
+        for ok_alias in (
+            "Acme: hours from 9 to 5",
+            "Acme: open from 10 to 18",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
 
     def test_p3_1_operator_like_merchants_accepted(self) -> None:
         """P3-1: Less Is More / Plus500 / AT&T 5G accept."""
@@ -12845,13 +12911,20 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 )
 
     def test_p3_4_fragmented_billing_slash_multispace_refused(self) -> None:
-        """P3-4: F/E/E and multi-space F  E  E billing fragments refuse."""
+        """P3-4: short / padded fee fragments refuse; benign abbrevs accept."""
         for alias in (
             "Acme: 999 Cadence (F/E/E)",
             "Acme: 999 Cadence (F  E  E)",
+            "Acme: 999 Cadence (F/E)",
+            "Acme: 999 Cadence (F/E/E/E)",
+            "Acme: 999 Cadence (F-E)",
+            "Acme: 999 Cadence (F E)",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
+        for ok_alias in ("A/B", "R/D", "AT/T"):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
 
     def test_p3_5_honorific_cashback_chargeback_refused(self) -> None:
         """P3-5: Dr. Cashback / Chargeback(s) refuse."""
@@ -12933,6 +13006,38 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 _assert_exc_amount_free(
                     self, ctx.exception, "999.00", "999.0", "999"
                 )
+
+    def test_p3_13_prose_date_spans_near_linear_scaling(self) -> None:
+        """P3-13: repeated ISO dates scale near-linearly (not O(n·spans))."""
+        import time
+
+        def _time_for(repeat: int) -> float:
+            text = "2026-11-03 " * repeat
+            # Warm once so import / cache noise does not dominate.
+            self.assertEqual(len(_prose_date_spans(text)), repeat)
+            t0 = time.perf_counter()
+            for _ in range(12):
+                spans = _prose_date_spans(text)
+            elapsed = (time.perf_counter() - t0) / 12
+            self.assertEqual(len(spans), repeat)
+            return elapsed
+
+        t_small = _time_for(128)
+        t_large = _time_for(1024)
+        ratio = t_large / max(t_small, 1e-9)
+        # 1024/128 = 8× input; allow modest constant-factor overhead, but
+        # reject the prior ~18× super-linear regime.
+        self.assertLess(
+            ratio,
+            12.0,
+            f"date-span scaling too steep: t(1024)/t(128)={ratio:.2f} "
+            f"(t128={t_small:.6f}s t1024={t_large:.6f}s)",
+        )
+        self.assertGreater(
+            ratio,
+            4.0,
+            f"unexpectedly flat timing (timer noise?): ratio={ratio:.2f}",
+        )
 
     def test_p3_14_three_digit_bound_counts_serialize(self) -> None:
         """P3-14: bound count templates may serialize 3+ digit counts."""

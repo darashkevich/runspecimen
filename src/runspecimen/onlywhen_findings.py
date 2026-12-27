@@ -467,12 +467,16 @@ _ALIAS_CURRENCY_AMOUNT_PREP_ALT = (
     r"payment|payments|cost|costs|price|prices)"
 )
 # One or more prep/label tokens between a digit amount and the ISO code.
+# Separators are optional so glued bridges (``999feeUSD`` / ``999dueinUSD``)
+# refuse like spaced ``999 fee USD`` / ``999 due in USD``.
 _ALIAS_CURRENCY_AMOUNT_PREP_RUN = (
-    rf"(?:[^A-Za-z0-9]+{_ALIAS_CURRENCY_AMOUNT_PREP_ALT})+[^A-Za-z0-9]+"
+    rf"(?:[^A-Za-z0-9]*{_ALIAS_CURRENCY_AMOUNT_PREP_ALT})+[^A-Za-z0-9]*"
 )
-# ISO + money-noun label + digit (``USD fee 999`` / ``EUR amount 12``).
+# ISO + money-noun label + digit (``USD fee 999`` / ``USDfee999`` /
+# ``EUR amount 12`` / ``usdFEE999``). Separators optional so glued
+# ``ISO + label + digits`` cannot bypass the spaced form.
 _ALIAS_CURRENCY_ISO_LABEL_DIGIT_RUN = (
-    rf"(?:[^A-Za-z0-9]+{_ALIAS_CURRENCY_AMOUNT_PREP_ALT})+[^A-Za-z0-9]+"
+    rf"(?:[^A-Za-z0-9]*{_ALIAS_CURRENCY_AMOUNT_PREP_ALT})+[^A-Za-z0-9]*"
 )
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
@@ -1655,8 +1659,9 @@ _PROSE_EQ_LEMMA_TOKENS = frozenset(
         "tops",
         "topped",
         "topping",
-        # Rise / exceed short-total predicates (``total rose to 99`` /
-        # ``total exceeded 99``).
+        # Rise / exceed / movement short-total predicates
+        # (``total rose to 99`` / ``total climbed to 99`` /
+        # ``total exceeded 99`` / ``total fell to 99``).
         "rise",
         "rises",
         "rose",
@@ -1666,6 +1671,57 @@ _PROSE_EQ_LEMMA_TOKENS = frozenset(
         "exceeds",
         "exceeded",
         "exceeding",
+        "climb",
+        "climbs",
+        "climbed",
+        "climbing",
+        "fall",
+        "falls",
+        "fell",
+        "fallen",
+        "falling",
+        "grow",
+        "grows",
+        "grew",
+        "grown",
+        "growing",
+        "jump",
+        "jumps",
+        "jumped",
+        "jumping",
+        "drop",
+        "drops",
+        "dropped",
+        "dropping",
+        "dip",
+        "dips",
+        "dipped",
+        "dipping",
+        "surge",
+        "surges",
+        "surged",
+        "surging",
+        "spike",
+        "spikes",
+        "spiked",
+        "spiking",
+        "slip",
+        "slips",
+        "slipped",
+        "slipping",
+        "decline",
+        "declines",
+        "declined",
+        "declining",
+        "sink",
+        "sinks",
+        "sank",
+        "sunk",
+        "sinking",
+        "average",
+        "averages",
+        "averaged",
+        "averaging",
         # Verbal equality (``12 - 9 produced 999``).
         "produce",
         "produces",
@@ -2866,6 +2922,29 @@ def _prose_regex_date_is_calendar_valid(matched: str) -> bool:
     )
 
 
+def _prose_sorted_spans_overlap(
+    start: int, end: int, spans: Sequence[tuple[int, int]]
+) -> bool:
+    """True when ``[start, end)`` overlaps a sorted non-overlapping span list.
+
+    ``spans`` must be sorted by start ascending and pairwise non-overlapping.
+    Uses bisect so each probe is O(log spans), keeping date scans near-linear
+    in text length even when many dates are present (P3-13).
+    """
+    if not spans or start >= end:
+        return False
+    # First span whose end is past ``start`` (could still overlap).
+    lo = 0
+    hi = len(spans)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if spans[mid][1] <= start:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo < len(spans) and spans[lo][0] < end
+
+
 def _prose_date_spans(text: str) -> list[tuple[int, int]]:
     """Date spans that must not contribute digits to money candidates.
 
@@ -2873,16 +2952,15 @@ def _prose_date_spans(text: str) -> list[tuple[int, int]]:
     ``D/M/Y`` / ``D-M-Y`` (2- or 4-digit years), including when a money-shaped
     tail is glued without a clean boundary. Bounded ``_PROSE_DATE_RE`` hits
     are included as a baseline only when calendar-valid. Scans only at digit
-    starts so repeated dates stay linear (not quadratic in text length).
+    starts and probes coverage with bisect over a sorted span list so
+    repeated dates stay near-linear in text length (not O(n·spans)).
     """
     spans: list[tuple[int, int]] = [
         (m.start(), m.end())
         for m in _PROSE_DATE_RE.finditer(text)
         if _prose_regex_date_is_calendar_valid(m.group(0))
     ]
-
-    def _covered(start: int, end: int) -> bool:
-        return _prose_range_excluded(start, end, spans)
+    spans.sort()
 
     i = 0
     n = len(text)
@@ -2893,15 +2971,15 @@ def _prose_date_spans(text: str) -> list[tuple[int, int]]:
         end = _prose_match_iso_date_at(text, i)
         if end is None:
             end = _prose_match_numeric_date_at(text, i)
-        if end is not None and not _covered(i, end):
-            spans.append((i, end))
+        if end is not None and not _prose_sorted_spans_overlap(i, end, spans):
+            # Left-to-right scan inserts in order; keep the list sorted.
+            bisect.insort(spans, (i, end))
             i = end
             continue
         # Skip the rest of this digit run; dates only start on a digit.
         i += 1
         while i < n and text[i].isdigit():
             i += 1
-    spans.sort()
     return spans
 
 
@@ -3960,66 +4038,107 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
     return False
 
 
-def _merchant_span_has_price_change_surface(span: str) -> bool:
-    """True when *span* embeds a merchant price-change from/to claim.
+# Change / movement verbs that head unsupported from/to amount claims
+# (``Price increased from 12 to 18`` / ``went from 12 to 18`` /
+# ``jumped from 12 to 18``). ``price`` itself is optional.
+_MERCHANT_PRICE_CHANGE_VERBS: frozenset[str] = frozenset(
+    {
+        "increase",
+        "increases",
+        "increased",
+        "increasing",
+        "decrease",
+        "decreases",
+        "decreased",
+        "decreasing",
+        "drop",
+        "drops",
+        "dropped",
+        "dropping",
+        "reduce",
+        "reduces",
+        "reduced",
+        "reducing",
+        "raise",
+        "raises",
+        "raised",
+        "raising",
+        "lower",
+        "lowers",
+        "lowered",
+        "lowering",
+        "fall",
+        "falls",
+        "fell",
+        "fallen",
+        "falling",
+        "rise",
+        "rises",
+        "rose",
+        "risen",
+        "rising",
+        "cut",
+        "cuts",
+        "cutting",
+        "change",
+        "changes",
+        "changed",
+        "changing",
+        "go",
+        "goes",
+        "went",
+        "going",
+        "gone",
+        "move",
+        "moves",
+        "moved",
+        "moving",
+        "shift",
+        "shifts",
+        "shifted",
+        "shifting",
+        "jump",
+        "jumps",
+        "jumped",
+        "jumping",
+        "climb",
+        "climbs",
+        "climbed",
+        "climbing",
+        "grow",
+        "grows",
+        "grew",
+        "grown",
+        "growing",
+        "up",
+        "down",
+    }
+)
 
-    Covers ``Price increased from 12 to 18`` / ``Price dropped from 18 to
-    12`` so both operands stay visible to the same-merchant from/to gate
-    instead of being blanked as merchant-name digits.
+
+def _merchant_span_has_price_change_surface(span: str) -> bool:
+    """True when *span* embeds a merchant price/amount from/to change claim.
+
+    Covers ``Price increased from 12 to 18``, ``Price went from 12 to 18``,
+    and verb-only ``increased from 12 to 18`` / ``went from 12 to 18`` so
+    both operands stay visible to the same-merchant from/to gate instead of
+    being blanked as merchant-name digits. Calendar-date digit runs are
+    excluded so benign date ranges do not qualify; hours-only
+    ``from 9 to 5`` without a change verb also stays blankable.
     """
     tokens = [word for word, _s, _e in _prose_letter_tokens(span)]
-    if not any(
-        token in {"price", "prices", "priced", "pricing"} for token in tokens
-    ):
-        return False
     if "from" not in tokens or "to" not in tokens:
         return False
-    change_verbs = frozenset(
-        {
-            "increase",
-            "increases",
-            "increased",
-            "increasing",
-            "decrease",
-            "decreases",
-            "decreased",
-            "decreasing",
-            "drop",
-            "drops",
-            "dropped",
-            "dropping",
-            "reduce",
-            "reduces",
-            "reduced",
-            "reducing",
-            "raise",
-            "raises",
-            "raised",
-            "raising",
-            "fall",
-            "falls",
-            "fell",
-            "falling",
-            "rose",
-            "rise",
-            "rises",
-            "risen",
-            "rising",
-            "cut",
-            "cuts",
-            "cutting",
-            "changed",
-            "change",
-            "changes",
-            "changing",
-        }
-    )
-    if not any(token in change_verbs for token in tokens):
+    if not any(token in _MERCHANT_PRICE_CHANGE_VERBS for token in tokens):
         return False
+    date_spans = _prose_date_spans(span)
     digit_matches = [
         match
         for match in _BARE_DIGIT_NUM_RE.finditer(span)
         if not any(ch in ".," for ch in match.group(0))
+        and not any(
+            ds <= match.start() and match.end() <= de for ds, de in date_spans
+        )
     ]
     return len(digit_matches) >= 2
 
@@ -4233,6 +4352,11 @@ def _next_count_phrase_word(text: str, start: int) -> Optional[tuple[str, int]]:
             i += 1
             scanned += 1
             continue
+        # Skip closing brackets after parenthesized counts (``(99) charges``).
+        if text[i] in ")]}":
+            i += 1
+            scanned += 1
+            continue
         break
     if i >= n:
         return None
@@ -4311,7 +4435,7 @@ _COUNT_PHRASE_LEFT_LIGHT_WORDS: frozenset[str] = frozenset(
         "are",
         "been",
         # Incur / count verbs head modified count phrases
-        # (``You incurred 99 monthly charges``).
+        # (``You incurred 99 monthly charges`` / ``incurred99 charges``).
         "incurred",
         "incur",
         "incurs",
@@ -4328,8 +4452,35 @@ _COUNT_PHRASE_LEFT_LIGHT_WORDS: frozenset[str] = frozenset(
         "log",
         "logs",
         "logging",
+        # Verb forms only — noun ``charge`` / ``charges`` / ``bill`` /
+        # ``bills`` stay out so ``Microsoft charges 365 Services`` cannot
+        # bind as a false count head.
+        "billed",
+        "billing",
+        "charged",
+        "charging",
     }
 )
+
+
+def _count_glued_left_light_word(text: str, digit_start: int) -> Optional[str]:
+    """Return a count-phrase light word glued immediately before *digit_start*.
+
+    Closes ``incurred99`` / ``had99`` / ``billed99`` so the digit still binds
+    as a count head. Ordinary alnum merchant glues (``Office365``) return
+    ``None`` because the left word is not a light/count-cue verb.
+    """
+    if digit_start <= 0 or not text[digit_start - 1].isalpha():
+        return None
+    j = digit_start
+    while j > 0 and text[j - 1].isalpha():
+        j -= 1
+    word = text[j:digit_start].casefold()
+    if word not in _COUNT_PHRASE_LEFT_LIGHT_WORDS:
+        return None
+    if j > 0 and text[j - 1].isalnum():
+        return None
+    return word
 
 
 def _count_digit_left_is_phrase_head(text: str, start: int) -> bool:
@@ -4366,12 +4517,14 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
     (``100 semi-annual charges``), and delimited / bracketed modifiers
     (``99 (monthly) charges`` / ``99[monthly] charges`` /
     ``99 - monthly - charges`` / ``99 (monthly) / recurring charges`` /
-    ``99{monthly} charges``). Also binds glued ``99charges`` when the letter
-    tail is exactly a count noun. Any ordinary alphabetic / hyphenated word
-    may intervene (not an adjective allowlist). Walks until a count noun or
-    phrase break; ``_COUNT_NOUN_MODIFIER_MAX`` is only a scan-cost cap. Only
-    whitespace / bracket groups / light separators may separate phrase words,
-    so digit-bearing merchants (``3M``, ``7-Eleven``, ``Coiffeur 24``) and
+    ``99{monthly} charges`` / ``(99) charges``). Also binds glued
+    ``99charges`` when the letter tail is exactly a count noun, and glued
+    count-cue verbs (``incurred99 monthly charges`` / ``had99 charges``).
+    Any ordinary alphabetic / hyphenated word may intervene (not an
+    adjective allowlist). Walks until a count noun or phrase break;
+    ``_COUNT_NOUN_MODIFIER_MAX`` is only a scan-cost cap. Only whitespace /
+    bracket groups / light separators may separate phrase words, so
+    digit-bearing merchants (``3M``, ``7-Eleven``, ``Coiffeur 24``) and
     clause text after a trailing merchant number stay unbound. Product-name
     counts that continue a prior letter word (``Microsoft 365 Services`` /
     ``Office 365 Business Services``) stay unbound unless the digit is a
@@ -4384,24 +4537,37 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
             run_start = end - 1
             while run_start > 0 and text[run_start - 1].isdigit():
                 run_start -= 1
-            if run_start > 0 and text[run_start - 1].isalpha():
+            # Ordinary alnum glues stay unbound; count-cue verbs bind.
+            if (
+                run_start > 0
+                and text[run_start - 1].isalpha()
+                and _count_glued_left_light_word(text, run_start) is None
+            ):
                 return None
         word_end = end
         while word_end < len(text) and text[word_end].isalpha():
             word_end += 1
         word = text[end:word_end].casefold()
         if word in _PROSE_COUNT_NOUNS:
-            if _count_digit_left_is_phrase_head(text, run_start):
+            if (
+                _count_digit_left_is_phrase_head(text, run_start)
+                or _count_glued_left_light_word(text, run_start) is not None
+            ):
                 return word
         return None
     run_start = end
     if end > 0 and text[end - 1].isdigit():
         # Walk back through the digit run; letter immediately before means
-        # the run is glued inside an alphanumeric merchant token.
+        # the run is glued inside an alphanumeric merchant token unless the
+        # left word is a count-cue / light verb (``incurred99``).
         run_start = end - 1
         while run_start > 0 and text[run_start - 1].isdigit():
             run_start -= 1
-        if run_start > 0 and text[run_start - 1].isalpha():
+        if (
+            run_start > 0
+            and text[run_start - 1].isalpha()
+            and _count_glued_left_light_word(text, run_start) is None
+        ):
             return None
     else:
         run_start = end
@@ -4417,8 +4583,12 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
         if word in _PROSE_COUNT_NOUNS:
             # Both bare and modified counts require a phrase head so product
             # names (``Microsoft 365 Services``) stay unbound while
-            # ``Acme: 3 charges`` / ``You incurred 99 monthly charges`` bind.
-            if not _count_digit_left_is_phrase_head(text, run_start):
+            # ``Acme: 3 charges`` / ``You incurred 99 monthly charges`` /
+            # ``(99) charges`` / ``incurred99 charges`` bind.
+            if not (
+                _count_digit_left_is_phrase_head(text, run_start)
+                or _count_glued_left_light_word(text, run_start) is not None
+            ):
                 return None
             return word
         modifiers += 1
@@ -4630,7 +4800,7 @@ def _is_soft_intervening_adverb(word: str) -> bool:
 
 
 def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> bool:
-    """True when a residual digit sits after ``total/sum … is/equals``.
+    """True when a residual digit sits after ``total/sum … <verb>``.
 
     Closes false short totals that never extract as money figures
     (``November total is 99 today`` / ``November total was 99 today`` /
@@ -4638,8 +4808,11 @@ def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> boo
     ``November total stands at 99`` / ``November total sits at 99`` /
     ``November total stays at 99`` / ``November total remains at 99`` /
     ``November total hit 99`` / ``November total topped 99`` /
-    ``November total has been 99``) while leaving ordinary 1–2 digit
-    identifiers alone when no total-claim equality context is present.
+    ``November total has been 99`` / ``November total climbed to 99`` /
+    ``November total fell to 99`` / ``November total grew to 99`` /
+    ``November total jumped to 99`` / ``November total averaged 99``)
+    while leaving ordinary 1–2 digit identifiers alone when no total-claim
+    equality / movement context is present.
     """
     left_tokens = [
         word for word, _start, _end in _prose_letter_tokens(text[:digit_start])
@@ -4650,9 +4823,22 @@ def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> boo
         {"to", "at", "has", "have", "had", "been", "being"}
     )
     # Walk back through soft adverbs / light prepositions so ``is now 99`` /
-    # ``was actually 99`` / ``stands at 99`` / ``sits at 99`` / ``has been 99``
-    # bind like bare ``is 99`` / ``was 99``.
-    soft_skip = frozenset({"at", "to", "been", "being"})
+    # ``was actually 99`` / ``stands at 99`` / ``sits at 99`` / ``has been 99`` /
+    # ``climbed to 99`` / ``fell by 99`` / ``grew above 99`` bind like bare
+    # ``is 99`` / ``was 99``.
+    soft_skip = frozenset(
+        {
+            "at",
+            "to",
+            "by",
+            "above",
+            "below",
+            "over",
+            "under",
+            "been",
+            "being",
+        }
+    )
     idx = len(left_tokens) - 1
     while idx >= 0 and (
         _is_soft_intervening_adverb(left_tokens[idx])
@@ -9613,32 +9799,96 @@ _ALIAS_TRAILING_TOKEN_SPLIT_RE = re.compile(r"[^\W_]+", re.UNICODE)
 def _alias_collapse_dotted_initialism(text: str) -> str:
     """Collapse fragmented letter initialisms into joined letters.
 
-    Covers dotted (``F.E.E.`` / ``F.E.E``), hyphenated (``F-E-E``),
-    slash-separated (``F/E/E``), and spaced (``F E E`` / ``F  E  E``)
+    Covers dotted (``F.E.E.`` / ``F.E.`` / ``F.E.E``), hyphenated
+    (``F-E-E`` / ``F-E``), slash-separated (``F/E/E`` / ``F/E`` /
+    ``F/E/E/E``), and spaced (``F E E`` / ``F  E  E`` / ``F E``)
     single-letter runs so billing stems like ``fee`` still refuse after
-    tokenization.
+    tokenization. Two-letter fragments (``F/E``) are included so short
+    fee-stem prefixes are visible to the billing check (P3-4).
     """
     collapsed = re.sub(
+        # Keep ``{2,}`` so a lone ``A.`` honorific / initial is not joined;
+        # ``F.E.`` / ``F.E.E.`` still collapse for fee-fragment checks.
         r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?\.?",
         lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
         text,
     )
     collapsed = re.sub(
-        r"\b(?:[A-Za-z]-){2,}[A-Za-z]\b",
+        r"\b(?:[A-Za-z]-)+[A-Za-z]\b",
         lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
         collapsed,
     )
     collapsed = re.sub(
-        r"\b(?:[A-Za-z]/){2,}[A-Za-z]\b",
+        r"\b(?:[A-Za-z]/)+[A-Za-z]\b",
         lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
         collapsed,
     )
     collapsed = re.sub(
-        r"\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b",
+        r"\b(?:[A-Za-z]\s+)+[A-Za-z]\b",
         lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
         collapsed,
     )
     return collapsed
+
+
+# Compact billing stems whose single-letter fragments / repeated-letter
+# pads are treated as fee-fragment obfuscation (``F/E`` → ``fe``,
+# ``F/E/E/E`` → ``feee`` → ``fee``). Longer stems stay exact-match only so
+# ordinary abbreviations (``A/B``, ``R/D``, ``AT/T``) are not swept in.
+_ALIAS_BILLING_FRAGMENT_STEMS: frozenset[str] = frozenset(
+    {
+        "fee",
+        "fees",
+        "tax",
+        "vat",
+        "pay",
+        "due",
+        "net",
+        "tip",
+        "bill",
+        "cost",
+    }
+)
+
+
+def _alias_folded_matches_repeated_letter_stem(folded: str, stem: str) -> bool:
+    """True when *folded* is *stem* with optional consecutive letter repeats.
+
+    ``feee`` / ``ffeeee`` match ``fee`` via ``f+e+e+``; plain ``fe`` does
+    not (each stem letter must appear at least once, in order, consuming
+    the whole token). Consecutive identical stem letters
+    (``fee`` → ``e+e+``) still require that many minimum occurrences.
+    """
+    if not folded.isalpha() or not stem.isalpha():
+        return False
+    pattern = "".join(f"{re.escape(ch)}+" for ch in stem)
+    return re.fullmatch(pattern, folded) is not None
+
+
+def _alias_folded_is_billing_fragment(folded: str) -> bool:
+    """True when *folded* is a compact billing stem, pad, or short prefix.
+
+    Handles ``fee``, repeated-letter pads (``feee``), and two-letter
+    prefixes of compact stems (``fe`` from ``F/E``) without treating
+    ordinary two-letter abbreviations (``ab`` / ``rd``) as billing.
+    """
+    if not folded.isalpha():
+        return False
+    if folded in _ALIAS_BILLING_FRAGMENT_STEMS:
+        return True
+    for stem in _ALIAS_BILLING_FRAGMENT_STEMS:
+        if _alias_folded_matches_repeated_letter_stem(folded, stem):
+            return True
+        # Proper prefix within one letter of a short stem (``fe`` → ``fee``).
+        if (
+            3 <= len(stem) <= 4
+            and len(folded) >= 2
+            and len(folded) >= len(stem) - 1
+            and len(folded) < len(stem)
+            and stem.startswith(folded)
+        ):
+            return True
+    return False
 
 
 def _alias_trailing_has_claim_billing_token(after: str) -> bool:
@@ -9646,13 +9896,18 @@ def _alias_trailing_has_claim_billing_token(after: str) -> bool:
 
     Tokenizes on punctuation / hyphens / parentheses so ``(Fee)`` /
     ``(Fee2)`` and ``Monthly-Fee`` refuse like bare ``Fee`` (P3-4). Also
-    collapses dotted initialisms (``(F.E.E.)`` → ``fee``) and CamelCase
+    collapses dotted / slash / spaced initialisms (``(F.E.E.)`` /
+    ``(F/E)`` / ``(F/E/E/E)`` → ``fee`` / ``fe`` / ``feee``) and CamelCase
     compounds (``MonthlyFee``), and strips trailing digits on alphabetic
-    stems (``Fee2`` / ``Billing2`` / ``Charge2``).
+    stems (``Fee2`` / ``Billing2`` / ``Charge2``). Fragment pads and short
+    prefixes of compact billing stems refuse; ordinary abbreviations such
+    as ``A/B`` / ``R/D`` / ``AT/T`` stay intact.
     """
     collapsed = _alias_collapse_dotted_initialism(after)
     for token in _ALIAS_TRAILING_TOKEN_SPLIT_RE.findall(collapsed):
         if _alias_token_is_claim_billing_financial(token):
+            return True
+        if _alias_folded_is_billing_fragment(token.casefold()):
             return True
     return False
 
