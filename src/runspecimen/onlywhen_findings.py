@@ -135,7 +135,15 @@ from dataclasses import dataclass
 from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import AbstractSet, Any, Mapping, Sequence, Optional, Union
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Mapping,
+    Optional,
+    Sequence,
+    Union,
+)
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.onlywhen_csv import (
@@ -8866,23 +8874,77 @@ def _alias_token_is_claim_billing_financial(token: str) -> bool:
 _ALIAS_TRAILING_TOKEN_SPLIT_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
+_ALIAS_DOTTED_INITIALISM_RE = re.compile(
+    r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?\.?"
+)
+
+
 def _alias_collapse_dotted_initialism(text: str) -> str:
     """Collapse ``F.E.E.`` / ``F.E.E`` letter initialisms into joined letters."""
-    return re.sub(
-        r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?\.?",
+    return _ALIAS_DOTTED_INITIALISM_RE.sub(
         lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
         text,
     )
 
 
-# Bound trailing claim/billing scans so repeated ordinary merchant stems
-# (``1 Cadence `` * n) stay near-linear. Real refuse cases put the keyword in
-# the first few tokens (``12 Cadence Total`` / ``9 Audible Monthly``).
-_MAX_ALIAS_TRAILING_BILLING_TOKENS = 16
+def _alias_collapse_dotted_initialism_mapped(
+    text: str,
+) -> tuple[str, tuple[int, ...]]:
+    """Collapse dotted initialisms and map each original offset → collapsed.
+
+    ``mapping[i]`` is the collapsed index corresponding to original offset
+    ``i`` (length ``len(text) + 1``). Used so a single O(n) billing-token
+    scan over the collapsed surface answers
+    ``_alias_trailing_has_claim_billing_token(text[i:])`` for every ``i``.
+    """
+    pieces: list[str] = []
+    mapping: list[int] = [0]
+    last = 0
+    col = 0
+    for match in _ALIAS_DOTTED_INITIALISM_RE.finditer(text):
+        if match.start() > last:
+            chunk = text[last : match.start()]
+            pieces.append(chunk)
+            for _ in chunk:
+                col += 1
+                mapping.append(col)
+        letters = re.sub(r"[^A-Za-z]", "", match.group(0))
+        pieces.append(letters)
+        col += len(letters)
+        for _ in range(match.start(), match.end()):
+            mapping.append(col)
+        last = match.end()
+    if last < len(text):
+        chunk = text[last:]
+        pieces.append(chunk)
+        for _ in chunk:
+            col += 1
+            mapping.append(col)
+    return "".join(pieces), tuple(mapping)
+
+
+def _alias_billing_suffix_index(text: str) -> tuple[bool, ...]:
+    """Return per-offset flags: True when ``text[i:]`` has a billing token.
+
+    Built in one linear pass over the collapsed token stream (no 16-token
+    cap, no per-match rescan). ``flags[i]`` matches
+    ``_alias_trailing_has_claim_billing_token(text[i:])`` for match ends and
+    other token boundaries.
+    """
+    collapsed, mapping = _alias_collapse_dotted_initialism_mapped(text)
+    n_col = len(collapsed)
+    billing_at = [False] * (n_col + 1)
+    for match in _ALIAS_TRAILING_TOKEN_SPLIT_RE.finditer(collapsed):
+        if _alias_token_is_claim_billing_financial(match.group(0)):
+            billing_at[match.start()] = True
+    suffix_col = [False] * (n_col + 1)
+    for i in range(n_col - 1, -1, -1):
+        suffix_col[i] = billing_at[i] or suffix_col[i + 1]
+    return tuple(suffix_col[mapping[i]] for i in range(len(text) + 1))
 
 
 def _alias_trailing_has_claim_billing_token(after: str) -> bool:
-    """True when a near token in *after* is a claim/billing keyword.
+    """True when any token in *after* is a claim/billing keyword.
 
     Tokenizes on punctuation / hyphens / parentheses so ``(Fee)`` /
     ``(Fee2)`` and ``Monthly-Fee`` refuse like bare ``Fee`` (P3-4). Also
@@ -8890,23 +8952,23 @@ def _alias_trailing_has_claim_billing_token(after: str) -> bool:
     compounds (``MonthlyFee``), and strips trailing digits on alphabetic
     stems (``Fee2`` / ``Billing2`` / ``Charge2``).
 
-    Only the first ``_MAX_ALIAS_TRAILING_BILLING_TOKENS`` tokens are scanned so
-    digit+ISO allowlisted stems repeated many times cannot quadratic-scan the
-    entire suffix on every match.
+    Scans the full token stream (O(n) in the length of *after*). Callers
+    that check many digit+ISO stems in one string must precompute
+    ``_alias_billing_suffix_index`` once instead of invoking this per match.
     """
     collapsed = _alias_collapse_dotted_initialism(after)
-    seen = 0
     for token in _ALIAS_TRAILING_TOKEN_SPLIT_RE.findall(collapsed):
         if _alias_token_is_claim_billing_financial(token):
             return True
-        seen += 1
-        if seen >= _MAX_ALIAS_TRAILING_BILLING_TOKENS:
-            break
     return False
 
 
 def _alias_currency_letter_suffix_is_money(
-    iso: str, suffix: str, after: str
+    iso: str,
+    suffix: str,
+    after: str,
+    *,
+    trailing_billing: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """True when digit+ISO+letters is a money surface, not ordinary merchant.
 
@@ -8922,6 +8984,10 @@ def _alias_currency_letter_suffix_is_money(
     (``999 Euro Total`` / ``999 Euro\\xa0Total`` / ``50 Euro Refund``)
     refuse. Compounds / plurals / mixed casing (``UsdMonthlyFee``,
     ``Cadfees``, ``USDMonthly``) always refuse.
+
+    When *trailing_billing* is provided (lazy callback over a precomputed
+    suffix index), it answers the trailing claim/billing check in O(1)
+    without rescanning *after*.
     """
     word = f"{iso}{suffix}".casefold()
     if word in _ALIAS_BARE_CURRENCY_NAME_WORDS:
@@ -8941,6 +9007,8 @@ def _alias_currency_letter_suffix_is_money(
     ):
         # Allowlisted ordinary merchant stems still refuse trailing
         # claim / billing / period tokens (shared financial denylist).
+        if trailing_billing is not None:
+            return trailing_billing()
         return _alias_trailing_has_claim_billing_token(after)
     return True
 
@@ -9177,6 +9245,17 @@ def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
                 text[prefix_start:iso_start], match.group("prefix_iso")
             ):
                 return True
+    # Lazy O(n) billing-token suffix index so repeated allowlisted stems
+    # (``1 Cadence `` * n) stay linear while Fee/Total past any former
+    # token cap still refuse.
+    billing_from: Optional[tuple[bool, ...]] = None
+
+    def _trailing_has_billing(end: int) -> bool:
+        nonlocal billing_from
+        if billing_from is None:
+            billing_from = _alias_billing_suffix_index(text)
+        return billing_from[end]
+
     for match in _ALIAS_CURRENCY_CODE_AMOUNT_RE.finditer(text):
         iso = match.group("iso_code")
         suffix = match.group("iso_suffix")
@@ -9186,8 +9265,12 @@ def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
         if suffix is None or suffix == "":
             # Bare ISO after amount / prep run (``999 in USD``).
             return True
+        end = match.end()
         if _alias_currency_letter_suffix_is_money(
-            iso, suffix, text[match.end() :]
+            iso,
+            suffix,
+            text[end:],
+            trailing_billing=lambda pos=end: _trailing_has_billing(pos),
         ):
             return True
     return False

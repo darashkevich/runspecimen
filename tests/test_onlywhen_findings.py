@@ -12065,6 +12065,106 @@ class OnlyWhenCodexAstraRun17FindingsTests(unittest.TestCase):
                 self._accept_alias(alias)
 
 
+class OnlyWhenFindingsAstraRun20OpenP2Tests(unittest.TestCase):
+    """Independent QA — close open PR-specific P2-OPEN-A on PR #133."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+
+    def _refuse_alias(self, alias: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg or "money surface" in msg,
+            msg=str(ctx.exception),
+        )
+
+    def _accept_alias(self, alias: str) -> None:
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            alias,
+        )
+
+    def test_p2_open_a_billing_token_past_scan_cap_refused(self) -> None:
+        """P2-OPEN-A: Fee after 16+ filler tokens must still refuse."""
+        from runspecimen.onlywhen_findings import (
+            _alias_has_disallowed_currency_code_amount,
+            _alias_trailing_has_claim_billing_token,
+        )
+
+        for n in (15, 16, 32, 64, 256):
+            after = " " + ("x " * n) + "Fee"
+            alias = "12 Cadence" + after
+            with self.subTest(n=n, surface="detector"):
+                self.assertTrue(
+                    _alias_trailing_has_claim_billing_token(after),
+                    msg=f"n={n} trailing scan must see Fee",
+                )
+                self.assertTrue(
+                    _alias_has_disallowed_currency_code_amount(alias),
+                    msg=f"n={n} detector must refuse Fee past former cap",
+                )
+        # Alias constructor (80-char cap): n=16 / n=32 still fit and refuse.
+        for n in (15, 16, 32):
+            alias = "12 Cadence " + ("x " * n) + "Fee"
+            with self.subTest(n=n, surface="alias"):
+                self.assertLessEqual(len(alias), 80)
+                self._refuse_alias(alias)
+        self._accept_alias("12 Cadence " + ("x " * 16))
+
+    def test_p2_open_a_repeated_stem_billing_scan_is_linear(self) -> None:
+        """P2-OPEN-A: precomputed suffix index keeps repeated stems O(n)."""
+        import time
+
+        from runspecimen.onlywhen_findings import (
+            _alias_has_disallowed_currency_code_amount,
+        )
+
+        timings = []
+        sizes = (64, 128, 256)
+        for n in sizes:
+            text = ("1 Cadence " * n) + "Fee"
+            with self.subTest(n=n):
+                t0 = time.perf_counter()
+                hit = _alias_has_disallowed_currency_code_amount(text)
+                elapsed = time.perf_counter() - t0
+                timings.append(elapsed)
+                self.assertTrue(hit)
+                self.assertLess(elapsed, 0.05)
+        self.assertLess(timings[1], max(0.05, timings[0] * 3.5))
+        self.assertLess(timings[2], max(0.05, timings[1] * 3.5))
+        # Accept path without Fee also stays near-linear.
+        accept_timings = []
+        for n in (64, 128, 256):
+            text = "1 Cadence " * n
+            with self.subTest(accept_n=n):
+                t0 = time.perf_counter()
+                hit = _alias_has_disallowed_currency_code_amount(text)
+                accept_timings.append(time.perf_counter() - t0)
+                self.assertFalse(hit)
+        self.assertLess(
+            accept_timings[1], max(0.05, accept_timings[0] * 3.5)
+        )
+        self.assertLess(
+            accept_timings[2], max(0.05, accept_timings[1] * 3.5)
+        )
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)

@@ -1762,6 +1762,21 @@ _TOTAL_THEN_NUMERIC_MY_PERIOD_CLAIM_RE = re.compile(
     rf"\d{{1,2}}{_CLAIM_SEP_PLUS}\d{{4}}(?![a-z0-9])",
     re.IGNORECASE,
 )
+# Glued 6-digit calendar period + total: ``202611-total`` / ``112026total``
+# (YYYYMM or MMYYYY; validated in ``_parse_glued_six_digit_period``).
+_GLUED_SIX_DIGIT_PERIOD_TOTAL_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9])(\d{{6}})"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"{_TOTAL_WORD}(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# ``total202611`` / ``total_202611`` / ``total-112026`` (total before glued).
+_TOTAL_THEN_GLUED_SIX_DIGIT_PERIOD_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9]){_TOTAL_WORD}"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"(\d{{6}})(?![a-z0-9])",
+    re.IGNORECASE,
+)
 # Fully glued ``observednovembertotal`` / ``observedtotal`` (no separators).
 _GLUED_OBSERVED_MONTH_TOTAL_RE = re.compile(
     rf"(?<![a-z0-9])observed(?:{_MONTH_OR_MONTHLY_ALT})?{_TOTAL_WORD}"
@@ -1783,6 +1798,8 @@ _CLAIM_NUMERIC_YM_RE = re.compile(
 _CLAIM_NUMERIC_MY_RE = re.compile(
     rf"(?<![a-z0-9])(\d{{1,2}}){_CLAIM_SEP_PLUS}(\d{{4}})(?![a-z0-9])"
 )
+# Glued ``YYYYMM`` / ``MMYYYY`` (``202611`` / ``112026``); month/year validated.
+_CLAIM_GLUED_SIX_DIGIT_RE = re.compile(r"(?<![a-z0-9])(\d{6})(?![a-z0-9])")
 _CLAIM_LETTER_DIGIT_SPLIT_RE = re.compile(r"([A-Za-z])(\d)|(\d)([A-Za-z])")
 # Glued expansion uses full month names + ``monthly`` only. Three-letter
 # abbreviations (``mar`` / ``dec`` / ``nov``) stay out so ordinary merchants
@@ -1807,6 +1824,27 @@ def _plausible_claim_year(year: str) -> bool:
     except (TypeError, ValueError):
         return False
     return _CLAIM_YEAR_MIN <= value <= _CLAIM_YEAR_MAX
+
+
+def _parse_glued_six_digit_period(six: str) -> Optional[str]:
+    """Return ``YYYY-MM`` when *six* is valid glued ``YYYYMM`` or ``MMYYYY``.
+
+    Prefers ``YYYYMM`` when that interpretation is valid; otherwise tries
+    ``MMYYYY``. Unrelated 6-digit runs (invalid month/year) return ``None``.
+    """
+    if len(six) != 6 or not six.isdigit():
+        return None
+    year_ym, month_ym = six[:4], six[4:]
+    if _plausible_claim_year(year_ym):
+        month_num = int(month_ym)
+        if 1 <= month_num <= 12:
+            return f"{year_ym}-{month_num:02d}"
+    month_my, year_my = six[:2], six[2:]
+    if _plausible_claim_year(year_my):
+        month_num = int(month_my)
+        if 1 <= month_num <= 12:
+            return f"{year_my}-{month_num:02d}"
+    return None
 
 
 def _year_token_looks_like_money_major(folded: str, end: int) -> bool:
@@ -1900,7 +1938,18 @@ def _surface_claims_observed_total(collapsed: str) -> bool:
         return True
     if _NUMERIC_MY_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None:
         return True
-    return _TOTAL_THEN_NUMERIC_MY_PERIOD_CLAIM_RE.search(collapsed) is not None
+    if _TOTAL_THEN_NUMERIC_MY_PERIOD_CLAIM_RE.search(collapsed) is not None:
+        return True
+    # Glued YYYYMM / MMYYYY beside total (``202611-total`` / ``total112026``).
+    for match in _GLUED_SIX_DIGIT_PERIOD_TOTAL_CLAIM_RE.finditer(collapsed):
+        if _parse_glued_six_digit_period(match.group(1)) is not None:
+            return True
+    for match in _TOTAL_THEN_GLUED_SIX_DIGIT_PERIOD_CLAIM_RE.finditer(
+        collapsed
+    ):
+        if _parse_glued_six_digit_period(match.group(1)) is not None:
+            return True
+    return False
 
 
 def _text_claims_observed_total(text: str) -> bool:
@@ -1926,6 +1975,10 @@ def _extract_claimed_month_numbers(text: str) -> set[str]:
             year = match.group(2)
             if _plausible_claim_year(year) and 1 <= month_num <= 12:
                 claimed.add(f"{month_num:02d}")
+        for match in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(folded):
+            period = _parse_glued_six_digit_period(match.group(1))
+            if period is not None:
+                claimed.add(period.split("-", 1)[1])
         for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
             key = match.group(1).casefold()
             if key in _MONTH_NAME_TO_NUM:
@@ -1954,6 +2007,13 @@ def _extract_claimed_year_months(text: str) -> set[str]:
             if _plausible_claim_year(year) and 1 <= month_num <= 12:
                 month = f"{month_num:02d}"
                 claimed.add(f"{year}-{month}")
+                years.add(year)
+                months.add(month)
+        for match in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(folded):
+            period = _parse_glued_six_digit_period(match.group(1))
+            if period is not None:
+                year, month = period.split("-", 1)
+                claimed.add(period)
                 years.add(year)
                 months.add(month)
         for match in _CLAIM_YEAR_TOKEN_RE.finditer(folded):

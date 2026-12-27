@@ -4173,6 +4173,122 @@ class OnlyWhenBudgetAstraRun19Tests(unittest.TestCase):
                 self.assertNotIn("EUR999", err)
 
 
+class OnlyWhenBudgetAstraRun20OpenP2Tests(unittest.TestCase):
+    """Independent QA — close open PR-specific P2s on PR #133."""
+
+    def _partial_november_merchant_observation(
+        self, *, finding_id: str
+    ) -> object:
+        return OnlyWhenBudgetCursorSourceQaDoNotShipTests(
+        )._partial_november_merchant_observation(finding_id=finding_id)
+
+    def test_p2_open_a_billing_token_past_scan_cap_refused(self) -> None:
+        # P2-OPEN-A: Fee after 16+ filler tokens must still refuse.
+        for n in (15, 16, 32, 64, 256):
+            label = "12 Cadence " + ("x " * n) + "Fee"
+            with self.subTest(n=n):
+                self.assertLessEqual(len(label), budget_mod._MAX_STRING_CHARS)
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(label),
+                    msg=f"n={n} must refuse Fee past former 16-token cap",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label=label,
+                        limit_eur=Decimal("35.00"),
+                    )
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+        # Ordinary stem without a billing token still accepts.
+        ok = "12 Cadence " + ("x " * 64)
+        self.assertFalse(
+            budget_mod._budget_visible_text_has_money_surface(ok)
+        )
+        cat = budget_mod.BudgetCategory(
+            category_id="subscriptions",
+            label=ok,
+            limit_eur=Decimal("35.00"),
+        )
+        self.assertEqual(cat.label, ok)
+
+    def test_p2_open_a_repeated_stem_with_far_fee_is_linear(self) -> None:
+        # P2-OPEN-A: full-stream billing scan must stay near-linear.
+        timings = []
+        sizes = (64, 128, 256)
+        for n in sizes:
+            label = ("1 Cadence " * n) + "Fee"
+            with self.subTest(n=n):
+                self.assertLessEqual(len(label), budget_mod._MAX_STRING_CHARS)
+                t0 = time.perf_counter()
+                hit = budget_mod._budget_visible_text_has_money_surface(label)
+                elapsed = time.perf_counter() - t0
+                timings.append(elapsed)
+                self.assertTrue(hit)
+                self.assertLess(elapsed, 0.05)
+        self.assertLess(timings[1], max(0.05, timings[0] * 3.5))
+        self.assertLess(timings[2], max(0.05, timings[1] * 3.5))
+        # Spot-check BudgetCategory still refuses the far-Fee label.
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.BudgetCategory(
+                category_id="subscriptions",
+                label=("1 Cadence " * 64) + "Fee",
+                limit_eur=Decimal("35.00"),
+            )
+
+    def test_p2_open_b_glued_yyyymm_mmyyyy_total_ids_refuse_partial(
+        self,
+    ) -> None:
+        # P2-OPEN-B: glued YYYYMM / MMYYYY + total must trigger the seal.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for fid in (
+            "202611-total",
+            "total202611",
+            "112026-total",
+            "total112026",
+            "202611total",
+            "total_202611",
+            "total-202611",
+            "202611_total",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(
+                    budget_mod._text_claims_observed_total(fid),
+                    msg=f"{fid!r} must claim observed/monthly total",
+                )
+                self.assertEqual(
+                    budget_mod._extract_claimed_year_months(fid), {"2026-11"}
+                )
+                finding = self._partial_november_merchant_observation(
+                    finding_id=fid
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"observed total|every evidence row|complete|period",
+                )
+                self.assertNotIn("30.00", str(ctx.exception))
+        # Invalid / unrelated 6-digit runs must not invent a total claim.
+        for fid in (
+            "123456-total",
+            "201313-total",
+            "order-999999",
+            "total999999",
+        ):
+            with self.subTest(non_claim=fid):
+                self.assertFalse(
+                    budget_mod._text_claims_observed_total(fid),
+                    msg=f"{fid!r} must not claim glued period total",
+                )
+                self.assertEqual(
+                    budget_mod._extract_claimed_year_months(fid), set()
+                )
+
+
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         _ = handoff_subscriptions_limit_patch()
