@@ -147,14 +147,16 @@ class _StrictExcelDialect(csv.excel):
 def _csv_header_for_error(name: str) -> str:
     """Return a header label safe for exceptions (money literals redacted)."""
     redacted = _CSV_HEADER_MONEY_LITERAL.sub("<amount>", name)
-    if redacted != name:
-        return redacted
-    # Defense in depth: any digit or glued ISO+digit form may embed amounts
-    # (``EUR 999`` / ``invoiceEUR999`` / ``col_12``).
-    if re.search(r"\d", name) or re.search(
-        r"(?i)(?:[A-Z]{3}\d|\d[A-Z]{3})", name
+    # Defense in depth: run after substitution too. Partial primary matches
+    # (``2026_invoiceEUR999`` → ``<amount>_invoiceEUR999``, or
+    # ``invoiceEUR999.00`` → ``invoiceEUR999.<amount>``) must not return early
+    # while leftover digits / glued ISO forms remain visible.
+    if re.search(r"\d", redacted) or re.search(
+        r"(?i)(?:[A-Z]{3}\d|\d[A-Z]{3})", redacted
     ):
         return "<redacted>"
+    if redacted != name:
+        return redacted
     return name
 
 

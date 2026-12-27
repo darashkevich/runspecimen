@@ -9723,6 +9723,41 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
             _alias_has_disallowed_currency_code_amount("COIFFEUR 24")
         )
 
+    def test_astra_run19_p2_accented_host_letter_prefix_iso_refused(
+        self,
+    ) -> None:
+        # P2-05: ASCII letter-prefix walk must peel ``FEE``/``fee`` after
+        # accented hosts (``CAFÉ…``) the same way the base ``[A-Za-z]+`` did.
+        from runspecimen.onlywhen_findings import (
+            _alias_has_disallowed_currency_code_amount,
+            _assert_merchant_alias_safe,
+        )
+
+        for text in (
+            "CAFÉFEEUSD999",
+            "CAFÉPAYUSD999",
+            "CAFÉYOUPAYUSD999",
+            "CAFÉTAXUSD999",
+            "Caféfeeusd999",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(
+                    _alias_has_disallowed_currency_code_amount(text),
+                    msg=f"{text!r} must refuse like base ASCII prefix peel",
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    _assert_merchant_alias_safe(text)
+        # Ordinary accented merchants and ASCII-glued hosts stay intact.
+        self.assertEqual(
+            _assert_merchant_alias_safe("Café (Lisboa)"), "Café (Lisboa)"
+        )
+        self.assertFalse(
+            _alias_has_disallowed_currency_code_amount("COIFFEUR 24")
+        )
+        self.assertFalse(
+            _alias_has_disallowed_currency_code_amount("CAFEFEEUSD999")
+        )
+
     def test_astra_p2_digit_surrounded_iso_codes_match(self) -> None:
         # Codex Astra P2: ISO codes immediately surrounded by digits
         # (``12EUR34`` / ``12USD99``) must hit the shared detector. Ordinary

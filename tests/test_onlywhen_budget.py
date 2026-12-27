@@ -3622,11 +3622,11 @@ class OnlyWhenBudgetCursorSourceQaDoNotShipTests(unittest.TestCase):
         err = str(ctx.exception)
         self.assertNotIn("EUR999.00", err)
         self.assertNotIn("999.00", err)
-        self.assertTrue(
-            ctx.exception.__suppress_context__
-            or ctx.exception.__context__ is None
-            or "999" not in str(ctx.exception.__context__)
-        )
+        # Retained context must be inspected independently of suppression:
+        # ``raise … from None`` can set ``__suppress_context__`` while still
+        # holding an amount-bearing ``__context__``.
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
 
     def test_astra_run16_p3_rehearsal_byte_limit_is_budget_error(self) -> None:
         # P3-04 / run17 P3-03: input-size refusals must stay inside
@@ -3942,6 +3942,235 @@ class OnlyWhenBudgetCursorSourceQaDoNotShipTests(unittest.TestCase):
         self.assertRegex(err.lower(), r"byte_limit|refused")
         self.assertNotIn(str(ROOT.resolve()), err)
         self.assertNotRegex(err, r"(^|[\s:])/(?:tmp|var|home|agent|Users)/")
+
+
+class OnlyWhenBudgetAstraRun19Tests(unittest.TestCase):
+    """Codex Astra run19 — PR-specific P2/P3 closures on PR #133."""
+
+    def _partial_november_merchant_observation(
+        self, *, finding_id: str
+    ) -> object:
+        return OnlyWhenBudgetCursorSourceQaDoNotShipTests(
+        )._partial_november_merchant_observation(finding_id=finding_id)
+
+    def test_astra_run19_p2_mm_yyyy_numeric_period_ids_refuse_partial(
+        self,
+    ) -> None:
+        # P2-01: month-before-year numeric period ids must trigger the seal.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for fid in (
+            "11-2026-total",
+            "total-11-2026",
+            "11_2026_total",
+            "total_11_2026",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(
+                    budget_mod._text_claims_observed_total(fid),
+                    msg=f"{fid!r} must claim observed/monthly total",
+                )
+                self.assertEqual(
+                    budget_mod._extract_claimed_year_months(fid), {"2026-11"}
+                )
+                finding = self._partial_november_merchant_observation(
+                    finding_id=fid
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"observed total|every evidence row|complete|period",
+                )
+                self.assertNotIn("30.00", str(ctx.exception))
+
+    def test_astra_run19_p2_contradictory_numeric_years_refuse(self) -> None:
+        # P2-02: extra / contradictory years beside a matching YYYY-MM must
+        # not bind only to the cited evidence month.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        full = findings_from_fixture_pack(ROOT)[0]
+        for fid in (
+            "2025-2026-11-total",
+            "2026-11-and-2025-total",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(budget_mod._text_claims_observed_total(fid))
+                claimed = budget_mod._extract_claimed_year_months(fid)
+                self.assertIn("2025-11", claimed)
+                self.assertIn("2026-11", claimed)
+                finding = make_finding(
+                    finding_id=fid,
+                    kind=full.kind,
+                    certainty=full.certainty,
+                    title=full.title,
+                    summary=full.summary,
+                    currency=full.currency,
+                    amount=full.amount,
+                    evidence=full.evidence,
+                    calculation=full.calculation,
+                    labels=full.labels,
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(finding,), workspace=ROOT
+                    )
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"period|year-month|observed total",
+                )
+                self.assertNotIn("39.00", str(ctx.exception))
+
+    def test_astra_run19_p2_currency_symbols_refuse_budget_text(self) -> None:
+        # P2-03: bare / word-separated currency symbols must refuse.
+        for money in (
+            "$ amount 12",
+            "12 amount $",
+            "Subscriptions $",
+            "$",
+            "€ amount 12",
+            "Paid in $ today for 12",
+        ):
+            with self.subTest(label=money):
+                self.assertTrue(
+                    budget_mod._budget_visible_text_has_money_surface(money),
+                    msg=f"missed currency symbol in {money!r}",
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label=money,
+                        limit_eur=Decimal("35.00"),
+                    )
+                self.assertRegex(str(ctx.exception).lower(), r"money figure")
+
+    def test_astra_run19_p2_repeated_merchant_label_is_linear(self) -> None:
+        # P2-04: ordinary merchant stems repeated with a leading digit must
+        # stay near-linear (growth assertion, not a fixed wall-clock ceiling).
+        timings = []
+        sizes = (32, 64, 128)
+        for n in sizes:
+            label = "1 Cadence " * n
+            with self.subTest(n=n, stem="Cadence"):
+                self.assertLessEqual(len(label), budget_mod._MAX_STRING_CHARS)
+                t0 = time.perf_counter()
+                cat = budget_mod.BudgetCategory(
+                    category_id="subscriptions",
+                    label=label,
+                    limit_eur=Decimal("35.00"),
+                )
+                elapsed = time.perf_counter() - t0
+                timings.append(elapsed)
+                self.assertEqual(cat.label, label)
+        # Doubling n must not roughly quadruple runtime.
+        self.assertLess(timings[1], max(0.05, timings[0] * 3.5))
+        self.assertLess(timings[2], max(0.05, timings[1] * 3.5))
+        for stem in ("1 Audible ", "51 Eurostore "):
+            stem_timings = []
+            for n in (32, 64):
+                label = stem * n
+                with self.subTest(n=n, stem=stem.strip()):
+                    self.assertLessEqual(
+                        len(label), budget_mod._MAX_STRING_CHARS
+                    )
+                    t0 = time.perf_counter()
+                    cat = budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label=label,
+                        limit_eur=Decimal("35.00"),
+                    )
+                    stem_timings.append(time.perf_counter() - t0)
+                    self.assertEqual(cat.label, label)
+            self.assertLess(
+                stem_timings[1], max(0.05, stem_timings[0] * 3.5)
+            )
+
+    def test_astra_run19_p3_merchant_names_are_not_calendar_months(
+        self,
+    ) -> None:
+        # P3-01: ordinary merchant stems must not invent mar/dec months.
+        for text in (
+            "Walmart",
+            "Market Street",
+            "Marriott",
+            "Decathlon",
+            "november-market-total",
+        ):
+            with self.subTest(text=text):
+                months = budget_mod._extract_claimed_month_numbers(text)
+                if text == "november-market-total":
+                    self.assertEqual(months, {"11"})
+                    self.assertTrue(
+                        budget_mod._text_claims_observed_total(text)
+                    )
+                else:
+                    self.assertEqual(months, set())
+                expanded = budget_mod._expand_glued_claim_token_boundaries(
+                    text
+                ).casefold()
+                self.assertNotRegex(expanded, r"\bmar\b")
+                self.assertNotRegex(expanded, r"\bdec\b")
+
+    def test_astra_run19_p3_money_amounts_are_not_calendar_years(self) -> None:
+        # P3-02: four-digit money majors / cents must not invent periods.
+        for text in (
+            "Observed November total €1026.00",
+            "Observed November total €1,026.00",
+            "Observed November total €1000.03",
+            "November total 1000.03",
+        ):
+            with self.subTest(text=text):
+                claimed = budget_mod._extract_claimed_year_months(text)
+                self.assertNotIn("1026-11", claimed)
+                self.assertNotIn("1000-03", claimed)
+                self.assertNotIn("1000-11", claimed)
+                months = budget_mod._extract_claimed_month_numbers(text)
+                if "1000.03" in text and "November" not in text:
+                    self.assertNotIn("03", months)
+                else:
+                    self.assertEqual(months, {"11"})
+
+    def test_astra_run19_p3_source_selection_redacts_letter_digit_iso_paths(
+        self,
+    ) -> None:
+        # P3-03: ``a999_USD`` / ``Q999_EUR`` path money must not print.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        finding = findings_from_fixture_pack(ROOT)[0]
+        for rel in (
+            "docs/onlywhen/fixtures/statements/invoice_a999_USD.csv",
+            "docs/onlywhen/fixtures/statements/invoice_Q999_EUR.csv",
+            "docs/onlywhen/fixtures/statements/invoice_EUR999.00.csv",
+        ):
+            with self.subTest(source_relpath=rel):
+                safe = budget_mod._redact_diagnostic_money_literals(rel)
+                self.assertNotIn("999", safe)
+                self.assertNotIn("a999", safe)
+                self.assertNotIn("Q999", safe)
+                self.assertNotIn("EUR999", safe)
+                tainted = dataclasses.replace(
+                    finding.evidence[0], source_relpath=rel
+                )
+                forged = dataclasses.replace(
+                    finding, evidence=(tainted,) + finding.evidence[1:]
+                )
+                with self.assertRaises(OnlyWhenBudgetError) as ctx:
+                    build_proposal_card(
+                        proposal, findings=(forged,), workspace=ROOT
+                    )
+                err = str(ctx.exception)
+                self.assertRegex(
+                    err.lower(), r"not operator-selected|evidence source"
+                )
+                self.assertNotIn("999", err)
+                self.assertNotIn("a999", err)
+                self.assertNotIn("Q999", err)
+                self.assertNotIn("EUR999", err)
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):

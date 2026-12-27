@@ -391,10 +391,15 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
     ``Q4 2026 planning`` is not treated as money. Findings-prose money
     extraction is intentionally not used here (it space-groups).
 
-    Prefilter is linear-time so large digit-only notes stay O(n). The shared
-    detector covers every known ISO code (not a EUR/USD-only subset).
+    Any currency symbol (``$`` / ``€`` / ``£`` / …) refuses on this no-evidence
+    surface even when digits are separated by words (``$ amount 12``) or absent
+    (``Subscriptions $``). Prefilter is linear-time so large digit-only notes
+    stay O(n). The shared detector covers every known ISO code (not a
+    EUR/USD-only subset).
     """
     nfkc = unicodedata.normalize("NFKC", text)
+    if any(ch in _BUDGET_CURRENCY_SYMBOL_HINTS for ch in nfkc):
+        return True
     if not _budget_text_may_contain_money(nfkc):
         return False
     return (
@@ -1403,13 +1408,15 @@ _BIND_ROW_ID_QUOTED = re.compile(
 # Path / header diagnostics: treat underscore as a boundary so
 # ``invoice_EUR999.00.csv`` redacts (bind-error cent literal keeps ``_`` as
 # non-boundary so quoted row_id redaction owns ``item_EUR999,00``).
-# Also cover integer / single-fraction forms (``EUR999`` / ``EUR999.5``) and
-# letter-glued ISO+digits (``invoiceEUR999.00``).
+# Also cover integer / single-fraction forms (``EUR999`` / ``EUR999.5``),
+# letter-glued ISO+digits (``invoiceEUR999.00``), and letter-glued integer +
+# separator + ISO (``invoice_a999_USD.csv`` / ``invoice_Q999_EUR.csv``).
 _DIAGNOSTIC_MONEY_LITERAL = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9])(?:[A-Za-z]{3})?[+-]?\d+(?:[.,]\d{1,2})?(?:[A-Za-z]{3})?(?!\d)|"
     r"(?:[A-Za-z]{3})\d+(?:[.,]\d+)?|"
-    r"\d+(?:[.,]\d+)?(?:[A-Za-z]{3})"
+    r"\d+(?:[.,]\d+)?(?:[A-Za-z]{3})|"
+    r"(?<![A-Za-z0-9])[A-Za-z]\d+(?:[.,]\d+)?[_\s\-]*[A-Za-z]{3}(?![A-Za-z0-9])"
     r")",
     re.IGNORECASE,
 )
@@ -1417,7 +1424,20 @@ _DIAGNOSTIC_MONEY_LITERAL = re.compile(
 
 def _redact_diagnostic_money_literals(text: str) -> str:
     """Replace cent / glued-ISO money literals in diagnostic strings."""
-    return _DIAGNOSTIC_MONEY_LITERAL.sub("<amount>", str(text))
+    original = str(text)
+    redacted = _DIAGNOSTIC_MONEY_LITERAL.sub("<amount>", original)
+    # Defense in depth: if a money-shaped path still carries digits after the
+    # primary substitution (or matched a letter+digits+ISO form that the
+    # alternation missed), collapse remaining digit runs.
+    if re.search(r"\d", redacted) and (
+        redacted != original
+        or re.search(
+            r"(?i)(?:[a-z]{3}\d|\d[a-z]{3}|[a-z]\d+[_\s\-]*[a-z]{3})",
+            original,
+        )
+    ):
+        redacted = re.sub(r"\d+(?:[.,]\d+)?", "<amount>", redacted)
+    return redacted
 
 
 def _sanitize_evidence_bind_error(message: str) -> str:
@@ -1728,12 +1748,30 @@ _TOTAL_THEN_NUMERIC_PERIOD_CLAIM_RE = re.compile(
     rf"\d{{4}}{_CLAIM_SEP_PLUS}\d{{1,2}}(?![a-z0-9])",
     re.IGNORECASE,
 )
+# ``11-2026-total`` / ``11_2026_total`` month-before-year numeric period.
+_NUMERIC_MY_PERIOD_TOTAL_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9])\d{{1,2}}{_CLAIM_SEP_PLUS}\d{{4}}"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"{_TOTAL_WORD}(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# ``total-11-2026`` / ``total_11_2026`` (total before month-year).
+_TOTAL_THEN_NUMERIC_MY_PERIOD_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9]){_TOTAL_WORD}"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"\d{{1,2}}{_CLAIM_SEP_PLUS}\d{{4}}(?![a-z0-9])",
+    re.IGNORECASE,
+)
 # Fully glued ``observednovembertotal`` / ``observedtotal`` (no separators).
 _GLUED_OBSERVED_MONTH_TOTAL_RE = re.compile(
     rf"(?<![a-z0-9])observed(?:{_MONTH_OR_MONTHLY_ALT})?{_TOTAL_WORD}"
     rf"(?![a-z0-9])",
     re.IGNORECASE,
 )
+# Claim calendar years must look like real planning years so money majors
+# (``€1026.00`` / ``€1000.03``) cannot invent ``1026-11`` / ``1000-03``.
+_CLAIM_YEAR_MIN = 2000
+_CLAIM_YEAR_MAX = 2100
 _CLAIM_YEAR_TOKEN_RE = re.compile(r"(?<![a-z0-9])(\d{4})(?![a-z0-9])")
 _CLAIM_MONTH_TOKEN_RE = re.compile(
     rf"(?<![a-z0-9])({_MONTH_NAMES_ALT})(?![a-z0-9])",
@@ -1742,13 +1780,43 @@ _CLAIM_MONTH_TOKEN_RE = re.compile(
 _CLAIM_NUMERIC_YM_RE = re.compile(
     rf"(?<![a-z0-9])(\d{{4}}){_CLAIM_SEP_PLUS}(\d{{1,2}})(?![a-z0-9])"
 )
+_CLAIM_NUMERIC_MY_RE = re.compile(
+    rf"(?<![a-z0-9])(\d{{1,2}}){_CLAIM_SEP_PLUS}(\d{{4}})(?![a-z0-9])"
+)
 _CLAIM_LETTER_DIGIT_SPLIT_RE = re.compile(r"([A-Za-z])(\d)|(\d)([A-Za-z])")
-# Tokens that may glue into claim ids (``observednovember-total``).
-# Month names are longest-first via ``_MONTH_NAMES_ALT``.
+# Glued expansion uses full month names + ``monthly`` only. Three-letter
+# abbreviations (``mar`` / ``dec`` / ``nov``) stay out so ordinary merchants
+# (``Walmart`` / ``Market`` / ``Marriott`` / ``Decathlon``) are not split.
+_CLAIM_EXPAND_MONTH_ALT = "|".join(
+    sorted(
+        (name for name in _MONTH_NAME_TO_NUM if len(name) > 3),
+        key=len,
+        reverse=True,
+    )
+)
 _CLAIM_BOUNDARY_TOKENS_RE = re.compile(
-    rf"(?:observed|{_MONTH_OR_MONTHLY_ALT}|totals?)",
+    rf"(?:observed|{_CLAIM_EXPAND_MONTH_ALT}|monthly|totals?)",
     re.IGNORECASE,
 )
+
+
+def _plausible_claim_year(year: str) -> bool:
+    """True when *year* is a plausible budget/planning calendar year."""
+    try:
+        value = int(year)
+    except (TypeError, ValueError):
+        return False
+    return _CLAIM_YEAR_MIN <= value <= _CLAIM_YEAR_MAX
+
+
+def _year_token_looks_like_money_major(folded: str, end: int) -> bool:
+    """True when a 4-digit token is the major of a ``NNNN.CC`` money amount."""
+    if end >= len(folded) or folded[end] != ".":
+        return False
+    frac = folded[end + 1 : end + 3]
+    if len(frac) != 2 or not frac.isdigit():
+        return False
+    return end + 3 >= len(folded) or not folded[end + 3].isdigit()
 
 
 def _expand_glued_letter_digit_boundaries(text: str) -> str:
@@ -1828,7 +1896,11 @@ def _surface_claims_observed_total(collapsed: str) -> bool:
         return True
     if _NUMERIC_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None:
         return True
-    return _TOTAL_THEN_NUMERIC_PERIOD_CLAIM_RE.search(collapsed) is not None
+    if _TOTAL_THEN_NUMERIC_PERIOD_CLAIM_RE.search(collapsed) is not None:
+        return True
+    if _NUMERIC_MY_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None:
+        return True
+    return _TOTAL_THEN_NUMERIC_MY_PERIOD_CLAIM_RE.search(collapsed) is not None
 
 
 def _text_claims_observed_total(text: str) -> bool:
@@ -1845,8 +1917,14 @@ def _extract_claimed_month_numbers(text: str) -> set[str]:
     for surface in _claim_recognition_surfaces(text):
         folded = surface.casefold()
         for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
+            year = match.group(1)
             month_num = int(match.group(2))
-            if 1 <= month_num <= 12:
+            if _plausible_claim_year(year) and 1 <= month_num <= 12:
+                claimed.add(f"{month_num:02d}")
+        for match in _CLAIM_NUMERIC_MY_RE.finditer(folded):
+            month_num = int(match.group(1))
+            year = match.group(2)
+            if _plausible_claim_year(year) and 1 <= month_num <= 12:
                 claimed.add(f"{month_num:02d}")
         for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
             key = match.group(1).casefold()
@@ -1860,21 +1938,41 @@ def _extract_claimed_year_months(text: str) -> set[str]:
     claimed: set[str] = set()
     for surface in _claim_recognition_surfaces(text):
         folded = surface.casefold()
+        years: set[str] = set()
+        months: set[str] = set()
         for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
             year = match.group(1)
             month_num = int(match.group(2))
-            if 1 <= month_num <= 12:
-                claimed.add(f"{year}-{month_num:02d}")
-        years = [m.group(1) for m in _CLAIM_YEAR_TOKEN_RE.finditer(folded)]
-        months = [
-            _MONTH_NAME_TO_NUM[m.group(1).casefold()]
-            for m in _CLAIM_MONTH_TOKEN_RE.finditer(folded)
-            if m.group(1).casefold() in _MONTH_NAME_TO_NUM
-        ]
+            if _plausible_claim_year(year) and 1 <= month_num <= 12:
+                month = f"{month_num:02d}"
+                claimed.add(f"{year}-{month}")
+                years.add(year)
+                months.add(month)
+        for match in _CLAIM_NUMERIC_MY_RE.finditer(folded):
+            month_num = int(match.group(1))
+            year = match.group(2)
+            if _plausible_claim_year(year) and 1 <= month_num <= 12:
+                month = f"{month_num:02d}"
+                claimed.add(f"{year}-{month}")
+                years.add(year)
+                months.add(month)
+        for match in _CLAIM_YEAR_TOKEN_RE.finditer(folded):
+            year = match.group(1)
+            if _year_token_looks_like_money_major(folded, match.end(1)):
+                continue
+            if _plausible_claim_year(year):
+                years.add(year)
+        for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
+            key = match.group(1).casefold()
+            if key in _MONTH_NAME_TO_NUM:
+                months.add(_MONTH_NAME_TO_NUM[key])
+        # Cartesian product so contradictory bare years (``2025-2026-11-total``)
+        # or unbound extra years (``2026-11-and-2025-total``) cannot bind only
+        # to the matching evidence month.
         if years and months:
             for year in years:
-                for month_num in months:
-                    claimed.add(f"{year}-{month_num}")
+                for month in months:
+                    claimed.add(f"{year}-{month}")
     return claimed
 
 

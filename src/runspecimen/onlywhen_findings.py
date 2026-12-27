@@ -8875,19 +8875,33 @@ def _alias_collapse_dotted_initialism(text: str) -> str:
     )
 
 
+# Bound trailing claim/billing scans so repeated ordinary merchant stems
+# (``1 Cadence `` * n) stay near-linear. Real refuse cases put the keyword in
+# the first few tokens (``12 Cadence Total`` / ``9 Audible Monthly``).
+_MAX_ALIAS_TRAILING_BILLING_TOKENS = 16
+
+
 def _alias_trailing_has_claim_billing_token(after: str) -> bool:
-    """True when any token in *after* is a claim/billing keyword.
+    """True when a near token in *after* is a claim/billing keyword.
 
     Tokenizes on punctuation / hyphens / parentheses so ``(Fee)`` /
     ``(Fee2)`` and ``Monthly-Fee`` refuse like bare ``Fee`` (P3-4). Also
     collapses dotted initialisms (``(F.E.E.)`` → ``fee``) and CamelCase
     compounds (``MonthlyFee``), and strips trailing digits on alphabetic
     stems (``Fee2`` / ``Billing2`` / ``Charge2``).
+
+    Only the first ``_MAX_ALIAS_TRAILING_BILLING_TOKENS`` tokens are scanned so
+    digit+ISO allowlisted stems repeated many times cannot quadratic-scan the
+    entire suffix on every match.
     """
     collapsed = _alias_collapse_dotted_initialism(after)
+    seen = 0
     for token in _ALIAS_TRAILING_TOKEN_SPLIT_RE.findall(collapsed):
         if _alias_token_is_claim_billing_financial(token):
             return True
+        seen += 1
+        if seen >= _MAX_ALIAS_TRAILING_BILLING_TOKENS:
+            break
     return False
 
 
@@ -9030,6 +9044,15 @@ _ALIAS_ISO_ORDINARY_EMBEDDED_WORDS: frozenset[str] = frozenset(
 )
 
 
+def _alias_is_ascii_alpha(ch: str) -> bool:
+    """True for ASCII ``A–Z`` / ``a–z`` (not Unicode ``str.isalpha()``).
+
+    Letter-prefix ISO walks must match the historical ``[A-Za-z]+`` class so
+    accented hosts (``CAFÉFEEUSD999``) still peel to ``FEE`` / ``fee``.
+    """
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
 def _alias_prefix_has_money_verb(prefix: str) -> bool:
     """True when *prefix* is or ends with a money-verb letter prefix.
 
@@ -9050,7 +9073,7 @@ def _alias_prefix_has_money_verb(prefix: str) -> bool:
         if len(folded) <= len(verb) or not folded.endswith(verb):
             continue
         before = folded[: -len(verb)]
-        if not before or not before[-1].isalpha():
+        if not before or not _alias_is_ascii_alpha(before[-1]):
             continue
         if len(verb) < 4:
             if (
@@ -9138,11 +9161,16 @@ def _alias_letter_prefix_iso_is_money(prefix: str, iso: str) -> bool:
 
 def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
     """True when *text* embeds a digit↔ISO money surface (not ordinary words)."""
-    # Linear letter-prefix path: ISO-then-digit + walk back (not ``[A-Za-z]+``).
+    # Linear letter-prefix path: ISO-then-digit + walk back over ASCII letters
+    # only (same class as the historical ``[A-Za-z]+`` matcher). Unicode
+    # ``str.isalpha()`` would swallow ``É``/``é`` and hide ``FEE`` inside
+    # ``CAFÉFEEUSD999``.
     for match in _ALIAS_CURRENCY_ISO_THEN_DIGIT_RE.finditer(text):
         iso_start = match.start("prefix_iso")
         prefix_start = iso_start
-        while prefix_start > 0 and text[prefix_start - 1].isalpha():
+        while prefix_start > 0 and _alias_is_ascii_alpha(
+            text[prefix_start - 1]
+        ):
             prefix_start -= 1
         if prefix_start < iso_start:
             if _alias_letter_prefix_iso_is_money(

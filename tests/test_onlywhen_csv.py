@@ -663,6 +663,47 @@ class OnlyWhenCsvCursorSourceQaDoNotShipTests(unittest.TestCase):
                 self.assertNotIn("999", err)
                 self.assertNotIn("EUR999", err)
 
+    def test_astra_run19_p3_partial_header_redaction_does_not_leak(self) -> None:
+        # P3-04: primary substitution must not return early while leftover
+        # amount fragments remain (``2026_invoiceEUR999``, ``invoiceEUR999.00``).
+        from runspecimen.onlywhen_csv import _csv_header_for_error
+
+        for header in (
+            "2026_invoiceEUR999",
+            "2026_totalUSD999",
+            "invoiceEUR999.00",
+            "note_12abc999",
+            "999USD_extra12",
+        ):
+            with self.subTest(header=header):
+                safe = _csv_header_for_error(header)
+                self.assertNotIn("999", safe)
+                self.assertNotIn("12", safe)
+                self.assertTrue(
+                    safe == "<redacted>" or "<amount>" in safe,
+                    msg=f"unexpected safe header {safe!r}",
+                )
+        body = "\n".join(NOVEMBER.read_text(encoding="utf-8").splitlines()[1:])
+        for extra in (
+            "2026_invoiceEUR999",
+            "2026_totalUSD999",
+            "invoiceEUR999.00",
+        ):
+            with self.subTest(error_header=extra):
+                text = (
+                    "date,merchant_alias,category,amount_eur,currency,note,"
+                    + extra
+                    + "\n"
+                    + body
+                )
+                with self.assertRaises(OnlyWhenCsvError) as ctx:
+                    analyze_charges_csv_text(text)
+                err = str(ctx.exception)
+                self.assertRegex(err.lower(), r"unexpected header")
+                self.assertNotIn("999", err)
+                self.assertNotIn("EUR999", err)
+                self.assertNotIn("USD999", err)
+
     def test_astra_run16_p3_header_only_missing_financial_columns_refused(
         self,
     ) -> None:
