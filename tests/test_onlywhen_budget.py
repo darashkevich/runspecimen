@@ -3559,6 +3559,57 @@ class OnlyWhenBudgetCursorSourceQaDoNotShipTests(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, OnlyWhenSnapshotError)
         self.assertIsNone(ctx.exception.__cause__)
         self.assertRegex(str(ctx.exception).lower(), r"byte_limit|refused")
+        err = str(ctx.exception)
+        abs_before = str((ROOT / DEFAULT_BUDGET_BEFORE_RELPATH).resolve())
+        self.assertNotIn(abs_before, err)
+        self.assertNotIn(str(ROOT.resolve()), err)
+
+    def test_astra_run16_p3_load_budget_byte_limit_boundary_no_path_leak(
+        self,
+    ) -> None:
+        # P3-04: exact byte_limit accepts; byte_limit-1 raises path-safe error.
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        abs_path = (ROOT / DEFAULT_BUDGET_BEFORE_RELPATH).resolve()
+        size = abs_path.stat().st_size
+        ok = load_budget_document_nofollow(
+            ROOT, DEFAULT_BUDGET_BEFORE_RELPATH, byte_limit=size
+        )
+        self.assertEqual(ok.currency, "EUR")
+
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            load_budget_document_nofollow(
+                ROOT,
+                DEFAULT_BUDGET_BEFORE_RELPATH,
+                byte_limit=size - 1,
+            )
+        exc = ctx.exception
+        self.assertIsInstance(exc, OnlyWhenBudgetError)
+        self.assertNotIsInstance(exc, OnlyWhenSnapshotError)
+        self.assertIsNone(exc.__cause__)
+        err = str(exc)
+        self.assertRegex(err.lower(), r"byte_limit")
+        self.assertNotIn(str(abs_path), err)
+        self.assertNotIn(str(ROOT.resolve()), err)
+        self.assertNotRegex(err, r"(^|[\s:])/(?:tmp|var|home|agent|Users)/")
+
+        # Temp-dir copy: refuse must not embed the absolute /tmp path either.
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        rel = DEFAULT_BUDGET_BEFORE_RELPATH
+        target = ws / rel
+        target.parent.mkdir(parents=True)
+        payload = abs_path.read_bytes()
+        target.write_bytes(payload)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_tmp:
+            load_budget_document_nofollow(
+                ws, rel, byte_limit=max(1, len(payload) - 1)
+            )
+        tmp_err = str(ctx_tmp.exception)
+        self.assertIsNone(ctx_tmp.exception.__cause__)
+        self.assertNotIn(str(target.resolve()), tmp_err)
+        self.assertNotIn(str(ws.resolve()), tmp_err)
+        self.assertRegex(tmp_err.lower(), r"byte_limit")
 
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):

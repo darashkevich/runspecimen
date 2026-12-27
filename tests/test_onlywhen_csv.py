@@ -668,6 +668,39 @@ class OnlyWhenCsvCursorSourceQaDoNotShipTests(unittest.TestCase):
             r"missing required|amount column|financial",
         )
 
+    def test_astra_run16_p3_header_only_complete_schema_not_confident(
+        self,
+    ) -> None:
+        # P3-06: complete schema with zero data rows must not claim confident €0.
+        charges_headers = (
+            "date,merchant_alias,category,amount_eur,currency,note\n",
+            "date,merchant_alias,amount_eur,currency\n",
+            "date,merchant_alias,amount,currency\n",
+        )
+        for text in charges_headers:
+            with self.subTest(text=text.strip()):
+                analysis = analyze_charges_csv_text(text)
+                self.assertEqual(len(analysis.rows), 0)
+                self.assertFalse(analysis.total.confident)
+                self.assertIsNone(analysis.total.amount)
+
+        monthly_headers = (
+            "month,total_eur,currency,note\n",
+            "month,total_eur,currency\n",
+            "month,total,currency\n",
+        )
+        for text in monthly_headers:
+            with self.subTest(text=text.strip()):
+                analysis = analyze_monthly_totals_csv_text(text)
+                self.assertEqual(len(analysis.rows), 0)
+                self.assertFalse(analysis.total.confident)
+                self.assertIsNone(analysis.total.amount)
+
+        # Shared empty-row helper stays non-confident.
+        empty_total = sum_charge_amounts(())
+        self.assertFalse(empty_total.confident)
+        self.assertIsNone(empty_total.amount)
+
 
 class OnlyWhenCsvCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:

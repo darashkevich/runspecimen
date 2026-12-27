@@ -661,10 +661,11 @@ def sum_charge_amounts(
     ``amount=None`` plus ``WARNING_MIXED_CURRENCY_NO_FX``.
     """
     if not rows:
+        # Header-only / zero verified rows must not claim a confident €0 total.
         return CurrencyTotal(
             currency="EUR",
-            amount=Decimal("0.00"),
-            confident=True,
+            amount=None,
+            confident=False,
             warnings=(),
         )
 

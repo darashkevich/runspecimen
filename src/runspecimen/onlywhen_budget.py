@@ -1900,9 +1900,12 @@ def _load_evidence_index_for_sources(
                 workspace, source, byte_limit=byte_limit
             )
         except OnlyWhenSnapshotError as exc:
+            detail = _budget_snapshot_refusal_detail(
+                exc, relpath=source, byte_limit=byte_limit
+            )
             raise OnlyWhenBudgetError(
-                f"evidence source read refused for {source!r}: {exc}"
-            ) from exc
+                f"evidence source read refused for {source!r}: {detail}"
+            ) from None
         if bindings is not None:
             expected = bindings[source].lower()
             actual = _sha256_hex(raw)
@@ -2196,6 +2199,28 @@ def parse_budget_document(raw: Mapping[str, Any]) -> BudgetDocument:
     )
 
 
+def _budget_snapshot_refusal_detail(
+    exc: BaseException,
+    *,
+    relpath: str,
+    byte_limit: Optional[int] = None,
+) -> str:
+    """Map snapshot refusals to path-safe budget error detail (no abs paths)."""
+    text = str(exc)
+    lowered = text.lower()
+    if "byte_limit" in lowered:
+        limit = byte_limit
+        if limit is None:
+            match = re.search(r"byte_limit\s*\((\d+)\)", text, flags=re.I)
+            if match is not None:
+                limit = int(match.group(1))
+        if limit is not None:
+            return f"source exceeds per-file byte_limit ({limit})"
+        return "source exceeds per-file byte_limit"
+    # Workspace-relative label only — never echo snapshot abs path_label.
+    return f"path refused for {relpath!r}"
+
+
 def load_budget_document_nofollow(
     workspace: Union[Path, str],
     relpath: str,
@@ -2209,7 +2234,10 @@ def load_budget_document_nofollow(
             workspace, rel, byte_limit=byte_limit
         )
     except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenBudgetError(f"budget read refused: {exc}") from exc
+        detail = _budget_snapshot_refusal_detail(
+            exc, relpath=rel, byte_limit=byte_limit
+        )
+        raise OnlyWhenBudgetError(f"budget read refused: {detail}") from None
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -2971,8 +2999,11 @@ def rehearse_budget_patch_on_copy(
             ws, before, byte_limit=byte_limit
         )
     except OnlyWhenSnapshotError as exc:
+        detail = _budget_snapshot_refusal_detail(
+            exc, relpath=before, byte_limit=byte_limit
+        )
         raise OnlyWhenBudgetError(
-            f"rehearsal input refused: {exc}"
+            f"rehearsal input refused: {detail}"
         ) from None
     before_digest = _sha256_hex(before_bytes)
 
@@ -3018,8 +3049,11 @@ def rehearse_budget_patch_on_copy(
             ws, before, byte_limit=byte_limit
         )
     except OnlyWhenSnapshotError as exc:
+        detail = _budget_snapshot_refusal_detail(
+            exc, relpath=before, byte_limit=byte_limit
+        )
         raise OnlyWhenBudgetError(
-            f"rehearsal input refused: {exc}"
+            f"rehearsal input refused: {detail}"
         ) from None
     if after_before_bytes != before_bytes:
         raise OnlyWhenBudgetError(
