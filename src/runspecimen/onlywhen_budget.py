@@ -316,12 +316,13 @@ _BUDGET_CURRENCY_SYMBOL_HINTS = frozenset("€$£¥₹₩")
 # ``us$`` / ``a$`` / ``Au$`` match the same as ``US$`` / ``A$`` / ``AU$``.
 _BUDGET_PREFIXED_DOLLAR_ALT = r"(?:US|CA|AU|HK|NZ|S|R|A)\$"
 _BUDGET_WORD_CURRENCY_ALT = r"(?:Euros?|Dollars?|Pounds?)"
+# Trailing alnum after ``$`` is allowed so billing suffixes
+# (``12 US$monthly`` / ``12CA$monthly`` / ``A$per``) still refuse.
 _BUDGET_PREFIXED_DOLLAR_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![A-Za-z0-9]){_BUDGET_PREFIXED_DOLLAR_ALT}"
     rf"[^A-Za-z0-9]*\d|"
     rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]*{_BUDGET_PREFIXED_DOLLAR_ALT}"
-    rf"(?![A-Za-z0-9])"
     rf")",
     re.IGNORECASE,
 )
@@ -1402,8 +1403,15 @@ _BIND_ROW_ID_QUOTED = re.compile(
 # Path / header diagnostics: treat underscore as a boundary so
 # ``invoice_EUR999.00.csv`` redacts (bind-error cent literal keeps ``_`` as
 # non-boundary so quoted row_id redaction owns ``item_EUR999,00``).
+# Also cover integer / single-fraction forms (``EUR999`` / ``EUR999.5``) and
+# letter-glued ISO+digits (``invoiceEUR999.00``).
 _DIAGNOSTIC_MONEY_LITERAL = re.compile(
-    r"(?<![A-Za-z0-9])(?:[A-Za-z]{3})?[+-]?\d+[.,]\d{2}(?:[A-Za-z]{3})?(?!\d)"
+    r"(?:"
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]{3})?[+-]?\d+(?:[.,]\d{1,2})?(?:[A-Za-z]{3})?(?!\d)|"
+    r"(?:[A-Za-z]{3})\d+(?:[.,]\d+)?|"
+    r"\d+(?:[.,]\d+)?(?:[A-Za-z]{3})"
+    r")",
+    re.IGNORECASE,
 )
 
 
@@ -1434,6 +1442,17 @@ def _amount_free_findings_validator_error(label: str) -> OnlyWhenBudgetError:
     the ``except`` body so ``__cause__`` / ``__context__`` stay ``None``.
     """
     return OnlyWhenBudgetError(label)
+
+
+def _budget_error_without_chain(message: str) -> OnlyWhenBudgetError:
+    """Build a budget error that callers raise *outside* an ``except`` body.
+
+    ``raise … from None`` suppresses display but still retains ``__context__``.
+    Raising outside the handler keeps ``__cause__`` / ``__context__`` ``None``
+    so absolute paths and amount-bearing inner messages cannot leak via the
+    exception chain.
+    """
+    return OnlyWhenBudgetError(message)
 
 
 def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1702,6 +1721,13 @@ _NUMERIC_PERIOD_TOTAL_CLAIM_RE = re.compile(
     rf"{_TOTAL_WORD}(?![a-z0-9])",
     re.IGNORECASE,
 )
+# ``total-2026-11`` / ``total-for-2026-11`` (total before numeric period).
+_TOTAL_THEN_NUMERIC_PERIOD_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9]){_TOTAL_WORD}"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"\d{{4}}{_CLAIM_SEP_PLUS}\d{{1,2}}(?![a-z0-9])",
+    re.IGNORECASE,
+)
 # Fully glued ``observednovembertotal`` / ``observedtotal`` (no separators).
 _GLUED_OBSERVED_MONTH_TOTAL_RE = re.compile(
     rf"(?<![a-z0-9])observed(?:{_MONTH_OR_MONTHLY_ALT})?{_TOTAL_WORD}"
@@ -1717,27 +1743,12 @@ _CLAIM_NUMERIC_YM_RE = re.compile(
     rf"(?<![a-z0-9])(\d{{4}}){_CLAIM_SEP_PLUS}(\d{{1,2}})(?![a-z0-9])"
 )
 _CLAIM_LETTER_DIGIT_SPLIT_RE = re.compile(r"([A-Za-z])(\d)|(\d)([A-Za-z])")
-
-
-def _text_claims_observed_total(text: str) -> bool:
-    """True when *text* claims an observed / monthly total (NFKC-safe)."""
-    collapsed = _collapse_title_whitespace(text)
-    if not collapsed:
-        return False
-    folded = collapsed.casefold()
-    if folded in {"observed total", "observed totals"}:
-        return True
-    if folded.endswith(" observed total") or folded.endswith(" observed totals"):
-        return True
-    if _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _GLUED_OBSERVED_MONTH_TOTAL_RE.search(collapsed) is not None:
-        return True
-    if _MONTHLY_TOTAL_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _TOTAL_THEN_MONTH_CLAIM_RE.search(collapsed) is not None:
-        return True
-    return _NUMERIC_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None
+# Tokens that may glue into claim ids (``observednovember-total``).
+# Month names are longest-first via ``_MONTH_NAMES_ALT``.
+_CLAIM_BOUNDARY_TOKENS_RE = re.compile(
+    rf"(?:observed|{_MONTH_OR_MONTHLY_ALT}|totals?)",
+    re.IGNORECASE,
+)
 
 
 def _expand_glued_letter_digit_boundaries(text: str) -> str:
@@ -1751,21 +1762,103 @@ def _expand_glued_letter_digit_boundaries(text: str) -> str:
     return _CLAIM_LETTER_DIGIT_SPLIT_RE.sub(_split, text)
 
 
+def _expand_glued_claim_token_boundaries(text: str) -> str:
+    """Insert spaces at glued observed/month/total token edges.
+
+    Uses finditer + explicit alnum checks (not variable-width lookbehind) so
+    ``observednovember-total`` / ``novembertotal`` / ``decembertotal2026``
+    participate in both claim recognition and period extraction.
+    """
+    pieces: list[str] = []
+    last = 0
+    for match in _CLAIM_BOUNDARY_TOKENS_RE.finditer(text):
+        start, end = match.span()
+        if start > last:
+            pieces.append(text[last:start])
+        if pieces and pieces[-1] and pieces[-1][-1].isalnum():
+            pieces.append(" ")
+        pieces.append(text[start:end])
+        last = end
+        if last < len(text) and text[last].isalnum():
+            pieces.append(" ")
+    if last < len(text):
+        pieces.append(text[last:])
+    return "".join(pieces)
+
+
+def _claim_recognition_surfaces(text: str) -> tuple[str, ...]:
+    """Candidate surfaces for total-claim recognition and period binding."""
+    collapsed = _collapse_title_whitespace(text)
+    if not collapsed:
+        return ()
+    normalized = _normalize_id_separators_for_claim(collapsed)
+    letter_digit = _expand_glued_letter_digit_boundaries(collapsed)
+    letter_digit_norm = _expand_glued_letter_digit_boundaries(normalized)
+    tokenized = _expand_glued_claim_token_boundaries(collapsed)
+    tokenized_norm = _expand_glued_claim_token_boundaries(normalized)
+    tokenized_ld = _expand_glued_claim_token_boundaries(letter_digit)
+    tokenized_ld_norm = _expand_glued_claim_token_boundaries(letter_digit_norm)
+    # Preserve order; callers iterate — duplicates are cheap to re-check.
+    return (
+        collapsed,
+        normalized,
+        letter_digit,
+        letter_digit_norm,
+        tokenized,
+        tokenized_norm,
+        tokenized_ld,
+        tokenized_ld_norm,
+    )
+
+
+def _surface_claims_observed_total(collapsed: str) -> bool:
+    """True when one already-collapsed claim surface asserts a monthly total."""
+    folded = collapsed.casefold()
+    if folded in {"observed total", "observed totals"}:
+        return True
+    if folded.endswith(" observed total") or folded.endswith(" observed totals"):
+        return True
+    if _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None:
+        return True
+    if _GLUED_OBSERVED_MONTH_TOTAL_RE.search(collapsed) is not None:
+        return True
+    if _MONTHLY_TOTAL_CLAIM_RE.search(collapsed) is not None:
+        return True
+    if _TOTAL_THEN_MONTH_CLAIM_RE.search(collapsed) is not None:
+        return True
+    if _NUMERIC_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None:
+        return True
+    return _TOTAL_THEN_NUMERIC_PERIOD_CLAIM_RE.search(collapsed) is not None
+
+
+def _text_claims_observed_total(text: str) -> bool:
+    """True when *text* claims an observed / monthly total (NFKC-safe)."""
+    for surface in _claim_recognition_surfaces(text):
+        if _surface_claims_observed_total(surface):
+            return True
+    return False
+
+
+def _extract_claimed_month_numbers(text: str) -> set[str]:
+    """Return ``MM`` month numbers named on a claim surface (may be empty)."""
+    claimed: set[str] = set()
+    for surface in _claim_recognition_surfaces(text):
+        folded = surface.casefold()
+        for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
+            month_num = int(match.group(2))
+            if 1 <= month_num <= 12:
+                claimed.add(f"{month_num:02d}")
+        for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
+            key = match.group(1).casefold()
+            if key in _MONTH_NAME_TO_NUM:
+                claimed.add(_MONTH_NAME_TO_NUM[key])
+    return claimed
+
+
 def _extract_claimed_year_months(text: str) -> set[str]:
     """Return ``YYYY-MM`` periods named on a claim surface (may be empty)."""
     claimed: set[str] = set()
-    collapsed = _collapse_title_whitespace(text)
-    if not collapsed:
-        return claimed
-    candidates = (
-        collapsed,
-        _normalize_id_separators_for_claim(collapsed),
-        _expand_glued_letter_digit_boundaries(collapsed),
-        _expand_glued_letter_digit_boundaries(
-            _normalize_id_separators_for_claim(collapsed)
-        ),
-    )
-    for surface in candidates:
+    for surface in _claim_recognition_surfaces(text):
         folded = surface.casefold()
         for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
             year = match.group(1)
@@ -1809,6 +1902,14 @@ def _finding_claimed_year_months(finding: Finding) -> set[str]:
     claimed: set[str] = set()
     for surface in _finding_period_claim_surfaces(finding):
         claimed |= _extract_claimed_year_months(surface)
+    return claimed
+
+
+def _finding_claimed_month_numbers(finding: Finding) -> set[str]:
+    """Union of month numbers (``MM``) named on period-claim surfaces."""
+    claimed: set[str] = set()
+    for surface in _finding_period_claim_surfaces(finding):
+        claimed |= _extract_claimed_month_numbers(surface)
     return claimed
 
 
@@ -1901,6 +2002,16 @@ def _assert_monthly_observed_total_cites_complete_month(
             f"findings[{finding_index}] observed total claimed period "
             "does not match cited evidence year-month"
         )
+    # Month-name / numeric claims (including unbound ``december-total``) must
+    # name exactly the cited evidence month. A contradictory month on any
+    # surface fails closed even when another surface also names the evidence
+    # month (``finding_id=december-total`` + November title).
+    claimed_months = _finding_claimed_month_numbers(finding)
+    if claimed_months and claimed_months != {month[5:7]}:
+        raise OnlyWhenBudgetError(
+            f"findings[{finding_index}] observed total claimed period "
+            "does not match cited evidence year-month"
+        )
     expected_ids: set[str] = set()
     for row_id, raw in evidence_index.items():
         date = getattr(raw, "date", None)
@@ -1939,6 +2050,7 @@ def _load_evidence_index_for_sources(
             )
     merged: dict[str, Any] = {}
     for source in sorted(set(sources)):
+        read_failure: Optional[OnlyWhenBudgetError] = None
         try:
             raw = read_workspace_relpath_bytes(
                 workspace, source, byte_limit=byte_limit
@@ -1947,9 +2059,11 @@ def _load_evidence_index_for_sources(
             detail = _budget_snapshot_refusal_detail(
                 exc, relpath=source, byte_limit=byte_limit
             )
-            raise OnlyWhenBudgetError(
+            read_failure = _budget_error_without_chain(
                 f"evidence source read refused for {source!r}: {detail}"
-            ) from None
+            )
+        if read_failure is not None:
+            raise read_failure
         if bindings is not None:
             expected = bindings[source].lower()
             actual = _sha256_hex(raw)
@@ -1958,15 +2072,18 @@ def _load_evidence_index_for_sources(
                     f"evidence source {source!r} does not match sealed "
                     "evidence_hashes"
                 )
+        csv_failure: Optional[OnlyWhenBudgetError] = None
         try:
             text = decode_csv_bytes(raw)
             analysis = analyze_charges_csv_text(text)
         except OnlyWhenCsvError:
             # Amount-free: malformed CSV / unclosed quotes / duplicate headers
             # must not echo cell payloads that may name money tokens.
-            raise OnlyWhenBudgetError(
+            csv_failure = _budget_error_without_chain(
                 f"evidence source {source!r} refused: malformed or invalid CSV"
-            ) from None
+            )
+        if csv_failure is not None:
+            raise csv_failure
         # Dropped / unparsed rows (e.g. unsupported_amount_form) must not let a
         # partial CSV look like a complete month total. Amount-free: do not echo
         # warning payloads (they may name refused money tokens).
@@ -1974,6 +2091,7 @@ def _load_evidence_index_for_sources(
             raise OnlyWhenBudgetError(
                 f"evidence source {source!r} has dropped or unparsed charge rows"
             )
+        index_failure: Optional[OnlyWhenBudgetError] = None
         try:
             index = evidence_index_from_charge_rows(
                 analysis.rows, source_relpath=source
@@ -1981,9 +2099,11 @@ def _load_evidence_index_for_sources(
         except OnlyWhenFindingError:
             # Amount-free: Finding messages may name merchant / money tokens
             # (e.g. NUL merchant alias). Callers expect OnlyWhenBudgetError.
-            raise OnlyWhenBudgetError(
+            index_failure = _budget_error_without_chain(
                 f"evidence source {source!r} refused: invalid evidence rows"
-            ) from None
+            )
+        if index_failure is not None:
+            raise index_failure
         for row_id, citation in index.items():
             if row_id in merged and merged[row_id] != citation:
                 raise OnlyWhenBudgetError(
@@ -2261,6 +2381,10 @@ def _budget_snapshot_refusal_detail(
         if limit is not None:
             return f"source exceeds per-file byte_limit ({limit})"
         return "source exceeds per-file byte_limit"
+    if "hardlink" in lowered or "st_nlink" in lowered:
+        return f"refusing hardlinked inode alias for {relpath!r}"
+    if "symlink" in lowered or "symbolic link" in lowered:
+        return f"refusing symlink for {relpath!r}"
     # Workspace-relative label only — never echo snapshot abs path_label.
     return f"path refused for {relpath!r}"
 
@@ -2273,6 +2397,7 @@ def load_budget_document_nofollow(
 ) -> BudgetDocument:
     """Load a workspace-relative budget JSON via snapshot nofollow reads."""
     rel = _require_relpath(relpath, "relpath")
+    read_failure: Optional[OnlyWhenBudgetError] = None
     try:
         raw_bytes = read_workspace_relpath_bytes(
             workspace, rel, byte_limit=byte_limit
@@ -2281,7 +2406,11 @@ def load_budget_document_nofollow(
         detail = _budget_snapshot_refusal_detail(
             exc, relpath=rel, byte_limit=byte_limit
         )
-        raise OnlyWhenBudgetError(f"budget read refused: {detail}") from None
+        read_failure = _budget_error_without_chain(
+            f"budget read refused: {detail}"
+        )
+    if read_failure is not None:
+        raise read_failure
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -3031,13 +3160,25 @@ def rehearse_budget_patch_on_copy(
         )
 
     ws = resolve_workspace(workspace)
-    try:
-        assert_proposal_target_path_safe(ws, rehearsal, must_exist=True)
-        assert_proposal_target_path_safe(ws, before, must_exist=True)
-        assert_proposal_target_path_safe(ws, expected_after, must_exist=True)
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenBudgetError(f"path safety refused: {exc}") from exc
+    path_failure: Optional[OnlyWhenBudgetError] = None
+    for target_rel in (rehearsal, before, expected_after):
+        try:
+            assert_proposal_target_path_safe(
+                ws, target_rel, must_exist=True
+            )
+        except OnlyWhenSnapshotError as exc:
+            # Path-safe: keep hardlink/symlink keywords, never echo abs paths.
+            detail = _budget_snapshot_refusal_detail(
+                exc, relpath=target_rel, byte_limit=byte_limit
+            )
+            path_failure = _budget_error_without_chain(
+                f"path safety refused: {detail}"
+            )
+            break
+    if path_failure is not None:
+        raise path_failure
 
+    read_failure: Optional[OnlyWhenBudgetError] = None
     try:
         before_bytes = read_workspace_relpath_bytes(
             ws, before, byte_limit=byte_limit
@@ -3046,9 +3187,11 @@ def rehearse_budget_patch_on_copy(
         detail = _budget_snapshot_refusal_detail(
             exc, relpath=before, byte_limit=byte_limit
         )
-        raise OnlyWhenBudgetError(
+        read_failure = _budget_error_without_chain(
             f"rehearsal input refused: {detail}"
-        ) from None
+        )
+    if read_failure is not None:
+        raise read_failure
     before_digest = _sha256_hex(before_bytes)
 
     before_doc = load_budget_document_nofollow(
@@ -3088,6 +3231,7 @@ def rehearse_budget_patch_on_copy(
     _atomic_write_rehearsal_json(ws, out_payload, byte_limit=byte_limit)
 
     # Re-read before-file; must be unchanged.
+    reread_failure: Optional[OnlyWhenBudgetError] = None
     try:
         after_before_bytes = read_workspace_relpath_bytes(
             ws, before, byte_limit=byte_limit
@@ -3096,9 +3240,11 @@ def rehearse_budget_patch_on_copy(
         detail = _budget_snapshot_refusal_detail(
             exc, relpath=before, byte_limit=byte_limit
         )
-        raise OnlyWhenBudgetError(
+        reread_failure = _budget_error_without_chain(
             f"rehearsal input refused: {detail}"
-        ) from None
+        )
+    if reread_failure is not None:
+        raise reread_failure
     if after_before_bytes != before_bytes:
         raise OnlyWhenBudgetError(
             "real before-file changed during rehearsal (fail closed)"
@@ -3150,7 +3296,16 @@ def _seed_rehearsal_copy_from_before(
         assert_proposal_target_path_safe(ws, before_rel, must_exist=True)
         assert_proposal_target_path_safe(ws, rehearsal_rel, must_exist=False)
     except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenBudgetError(f"path safety refused: {exc}") from exc
+        detail = _budget_snapshot_refusal_detail(
+            exc, relpath=rehearsal_rel, byte_limit=byte_limit
+        )
+        seed_path_failure: Optional[OnlyWhenBudgetError] = (
+            _budget_error_without_chain(f"path safety refused: {detail}")
+        )
+    else:
+        seed_path_failure = None
+    if seed_path_failure is not None:
+        raise seed_path_failure
 
     source = load_budget_document_nofollow(
         ws, before_rel, byte_limit=byte_limit

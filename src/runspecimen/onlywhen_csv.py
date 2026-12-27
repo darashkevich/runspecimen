@@ -126,9 +126,11 @@ _MONTHLY_TOTAL_COLUMN_ALIASES = ("total_eur", "total")
 # Header-only / note-only files must not yield a confident €0 total.
 _CHARGES_REQUIRED_COLUMNS = frozenset({"date", "merchant_alias", "currency"})
 _MONTHLY_REQUIRED_COLUMNS = frozenset({"month", "currency"})
-# Cent / glued-ISO literals that must not appear in header diagnostics.
+# Cent / integer / glued-ISO literals that must not appear in header
+# diagnostics. Underscore counts as a boundary so ``invoice_999.00`` redacts;
+# spaced ISO+digits (``EUR 999``) are covered by the digit/ISO backstop below.
 _CSV_HEADER_MONEY_LITERAL = re.compile(
-    r"(?<![A-Za-z0-9_])(?:[A-Za-z]{3})?[+-]?\d+[.,]\d{2}(?:[A-Za-z]{3})?(?!\d)"
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]{3})?[+-]?\d+(?:[.,]\d{1,2})?(?:[A-Za-z]{3})?(?!\d)"
 )
 
 
@@ -147,8 +149,11 @@ def _csv_header_for_error(name: str) -> str:
     redacted = _CSV_HEADER_MONEY_LITERAL.sub("<amount>", name)
     if redacted != name:
         return redacted
-    # Defense in depth for glued ISO+digit without a decimal (``EUR999``).
-    if re.search(r"(?i)(?:[A-Z]{3}\d|\d[A-Z]{3})", name):
+    # Defense in depth: any digit or glued ISO+digit form may embed amounts
+    # (``EUR 999`` / ``invoiceEUR999`` / ``col_12``).
+    if re.search(r"\d", name) or re.search(
+        r"(?i)(?:[A-Z]{3}\d|\d[A-Z]{3})", name
+    ):
         return "<redacted>"
     return name
 

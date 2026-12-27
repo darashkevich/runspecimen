@@ -9679,6 +9679,35 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
         self.assertNotIn(r"\d+(?:[.,]\d+)*", pattern)
         self.assertIn(r"(?<=\d)", pattern)
 
+    def test_astra_run17_p2_letter_prefix_iso_with_digit_is_linear(self) -> None:
+        # PR #133 P2-04: ``EUR `` + ``A``*n + `` 1`` must stay near-linear in
+        # the shared letter-prefix ISO detector (budget labels import this).
+        import time
+
+        from runspecimen.onlywhen_findings import (
+            _alias_has_disallowed_currency_code_amount,
+        )
+
+        timings = []
+        for n in (512, 1024, 2048):
+            text = "EUR " + ("A" * n) + " 1"
+            with self.subTest(n=n):
+                t0 = time.perf_counter()
+                hit = _alias_has_disallowed_currency_code_amount(text)
+                elapsed = time.perf_counter() - t0
+                timings.append(elapsed)
+                self.assertFalse(hit)
+                self.assertLess(elapsed, 0.05)
+        self.assertLess(timings[1], max(0.02, timings[0] * 3.5))
+        self.assertLess(timings[2], max(0.03, timings[1] * 3.5))
+        # Money-verb letter-prefix still refuses.
+        self.assertTrue(
+            _alias_has_disallowed_currency_code_amount("paidusd999")
+        )
+        self.assertFalse(
+            _alias_has_disallowed_currency_code_amount("COIFFEUR 24")
+        )
+
     def test_astra_p2_digit_surrounded_iso_codes_match(self) -> None:
         # Codex Astra P2: ISO codes immediately surrounded by digits
         # (``12EUR34`` / ``12USD99``) must hit the shared detector. Ordinary

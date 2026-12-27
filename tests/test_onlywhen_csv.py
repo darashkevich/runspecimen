@@ -638,18 +638,30 @@ class OnlyWhenCsvCursorSourceQaDoNotShipTests(unittest.TestCase):
         self.assertNotIn("39.00", str(ctx_m.exception))
 
     def test_astra_run16_p3_rejected_header_redacts_amount(self) -> None:
-        # P3-03: unexpected headers carrying money literals must not echo them.
+        # P3-03 / run17 P3-02: unexpected headers carrying money literals
+        # (cent, underscore-separated, spaced ISO+integer) must not echo them.
         body = "\n".join(NOVEMBER.read_text(encoding="utf-8").splitlines()[1:])
-        text = (
-            "date,merchant_alias,category,amount_eur,currency,note,EUR999.00\n"
-            + body
-        )
-        with self.assertRaises(OnlyWhenCsvError) as ctx:
-            analyze_charges_csv_text(text)
-        err = str(ctx.exception)
-        self.assertRegex(err.lower(), r"unexpected header")
-        self.assertNotIn("EUR999.00", err)
-        self.assertNotIn("999.00", err)
+        for extra in (
+            "EUR999.00",
+            "invoice_999.00",
+            "EUR 999",
+            "invoice_EUR999.5",
+        ):
+            with self.subTest(header=extra):
+                text = (
+                    "date,merchant_alias,category,amount_eur,currency,note,"
+                    + extra
+                    + "\n"
+                    + body
+                )
+                with self.assertRaises(OnlyWhenCsvError) as ctx:
+                    analyze_charges_csv_text(text)
+                err = str(ctx.exception)
+                self.assertRegex(err.lower(), r"unexpected header")
+                self.assertNotIn("999.00", err)
+                self.assertNotIn("999.5", err)
+                self.assertNotIn("999", err)
+                self.assertNotIn("EUR999", err)
 
     def test_astra_run16_p3_header_only_missing_financial_columns_refused(
         self,

@@ -451,9 +451,17 @@ _ALIAS_CURRENCY_MONEY_LETTER_PREFIXES: frozenset[str] = frozenset(
 # while uniform-case ordinary words that merely end in ISO letters
 # (``COIFFEUR`` / ``CHEVRON`` / ``FLEUR`` / ``Coiffeur``) stay intact.
 # Mixed-case embeddings (``ShopEUR``) and short hosts (``xEUR``) refuse.
+# Matching is driven by the linear ISO-then-digit finder below; the combined
+# ``[A-Za-z]+ISO`` form is quadratic on long letter runs (``EUR``+``A``*n+`` 1``).
 _ALIAS_CURRENCY_LETTER_PREFIX_ISO_RE = re.compile(
     rf"(?P<money_prefix>[A-Za-z]+)(?P<prefix_iso>{_ALIAS_CURRENCY_CODES_ALT})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d",
+    re.IGNORECASE,
+)
+# Linear driver for letter-prefix detection: locate ISO + optional sep + digit,
+# then walk back over the alphabetic host. Avoids ``[A-Za-z]+`` backtracking.
+_ALIAS_CURRENCY_ISO_THEN_DIGIT_RE = re.compile(
+    rf"(?P<prefix_iso>{_ALIAS_CURRENCY_CODES_ALT}){_ALIAS_CURRENCY_ANY_SEP}\d",
     re.IGNORECASE,
 )
 # Optional label/preposition between a digit amount and a bare ISO code.
@@ -8886,11 +8894,17 @@ def _alias_letter_prefix_iso_is_money(prefix: str, iso: str) -> bool:
 
 def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
     """True when *text* embeds a digit↔ISO money surface (not ordinary words)."""
-    for match in _ALIAS_CURRENCY_LETTER_PREFIX_ISO_RE.finditer(text):
-        if _alias_letter_prefix_iso_is_money(
-            match.group("money_prefix"), match.group("prefix_iso")
-        ):
-            return True
+    # Linear letter-prefix path: ISO-then-digit + walk back (not ``[A-Za-z]+``).
+    for match in _ALIAS_CURRENCY_ISO_THEN_DIGIT_RE.finditer(text):
+        iso_start = match.start("prefix_iso")
+        prefix_start = iso_start
+        while prefix_start > 0 and text[prefix_start - 1].isalpha():
+            prefix_start -= 1
+        if prefix_start < iso_start:
+            if _alias_letter_prefix_iso_is_money(
+                text[prefix_start:iso_start], match.group("prefix_iso")
+            ):
+                return True
     for match in _ALIAS_CURRENCY_CODE_AMOUNT_RE.finditer(text):
         iso = match.group("iso_code")
         suffix = match.group("iso_suffix")
