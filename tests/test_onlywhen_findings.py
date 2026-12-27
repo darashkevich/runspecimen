@@ -2418,22 +2418,31 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 title="Total EUR 99",
                 step_label="Row 1",
             )
-        _assert_claim_or_binder_refuse(self, title_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, title_ctx.exception, "title is not an allowed finding template"
+        )
 
         with self.assertRaises(OnlyWhenFindingError) as expr_ctx:
             self._amountless_note(
                 finding_id="finding-amountless-expr",
                 expression="99.00 claimed",
             )
-        _assert_claim_or_binder_refuse(self, expr_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self,
+            expr_ctx.exception,
+            "calculation.expression is not an allowed finding template",
+        )
 
+        # Matching cite money still refuses: free-text title is not a template.
+        # Expression must be renderer-valid so the refuse is title-specific.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._amountless_note(
                 finding_id="finding-amountless-ok",
                 title="Cited row EUR 12.00",
-                expression="observation of 12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
 
 
     def test_p3a_comma_decimal_money_figures(self) -> None:
@@ -2444,7 +2453,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-eur-comma",
                 title="Total EUR 99,50",
             )
-        _assert_claim_or_binder_refuse(self, eur_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, eur_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, eur_ctx.exception, "99.50", "99,50")
 
         # Bare Total 99,00 must be seen (and refuse vs cite 12.00).
@@ -2453,7 +2464,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-bare-comma",
                 title="Total 99,00",
             )
-        _assert_claim_or_binder_refuse(self, bare_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, bare_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, bare_ctx.exception, "99.00", "99,00")
 
         # 99,00 EUR must bind to 99.00, not a '00 EUR' suffix grab.
@@ -2462,17 +2475,20 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3a-post-comma",
                 title="Due 99,00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, post_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, post_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, post_ctx.exception, "99.00", "99,00")
 
-        # Matching comma-decimal prose against the cited amount is allowed.
+        # Matching cite money still refuses: free-text title is not a template.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._amountless_note(
                 finding_id="finding-p3a-ok",
                 title="Cited row EUR 12,00",
-                expression="observation of 12,00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
 
 
     def test_p3b_grouped_thousands_money_figures(self) -> None:
@@ -2483,7 +2499,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-space",
                 title="Total 1 234.00",
             )
-        _assert_claim_or_binder_refuse(self, space_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, space_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, space_ctx.exception, "1234.00", "1 234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as nbsp_ctx:
@@ -2491,7 +2509,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-nbsp",
                 title="Total 1\u00a0234.00",
             )
-        _assert_claim_or_binder_refuse(self, nbsp_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, nbsp_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, nbsp_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as thin_ctx:
@@ -2499,7 +2519,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-thin",
                 title="Total 1\u2009234.00",
             )
-        _assert_claim_or_binder_refuse(self, thin_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, thin_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, thin_ctx.exception, "1234.00")
 
         with self.assertRaises(OnlyWhenFindingError) as apos_ctx:
@@ -2507,7 +2529,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-apos",
                 title="Total 1'234.00",
             )
-        _assert_claim_or_binder_refuse(self, apos_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, apos_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, apos_ctx.exception, "1234.00")
 
         # Ambiguous currency-adjacent form fails closed (no suffix match).
@@ -2516,7 +2540,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-p3b-ambiguous",
                 title="Total EUR 1,234",
             )
-        _assert_claim_or_binder_refuse(self, amb_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, amb_ctx.exception, "title is not an allowed finding template"
+        )
 
         big = EvidenceCitation(
             row_id="charge-big",
@@ -2526,14 +2552,16 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
             date="2026-11-01",
             source_relpath=self.source,
         )
+        # Matching grouped amount still refuses: free-text title is not a template.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._amountless_note(
                 finding_id="finding-p3b-ok",
                 title="Total 1 234.00",
-                expression="EU form 1.234,00",
                 evidence=(big,),
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
 
 
     def test_p3c_dates_versions_ids_are_not_money(self) -> None:
@@ -2572,7 +2600,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 cite=self.cite,
                 title="Also mentions EUR 99,50",
             )
-        _assert_claim_or_binder_refuse(self, amt_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, amt_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, amt_ctx.exception, "99.50", "99,50")
 
         with self.assertRaises(OnlyWhenFindingError) as est_ctx:
@@ -2581,26 +2611,31 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 certainty=CERTAINTY_ESTIMATE,
                 title="Estimate EUR 99",
             )
-        _assert_claim_or_binder_refuse(self, est_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, est_ctx.exception, "title is not an allowed finding template"
+        )
 
+        # Matching amount/expression still refuses: free-text title is not a template.
         with self.assertRaises(OnlyWhenFindingError) as ok_amt_ctx:
             self._single_amount_finding(
                 finding_id="finding-p3d-amount-ok",
                 amount=Decimal("12.00"),
                 cite=self.cite,
                 title="Total EUR 12,00",
-                expression="€12.00 = €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ok_amt_ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ok_amt_ctx.exception, "title is not an allowed finding template"
+        )
 
         with self.assertRaises(OnlyWhenFindingError) as ok_est_ctx:
             self._amountless_note(
                 finding_id="finding-p3d-estimate-ok",
                 certainty=CERTAINTY_ESTIMATE,
                 title="Estimate EUR 12.00",
-                expression="about 12,00",
             )
-        _assert_claim_or_binder_refuse(self, ok_est_ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ok_est_ctx.exception, "title is not an allowed finding template"
+        )
 
         ok_amount = self._single_amount_finding(
             finding_id="finding-p3d-amount-template-ok",
@@ -2688,7 +2723,9 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-umm-title-smuggle",
                 title="Likely total EUR 999.00",
             )
-        _assert_claim_or_binder_refuse(self, title_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, title_ctx.exception, "title is not an allowed finding template"
+        )
         _assert_exc_amount_free(self, title_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as summary_ctx:
@@ -2704,7 +2741,11 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-umm-expr-smuggle",
                 expression="uncertain match claims 999.00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, expr_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self,
+            expr_ctx.exception,
+            "calculation.expression is not an allowed finding template",
+        )
         _assert_exc_amount_free(self, expr_ctx.exception, "999.00")
 
         with self.assertRaises(OnlyWhenFindingError) as label_ctx:
@@ -2720,7 +2761,8 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
         _assert_claim_or_binder_refuse(self, label_ctx.exception, 'is not an allowed finding label')
         _assert_exc_amount_free(self, label_ctx.exception, "999.00")
 
-        # Hedging without mismatched figures is allowed.
+        # Hedging without mismatched figures still refuses free-text titles.
+        # Keep renderer-valid expression/summary so the refuse is title-specific.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._uncertain_amount_finding(
                 finding_id="finding-umm-hedge-ok",
@@ -2728,9 +2770,10 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 summary=render_finding_summary(
                     SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, (self.cite,)
                 ),
-                expression="uncertain match -> 12.00 EUR",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
 
         ok = self._uncertain_amount_finding(finding_id="finding-umm-template-ok")
         serialize_finding(ok)
@@ -2781,22 +2824,28 @@ class OnlyWhenFindingCodexDoNotShipRegressionTests(unittest.TestCase):
                 finding_id="finding-prose-usd-on-eur",
                 title="Paid USD 12.00",
             )
-        _assert_claim_or_binder_refuse(self, usd_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, usd_ctx.exception, "title is not an allowed finding template"
+        )
 
         with self.assertRaises(OnlyWhenFindingError) as dollar_ctx:
             self._amountless_note(
                 finding_id="finding-prose-dollar-on-eur",
                 title="Paid $12.00",
             )
-        _assert_claim_or_binder_refuse(self, dollar_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, dollar_ctx.exception, "title is not an allowed finding template"
+        )
 
+        # Matching EUR prose still refuses: free-text title is not a template.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._amountless_note(
                 finding_id="finding-prose-eur-ok",
                 title="Paid EUR 12.00",
-                expression="observation of €12.00",
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
 
 
     def test_p3_2_bare_grouped_integers_are_money(self) -> None:
@@ -3226,7 +3275,7 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
             amount=None,
             evidence=(cite,),
             calculation=CalculationTrace(
-                expression="observation note",
+                expression=render_finding_expression((cite,), amount=None),
                 result_amount=None,
                 result_currency="EUR",
                 steps=(
@@ -3262,7 +3311,9 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                         finding_id="finding-sep-signed",
                         title=title,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'is not an allowed finding template')
+                _assert_claim_or_binder_refuse(
+                    self, ctx.exception, "title is not an allowed finding template"
+                )
 
         # Bare word-glued id is not extracted as money; digit allowlist refuses.
         self.assertEqual(_money_figures_in_text("charge-99.00"), [])
@@ -3271,7 +3322,9 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                 finding_id="finding-charge-id-ok",
                 title="charge-99.00",
             )
-        _assert_claim_or_binder_refuse(self, id_ctx.exception, 'is not an allowed finding template')
+        _assert_claim_or_binder_refuse(
+            self, id_ctx.exception, "title is not an allowed finding template"
+        )
 
     def test_p2_separator_sign_punctuation_property(self) -> None:
         """Every ASCII punct p × sign s: s+p+marker and marker+p+s refuse."""
