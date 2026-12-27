@@ -12253,9 +12253,16 @@ class OnlyWhenCodexAstraRun18FindingsTests(unittest.TestCase):
             "Acme – all charges were refunded",
             "Acme [all charges were refunded]",
             "Acme {all charges were refunded}",
+            # Left-glued separator + trailing whitespace is still a clause,
+            # not a glued compound (``t-mobile`` / ``A/B``).
+            "Acme/ all charges were refunded",
+            "Acme- all charges were refunded",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
+        for ok_alias in ("www.t-mobile.com", "7-Eleven"):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
 
     def test_p2_7_unsupported_transaction_dates_refused(self) -> None:
         """P2-7: payment was (made) on mismatched dates refuse."""

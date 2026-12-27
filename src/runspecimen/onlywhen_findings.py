@@ -9856,14 +9856,18 @@ def _alias_has_disallowed_colon_clause(text: str) -> bool:
             continue
         boundary = match.start()
         intro = match.group(0)[0]
+        # Glued compounds require alnum immediately on BOTH sides of the
+        # separator character itself (``t-mobile`` / ``A/B``). Do not use
+        # ``match.end()`` here — the pattern consumes trailing whitespace, so
+        # ``Acme/ all…`` / ``Acme- all…`` would falsely look glued.
         if (
             boundary > 0
             and text[boundary - 1].isalnum()
             and intro in _ALIAS_CLAUSE_GLUED_INTRODUCERS
+            and boundary + 1 < len(text)
+            and text[boundary + 1].isalnum()
         ):
-            # Hyphen/slash glued between alnum tokens — not a clause separator.
-            if after < len(text) and text[after].isalnum():
-                continue
+            continue
         if _alias_clause_is_financial_sentence(text[after:]):
             return True
     return False
