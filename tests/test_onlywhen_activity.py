@@ -1992,6 +1992,9 @@ class OnlyWhenActivityAstraRun18Tests(_OnlyWhenActivityWorkspace):
         self.assertFalse(probe.is_locked_by_other())
 
     def test_p3_1_bare_verified_transition_requires_seal(self) -> None:
+        import dataclasses
+
+        # Residual P3: boolean / invented seal must not forge verified.
         with self.assertRaises(OnlyWhenActivityError) as ctx:
             ActivityTransition(
                 schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
@@ -2003,6 +2006,60 @@ class OnlyWhenActivityAstraRun18Tests(_OnlyWhenActivityWorkspace):
                 contract_version=1,
             )
         self.assertIn("seal", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenActivityError) as bool_ctx:
+            ActivityTransition(
+                schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+                proposal_id="prop-budget-subs-limit",
+                from_state=ACTIVITY_STATE_EXECUTED,
+                to_state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                needs_reconciliation=False,
+                contract_version=1,
+                _sealed_verified=True,  # type: ignore[arg-type]
+            )
+        self.assertIn("seal", str(bool_ctx.exception).lower())
+        with self.assertRaises(OnlyWhenActivityError) as fake_ctx:
+            ActivityTransition(
+                schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+                proposal_id="prop-budget-subs-limit",
+                from_state=ACTIVITY_STATE_EXECUTED,
+                to_state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                needs_reconciliation=False,
+                contract_version=1,
+                _sealed_verified=object(),
+            )
+        self.assertIn("seal", str(fake_ctx.exception).lower())
+
+        unsealed = ActivityTransition(
+            schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+            proposal_id="prop-budget-subs-limit",
+            from_state=ACTIVITY_STATE_EXECUTING,
+            to_state=ACTIVITY_STATE_EXECUTED,
+            verified=False,
+            needs_reconciliation=False,
+            contract_version=1,
+        )
+        self.assertFalse(unsealed.to_dict()["marks_activity_verified"])
+        with self.assertRaises(OnlyWhenActivityError) as replace_bool_ctx:
+            dataclasses.replace(
+                unsealed,
+                from_state=ACTIVITY_STATE_EXECUTED,
+                to_state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                _sealed_verified=True,  # type: ignore[arg-type]
+            )
+        self.assertIn("seal", str(replace_bool_ctx.exception).lower())
+        with self.assertRaises(OnlyWhenActivityError) as replace_fake_ctx:
+            dataclasses.replace(
+                unsealed,
+                from_state=ACTIVITY_STATE_EXECUTED,
+                to_state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                _sealed_verified=object(),
+            )
+        self.assertIn("seal", str(replace_fake_ctx.exception).lower())
+
         # Sealed views can still serialize a verified transition.
         proposal, binding = self._prepare_approve_and_promote()
         sealed = verify_and_seal_budget_activity(
@@ -2023,6 +2080,18 @@ class OnlyWhenActivityAstraRun18Tests(_OnlyWhenActivityWorkspace):
         )
         rec = transition_record(executed, sealed)
         self.assertTrue(rec.to_dict()["marks_activity_verified"])
+        # Seal metadata is bound to transition identity: a live-minted seal
+        # cannot re-bind onto a different proposal_id via replace.
+        with self.assertRaises(OnlyWhenActivityError) as borrow_ctx:
+            dataclasses.replace(
+                unsealed,
+                proposal_id="forged-other-proposal",
+                from_state=ACTIVITY_STATE_EXECUTED,
+                to_state=ACTIVITY_STATE_VERIFIED,
+                verified=True,
+                _sealed_verified=rec._sealed_verified,
+            )
+        self.assertIn("seal", str(borrow_ctx.exception).lower())
 
     def test_p3_2_promotion_recovery_from_outcome_unknown(self) -> None:
         assert_activity_transition_allowed(

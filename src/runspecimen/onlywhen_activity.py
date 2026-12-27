@@ -26,7 +26,7 @@ so Decimal money and proposal literals cannot re-echo via ``__cause__``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace as dataclass_replace
+from dataclasses import dataclass, field, replace as dataclass_replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Optional, Tuple, Union
 
@@ -191,9 +191,94 @@ class OnlyWhenActivityError(RunSpecimenError):
     """Activity state machine / Outcome Check refused (fail closed)."""
 
 
+def _install_activity_transition_seal_auth() -> Tuple[
+    Any,
+    Any,
+]:
+    """Mint/verify unforgeable verified-transition seals (Astra residual P3).
+
+    Auth metadata lives in a per-process closure registry keyed by seal
+    identity. A plain ``True`` boolean, ``dataclasses.replace(...,
+    _sealed_verified=True)``, or an invented seal instance cannot make
+    ``marks_activity_verified=True`` — only ``transition_record`` after a
+    live Outcome Check seal re-validation can mint a matching token
+    (mirrors ``ActivityView`` / ``_outcome_seal`` gating).
+    """
+    import weakref
+
+    # proposal_id, from_state, to_state, contract_version
+    SealMeta = Tuple[str, str, str, int]
+    seal_registry: "weakref.WeakKeyDictionary[object, SealMeta]" = (
+        weakref.WeakKeyDictionary()
+    )
+
+    class _VerifiedTransitionSeal:
+        __slots__ = ("__weakref__",)
+
+    def mint_verified_transition_seal(
+        *,
+        proposal_id: str,
+        from_state: str,
+        to_state: str,
+        contract_version: int,
+    ) -> object:
+        seal = _VerifiedTransitionSeal()
+        seal_registry[seal] = (
+            proposal_id,
+            from_state,
+            to_state,
+            contract_version,
+        )
+        return seal
+
+    def verified_transition_seal_matches(
+        seal: object,
+        *,
+        proposal_id: str,
+        from_state: str,
+        to_state: str,
+        contract_version: int,
+    ) -> bool:
+        if seal is None or not isinstance(seal, _VerifiedTransitionSeal):
+            return False
+        try:
+            meta = seal_registry.get(seal)
+        except TypeError:
+            return False
+        if meta is None:
+            return False
+        (
+            sealed_proposal_id,
+            sealed_from,
+            sealed_to,
+            sealed_contract_version,
+        ) = meta
+        return (
+            sealed_proposal_id == proposal_id
+            and sealed_from == from_state
+            and sealed_to == to_state
+            and sealed_contract_version == contract_version
+        )
+
+    return mint_verified_transition_seal, verified_transition_seal_matches
+
+
+(
+    _mint_verified_transition_seal,
+    _verified_transition_seal_matches,
+) = _install_activity_transition_seal_auth()
+
+
 @dataclass(frozen=True)
 class ActivityTransition:
-    """Record of one Activity state change (UI / tests; not authority)."""
+    """Record of one Activity state change (UI / tests; not authority).
+
+    ``to_state=verified`` / ``marks_activity_verified`` is sealed: construction
+    and ``dataclasses.replace`` require a module-private seal token minted
+    only by ``transition_record`` after a live Outcome Check re-validation.
+    A boolean ``_sealed_verified=True`` (or inventing a seal instance) cannot
+    forge a verified transition.
+    """
 
     schema_version: int
     proposal_id: str
@@ -202,15 +287,18 @@ class ActivityTransition:
     verified: bool
     needs_reconciliation: bool
     contract_version: int
-    # Private: only transition_record may set this after seal re-validation.
-    _sealed_verified: bool = False
+    # Private: only transition_record may mint this after live seal check.
+    _sealed_verified: Optional[object] = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # Refuse inconsistent claims and illegal jumps at construction time
         # (Astra P3): serialization must not emit forbidden transitions or
         # verified/outcome_unknown flag combinations ActivityView rejects.
         # Verified claims also require a live Outcome Check seal proof so bare
-        # construction cannot emit marks_activity_verified without a seal.
+        # construction / dataclasses.replace cannot emit
+        # marks_activity_verified without a registry-backed seal token.
         if self.from_state not in ACTIVITY_STATES:
             raise OnlyWhenActivityError(f"unknown from_state: {self.from_state!r}")
         if self.to_state not in ACTIVITY_STATES:
@@ -219,8 +307,7 @@ class ActivityTransition:
             raise OnlyWhenActivityError("verified must be a bool")
         if not isinstance(self.needs_reconciliation, bool):
             raise OnlyWhenActivityError("needs_reconciliation must be a bool")
-        if not isinstance(self._sealed_verified, bool):
-            raise OnlyWhenActivityError("_sealed_verified must be a bool")
+        seal = self._sealed_verified
         if self.to_state == ACTIVITY_STATE_VERIFIED:
             if not self.verified:
                 raise OnlyWhenActivityError(
@@ -230,7 +317,13 @@ class ActivityTransition:
                 raise OnlyWhenActivityError(
                     "verified transition must not set needs_reconciliation"
                 )
-            if not self._sealed_verified:
+            if not _verified_transition_seal_matches(
+                seal,
+                proposal_id=self.proposal_id,
+                from_state=self.from_state,
+                to_state=self.to_state,
+                contract_version=self.contract_version,
+            ):
                 raise OnlyWhenActivityError(
                     "verified transition requires a sealed live Outcome Check"
                 )
@@ -238,7 +331,7 @@ class ActivityTransition:
             raise OnlyWhenActivityError(
                 f"transition to {self.to_state!r} must not set verified=True"
             )
-        elif self._sealed_verified:
+        elif seal is not None:
             raise OnlyWhenActivityError(
                 "non-verified transition must not carry a sealed verified claim"
             )
@@ -252,6 +345,13 @@ class ActivityTransition:
         assert_activity_transition_allowed(self.from_state, self.to_state)
 
     def to_dict(self) -> dict:
+        sealed = _verified_transition_seal_matches(
+            self._sealed_verified,
+            proposal_id=self.proposal_id,
+            from_state=self.from_state,
+            to_state=self.to_state,
+            contract_version=self.contract_version,
+        )
         return {
             "schema_kind": SCHEMA_KIND_ACTIVITY_TRANSITION,
             "schema_version": self.schema_version,
@@ -264,7 +364,7 @@ class ActivityTransition:
             "marks_activity_verified": bool(
                 self.to_state == ACTIVITY_STATE_VERIFIED
                 and self.verified
-                and self._sealed_verified
+                and sealed
             ),
         }
 
@@ -521,15 +621,23 @@ def transition_record(
                 previous, nxt, field="run_id", casefold=False
             )
         from_state = previous.state
-    sealed_verified = False
+    sealed_verified: Optional[object] = None
     if nxt.state == ACTIVITY_STATE_VERIFIED:
         # Public transition serialization may claim verified only when the
         # next view still carries a live Outcome Check seal (Astra P3).
+        # Mint an unforgeable transition seal so direct construction /
+        # dataclasses.replace cannot set marks_activity_verified with a
+        # plain boolean (residual P3).
         if not activity_state_is_verified(nxt):
             raise OnlyWhenActivityError(
                 "verified transition requires a sealed live Outcome Check"
             )
-        sealed_verified = True
+        sealed_verified = _mint_verified_transition_seal(
+            proposal_id=nxt.proposal_id,
+            from_state=from_state,
+            to_state=nxt.state,
+            contract_version=nxt.contract_version,
+        )
     # ActivityTransition.__post_init__ re-checks the legal jump + flag invariants.
     return ActivityTransition(
         schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
