@@ -447,31 +447,29 @@ _ALIAS_CURRENCY_MONEY_LETTER_PREFIXES: frozenset[str] = frozenset(
         "refunded",
     }
 )
-# Casefolded ordinary merchant words that merely end in ISO letters.
-# ``COIFFEUR 24`` must not be read as ``…EUR 24`` (P3-6) while fabricated
-# embeddings like ``SHOPEUR 12`` / ``xEUR 30`` still refuse.
-_ALIAS_ISO_EMBEDDED_ORDINARY_WORDS: frozenset[str] = frozenset(
-    {
-        "coiffeur",
-    }
-)
-# Letter-run + ISO + sep + digit. Filtered so money prefixes and
-# uppercase-ISO embeddings refuse, while allowlisted ordinary words
-# (``COIFFEUR``) and lowercase natural endings (``Coiffeur``) stay intact.
+# Letter-run + ISO + sep + digit. Filtered so money-verb prefixes refuse
+# while uniform-case ordinary words that merely end in ISO letters
+# (``COIFFEUR`` / ``CHEVRON`` / ``FLEUR`` / ``Coiffeur``) stay intact.
+# Mixed-case embeddings (``ShopEUR``) and short hosts (``xEUR``) refuse.
 _ALIAS_CURRENCY_LETTER_PREFIX_ISO_RE = re.compile(
     rf"(?P<money_prefix>[A-Za-z]+)(?P<prefix_iso>{_ALIAS_CURRENCY_CODES_ALT})"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d",
     re.IGNORECASE,
 )
-# Optional preposition between a digit amount and a bare ISO code.
-_ALIAS_CURRENCY_AMOUNT_PREP_ALT = r"(?:in|of|as)"
+# Optional label/preposition between a digit amount and a bare ISO code.
+# Covers ``999 in USD``, ``999 of EUR``, ``999 (currency USD)``, ``999 using USD``.
+_ALIAS_CURRENCY_AMOUNT_PREP_ALT = (
+    r"(?:in|of|as|using|with|via|for|currency|currencies|code|codes|"
+    r"iso|denomination|denominated|priced|quoted)"
+)
 _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf"(?:"
     # Word-boundary ISO before a digit (``USD 12`` / ``PAID USD12`` after space).
     rf"(?<![a-zA-Z0-9]){_ALIAS_CURRENCY_CODES_ALT}"
     rf"{_ALIAS_CURRENCY_ANY_SEP}\d|"
     # Bare ISO after digits (no trailing letters). Keeps ``USD Cafe`` intact.
-    # Also ``999 in USD`` / ``999 of EUR`` via one intervening preposition.
+    # Also ``999 in USD`` / ``999 of EUR`` / ``999 (currency USD)`` via one
+    # intervening label/preposition.
     # Linear-time: lookbehind + at most one ``[.,]\d{1,2}`` fractional group.
     rf"(?<=\d)(?:[.,]\d{{1,2}})?(?:{_ALIAS_CURRENCY_ANY_SEP}|[^A-Za-z0-9]+"
     rf"{_ALIAS_CURRENCY_AMOUNT_PREP_ALT}[^A-Za-z0-9]+)"
@@ -1505,6 +1503,8 @@ _PROSE_EQ_GAP_PHRASES = frozenset(
         "added up to",
         "adding up to",
         "sums to",
+        "summed to",
+        "summing to",
         "totals",
         "total",
         "totalled",
@@ -1513,6 +1513,7 @@ _PROSE_EQ_GAP_PHRASES = frozenset(
         "totaling",
         "results in",
         "amounts to",
+        "amounted to",
         "amounting to",
         "works out to",
         "worked out to",
@@ -1563,6 +1564,8 @@ _PROSE_EQ_LEMMA_TOKENS = frozenset(
         "adding",
         "sum",
         "sums",
+        "summed",
+        "summing",
         "total",
         "totals",
         "totalled",
@@ -1573,11 +1576,14 @@ _PROSE_EQ_LEMMA_TOKENS = frozenset(
         "results",
         "amount",
         "amounts",
+        "amounted",
         "amounting",
         "work",
         "works",
         "worked",
         "working",
+        "was",
+        "were",
         "leave",
         "leaves",
         "left",
@@ -1747,28 +1753,21 @@ _PROSE_COUNT_NOUNS = frozenset(
         # Cited-rows / statement-row count templates.
         "row",
         "rows",
+        "entry",
+        "entries",
+        "debit",
+        "debits",
+        "bill",
+        "bills",
+        "invoice",
+        "invoices",
     }
 )
-# Optional glue words between a count digit and its count noun
-# (``13 cited statement rows`` / ``100 monthly charges``).
-_COUNT_NOUN_GLUE_WORDS = frozenset(
-    {
-        "cited",
-        "statement",
-        "observed",
-        "estimated",
-        "total",
-        # Period / cadence modifiers (Codex Astra P2-3).
-        "monthly",
-        "annual",
-        "yearly",
-        "weekly",
-        "daily",
-        "quarterly",
-        "recurring",
-        "hourly",
-    }
-)
+# Max ordinary alphabetic / hyphenated modifiers between a count digit and
+# its count noun (``100 successful charges`` / ``13 cited statement rows`` /
+# ``100 semi-annual charges``). Not an adjective allowlist — any ordinary
+# letter word (or hyphenated compound) counts as one modifier.
+_COUNT_NOUN_MODIFIER_MAX = 2
 # D1(c)/E5: money–money safe connectors (optional articles). ``and`` is
 # list-only; ``per``/``then`` removed (E5). ``from``/``to`` need same-merchant
 # evidence for both amounts (E5). ``across`` stays for count-template prose.
@@ -2164,17 +2163,27 @@ _PROSE_CHARGE_COUNT_NOUNS = frozenset(
         "services",
         "row",
         "rows",
+        "entry",
+        "entries",
+        "debit",
+        "debits",
+        "bill",
+        "bills",
+        "invoice",
+        "invoices",
     }
 )
 # Trailing/leading dangling arithmetic markers (P3-1).
 # Verbal ``less`` / ``plus`` / ``minus`` require a non-letter boundary so
 # merchant names like ``Payless`` / ``Wireless`` are not false-positive ops.
-# Standalone ``+`` requires a non-alnum boundary so ``Disney+`` / ``Paramount+``
-# are not treated as dangling operators.
+# Standalone ``+`` requires a non-letter/digit boundary so ``Disney+`` /
+# ``Paramount+`` / ``Café+`` (Unicode letter before ``+``) are intact.
+# Titlecase trailing ``Plus`` as a brand token is handled in the digitless
+# dangling carve-out (``Disney Plus`` / ``Paramount Plus``).
 _PROSE_DANGLING_OP_RE = re.compile(
     r"(?:^|(?<=\s))(?:\+|plus|minus|less)(?:\s*$|\s+)|"
-    r"(?<![A-Za-z0-9])\+\s*$|(?<![A-Za-z])(?:plus|minus|less)\s*$",
-    re.IGNORECASE,
+    r"(?<!\w)\+\s*$|(?<![A-Za-z])(?:plus|minus|less)\s*$",
+    re.IGNORECASE | re.UNICODE,
 )
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
@@ -2211,8 +2220,11 @@ _PROSE_EQ_LETTER_STEMS = frozenset(
         "coming",
         "amount",
         "amounts",
+        "amounted",
         "amounting",
         "sums",
+        "summed",
+        "summing",
         "leave",
         "leaves",
         "left",
@@ -2226,11 +2238,14 @@ _PROSE_EQ_LETTER_STEMS = frozenset(
         "works",
         "worksout",
         "sumto",
+        "summedto",
+        "summingto",
         "addsup",
         "addsupto",
         "comesto",
         "cameto",
         "amountsto",
+        "amountedto",
         "amountingto",
         "resultsin",
         "equalto",
@@ -3724,6 +3739,7 @@ def _backstop_collect_blanked_spans(
     covered: Sequence[tuple[int, int]],
     allowed_ids: AbstractSet[str],
     merchant_spans: Sequence[tuple[int, int]] = (),
+    evidence_dates: AbstractSet[str] = frozenset(),
 ) -> list[tuple[int, int]]:
     """Spans blanked by the digit allowlist (money / ids / dates / merchants)."""
     spans: list[tuple[int, int]] = list(covered)
@@ -3749,6 +3765,12 @@ def _backstop_collect_blanked_spans(
             continue
         if not _backstop_date_has_clean_follow(text, match.end()):
             continue
+        # Asserted transaction dates are not inert identifiers: only blank
+        # them when they match a cited evidence date (P2-7). Otherwise leave
+        # the digits for residual refusal.
+        if _prose_date_has_assertion_cue(text, match.start()):
+            if match.group(0) not in evidence_dates:
+                continue
         spans.append((match.start(), match.end()))
     spans.sort()
     return spans
@@ -3787,30 +3809,65 @@ def _next_letter_word(text: str, start: int) -> Optional[str]:
     return text[i:j].casefold()
 
 
-def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
-    """Return the count noun after ``end``, allowing template glue words.
+def _next_count_phrase_word(text: str, start: int) -> Optional[tuple[str, int]]:
+    """Next alphabetic / hyphenated word after only whitespace from ``start``.
 
-    Allows ``13 charges`` and ``100 observed charges`` / ``13 cited statement
-    rows`` (bounded glue from ``_COUNT_NOUN_GLUE_WORDS`` before the noun).
+    Count phrases are whitespace-separated (``100 successful charges``).
+    Punctuation / digits break the phrase so clause text after a merchant
+    number (``COIFFEUR 24, but the merchant…``) cannot bind as a count claim.
+    Hyphenated modifiers (``semi-annual``) count as one word. Separator scans
+    are capped so dense digit fields stay near-linear.
+    """
+    n = len(text)
+    i = start
+    while i < n and text[i].isspace():
+        if i - start >= _PROSE_NEXT_WORD_SEP_CAP:
+            return None
+        i += 1
+    if i >= n:
+        return None
+    if text[i].isdigit() or not text[i].isalpha():
+        return None
+    j = i
+    while j < n:
+        if text[j].isalpha():
+            j += 1
+            continue
+        # Single hyphen inside a compound modifier (``semi-annual``).
+        if text[j] == "-" and j + 1 < n and text[j + 1].isalpha():
+            j += 1
+            continue
+        break
+    if j == i:
+        return None
+    return text[i:j].casefold(), j
+
+
+def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
+    """Return the count noun after ``end``, allowing 1–2 ordinary modifiers.
+
+    Recognizes ``13 charges``, ``100 successful charges``, ``13 cited statement
+    rows``, and hyphenated modifiers (``100 semi-annual charges``). Any ordinary
+    alphabetic / hyphenated word may intervene (not an adjective allowlist);
+    at most ``_COUNT_NOUN_MODIFIER_MAX`` modifiers are consumed before the noun.
+    Only whitespace may separate phrase words, so digit-bearing merchants
+    (``3M``, ``7-Eleven``, ``Coiffeur 24``) and clause text after a trailing
+    merchant number stay unbound.
     """
     pos = end
-    for _ in range(1 + len(_COUNT_NOUN_GLUE_WORDS)):
-        word = _next_letter_word(text, pos)
-        if word is None:
+    for _ in range(1 + _COUNT_NOUN_MODIFIER_MAX):
+        nxt = _next_count_phrase_word(text, pos)
+        if nxt is None:
             return None
-        match = _LETTER_WORD_RE.search(text, pos)
-        if match is None:
-            return None
+        word, word_end = nxt
         if word in _PROSE_COUNT_NOUNS:
             return word
-        if word not in _COUNT_NOUN_GLUE_WORDS:
-            return None
-        pos = match.end()
+        pos = word_end
     return None
 
 
 def _followed_by_count_noun(text: str, end: int) -> bool:
-    """True when a count noun follows ``end``, with optional template glue."""
+    """True when a count noun follows ``end``, with optional ordinary modifiers."""
     return _bound_count_noun_after(text, end) is not None
 
 
@@ -3836,10 +3893,11 @@ def _backstop_small_integer_allowed(
 
     A1: when the field contains any money figure or equation span, a bare
     1–3 digit integer outside those equation spans is admitted only when
-    followed by an allowlisted count noun (optional template glue words
-    allowed). Digits inside a validated equation span are already checked
-    by the equation pass. Fields with neither money nor equations keep the
-    prior letter-word separation behaviour for 1–2 digit runs only.
+    followed by an allowlisted count noun (optional 1–2 ordinary alphabetic
+    / hyphenated modifiers allowed). Digits inside a validated equation span
+    are already checked by the equation pass. Fields with neither money nor
+    equations keep the prior letter-word separation behaviour for 1–2 digit
+    runs only.
     """
     run = original[start:end]
     if not (1 <= len(run) <= 3):
@@ -3914,11 +3972,36 @@ def _backstop_small_integer_allowed(
     return True
 
 
+# Soft adverbs that may sit between a total-claim equality word and the
+# residual short total (``November total is now 99 today``).
+_RESIDUAL_TOTAL_CLAIM_SOFT_ADVERBS = frozenset(
+    {
+        "now",
+        "today",
+        "currently",
+        "still",
+        "already",
+        "presently",
+        "here",
+        "just",
+        "only",
+        "exactly",
+        "precisely",
+        "roughly",
+        "about",
+        "around",
+        "nearly",
+        "almost",
+    }
+)
+
+
 def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> bool:
     """True when a residual digit sits after ``total/sum … is/equals``.
 
     Closes false short totals that never extract as money figures
-    (``November total is 99 today``) while leaving ordinary 1–2 digit
+    (``November total is 99 today`` / ``November total was 99 today`` /
+    ``November total is now 99 today``) while leaving ordinary 1–2 digit
     identifiers alone when no total-claim equality context is present.
     """
     left_tokens = [
@@ -3927,7 +4010,12 @@ def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> boo
     if not left_tokens:
         return False
     eq_heads = _PROSE_EQ_LEMMA_TOKENS | frozenset({"to"})
-    if left_tokens[-1] not in eq_heads:
+    # Walk back through soft adverbs so ``is now 99`` / ``was still 99``
+    # bind like bare ``is 99`` / ``was 99``.
+    idx = len(left_tokens) - 1
+    while idx >= 0 and left_tokens[idx] in _RESIDUAL_TOTAL_CLAIM_SOFT_ADVERBS:
+        idx -= 1
+    if idx < 0 or left_tokens[idx] not in eq_heads:
         return False
     claim_words = (
         _PROSE_TOTAL_CLAIM_COMPLEMENTS
@@ -3935,7 +4023,7 @@ def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> boo
         | _PROSE_SINGLE_TOTAL_LEMMAS
         | frozenset({"total", "totals", "sum", "sums", "amount", "amounts"})
     )
-    return any(token in claim_words for token in left_tokens)
+    return any(token in claim_words for token in left_tokens[: idx + 1])
 
 
 def _assert_no_residual_digits(
@@ -3946,6 +4034,7 @@ def _assert_no_residual_digits(
     label: str,
     equation_spans: Sequence[tuple[int, int]] = (),
     merchant_spans: Sequence[tuple[int, int]] = (),
+    evidence_dates: AbstractSet[str] = frozenset(),
 ) -> None:
     """Parser-independent digit allowlist backstop (see module docstring)."""
     nfkc = unicodedata.normalize("NFKC", text)
@@ -3957,6 +4046,7 @@ def _assert_no_residual_digits(
         covered=covered,
         allowed_ids=allowed_ids,
         merchant_spans=merchant_spans,
+        evidence_dates=evidence_dates,
     )
     chars = list(nfkc)
     for start, end in blanked:
@@ -6323,13 +6413,16 @@ def _collect_unified_equation_operands(
     covered: Sequence[tuple[int, int]],
     allowed_id_spans: Sequence[tuple[int, int]] = (),
     merchant_spans: Sequence[tuple[int, int]] = (),
+    evidence_dates: AbstractSet[str] = frozenset(),
 ) -> list[tuple[Decimal, int, int]]:
     """Build pre-blank operands: money tokens plus bare ints/decimals.
 
     Calendar-date digit spans, exact cited row-id spans, and exact evidence
     merchant-alias spans (E3) are excluded so ``2026-11-03`` /
     ``Invoice 2026/11/0042`` / ``Shop 99`` are not treated as equation
-    operands. Bare 1–2 digit integers immediately followed by an allowlisted
+    operands. Asserted transaction dates that do not match cited evidence
+    dates stay as operands so false ``dated YYYY-MM-DD`` claims refuse
+    (P2-7). Bare 1–2 digit integers immediately followed by an allowlisted
     count noun are also excluded (A1 counts are not equation operands).
     Numbers inside money spans are not double-counted.
     """
@@ -6338,7 +6431,14 @@ def _collect_unified_equation_operands(
         # stays correct on Python 3.9, which has no ``zip(..., strict=True)``.
         raise OnlyWhenFindingError("inconsistent money token stream")
     nfkc = unicodedata.normalize("NFKC", text)
-    date_spans = list(_prose_date_spans(nfkc))
+    date_spans = [
+        (start, end)
+        for start, end in _prose_date_spans(nfkc)
+        if not (
+            _prose_date_has_assertion_cue(nfkc, start)
+            and nfkc[start:end] not in evidence_dates
+        )
+    ]
     version_ends = _prose_version_end_positions(nfkc)
     operands: list[tuple[Decimal, int, int]] = []
     for (amount, _currency), (start, end) in zip(figures, covered):
@@ -6528,6 +6628,57 @@ def _assert_unified_equation_stream(
     return equation_ranges, consumed_eq_roles
 
 
+def _digitless_fragment_has_dangling_op(fragment: str) -> bool:
+    """True when a digitless fragment has a real dangling op, not a brand token.
+
+    Keeps ``Disney+`` / ``Café+`` / ``Disney Plus`` / ``The New York Times``
+    intact while still refusing ``Charges less`` / leading ``+ …`` /
+    lone ``plus``.
+    """
+    compact = " ".join(fragment.split()).casefold().strip()
+    if not compact:
+        return False
+    stripped = compact.rstrip(".,;:!?")
+    pure_ops = {
+        "+",
+        "plus",
+        "minus",
+        "less",
+        "=",
+        "≈",
+        "=>",
+        "→",
+        "⇒",
+        "times",
+        "equals",
+        "equal",
+    }
+    if compact in pure_ops or stripped in pure_ops:
+        return True
+    if compact.startswith(("+", "plus ", "minus ", "less ")):
+        return True
+    # Trailing lowercase operator word (``charges less``) refuses; Titlecase
+    # brand ``Plus`` after another letter token stays intact.
+    tokens = fragment.split()
+    if tokens:
+        last = tokens[-1].rstrip(".,;:!?")
+        last_folded = last.casefold()
+        if last_folded in {"plus", "minus", "less"} and not last[:1].isupper():
+            return True
+        if last in {"+", "=", "≈", "=>", "→", "⇒"}:
+            return True
+    # Glued ``+`` only refuses when not immediately after a Unicode letter
+    # or digit (``Café+`` / ``Disney+`` stay intact).
+    plus_match = re.search(r"\+\s*$", fragment)
+    if plus_match is not None:
+        idx = plus_match.start()
+        if idx == 0 or not (fragment[idx - 1].isalnum() or fragment[idx - 1] == "_"):
+            # Non-ASCII letters (``é``) count via Unicode alphabetic check.
+            if idx == 0 or not fragment[idx - 1].isalpha():
+                return True
+    return False
+
+
 def _assert_no_dangling_equation_ops(
     text: str,
     *,
@@ -6575,15 +6726,16 @@ def _assert_no_dangling_equation_ops(
                 f"{label} contains an incomplete displayed money equation"
             )
         # Digitless titles/aliases: do not treat trailing ``times`` (New York
-        # Times) or glued ``+`` (Disney+/Paramount+) as incomplete equations.
-        # Still refuse pure dangling ops via atoms / startswith / regex.
+        # Times), glued ``+`` (Disney+/Paramount+/Café+), or Titlecase brand
+        # ``Plus`` (Disney Plus / Paramount Plus) as incomplete equations.
+        # Still refuse pure dangling ops via atoms / startswith, and
+        # lowercase operator forms (``Charges less`` / ``… plus``).
         if digitless:
-            if _PROSE_DANGLING_OP_RE.search(fragment):
-                if not any("0" <= ch <= "9" for ch in fragment):
-                    raise OnlyWhenFindingError(
-                        f"{label} contains an incomplete displayed money "
-                        "equation"
-                    )
+            if _digitless_fragment_has_dangling_op(fragment):
+                raise OnlyWhenFindingError(
+                    f"{label} contains an incomplete displayed money "
+                    "equation"
+                )
             continue
         end_atoms = ("+", "plus", "minus", "less", "=", "≈", "times")
         if which == "tail":
@@ -6675,12 +6827,16 @@ def _assert_unified_prose_equations(
     """
     nfkc = unicodedata.normalize("NFKC", text)
     id_spans = _collect_allowed_id_spans(nfkc, allowed_ids)
+    evidence_dates = frozenset(
+        cite.date for cite in finding.evidence if cite.date
+    )
     operands = _collect_unified_equation_operands(
         nfkc,
         figures=figures,
         covered=covered,
         allowed_id_spans=id_spans,
         merchant_spans=merchant_spans,
+        evidence_dates=evidence_dates,
     )
     _assert_no_dangling_equation_ops(
         nfkc, operands=operands, label=label
@@ -6880,6 +7036,9 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             if cite.merchant_alias
         }
         merchant_spans = _collect_evidence_merchant_spans(text, merchants)
+        evidence_dates = frozenset(
+            cite.date for cite in finding.evidence if cite.date
+        )
         # Unified equation pass BEFORE digit-allowlist blanking so mixed
         # money/bare chains cannot skip an operand.
         equation_spans = _assert_unified_prose_equations(
@@ -6913,6 +7072,7 @@ def _assert_prose_money_figures(finding: Finding) -> None:
             label=label,
             equation_spans=equation_spans,
             merchant_spans=merchant_spans,
+            evidence_dates=evidence_dates,
         )
 
 
@@ -7174,7 +7334,7 @@ def _require_finding_id(obj: Any, label: str = "finding_id") -> str:
     value = _require_id(obj, label)
     if not _FINDING_ID_RE.fullmatch(value):
         raise OnlyWhenFindingError(
-            f"{label} must match {_FINDING_ID_RE.pattern}"
+            f"{label} must match {_FINDING_ID_RE.pattern} (got {value!r})"
         )
     if (
         _ALIAS_MONEY_AMOUNT_RE.search(value) is not None
@@ -7282,12 +7442,17 @@ def _split_camel_case_word(word: str) -> tuple[str, ...]:
 # - lowercase prefix: ``savenow`` / ``savetoday`` (``(?=[a-z])`` at a
 #   non-letter boundary so ``presave…`` and ``savanna`` stay untouched —
 #   ``savanna`` lacks the ``save`` letter sequence).
-# - mid-token promo tails: ``youwillsavenow`` / ``yousavetoday`` where
-#   ``save`` is fused inside a longer promo word (boundary-free).
+# - mid-token promo tails: ``youwillsavenow`` / ``yousavetoday`` /
+#   ``youwillsaveupto`` / ``yousaveanextra`` where ``save`` is fused
+#   inside a longer promo word (boundary-free).
+_ALIAS_FUSED_SAVE_PROMO_TAILS = (
+    r"now|today|more|upto|up|extra|anextra|big|bigger|biggest|"
+    r"over|around|almost|nearly|about"
+)
 _ALIAS_FUSED_SAVE_RE = re.compile(
     r"save(?:ings|ing|d|s)?(?![a-z])"
     r"|(?:^|(?<=[^a-z]))save(?:ings|ing|d|s)?(?=[a-z])"
-    r"|save(?:ings|ing|d|s)?(?:now|today|more)"
+    rf"|save(?:ings|ing|d|s)?(?:{_ALIAS_FUSED_SAVE_PROMO_TAILS})"
 )
 
 
@@ -8043,9 +8208,26 @@ _ALIAS_COMMON_TLDS = frozenset(
 )
 # ``!`` / ``?`` before whitespace, letter, or digit (``Acme!100% refunded``).
 _ALIAS_BANG_Q_BOUNDARY_RE = re.compile(r"[!?]\s|[!?][A-Za-z0-9]")
-# Period after two word characters (Unicode letters or digits) so
-# ``Acme 24. …`` and ``Café. …`` refuse like ``Acme. …``.
-_ALIAS_MULTI_LETTER_PERIOD_RE = re.compile(r"(?<=[^\W_]{2})\.", re.UNICODE)
+# Period after two word characters (Unicode letters or digits), a standalone
+# digit (``Acme 7. …``), or a closing parenthesis (``Acme (UK). …``) so
+# refund/sentence clauses refuse like ``Acme. …`` / ``Acme 24. …``.
+_ALIAS_MULTI_LETTER_PERIOD_RE = re.compile(
+    r"(?:(?<=[^\W_]{2})|(?<=\d)|(?<=\)))\.",
+    re.UNICODE,
+)
+# Hostname labels that introduce ``host.label.tld`` rather than a sentence
+# boundary (``www.amazon.com`` / ``mail.apple.com``). Merchant names that are
+# themselves a DNS label before a TLD (``Shop.com`` / ``Pay.com``) must NOT
+# be listed here — they use the ordinary TLD continuation path.
+_ALIAS_DOMAIN_HOST_LABELS: frozenset[str] = frozenset(
+    {
+        "www",
+        "wwww",
+        "mail",
+        "email",
+        "webmail",
+    }
+)
 # Benign trailing junk after a domain TLD before an optional legal suffix.
 # Period is handled separately so multi-part ccTLDs (``.co.uk``) are not
 # skipped away before the second label is inspected.
@@ -8450,12 +8632,16 @@ def _alias_iso_spelling_is_titlecase(iso: str) -> bool:
 
 
 # Verb stems whose -ed/-ing/-s inflections are financial claim wording
-# (``reimbursed`` / ``overcharged`` / ``undercharged`` / …).
+# (``reimbursed`` / ``overcharged`` / ``undercharged`` / ``overpaying`` …).
 _ALIAS_FINANCIAL_INFLECTABLE_STEMS: frozenset[str] = frozenset(
     {
         "reimburse",
         "overcharge",
         "undercharge",
+        "overpay",
+        "underpay",
+        "prepay",
+        "repay",
         "charge",
         "bill",
         "refund",
@@ -8475,21 +8661,107 @@ _ALIAS_FINANCIAL_INFLECTABLE_STEMS: frozenset[str] = frozenset(
 _ALIAS_FINANCIAL_INFLECTION_TAILS: frozenset[str] = frozenset(
     {"", "d", "ed", "s", "es", "ing", "ment", "ments"}
 )
+# Silent-e drop tails (``overcharge`` → ``overcharging``, ``reimburse`` →
+# ``reimbursing``) and irregular paid participles.
+_ALIAS_FINANCIAL_SILENT_E_TAILS: frozenset[str] = frozenset(
+    {"ing", "ed", "er", "ers", "able", "ables"}
+)
+_ALIAS_FINANCIAL_IRREGULAR_FORMS: frozenset[str] = frozenset(
+    {
+        "overpaid",
+        "underpaid",
+        "prepaid",
+        "postpaid",
+        "repaid",
+        "unpaid",
+        "misspaid",
+        "overpaying",
+        "underpaying",
+        "prepaying",
+        "repaying",
+    }
+)
+
+
+def _alias_token_matches_financial_stem(folded: str, stem: str) -> bool:
+    """True when *folded* is *stem* plus an allowlisted inflection tail."""
+    if folded.startswith(stem):
+        rest = folded[len(stem) :]
+        if rest in _ALIAS_FINANCIAL_INFLECTION_TAILS:
+            return True
+    # Silent-e drop before -ing/-ed (``overcharging`` / ``reimbursing``).
+    if stem.endswith("e") and len(stem) > 2:
+        base = stem[:-1]
+        if folded.startswith(base):
+            rest = folded[len(base) :]
+            if rest in _ALIAS_FINANCIAL_SILENT_E_TAILS:
+                return True
+    return False
+
+
+def _alias_strip_trailing_digits(token: str) -> str:
+    """Strip trailing digits from an alphabetic stem (``Fee2`` → ``Fee``).
+
+    Pure digit tokens and digit-leading fragments (``3M``, ``24``) are
+    unchanged so ordinary merchants stay intact.
+    """
+    if not token:
+        return token
+    i = len(token)
+    while i > 0 and token[i - 1].isdigit():
+        i -= 1
+    if i == 0 or i == len(token):
+        return token
+    prefix = token[:i]
+    if prefix.isalpha():
+        return prefix
+    return token
+
+
+def _alias_financial_token_candidates(token: str) -> tuple[str, ...]:
+    """Casefolded stems for claim/billing checks, including digit-stripped."""
+    folded = token.casefold()
+    if not folded:
+        return ()
+    candidates = [folded]
+    stripped = _alias_strip_trailing_digits(folded)
+    if stripped != folded and stripped:
+        candidates.append(stripped)
+    # Preserve order; drop duplicates.
+    seen: set[str] = set()
+    out: list[str] = []
+    for cand in candidates:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return tuple(out)
+
+
+def _alias_folded_is_claim_billing_financial(folded: str) -> bool:
+    """True when a casefolded stem is an exact/inflected claim/billing word."""
+    if folded in _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS:
+        return True
+    if folded in _ALIAS_FINANCIAL_IRREGULAR_FORMS:
+        return True
+    for stem in _ALIAS_FINANCIAL_INFLECTABLE_STEMS:
+        if _alias_token_matches_financial_stem(folded, stem):
+            return True
+    return False
 
 
 def _alias_token_is_claim_billing_financial(token: str) -> bool:
-    """True when *token* is an exact or inflected claim/billing financial word."""
-    folded = token.casefold()
-    if not folded:
-        return False
-    if folded in _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS:
-        return True
-    # ``unpaid`` / ``underpaid`` style negatives already in the exact set when
-    # listed; also catch ``overcharged`` / ``reimbursed`` via stem+tail.
-    for stem in _ALIAS_FINANCIAL_INFLECTABLE_STEMS:
-        if folded.startswith(stem):
-            rest = folded[len(stem) :]
-            if rest in _ALIAS_FINANCIAL_INFLECTION_TAILS:
+    """True when *token* is an exact or inflected claim/billing financial word.
+
+    Trailing digits on alphabetic stems are stripped (``Fee2`` / ``Billing22`` /
+    ``Charge2``) so digit-suffixed billing tokens refuse like bare ``Fee``.
+    """
+    for cand in _alias_financial_token_candidates(token):
+        if _alias_folded_is_claim_billing_financial(cand):
+            return True
+    # CamelCase compounds (``MonthlyFee`` / ``AnnualTotal`` / ``MonthlyFee2``).
+    for part in _split_camel_case_word(token):
+        for cand in _alias_financial_token_candidates(part):
+            if _alias_folded_is_claim_billing_financial(cand):
                 return True
     return False
 
@@ -8497,13 +8769,26 @@ def _alias_token_is_claim_billing_financial(token: str) -> bool:
 _ALIAS_TRAILING_TOKEN_SPLIT_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
+def _alias_collapse_dotted_initialism(text: str) -> str:
+    """Collapse ``F.E.E.`` / ``F.E.E`` letter initialisms into joined letters."""
+    return re.sub(
+        r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?\.?",
+        lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
+        text,
+    )
+
+
 def _alias_trailing_has_claim_billing_token(after: str) -> bool:
     """True when any token in *after* is a claim/billing keyword.
 
-    Tokenizes on punctuation / hyphens / parentheses so ``(Fee)`` and
-    ``Monthly-Fee`` refuse like bare ``Fee`` (P3-4).
+    Tokenizes on punctuation / hyphens / parentheses so ``(Fee)`` /
+    ``(Fee2)`` and ``Monthly-Fee`` refuse like bare ``Fee`` (P3-4). Also
+    collapses dotted initialisms (``(F.E.E.)`` → ``fee``) and CamelCase
+    compounds (``MonthlyFee``), and strips trailing digits on alphabetic
+    stems (``Fee2`` / ``Billing2`` / ``Charge2``).
     """
-    for token in _ALIAS_TRAILING_TOKEN_SPLIT_RE.findall(after):
+    collapsed = _alias_collapse_dotted_initialism(after)
+    for token in _ALIAS_TRAILING_TOKEN_SPLIT_RE.findall(collapsed):
         if _alias_token_is_claim_billing_financial(token):
             return True
     return False
@@ -8549,21 +8834,52 @@ def _alias_currency_letter_suffix_is_money(
     return True
 
 
+def _alias_prefix_has_money_verb(prefix: str) -> bool:
+    """True when *prefix* is or ends with a money-verb letter prefix.
+
+    Exact ``paidusd999`` and host-glued ``youpaidusd999`` both refuse.
+    Short verbs (``fee`` / ``net`` / ``tax``) are exact-prefix only so
+    ordinary words like ``coffee`` / ``internet`` are not false hits.
+    """
+    folded = prefix.casefold()
+    if not folded:
+        return False
+    if folded in _ALIAS_CURRENCY_MONEY_LETTER_PREFIXES:
+        return True
+    for verb in _ALIAS_CURRENCY_MONEY_LETTER_PREFIXES:
+        if len(verb) < 4:
+            continue
+        if len(folded) > len(verb) and folded.endswith(verb):
+            before = folded[: -len(verb)]
+            if before and before[-1].isalpha():
+                return True
+    return False
+
+
+def _alias_letter_run_is_uniform_case(text: str) -> bool:
+    """True for ALLCAPS, alllower, or Titlecase alphabetic runs."""
+    if not text or not text.isalpha():
+        return False
+    if text.isupper() or text.islower():
+        return True
+    return text[0].isupper() and text[1:].islower()
+
+
 def _alias_letter_prefix_iso_is_money(prefix: str, iso: str) -> bool:
     """True when letter-run+ISO+digit is a money surface, not an ordinary word.
 
-    - Money-verb prefixes (``paidusd999``) always refuse.
-    - Allowlisted ordinary words ending in ISO letters (``COIFFEUR``) accept.
-    - Any ISO spelling with ≥1 uppercase (``ShopEUR`` / ``xEUR`` / ``PAIDUSD``)
-      refuses unless allowlisted above.
-    - All-lowercase embeddings that are not money prefixes (``Coiffeur``)
-      accept.
+    - Money-verb prefixes (``paidusd999`` / ``youpaidusd999``) always refuse.
+    - Very short hosts (``xEUR 30``) refuse as fabricated embeddings.
+    - Uniform-case ordinary words that merely end in ISO letters
+      (``COIFFEUR`` / ``CHEVRON`` / ``FLEUR`` / ``Coiffeur``) accept.
+    - Mixed-case ISO embeddings (``ShopEUR`` / ``shopEUR``) refuse.
     """
-    folded_prefix = prefix.casefold()
-    if folded_prefix in _ALIAS_CURRENCY_MONEY_LETTER_PREFIXES:
+    if _alias_prefix_has_money_verb(prefix):
         return True
-    whole = f"{prefix}{iso}".casefold()
-    if whole in _ALIAS_ISO_EMBEDDED_ORDINARY_WORDS:
+    if len(prefix) <= 1:
+        return True
+    whole = f"{prefix}{iso}"
+    if _alias_letter_run_is_uniform_case(whole):
         return False
     return any(ch.isupper() for ch in iso)
 
@@ -8588,17 +8904,53 @@ def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
     return False
 
 
+def _alias_domain_label_end(text: str, start: int) -> int:
+    """Return end index of an alphabetic DNS label starting at *start*."""
+    end = start
+    while end < len(text) and text[end].isalpha():
+        end += 1
+    return end
+
+
+def _alias_www_host_trailing_is_safe(text: str, after_www_period: int) -> bool:
+    """True when ``www.<label>.<tld>…`` continues as a safe domain merchant.
+
+    Accepts ``www.amazon.com`` / ``www.apple.com/bill`` / ``www.shop.co.uk``.
+    Arbitrary prose after the host (``www.amazon.com All charges…``) refuses.
+    """
+    i = after_www_period
+    n = len(text)
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or not text[i].isalpha():
+        return False
+    label_end = _alias_domain_label_end(text, i)
+    if label_end == i:
+        return False
+    if label_end >= n or text[label_end] != ".":
+        return False
+    tld_start = label_end + 1
+    tld_end = _alias_domain_label_end(text, tld_start)
+    if tld_end == tld_start:
+        return False
+    if text[tld_start:tld_end].casefold() not in _ALIAS_COMMON_TLDS:
+        return False
+    return _alias_tld_trailing_is_safe(text, tld_end)
+
+
 def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
     """True when *text* embeds an independent sentence claim clause.
 
     ``!`` / ``?`` followed by whitespace or a letter always refuse (any
-    casing). A period after a multi-letter stem refuses when it starts a
-    new clause (``Acme.All…`` / ``Acme.ALL…`` / ``Acme. All…``), but keeps
+    casing). A period after a multi-letter stem, standalone digit, or
+    closing parenthesis refuses when it starts a new clause
+    (``Acme.All…`` / ``Acme 7. All…`` / ``Acme (UK). All…``), but keeps
     dotted merchant domains (case-insensitive common TLDs ending the alias
-    or followed only by a legal entity suffix), honorific / place
-    abbreviations with 1–2 short proper-noun tokens (``St. Louis``,
-    ``Dr. Pepper``), and single-letter initials (``J.Crew``, ``U.S. Bank``,
-    ``A.B Corp`` — excluded by the multi-letter lookbehind).
+    or followed only by a legal entity suffix), ``www.`` host labels,
+    honorific / place abbreviations with 1–2 short proper-noun tokens
+    (``St. Louis``, ``Dr. Pepper``), and single-letter initials
+    (``J.Crew``, ``U.S. Bank``, ``A.B Corp`` — excluded by the multi-letter
+    lookbehind unless a digit/paren arm matched).
     """
     if _ALIAS_BANG_Q_BOUNDARY_RE.search(text) is not None:
         return True
@@ -8615,6 +8967,10 @@ def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
             if _alias_honorific_trailing_is_safe(text, after):
                 continue
             return True
+        if stem in _ALIAS_DOMAIN_HOST_LABELS:
+            if _alias_www_host_trailing_is_safe(text, after):
+                continue
+            return True
         if text[after].isspace():
             return True
         if text[after].isalpha():
@@ -8629,6 +8985,85 @@ def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
     return False
 
 
+# Cues that make a following calendar date a transaction-date assertion
+# rather than an inert identifier (Codex Astra run16 P2-7).
+_ALIAS_DATE_ASSERTION_CUES: frozenset[str] = frozenset(
+    {
+        "dated",
+        "date",
+        "dates",
+        "timestamp",
+        "timestamps",
+        "timestamped",
+        "posted",
+        "posting",
+        "occurred",
+        "occurs",
+        "occur",
+        "happened",
+        "settled",
+        "cleared",
+        "processed",
+        "authorized",
+        "authorised",
+        "booked",
+        "valued",
+        "value",
+        "asof",
+        "effective",
+    }
+)
+_ALIAS_DATE_ASSERTION_MULTIWORD: frozenset[str] = frozenset(
+    {
+        "as of",
+        "charged on",
+        "billed on",
+        "posted on",
+        "dated on",
+        "dated as",
+        "transaction date",
+        "charge date",
+        "payment date",
+        "value date",
+        "settlement date",
+        "booking date",
+    }
+)
+
+
+def _prose_date_has_assertion_cue(text: str, date_start: int) -> bool:
+    """True when a calendar date at *date_start* is asserted as a txn date."""
+    left = text[:date_start]
+    tokens = [word for word, _s, _e in _prose_letter_tokens(left)]
+    if not tokens:
+        return False
+    # Multi-word cues ending immediately before the date.
+    for window in (3, 2):
+        if len(tokens) >= window:
+            phrase = " ".join(tokens[-window:])
+            if phrase in _ALIAS_DATE_ASSERTION_MULTIWORD:
+                return True
+    # Soft copula/adverb skip: ``is dated 2026-10-01`` / ``was dated …``.
+    idx = len(tokens) - 1
+    soft = frozenset({"is", "are", "was", "were", "be", "been", "being"})
+    soft |= _RESIDUAL_TOTAL_CLAIM_SOFT_ADVERBS
+    while idx >= 0 and tokens[idx] in soft:
+        idx -= 1
+    if idx < 0:
+        return False
+    return tokens[idx] in _ALIAS_DATE_ASSERTION_CUES
+
+
+def _alias_has_disallowed_transaction_date(text: str) -> bool:
+    """True when *text* asserts a calendar transaction date in the alias."""
+    for match in _PROSE_DATE_RE.finditer(text):
+        if not _prose_regex_date_is_calendar_valid(match.group(0)):
+            continue
+        if _prose_date_has_assertion_cue(text, match.start()):
+            return True
+    return False
+
+
 def _assert_merchant_alias_safe(alias: Any) -> str:
     """Refuse merchant aliases that can forge claim-template surfaces.
 
@@ -8638,7 +9073,8 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
     templates use it as a clause separator (``…; top merchant {alias}``).
     Under template-only claims, aliases also refuse sentence boundaries
     (``. ``), save/guarantee/subscription/cancel wording, invoice/id
-    surfaces, banned claim skeletons, and money surfaces.
+    surfaces, banned claim skeletons, money surfaces, and asserted
+    transaction dates (``… dated 2026-10-01``).
     """
     if not isinstance(alias, str) or not alias:
         raise OnlyWhenFindingError("merchant alias is invalid")
@@ -8686,6 +9122,10 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
     ):
         raise OnlyWhenFindingError(
             "merchant alias contains disallowed money surface"
+        )
+    if _alias_has_disallowed_transaction_date(nfkc):
+        raise OnlyWhenFindingError(
+            "merchant alias contains disallowed transaction date"
         )
     return alias
 
