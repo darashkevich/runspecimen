@@ -73,7 +73,9 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     _MAX_LABELS,
     _MAX_PAYLOAD_SKELETON_STRINGS,
     _PROSE_SIGN_CHARS,
+    _amounts_share_evidence_merchant,
     _assert_count_templates_bound,
+    _assert_prose_money_figures,
     _assert_uncertain_kind_certainty_labels,
     _collect_unified_equation_operands,
     _evidence_amount_merchant_pairs,
@@ -5199,12 +5201,14 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 )
             elapsed = time.perf_counter() - t0
             with self.subTest(pattern=pattern, elapsed=elapsed):
-                # Generous CI bound; af76030 took 1.5–3.7s on these shapes.
+                # Linear digit-start date scan must stay well under a second
+                # on dense ~16 KiB inputs (P3-13); the old 2.0s ceiling hid
+                # quadratic regressions.
                 self.assertLess(
                     elapsed,
-                    2.0,
+                    0.5,
                     f"{pattern!r} scan too slow ({elapsed:.3f}s); "
-                    "per-token prefix rescans must be precomputed",
+                    "date/version scanners must stay near-linear",
                 )
 
     def test_p3_period_abbreviation_helper_bounded(self) -> None:
@@ -5770,7 +5774,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             row_id="charge-1",
             amount=Decimal("12.00"),
             currency="EUR",
-            merchant_alias="SoloMart",
+            # P3-11: non-inert merchant so money↔merchant list matching can
+            # prove ACCEPT (``Total`` is gap-inert and cannot).
+            merchant_alias="Cafe Alba",
             date="2026-11-01",
             source_relpath=self.source,
         )
@@ -5782,10 +5788,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             row_ids=("charge-1",),
         )
         accept = (
-            "Total charged €12.00",
-            "Paid €12.00 at Total",
-            "Total: €12.00",
-            "Observation at Total for November dining",
+            "€12.00 at Cafe Alba",
+            "€12.00 from Cafe Alba",
+            "€12.00 for Cafe Alba",
         )
         # P3-12: free-text titles refuse at the template gate, so also exercise
         # the merchant-list matcher and prose money extractor directly.
@@ -5804,6 +5809,17 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             steps=(solo_step,),
         )
         evidence_pairs = _evidence_amount_merchant_pairs(shell)
+        # P3-12: exercise prose money / connector / same-merchant helpers on
+        # the constructed ACCEPT finding (not only free-text refusal paths).
+        _assert_prose_money_figures(shell)
+        self.assertTrue(_gap_is_safe_connector(["from"]))
+        self.assertTrue(
+            _amounts_share_evidence_merchant(
+                shell,
+                Decimal("12.00"),
+                Decimal("12.00"),
+            )
+        )
         for text in accept:
             with self.subTest(ok=text):
                 figures, covered = _extract_prose_money_figures(text)
@@ -5813,11 +5829,11 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     evidence_pairs=evidence_pairs,
                     currency="EUR",
                 )
-                self.assertIsInstance(matched, bool)
-                if figures:
-                    self.assertTrue(
-                        any(amount == Decimal("12.00") for amount, _cur in figures)
-                    )
+                # P3-11: prove acceptance on the helper path (not merely bool).
+                self.assertIs(matched, True)
+                self.assertTrue(
+                    any(amount == Decimal("12.00") for amount, _cur in figures)
+                )
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._solo(
                         finding_id="finding-solo-total-ok",
@@ -5832,13 +5848,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 # former ACCEPT: free-text claim fields now template-gated
         # Multi-cite mismatch: €12 prose vs evidence sum 39.
         multi_cites, multi_steps = self._november_trace()
-        # First cite merchant is ``A`` in november_trace; rebuild with ``Total``.
+        # First cite merchant rebuilt to match ACCEPT prose merchant.
         multi_cites = (
             EvidenceCitation(
                 row_id="charge-1",
                 amount=Decimal("12.00"),
                 currency="EUR",
-                merchant_alias="SoloMart",
+                merchant_alias="Cafe Alba",
                 date="2026-11-01",
                 source_relpath=self.source,
             ),
@@ -5846,9 +5862,9 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             multi_cites[2],
         )
         refuse_mismatch = (
-            "Total charged €12.00",
-            "Paid €12.00 at Total",
-            "Total: €12.00",
+            "€12.00 at Cafe Alba",
+            "€12.00 from Cafe Alba",
+            "€12.00 for Cafe Alba",
         )
         for text in refuse_mismatch:
             with self.subTest(refuse=text):
@@ -12491,6 +12507,512 @@ class OnlyWhenCodexAstraRun18FindingsTests(unittest.TestCase):
             ),
         )
         for alias in ("SHOPEUR 12", "ACMECAD 12"):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+
+class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
+    """Codex Astra run19 — close all P2/P3 findings on PR #130."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.csv_text = NOVEMBER.read_text(encoding="utf-8")
+        self.north = EvidenceCitation(
+            row_id="charge-2",
+            amount=Decimal("18.00"),
+            currency="EUR",
+            merchant_alias="Northline Transit",
+            date="2026-11-14",
+            source_relpath=self.source,
+        )
+        self.stream = EvidenceCitation(
+            row_id="charge-3",
+            amount=Decimal("9.00"),
+            currency="EUR",
+            merchant_alias="Streamlight Media",
+            date="2026-11-22",
+            source_relpath=self.source,
+        )
+
+    def _refuse_alias(self, alias: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg
+            or "money surface" in msg
+            or "sentence" in msg
+            or "claim text" in msg
+            or "transaction date" in msg,
+            msg=str(ctx.exception),
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            row = ChargeRow(
+                "r1",
+                "2026-11-03",
+                alias,
+                "cat",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            )
+            build_uncertain_merchant_match_finding(
+                (row,),
+                source_relpath=self.source,
+                candidate_alias=alias,
+            )
+
+    def _accept_alias(self, alias: str, *, uncertain: bool = True) -> None:
+        self.assertEqual(
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ).merchant_alias,
+            alias,
+        )
+        if not uncertain:
+            return
+        row = ChargeRow(
+            "r1",
+            "2026-11-03",
+            alias,
+            "cat",
+            Decimal("12.00"),
+            "EUR",
+            "synthetic",
+            "12.00",
+        )
+        finding = build_uncertain_merchant_match_finding(
+            (row,),
+            source_relpath=self.source,
+            candidate_alias=alias,
+        )
+        self.assertIn(alias, finding.title)
+
+    def _november_with_alias(self, alias: str):
+        text = self.csv_text.replace("Northline Transit", alias)
+        charges = analyze_charges_csv_text(text)
+        return build_november_total_finding(
+            charges, source_relpath=self.source
+        )
+
+    def _monthly(
+        self,
+        cites: tuple[EvidenceCitation, ...],
+        *,
+        summary: Optional[str] = None,
+        amount: Optional[Decimal] = None,
+    ) -> Finding:
+        total = amount or sum((c.amount for c in cites), Decimal("0.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in cites
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(cites),
+                amount=total,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in cites),
+            ),
+        )
+        return make_finding(
+            finding_id="finding-astra-run19",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=summary
+            or render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, cites),
+            currency="EUR",
+            amount=total,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(cites, amount=total),
+                result_amount=total,
+                result_currency="EUR",
+                steps=steps,
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def _three_cites(
+        self, alias: str, *, amount: Decimal = Decimal("12.00")
+    ) -> tuple[EvidenceCitation, ...]:
+        return (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=amount,
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+            self.north,
+            self.stream,
+        )
+
+    def test_p2_1_unsupported_currency_amounts_refused(self) -> None:
+        """P2-1: due-in / fee / Paymentusd currency amounts refuse."""
+        for alias in (
+            "Acme: 999 due in USD",
+            "Acme: USD fee 999",
+            "Acme: Paymentusd999",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._november_with_alias(alias)
+
+    def test_p2_2_unsupported_payment_debt_amounts_refused(self) -> None:
+        """P2-2: glued paid/owe, transferred, balance-due amounts refuse."""
+        for alias in (
+            "Acme: You paid999",
+            "Acme: You owe999",
+            "Acme: You transferred 999",
+            "Acme: Balance due 999",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._monthly(self._three_cites(alias))
+
+    def test_p2_3_contradictory_charge_counts_refused(self) -> None:
+        """P2-3: incurred / glued / parenthetical false counts refuse."""
+        for alias in (
+            "Acme: You incurred 99 monthly charges",
+            "Acme: 99charges",
+            "Acme: Charges (99)",
+        ):
+            with self.subTest(refuse=alias):
+                # Cite-safe (digits ride in the alias); count binder refuses
+                # when the alias appears in step labels / top-merchant summary.
+                cites = self._three_cites(alias)
+                summary = render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(cites, summary=summary)
+                self.assertIn("count", str(ctx.exception).lower())
+        for ok_alias in ("Acme: 3 charges", "3M", "7-Eleven"):
+            with self.subTest(accept=ok_alias):
+                cites_ok = self._three_cites(ok_alias)
+                self._monthly(
+                    cites_ok,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
+                    ),
+                )
+
+    def test_p2_4_false_arithmetic_arrow_produced_refused(self) -> None:
+        """P2-4: ``->`` / produced false arithmetic refuses."""
+        for alias in (
+            "Acme: 12 - 9 -> 999",
+            "Acme: 12 - 9 produced 999",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(self._three_cites(alias))
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "equation" in msg
+                    or "residual" in msg
+                    or "adjacent" in msg
+                    or "money" in msg,
+                    msg=str(ctx.exception),
+                )
+
+    def test_p2_5_false_short_totals_rose_exceeded_refused(self) -> None:
+        """P2-5: rose to / exceeded short totals refuse."""
+        for alias in (
+            "Acme: November total rose to 99 today",
+            "Acme: November total exceeded 99 today",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(self._three_cites(alias))
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "residual" in msg
+                    or "equation" in msg
+                    or "money" in msg
+                    or "adjacent" in msg,
+                    msg=str(ctx.exception),
+                )
+
+    def test_p2_6_unsupported_refund_payment_status_refused(self) -> None:
+        """P2-6: refunded / declined payment-status sentences refuse."""
+        for alias in (
+            "Acme refunded all charges",
+            "Acme: We refunded your payment",
+            "Acme: Your payment was declined",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p2_7_unsupported_transaction_dates_refused(self) -> None:
+        """P2-7: paid on / went through on mismatched dates refuse."""
+        for alias in (
+            "Acme: You paid on 2026-10-01",
+            "Acme: Your payment went through on 2026-10-01",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._monthly(self._three_cites(alias))
+
+    def test_p2_8_unsupported_promotional_percentages_refused(self) -> None:
+        """P2-8: refund / price-cut / cheaper percent claims refuse."""
+        for alias in (
+            "Acme: 100% refund",
+            "Acme: 50% price cut",
+            "Acme: 50% cheaper",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p2_9_fused_savings_promotions_refused(self) -> None:
+        """P2-9: YOUNOWSAVE / YOUWILLNOWSAVE fused save promos refuse."""
+        for alias in (
+            "Acme: YOUNOWSAVE 50%",
+            "Acme: YOUWILLNOWSAVE 50%",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p2_10_unsupported_merchant_price_changes_refused(self) -> None:
+        """P2-10: cross-merchant price from/to claims refuse."""
+        for alias in (
+            "Acme: Price increased from 12 to 18",
+            "Acme: Price dropped from 18 to 12",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._monthly(self._three_cites(alias))
+
+    def test_p3_1_operator_like_merchants_accepted(self) -> None:
+        """P3-1: Less Is More / Plus500 / AT&T 5G accept."""
+        for alias in ("Less Is More", "Plus500", "AT&T 5G"):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+                cites = self._three_cites(alias, amount=Decimal("40.00"))
+                self._monthly(
+                    cites,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+                    ),
+                )
+
+    def test_p3_2_trailing_slash_domains_accepted(self) -> None:
+        """P3-2: trailing-slash domain merchants accept."""
+        for alias in ("www.apple.com/", "www.3m.com/"):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+
+    def test_p3_3_digit_bearing_merchants_accepted(self) -> None:
+        """P3-3: 24 Hour Fitness / 7 Eleven / Microsoft 365 Services accept."""
+        for alias in (
+            "24 Hour Fitness",
+            "7 Eleven",
+            "Microsoft 365 Services",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+                cites = self._three_cites(alias, amount=Decimal("40.00"))
+                self._monthly(
+                    cites,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+                    ),
+                )
+
+    def test_p3_4_fragmented_billing_slash_multispace_refused(self) -> None:
+        """P3-4: F/E/E and multi-space F  E  E billing fragments refuse."""
+        for alias in (
+            "Acme: 999 Cadence (F/E/E)",
+            "Acme: 999 Cadence (F  E  E)",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p3_5_honorific_cashback_chargeback_refused(self) -> None:
+        """P3-5: Dr. Cashback / Chargeback(s) refuse."""
+        for alias in (
+            "Dr. Cashback",
+            "Dr. Chargeback",
+            "Dr. Chargebacks",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        self._accept_alias("Dr. Pepper")
+
+    def test_p3_6_case_consistent_incidental_iso_merchants(self) -> None:
+        """P3-6: RISK/BARON accept in every casing; xEUR still refuses."""
+        for alias in (
+            "RISK 24",
+            "Risk 24",
+            "risk 24",
+            "RED BARON 24",
+            "Red Baron 24",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+        for alias in ("xEUR 30", "XEUR 30", "xeur 30"):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p3_7_save_containing_ordinary_names_accepted(self) -> None:
+        """P3-7: SpecSavers / Life Savers accept; fused save still refuses."""
+        for alias in (
+            "SpecSavers",
+            "SpecSavers Opticians",
+            "Life Savers",
+            "Specsavers",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+        for alias in (
+            "Acme: YOUNOWSAVE 50%",
+            "Acme: YOUWILLNOWSAVE 50%",
+            "savenow",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p3_8_border_merchants_accepted(self) -> None:
+        """P3-8: Borders / On The Border accept without id surfaces."""
+        for alias in ("Borders", "On The Border"):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias)
+        for alias in ("Invoice #42", "Order 99"):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+
+    def test_p3_9_and_10_finding_id_money_shapes_refused_without_echo(self) -> None:
+        """P3-9/10: expanded money id shapes refuse without amount echo."""
+        charges = analyze_charges_csv_text(self.csv_text)
+        finding = build_november_total_finding(
+            charges, source_relpath=self.source
+        )
+        payload = serialize_finding(finding)
+        for fid in (
+            "paid-usd-999",
+            "paid-999_usd",
+            "paid-9-usd",
+            "paid-999usd",
+            "paid-999-isk",
+            "paid-999/usd",
+            "paid-999-usd",
+        ):
+            with self.subTest(fid=fid):
+                mutated = dict(payload)
+                mutated["finding_id"] = fid
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict(mutated)
+                msg = str(ctx.exception)
+                self.assertIn("finding_id", msg.lower())
+                self.assertNotIn("999", msg)
+                _assert_exc_amount_free(
+                    self, ctx.exception, "999.00", "999.0", "999"
+                )
+
+    def test_p3_14_three_digit_bound_counts_serialize(self) -> None:
+        """P3-14: bound count templates may serialize 3+ digit counts."""
+        cites = tuple(
+            EvidenceCitation(
+                row_id=f"charge-{index}",
+                amount=Decimal("1.00"),
+                currency="EUR",
+                merchant_alias=f"Merchant {index}",
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+            for index in range(1, 101)
+        )
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT, cites
+        )
+        self.assertIn(" across 100 charges", summary)
+        # Bound count digits are intentional template fills, not residual
+        # money (module docstring P3-14). Round-trip through a finding that
+        # uses the count summary without a 100-addend equation expression.
+        total = Decimal("100.00")
+        steps = (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(cites),
+                amount=total,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in cites),
+            ),
+        )
+        finding = make_finding(
+            finding_id="finding-astra-run19-counts",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=summary,
+            currency="EUR",
+            amount=total,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(cites, amount=total),
+                result_amount=total,
+                result_currency="EUR",
+                steps=steps,
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+        self.assertEqual(finding.summary, summary)
+        self.assertIn("100", serialize_finding(finding)["summary"])
+
+    def test_run19_keep_closed_accepts_and_refuses(self) -> None:
+        """Prior ordinary merchants stay accepted; known money shapes refuse."""
+        for alias in (
+            "3M",
+            "7-Eleven",
+            "Plus Fitness",
+            "Apple TV +",
+            "C++",
+            "COIFFEUR 24",
+            "www.amazon.com",
+            "Dr. Pepper",
+            "Café (Lisboa)",
+            "Acme: 3 charges",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_alias(alias, uncertain=alias != "Acme: 3 charges")
+        cites_ok = self._three_cites("Acme: 3 charges")
+        self._monthly(
+            cites_ok,
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
+            ),
+        )
+        for alias in (
+            "SHOPEUR 12",
+            "Acme: You paid 999",
+            "Acme: 100% cashback",
+            "Acme: YOUSAVEATLEAST 50%",
+        ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
 
