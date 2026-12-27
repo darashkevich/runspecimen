@@ -835,11 +835,12 @@ def _bound_promote_is_engine_trailing_trail(
         return False
 
     log = EventLog.for_state_dir(state_dir)
-    if not log.path.exists():
-        return False
-    # I/O errors (e.g. EIO) after a completed promote must not escape seal —
-    # caller maps False → executed + needs_reconciliation (OW-M1-08).
+    # I/O errors (e.g. EIO on exists/stat) after a completed promote must not
+    # escape seal — caller maps False → executed + needs_reconciliation
+    # (OW-M1-08). Keep exists()/verify_chain()/read_all() inside one handler.
     try:
+        if not log.path.exists():
+            return False
         ok, _msg = log.verify_chain()
         if not ok:
             return False

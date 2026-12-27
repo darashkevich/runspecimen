@@ -571,6 +571,8 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
 
         OW-M1-08: verify failure after a complete promote trail returns
         ``executed`` with ``needs_reconciliation=True`` (never raises / seals).
+        Includes Path.stat EIO on the pre-verify ``exists()`` check so
+        filesystem errors cannot escape the public seal operation.
         """
         from runspecimen.onlywhen_activity import (
             _bound_promote_is_engine_trailing_trail,
@@ -588,6 +590,28 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         started = _Evt("a" * 64)
         completed = _Evt("b" * 64)
         cert = {"certificate_id": "c" * 64}
+
+        event_log_path = EventLog.for_state_dir(state_dir).path
+        event_log_names = {
+            str(event_log_path),
+            str(event_log_path.resolve()),
+        }
+        real_stat = Path.stat
+
+        def _stat_eio_on_event_log(self: Path, *args: object, **kwargs: object):
+            """Raise EIO only for the run event log; other paths keep working."""
+            # Compare via str only — Path.resolve() would re-enter this patch.
+            if str(self) in event_log_names:
+                raise OSError(errno.EIO, "I/O error")
+            return real_stat(self, *args, **kwargs)
+
+        # Case 0: Path.stat EIO during log.path.exists() → helper False (not raise).
+        with patch.object(Path, "stat", new=_stat_eio_on_event_log):
+            self.assertFalse(
+                _bound_promote_is_engine_trailing_trail(
+                    state_dir, cert, started=started, completed=completed
+                )
+            )
 
         # Case 1: verify_chain raises EIO → helper False (not raise).
         with patch.object(
@@ -614,10 +638,18 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
                     )
                 )
 
-        # Seal path maps helper False → executed + needs_reconciliation.
+        # Public seal: inject Path.stat EIO only inside the trailing-trail
+        # helper (after verify_run_receipt) so exists() I/O maps to
+        # executed + needs_reconciliation and never raises from seal.
+        real_helper = _bound_promote_is_engine_trailing_trail
+
+        def _helper_with_event_log_stat_eio(*args: object, **kwargs: object):
+            with patch.object(Path, "stat", new=_stat_eio_on_event_log):
+                return real_helper(*args, **kwargs)
+
         with patch(
             "runspecimen.onlywhen_activity._bound_promote_is_engine_trailing_trail",
-            return_value=False,
+            side_effect=_helper_with_event_log_stat_eio,
         ):
             view = verify_and_seal_budget_activity(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20

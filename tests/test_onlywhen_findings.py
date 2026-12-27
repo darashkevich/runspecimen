@@ -3032,6 +3032,36 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
             "Paid CHF 12.00",
             "Paid £12.00",
         )
+        # Control calc: renderer expression + note label so only the title
+        # mutation is under test (omitting a free-text title must succeed).
+        matrix_calc = CalculationTrace(
+            expression=render_finding_expression((cite,), amount=None),
+            result_amount=None,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="note",
+                    label=render_note_step_label(1),
+                    amount=None,
+                    currency=None,
+                    row_ids=(cite.row_id,),
+                ),
+            ),
+        )
+        ok = make_finding(
+            finding_id="finding-matrix-eur-ok",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, (cite,)),
+            summary=render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (cite,)),
+            currency="EUR",
+            amount=None,
+            evidence=(cite,),
+            calculation=matrix_calc,
+            labels=("observation",),
+        )
+        self.assertIsNone(ok.amount)
+
         for title in mismatches:
             with self.subTest(title=title):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -3044,50 +3074,12 @@ class OnlyWhenProseMoneyTokenMatrixTests(unittest.TestCase):
                         currency="EUR",
                         amount=None,
                         evidence=(cite,),
-                        calculation=CalculationTrace(
-                            expression="observation note",
-                            result_amount=None,
-                            result_currency="EUR",
-                            steps=(
-                                CalculationStep(
-                                    op="note",
-                                    label="Row 1",
-                                    amount=None,
-                                    currency=None,
-                                    row_ids=(cite.row_id,),
-                                ),
-                            ),
-                        ),
+                        calculation=matrix_calc,
                         labels=("observation",),
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, 'is not an allowed finding template')
-
-        ok = make_finding(
-            finding_id="finding-matrix-eur-ok",
-            kind=FINDING_KIND_MONTHLY_TOTAL,
-            certainty=CERTAINTY_OBSERVED,
-            title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, (cite,)),
-            summary=render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (cite,)),
-            currency="EUR",
-            amount=None,
-            evidence=(cite,),
-            calculation=CalculationTrace(
-                expression=render_finding_expression((cite,), amount=None),
-                result_amount=None,
-                result_currency="EUR",
-                steps=(
-                    CalculationStep(
-                        op="note",
-                        label=render_note_step_label(1),
-                        amount=None,
-                        currency=None,
-                        row_ids=(cite.row_id,),
-                    ),
-                ),
-            ),
-            labels=("observation",),
-        )
-        self.assertIsNone(ok.amount)
+                _assert_claim_or_binder_refuse(
+                    self, ctx.exception, "title is not an allowed finding template"
+                )
 
     def test_matrix_raises_only_onlywhen_finding_error(self) -> None:
         """Matrix inputs must raise OnlyWhenFindingError — never NameError/etc."""
@@ -4406,40 +4398,55 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
             date="2026-11-02",
             source_relpath=self.source,
         )
+        pair = (self.cite, cite18)
+        pair_steps = (
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(self.cite),
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=(self.cite.row_id,),
+            ),
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite18),
+                amount=Decimal("18.00"),
+                currency="EUR",
+                row_ids=(cite18.row_id,),
+            ),
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(pair),
+                amount=Decimal("30.00"),
+                currency="EUR",
+                row_ids=(self.cite.row_id, cite18.row_id),
+            ),
+        )
+        pair_expr = render_finding_expression(pair, amount=Decimal("30.00"))
+        # Control: renderer title/summary/expression/steps must succeed.
+        control = self._solo(
+            finding_id="finding-p2-suffix-plus-control",
+            amount=Decimal("30.00"),
+            evidence=pair,
+            expression=pair_expr,
+            result_amount=Decimal("30.00"),
+            steps=pair_steps,
+        )
+        self.assertEqual(control.amount, Decimal("30.00"))
         # Operator gaps require a completable equation on the token stream.
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-suffix-plus",
                 title="12.00 EUR + 18.00 EUR = 30.00 EUR",
                 amount=Decimal("30.00"),
-                evidence=(self.cite, cite18),
-                expression="12.00 + 18.00 = 30.00",
+                evidence=pair,
+                expression=pair_expr,
                 result_amount=Decimal("30.00"),
-                steps=(
-                    CalculationStep(
-                        op="addend",
-                        label="Cafe Alba on 2026-11-03",
-                        amount=Decimal("12.00"),
-                        currency="EUR",
-                        row_ids=(self.cite.row_id,),
-                    ),
-                    CalculationStep(
-                        op="addend",
-                        label="Northline Transit on 2026-11-14",
-                        amount=Decimal("18.00"),
-                        currency="EUR",
-                        row_ids=("charge-2",),
-                    ),
-                    CalculationStep(
-                        op="sum",
-                        label="t",
-                        amount=Decimal("30.00"),
-                        currency="EUR",
-                        row_ids=(self.cite.row_id, "charge-2"),
-                    ),
-                ),
+                steps=pair_steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p2_displayed_equation_must_match_trace(self) -> None:
@@ -5249,47 +5256,47 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 source_relpath=self.source,
             ),
         )
-        price_steps = (
+        price_steps = tuple(
             CalculationStep(
                 op="addend",
-                label="Cafe Alba on 2026-11-03",
-                amount=Decimal("9.00"),
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
                 currency="EUR",
-                row_ids=("charge-1",),
-            ),
-            CalculationStep(
-                op="addend",
-                label="Northline Transit on 2026-11-14",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                row_ids=("charge-2",),
-            ),
-            CalculationStep(
-                op="addend",
-                label="Streamlight Media on 2026-11-22",
-                amount=Decimal("18.00"),
-                currency="EUR",
-                row_ids=("charge-3",),
-            ),
+                row_ids=(cite.row_id,),
+            )
+            for cite in price_cites
+        ) + (
             CalculationStep(
                 op="sum",
-                label="t",
+                label=render_sum_step_label(price_cites),
                 amount=Decimal("39.00"),
                 currency="EUR",
-                row_ids=("charge-1", "charge-2", "charge-3"),
+                row_ids=tuple(cite.row_id for cite in price_cites),
             ),
         )
+        price_expr = render_finding_expression(price_cites, amount=Decimal("39.00"))
+        price_control = self._solo(
+            finding_id="finding-a2-from-to-control",
+            amount=Decimal("39.00"),
+            evidence=price_cites,
+            expression=price_expr,
+            result_amount=Decimal("39.00"),
+            steps=price_steps,
+        )
+        self.assertEqual(price_control.amount, Decimal("39.00"))
         with self.assertRaises(OnlyWhenFindingError) as from_ctx:
             self._solo(
                 finding_id="finding-a2-from-to",
                 title="€12.00 from 9.00 to 12.00",
                 amount=Decimal("39.00"),
                 evidence=price_cites,
-                expression="9.00 + 12.00 + 18.00 = 39.00",
+                expression=price_expr,
                 result_amount=Decimal("39.00"),
                 steps=price_steps,
             )
-        _assert_claim_or_binder_refuse(self, from_ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, from_ctx.exception, "title is not an allowed finding template"
+        )
         # Non-safe short letter gap must refuse when sides disagree (A2).
         for text in (
             "€12.00 becomes 18",
@@ -5858,17 +5865,47 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 source_relpath=self.source,
             ),
         )
+        food_steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in foods
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(foods),
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=tuple(cite.row_id for cite in foods),
+            ),
+        )
+        food_expr = render_finding_expression(foods, amount=Decimal("39.00"))
+        food_control = self._solo(
+            finding_id="finding-corpus-foods-control",
+            amount=Decimal("39.00"),
+            evidence=foods,
+            expression=food_expr,
+            result_amount=Decimal("39.00"),
+            steps=food_steps,
+        )
+        self.assertEqual(food_control.amount, Decimal("39.00"))
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-corpus-foods",
                 title="€12.00 at Foods Market and €18.00 at Shop 99",
                 amount=Decimal("39.00"),
                 evidence=foods,
-                expression="€12.00 + €18.00 + €9.00 = €39.00",
+                expression=food_expr,
                 result_amount=Decimal("39.00"),
-                steps=steps,
+                steps=food_steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
         # former ACCEPT: free-text claim fields now template-gated
         # Stopword merchant alias ``a`` must not suppress ``a total``.
         stop_cites = (
@@ -6005,7 +6042,6 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     source_relpath=self.source,
                 )
                 self.assertEqual(cite.merchant_alias, alias)
-        steps = self._november_trace()[1]
         lemma_rows = (
             ("Sum", ("Sum: €12.00",)),
             ("Overall", ("€12.00. overall spend",)),
@@ -6042,6 +6078,35 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                     source_relpath=self.source,
                 ),
             )
+            lemma_steps = tuple(
+                CalculationStep(
+                    op="addend",
+                    label=render_addend_step_label(cite),
+                    amount=cite.amount,
+                    currency="EUR",
+                    row_ids=(cite.row_id,),
+                )
+                for cite in cites
+            ) + (
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label(cites),
+                    amount=Decimal("39.00"),
+                    currency="EUR",
+                    row_ids=tuple(cite.row_id for cite in cites),
+                ),
+            )
+            lemma_expr = render_finding_expression(cites, amount=Decimal("39.00"))
+            with self.subTest(alias=alias, control=True):
+                control = self._solo(
+                    finding_id="finding-lemma-merchant-control",
+                    amount=Decimal("39.00"),
+                    evidence=cites,
+                    expression=lemma_expr,
+                    result_amount=Decimal("39.00"),
+                    steps=lemma_steps,
+                )
+                self.assertEqual(control.amount, Decimal("39.00"))
             for text in titles:
                 with self.subTest(alias=alias, text=text):
                     with self.assertRaises(OnlyWhenFindingError) as ctx:
@@ -6050,11 +6115,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                             title=text,
                             amount=Decimal("39.00"),
                             evidence=cites,
-                            expression="€12.00 + €18.00 + €9.00 = €39.00",
+                            expression=lemma_expr,
                             result_amount=Decimal("39.00"),
-                            steps=steps,
+                            steps=lemma_steps,
                         )
-                    _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+                    _assert_claim_or_binder_refuse(
+                        self, ctx.exception, "title is not an allowed finding template"
+                    )
 
     def test_p3_solo_merchant_named_total_accepts_matching_cite(self) -> None:
         """P3 coverage: genuine solo merchant ``Total`` + €12 cite can ACCEPT.
@@ -7132,17 +7199,47 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 source_relpath=self.source,
             ),
         )
+        food_steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in foods
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(foods),
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=tuple(cite.row_id for cite in foods),
+            ),
+        )
+        food_expr = render_finding_expression(foods, amount=Decimal("39.00"))
+        food_control = self._solo(
+            finding_id="finding-p2-struct-foods-control",
+            amount=Decimal("39.00"),
+            evidence=foods,
+            expression=food_expr,
+            result_amount=Decimal("39.00"),
+            steps=food_steps,
+        )
+        self.assertEqual(food_control.amount, Decimal("39.00"))
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-p2-struct-foods",
                 title="€12.00 at Foods Market and €18.00 at Shop 99",
                 amount=Decimal("39.00"),
                 evidence=foods,
-                expression="€12.00 + €18.00 + €9.00 = €39.00",
+                expression=food_expr,
                 result_amount=Decimal("39.00"),
-                steps=steps,
+                steps=food_steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_p3_intentional_fail_closed_id_and_ops_without_eq(self) -> None:
@@ -7635,34 +7732,12 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
         import random
 
         rng = random.Random(20261221)
-        merchants = ("Cafe Alba", "Northline Transit", "Streamlight Media")
-        cites = (
-            EvidenceCitation(
-                row_id="charge-1",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                merchant_alias=merchants[0],
-                date="2026-11-01",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-2",
-                amount=Decimal("18.00"),
-                currency="EUR",
-                merchant_alias=merchants[1],
-                date="2026-11-02",
-                source_relpath=self.source,
-            ),
-            EvidenceCitation(
-                row_id="charge-3",
-                amount=Decimal("9.00"),
-                currency="EUR",
-                merchant_alias=merchants[2],
-                date="2026-11-03",
-                source_relpath=self.source,
-            ),
-        )
-        _, steps = self._november_trace()
+        # Use november cites/steps so dates match renderer addend labels;
+        # control without a free-text title must succeed.
+        cites, steps = self._november_trace()
+        self._assert_november_trace_base_accepted()
+        merchants = tuple(cite.merchant_alias for cite in cites)
+        expr = render_finding_expression(cites, amount=Decimal("39.00"))
         preps = ("at", "from", "for", "on", "with")
         seps = (", ", "; ", " and ", ", and ")
         amounts = (
@@ -7688,11 +7763,13 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                         title=text,
                         amount=Decimal("39.00"),
                         evidence=cites,
-                        expression="€12.00 + €18.00 + €9.00 = €39.00",
+                        expression=expr,
                         result_amount=Decimal("39.00"),
                         steps=steps,
                     )
-                _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+                _assert_claim_or_binder_refuse(
+                    self, ctx.exception, "title is not an allowed finding template"
+                )
                 # former ACCEPT: free-text claim fields now template-gated
 
     def test_c1_fragmented_stem_separator_seeded_fuzz(self) -> None:
@@ -8301,47 +8378,47 @@ class OnlyWhenM105Findings4920RegressionTests(unittest.TestCase):
                 source_relpath=self.source,
             ),
         )
-        price_steps = (
+        price_steps = tuple(
             CalculationStep(
                 op="addend",
-                label="Cafe Alba on 2026-11-03",
-                amount=Decimal("9.00"),
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
                 currency="EUR",
-                row_ids=("charge-1",),
-            ),
-            CalculationStep(
-                op="addend",
-                label="Northline Transit on 2026-11-14",
-                amount=Decimal("12.00"),
-                currency="EUR",
-                row_ids=("charge-2",),
-            ),
-            CalculationStep(
-                op="addend",
-                label="Streamlight Media on 2026-11-22",
-                amount=Decimal("18.00"),
-                currency="EUR",
-                row_ids=("charge-3",),
-            ),
+                row_ids=(cite.row_id,),
+            )
+            for cite in price_cites
+        ) + (
             CalculationStep(
                 op="sum",
-                label="t",
+                label=render_sum_step_label(price_cites),
                 amount=Decimal("39.00"),
                 currency="EUR",
-                row_ids=("charge-1", "charge-2", "charge-3"),
+                row_ids=tuple(cite.row_id for cite in price_cites),
             ),
         )
+        price_expr = render_finding_expression(price_cites, amount=Decimal("39.00"))
+        price_control = self._solo(
+            finding_id="finding-e5-from-to-control",
+            amount=Decimal("39.00"),
+            evidence=price_cites,
+            expression=price_expr,
+            result_amount=Decimal("39.00"),
+            steps=price_steps,
+        )
+        self.assertEqual(price_control.amount, Decimal("39.00"))
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             self._solo(
                 finding_id="finding-e5-from-to",
                 title="€12.00 from 9.00 to 12.00",
                 amount=Decimal("39.00"),
                 evidence=price_cites,
-                expression="9.00 + 12.00 + 18.00 = 39.00",
+                expression=price_expr,
                 result_amount=Decimal("39.00"),
                 steps=price_steps,
             )
-        _assert_claim_or_binder_refuse(self, ctx.exception, "is not an allowed finding template")
+        _assert_claim_or_binder_refuse(
+            self, ctx.exception, "title is not an allowed finding template"
+        )
         # former ACCEPT: free-text claim fields now template-gated
 
     def test_e1_cited_pair_permutation_fuzz(self) -> None:
