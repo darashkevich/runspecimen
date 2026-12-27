@@ -256,12 +256,13 @@ def _install_outcome_check_auth() -> tuple[
     ``ActivityView``.
 
     Live tokens require a one-shot ``live verify grant``.
-    ``issue_live_verify_grant`` refuses unless its immediate caller is
-    ``verify_and_seal_budget_activity`` in ``onlywhen_activity`` (call-stack
-    gate). That public path places the grant call after engine verify +
-    pre-mint dirfd re-check; this helper does not re-run verify. Mint
-    helpers with invented digests or out-of-band grants cannot register a
-    verified view.
+    ``issue_live_verify_grant`` refuses unless its immediate caller frame
+    is the real ``verify_and_seal_budget_activity`` code object in
+    ``onlywhen_activity`` (``f_code`` / ``f_globals`` identity — not
+    forgeable name or filename strings). That public path places the grant
+    call after engine verify + pre-mint dirfd re-check; this helper does
+    not re-run verify. Mint helpers with invented digests or out-of-band
+    grants cannot register a verified view.
 
     Same-process residual: a caller that can inspect this function's
     ``__closure__`` cells, forge frames, or otherwise mutate process memory
@@ -294,13 +295,14 @@ def _install_outcome_check_auth() -> tuple[
         __slots__ = ("__weakref__",)
 
     def issue_live_verify_grant() -> object:
-        """Issue a one-shot grant under a call-stack gate.
+        """Issue a one-shot grant under an unforgeable call-stack gate.
 
-        Refuses unless the immediate caller is
-        ``verify_and_seal_budget_activity`` defined in ``onlywhen_activity``
-        (name + source filename). That path issues the grant only after live
-        verify + pre-mint re-check; this helper does not re-check those
-        conditions itself. Same-named impostors in other files are refused.
+        Refuses unless the immediate caller frame is the real
+        ``onlywhen_activity.verify_and_seal_budget_activity`` function:
+        ``caller.f_code is expected.__code__`` and
+        ``caller.f_globals is expected.__globals__``. Name or filename
+        string matching is not used — a spoofed function with the same
+        ``co_name`` / path suffix cannot mint a live grant.
         """
         try:
             caller = sys._getframe(1)
@@ -309,11 +311,14 @@ def _install_outcome_check_auth() -> tuple[
                 "live verify grant may only be issued from "
                 "verify_and_seal_budget_activity"
             ) from exc
-        caller_name = caller.f_code.co_name
-        caller_file = caller.f_code.co_filename.replace("\\", "/")
+        # Lazy import avoids the onlywhen_activity ↔ onlywhen_budget cycle
+        # at module load; identity check is against the live function object.
+        from runspecimen import onlywhen_activity as _activity_mod
+
+        expected = _activity_mod.verify_and_seal_budget_activity
         if (
-            caller_name != "verify_and_seal_budget_activity"
-            or not caller_file.endswith("/onlywhen_activity.py")
+            caller.f_code is not expected.__code__
+            or caller.f_globals is not expected.__globals__
         ):
             raise OnlyWhenBudgetError(
                 "live verify grant may only be issued from "

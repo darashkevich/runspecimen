@@ -677,6 +677,29 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
             )
         self.assertIn("live", str(ctx.exception).lower())
 
+    def test_malformed_outcome_check_receipt_digest_refused(self) -> None:
+        # Parent regression restored (Astra P3): non-hex verify_receipt_sha256
+        # must fail closed (never mint / never treat as a valid receipt id).
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod.OutcomeCheckSuccess(
+                proposal_id="prop-budget-subs-limit",
+                verify_receipt_sha256="not-a-digest",
+                promote_completed_event_hash="b" * 64,
+                contract_hash="c" * 64,
+                campaign_id="onlywhen-budget",
+                run_id="budget-patch-r1",
+            )
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"live|digest|hex|refused",
+        )
+        # Direct digest helper still rejects malformed 64-ish strings.
+        with self.assertRaises(OnlyWhenBudgetError) as hex_ctx:
+            budget_mod._require_sha256_hex("not-a-digest", "verify_receipt_sha256")
+        self.assertIn("hex", str(hex_ctx.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._require_sha256_hex("g" * 64, "certificate_id")
+
     def test_constructor_and_replace_cannot_forge_verified(self) -> None:
         # P3: ActivityView(state=verified) / dataclasses.replace without seal.
         proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
