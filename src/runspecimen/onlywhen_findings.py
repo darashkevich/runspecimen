@@ -537,12 +537,12 @@ _ALIAS_ISO_DIGIT_BRIDGE_MERCHANT_NOUNS: frozenset[str] = frozenset(
 )
 # Cap alphabetic bridge tokens / length for the linear ISO↔digit scanner.
 # The short window keeps ISO→digit merchant-noun carve-outs cheap; digit→ISO
-# money detection continues past this window (see
-# ``_alias_has_structural_iso_alpha_digit_bridge``) so long prep runs like
+# money detection continues across the full remaining line/clause in O(n)
+# (see ``_alias_has_structural_iso_alpha_digit_bridge``) so long filler runs
+# like ``999 a b c … USD`` and prep runs like
 # ``999 payable at the counter in USD`` still refuse.
 _ALIAS_ISO_DIGIT_BRIDGE_MAX_TOKENS = 4
 _ALIAS_ISO_DIGIT_BRIDGE_MAX_TOKEN_LEN = 24
-_ALIAS_ISO_DIGIT_BRIDGE_ISO_LOOKAHEAD_TOKENS = 16
 # Digit↔symbol with the same bounded sep (covers ``12-€``, ``€-12``, ``£/12``).
 _ALIAS_CURRENCY_SYMBOL_CLASS = r"€$£¥₹₩"
 _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
@@ -4192,6 +4192,41 @@ _MERCHANT_PAYMENT_AMOUNT_VERBS: frozenset[str] = frozenset(
         "bill",
         "bills",
         "billing",
+        # Escrow / withhold / garnish / refund / forfeit / pledge / stake
+        # settlement family (``You escrowed 999`` / ``We withheld 999`` /
+        # ``You refunded 999`` / ``You staked 999``).
+        "escrowed",
+        "escrow",
+        "escrows",
+        "escrowing",
+        "withheld",
+        "withhold",
+        "withholds",
+        "withholding",
+        "garnished",
+        "garnish",
+        "garnishes",
+        "garnishing",
+        "reimbursed",
+        "reimburse",
+        "reimburses",
+        "reimbursing",
+        "reimbursement",
+        "reimbursements",
+        "refunded",
+        "refund",
+        "refunds",
+        "refunding",
+        "forfeited",
+        "forfeit",
+        "forfeits",
+        "forfeiting",
+        "pledged",
+        "pledge",
+        "pledges",
+        "pledging",
+        "staked",
+        "staking",
     }
 )
 # Promotional percent claim tails (``100% cashback`` / ``90% off`` /
@@ -4385,9 +4420,11 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
 # (``up`` / ``down``) may sit before ``to`` (``from 12 up to 18``).
 # Verb identity is not consulted — adjacent synonyms cannot bypass by
 # swapping the change lemma.
+# Directional glue before the second operand: spaced ``up to`` / ``down to``,
+# glued ``upto`` / ``downto``, bare ``to``, and ``by`` (``from 12 by 18``).
 _MERCHANT_FROM_TO_AMOUNT_RE = re.compile(
     r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s+"
-    r"(\d+(?:[.,]\d+)*)\s+(?:(?:up|down)\s+)?to\s+(\d+(?:[.,]\d+)*)"
+    r"(\d+(?:[.,]\d+)*)\s+(?:(?:(?:up|down)\s*)?to|by)\s+(\d+(?:[.,]\d+)*)"
 )
 # Reverse operand order: ``to <num> from <num>`` (``increased to 18 from 12``).
 _MERCHANT_TO_FROM_AMOUNT_RE = re.compile(
@@ -4668,6 +4705,43 @@ _COUNT_MULTIPLIER_SYMBOLS: frozenset[str] = frozenset({"*", "×", "x", "X"})
 _COUNT_MULTIPLIER_WORDS: frozenset[str] = frozenset(
     {"x", "times", "time", "multiplied"}
 )
+# Ungrounded multiplicity modifiers between a count digit and its noun
+# (``3 duplicate charges``). Distinct from ordinary adjectives
+# (``monthly`` / ``successful``) and from grounded template counts
+# (``across 3 charges``).
+_COUNT_UNGROUNDED_MULTIPLICITY_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "duplicate",
+        "duplicates",
+        "duplicated",
+    }
+)
+
+
+def _count_phrase_has_ungrounded_multiplicity(text: str, digit_end: int) -> bool:
+    """True when a bound count at *digit_end* uses duplicate / ``Nx`` phrasing.
+
+    Catches ``3 duplicate charges`` / ``3x charges`` / ``3× charges`` /
+    ``3 times charges`` / ``3xcharges`` regardless of whether N matches the
+    cited evidence count. Ordinary modified counts (``3 monthly charges`` /
+    ``3 successful charges``) and bare template counts (``3 charges``) stay
+    intact so valid renderer outputs continue to bind.
+    """
+    peeled = _skip_count_multiplier_binder(text, digit_end)
+    if peeled != digit_end:
+        return True
+    pos = digit_end
+    for _ in range(1 + _COUNT_NOUN_MODIFIER_MAX):
+        nxt = _next_count_phrase_word(text, pos)
+        if nxt is None:
+            return False
+        word, word_end = nxt
+        if word in _PROSE_COUNT_NOUNS:
+            return False
+        if word in _COUNT_UNGROUNDED_MULTIPLICITY_MODIFIERS:
+            return True
+        pos = word_end
+    return False
 
 
 def _skip_count_multiplier_binder(text: str, start: int) -> int:
@@ -4675,10 +4749,10 @@ def _skip_count_multiplier_binder(text: str, start: int) -> int:
 
     Peels ``*`` / ``×`` / ``x`` / ``times`` (with optional surrounding
     whitespace) so ``99x charges``, ``99*charges``, ``99× charges``, and
-    ``99 times charges`` bind like plain ``99 charges``. Returns *start*
-    unchanged when no binder is present. Does not consume a trailing count
-    noun glued after ``x`` (``99xcharges``) — callers peel that letter and
-    re-scan the noun.
+    ``99 times charges`` are visible to the count binder (then refused as
+    ungrounded multiplicity). Returns *start* unchanged when no binder is
+    present. Does not consume a trailing count noun glued after ``x``
+    (``99xcharges``) — callers peel that letter and re-scan the noun.
     """
     n = len(text)
     i = start
@@ -7754,6 +7828,7 @@ def _assert_count_templates_bound(
         # Forward counts (``99 charges`` / ``99 (monthly) charges``) and
         # noun-first counts (``Charges: 99``).
         noun = _bound_count_noun_after(nfkc, end)
+        bound_after = noun is not None
         if noun is None:
             noun = _bound_count_noun_before(nfkc, start)
         if noun is None:
@@ -7767,6 +7842,13 @@ def _assert_count_templates_bound(
             raise OnlyWhenFindingError(
                 f"{label} contains an invalid count template"
             ) from None
+        # Ungrounded duplicate / multiplier phrasing refuses even when N
+        # matches the cite count (``3 duplicate charges`` / ``3x charges``).
+        if bound_after and _count_phrase_has_ungrounded_multiplicity(nfkc, end):
+            raise OnlyWhenFindingError(
+                f"{label} contains an ungrounded duplicate or multiplier "
+                "count claim"
+            )
         if count_n != expected:
             raise OnlyWhenFindingError(
                 f"{label} contains a count that does not match the cited "
@@ -10900,6 +10982,24 @@ def _alias_trailing_has_claim_billing_token(after: str) -> bool:
     return False
 
 
+def _alias_has_obfuscated_fee_fragment(text: str) -> bool:
+    """True when *text* embeds a separator-obfuscated billing initialism.
+
+    Catches bare / standalone fragments such as ``(F+E+E)`` / ``(F*E*E)`` /
+    ``F.E.E`` / ``F/E`` anywhere in the alias. Glued brand trailing
+    operators (``Disney+`` / ``C++``) and multi-letter abbreviations
+    (``A/B`` / ``AT/T``) stay intact because they either lack
+    letter-sep-letter shape or collapse to a non-billing stem. Plain
+    ``Fee`` / ``Acme Fee`` are not obfuscated initialisms and stay for
+    other gates.
+    """
+    for match in _ALIAS_FEE_FRAGMENT_INITIALISM_RE.finditer(text):
+        collapsed = re.sub(r"[^A-Za-z]", "", match.group(0))
+        if _alias_folded_is_billing_fragment(collapsed.casefold()):
+            return True
+    return False
+
+
 def _alias_currency_letter_suffix_is_money(
     iso: str, suffix: str, after: str
 ) -> bool:
@@ -11414,10 +11514,11 @@ def _alias_has_structural_iso_alpha_digit_bridge(text: str) -> bool:
             if bridged is not None:
                 tokens, after = bridged
             # Spaced ``999 tax USD`` / ``999 payable in USD today`` /
-            # ``999 payable at the counter in USD``: any bridge token may
-            # be the ISO (not only the final token). Continue past the
-            # short bridge cap so long prep runs still refuse.
-            lookahead = 0
+            # ``999 payable at the counter in USD`` / long filler runs like
+            # ``999 a b c … u USD``: any bridge token may be the ISO (not
+            # only the final token). Continue past the short bridge window
+            # across the full remaining clause in O(n) — each call advances
+            # ``cursor``, so there is no quadratic backtracking.
             cursor = after
             while True:
                 if any(
@@ -11428,8 +11529,6 @@ def _alias_has_structural_iso_alpha_digit_bridge(text: str) -> bool:
                     return True
                 if _alias_iso_code_at(text, cursor) is not None:
                     return True
-                if lookahead >= _ALIAS_ISO_DIGIT_BRIDGE_ISO_LOOKAHEAD_TOKENS:
-                    break
                 more = _alias_scan_alpha_bridge_tokens(text, cursor, n)
                 if more is None:
                     break
@@ -11439,7 +11538,6 @@ def _alias_has_structural_iso_alpha_digit_bridge(text: str) -> bool:
                 # Stop if a digit appears before further letters — handled
                 # by the outer digit-run scan.
                 tokens.extend(extra_tokens)
-                lookahead += len(extra_tokens)
             i = j
             continue
         # ISO → alphabetic bridge → digit.
@@ -11597,6 +11695,10 @@ _ALIAS_FINANCIAL_SENTENCE_PARTICIPLES: frozenset[str] = frozenset(
         "approving",
         "approve",
         "approves",
+        "accepted",
+        "accepting",
+        "accept",
+        "accepts",
         "failed",
         "failing",
         "fail",
@@ -11655,7 +11757,9 @@ _ALIAS_FINANCIAL_SENTENCE_OBJECTS: frozenset[str] = frozenset(
 )
 # Light fillers that may thinly qualify a bare refund/status claim
 # (``got refunded`` / ``just approved`` / ``has been refunded`` /
-# ``Refunded yesterday``) without introducing a full clause.
+# ``Refunded yesterday`` / ``Refunded last week``) without introducing a
+# full clause. Relative-time / calendar words stay fillers so they do not
+# break thin status peels.
 _ALIAS_FINANCIAL_STATUS_FILLERS: frozenset[str] = frozenset(
     {
         "got",
@@ -11681,6 +11785,8 @@ _ALIAS_FINANCIAL_STATUS_FILLERS: frozenset[str] = frozenset(
         "now",
         "today",
         "yesterday",
+        "tomorrow",
+        "tonight",
         "recently",
         "earlier",
         "previously",
@@ -11691,6 +11797,42 @@ _ALIAS_FINANCIAL_STATUS_FILLERS: frozenset[str] = frozenset(
         "a",
         "an",
         "the",
+        "this",
+        "that",
+        "last",
+        "next",
+        "past",
+        "prior",
+        "ago",
+        "since",
+        "before",
+        "after",
+        "later",
+        "soon",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "weekday",
+        "weekdays",
+        "weekend",
+        "weekends",
+        "month",
+        "months",
+        "year",
+        "years",
+        "morning",
+        "evening",
+        "afternoon",
+        "night",
+        "nights",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
     }
 )
 _ALIAS_FINANCIAL_STATUS_SUBJECTS: frozenset[str] = frozenset(
@@ -11702,6 +11844,7 @@ _ALIAS_FINANCIAL_STRONG_STEMS: tuple[str, ...] = (
     "decline",
     "reject",
     "approve",
+    "accept",
     "fail",
     "deny",
     "bounce",
@@ -11732,6 +11875,10 @@ _ALIAS_THIN_FINANCIAL_STATUS_TOKENS: frozenset[str] = frozenset(
         "approving",
         "approve",
         "approves",
+        "accepted",
+        "accepting",
+        "accept",
+        "accepts",
         "failed",
         "failing",
         "fail",
@@ -12276,7 +12423,10 @@ _ALIAS_DATE_ASSERTION_LIGHT_VERBS: frozenset[str] = frozenset(
 )
 # Soft object / pronoun / bill nouns that may sit between a payment cue and
 # the date preposition (``You paid us on …`` / ``You paid rent on …`` /
-# ``payment landed on …`` / ``payment arrived on …``).
+# ``You paid mortgage on …`` / ``payment landed on …`` /
+# ``payment arrived on …``). Household / financial obligation nouns stay
+# soft so payment-dated claims refuse without sweeping ordinary merchant
+# names that merely contain the same letters.
 _ALIAS_DATE_ASSERTION_SOFT_OBJECTS: frozenset[str] = frozenset(
     {
         "us",
@@ -12293,6 +12443,20 @@ _ALIAS_DATE_ASSERTION_SOFT_OBJECTS: frozenset[str] = frozenset(
         "themselves",
         "rent",
         "rents",
+        "mortgage",
+        "mortgages",
+        "utility",
+        "utilities",
+        "tuition",
+        "tuitions",
+        "insurance",
+        "insurances",
+        "loan",
+        "loans",
+        "lease",
+        "leases",
+        "membership",
+        "memberships",
         "bill",
         "bills",
         "invoice",
@@ -12430,6 +12594,7 @@ def _assert_merchant_alias_safe(alias: Any) -> str:
         or _merchant_span_has_payment_amount_surface(nfkc)
         or _merchant_span_has_promotional_percent_surface(nfkc)
         or _merchant_span_has_price_change_surface(nfkc)
+        or _alias_has_obfuscated_fee_fragment(nfkc)
     ):
         raise OnlyWhenFindingError(
             "merchant alias contains disallowed money surface"

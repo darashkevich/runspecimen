@@ -14311,6 +14311,64 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             with self.subTest(refuse=alias):
                 self._refuse_unt(alias)
 
+    def test_run21_residual_p2_p3_findings_refuse_unt(self) -> None:
+        """Residual QA P2-1..P2-6 + P3-1 root-class regressions on PR #130."""
+        for alias in (
+            # P2-1: ISO bridge lookahead past 16 fillers
+            "Acme: 999 a b c d e f g h i j k l m n o p q r s t u USD",
+            # P2-2: matching-count duplicate / Nx still ungrounded
+            "Acme: We found 3 duplicate charges",
+            "Acme: We found 3x charges",
+            # P2-3: accepted status + relative-time fillers
+            "Acme: Your payment was accepted",
+            "Acme: Refunded last week",
+            "Acme: Refunded last Monday",
+            # P2-4: household/financial soft objects + payment date
+            "Acme: You paid mortgage on 2026-10-01",
+            "Acme: You paid utilities on 2026-10-01",
+            "Acme: You paid tuition on 2026-10-01",
+            "Acme: You paid insurance on 2026-10-01",
+            "Acme: You paid loan on 2026-10-01",
+            "Acme: You paid membership on 2026-10-01",
+            # P2-5: glued / compound directional price-change prepositions
+            "Acme: Fare increased from 12 upto 18",
+            "Acme: Fare increased from 12 downto 8",
+            "Acme: Fare increased from 12 by 18",
+            # P2-6: financial transfer/settlement verb coverage
+            "Acme: You escrowed 999",
+            "Acme: You withheld 999",
+            "Acme: You garnished 999",
+            "Acme: You reimbursed 999",
+            "Acme: You refunded 999",
+            "Acme: You forfeited 999",
+            "Acme: You pledged 999",
+            "Acme: You staked 999",
+            # P3-1: bare / standalone obfuscated fee fragments
+            "(F+E+E)",
+            "(F*E*E)",
+            "Acme: (F+E+E)",
+            "Acme: (F*E*E)",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_unt(alias)
+        # Valid template counts and benign brands stay accepted.
+        for alias in (
+            "Acme Cafe",
+            "Disney+",
+            "C++",
+            "A/B",
+            "Budget Plus",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_unt(alias)
+        # Grounded matching-count without duplicate/Nx still binds.
+        cites = self._three_cites("Acme Cafe")
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+        )
+        self.assertIn("3 charges", summary)
+        self._monthly(cites, summary=summary)
+
     def test_run21_p3_benign_merchants_accept_unt(self) -> None:
         for alias in (
             # P3-1 operator-like brands
