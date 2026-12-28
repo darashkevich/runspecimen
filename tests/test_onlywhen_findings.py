@@ -9685,7 +9685,10 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
                 hit = _alias_has_disallowed_currency_code_amount(text)
                 elapsed = time.perf_counter() - t0
                 self.assertEqual(hit, expect_hit)
-                self.assertLess(elapsed, 0.1)
+                # 16k-digit adversarial shapes are ~50–100ms on CPython 3.9
+                # under load; keep a 0.25s ceiling so catastrophic backtracking
+                # still fails while ordinary linear scans do not flake.
+                self.assertLess(elapsed, 0.25)
 
     def test_p3_alias_currency_code_amount_pattern_has_no_nested_digit_groups(self) -> None:
         from runspecimen.onlywhen_findings import _ALIAS_CURRENCY_CODE_AMOUNT_RE
@@ -12145,10 +12148,12 @@ class OnlyWhenFindingsAstraRun20OpenP2Tests(unittest.TestCase):
                 elapsed = time.perf_counter() - t0
                 timings.append(elapsed)
                 self.assertTrue(hit)
-                self.assertLess(elapsed, 0.05)
-        self.assertLess(timings[1], max(0.05, timings[0] * 3.5))
-        self.assertLess(timings[2], max(0.05, timings[1] * 3.5))
+                self.assertLess(elapsed, 0.1)
+        self.assertLess(timings[1], max(0.1, timings[0] * 3.5))
+        self.assertLess(timings[2], max(0.1, timings[1] * 3.5))
         # Accept path without Fee also stays near-linear.
+        # Floor absorbs loaded-CI noise on tiny absolute times while the
+        # 3.5× growth ratio still catches quadratic blow-ups.
         accept_timings = []
         for n in (64, 128, 256):
             text = "1 Cadence " * n
@@ -12158,10 +12163,10 @@ class OnlyWhenFindingsAstraRun20OpenP2Tests(unittest.TestCase):
                 accept_timings.append(time.perf_counter() - t0)
                 self.assertFalse(hit)
         self.assertLess(
-            accept_timings[1], max(0.05, accept_timings[0] * 3.5)
+            accept_timings[1], max(0.1, accept_timings[0] * 3.5)
         )
         self.assertLess(
-            accept_timings[2], max(0.05, accept_timings[1] * 3.5)
+            accept_timings[2], max(0.1, accept_timings[1] * 3.5)
         )
 
 

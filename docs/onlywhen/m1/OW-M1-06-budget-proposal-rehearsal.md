@@ -102,9 +102,12 @@ present they must agree. Policy `budget_limit_patch` remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 
-`open_proposal_card(card, *, now_unix=…)` returns `ActivityView` with
-`state=card_opened`, `verified=False`, and refuses expired cards
-(`expires_at_unix <= now_unix`). Green verified requires a typed
+`open_proposal_card(card, *, now_unix=…, workspace=…, proposal=…)` returns
+`ActivityView` with `state=card_opened`, `verified=False`, and refuses
+expired cards (`expires_at_unix <= now_unix`). Cards with findings require
+`workspace` plus the sealed `proposal` so evidence binding, monthly
+observed-total completeness, and proposal-card identity/money/target/expiry
+binding re-run on open. Green verified requires a typed
 `OutcomeCheckSuccess` via `activity_view_from_outcome_check_success`, which
 mints a seal registered in a per-process closure (importing private names
 is not enough to forge). Direct `ActivityView` / `dataclasses.replace`

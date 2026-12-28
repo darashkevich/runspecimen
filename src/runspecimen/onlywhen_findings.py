@@ -7490,24 +7490,34 @@ def _text_has_savings_guarantee_cooccurrence(text: str) -> Optional[str]:
 def _split_camel_case_word(word: str) -> tuple[str, ...]:
     """Split ``YouWillSave`` into ``('you', 'will', 'save')`` (casefolded).
 
-    Uniform-case runs (ALLCAPS / alllower / digits-only) return a single
-    part in O(n) — regex CamelCase scanners are quadratic on long uppercase
-    tokens (``A`` * n) via overlapping ``[A-Z]+`` backtracking.
+    Uniform-case alphabetic runs (ALLCAPS / alllower) and digits-only return
+    a single part in O(n) — regex CamelCase scanners are quadratic on long
+    uppercase tokens (``A`` * n) via overlapping ``[A-Z]+`` backtracking.
+
+    ``str.isupper()`` / ``str.islower()`` ignore digits, so ``2FEE``.isupper()
+    is True; the fast path therefore requires ``word.isalpha()`` (or pure
+    digits) and the linear scan always splits digit↔letter boundaries so
+    ``2FEE`` / ``2BILLING`` / ``2PAYMENT`` expose billing stems.
     """
     if not word:
         return ()
-    if word.isupper() or word.islower() or word.isdigit():
+    if word.isdigit():
         return (word.casefold(),)
-    # Linear scan: split on lower/digit→Upper and UPPER→UpperLower edges.
+    if word.isalpha() and (word.isupper() or word.islower()):
+        return (word.casefold(),)
+    # Linear scan: split on digit↔letter, lower→Upper, and UPPER→UpperLower.
     parts: list[str] = []
     buf: list[str] = [word[0]]
     for index in range(1, len(word)):
         prev = word[index - 1]
         ch = word[index]
         split = False
-        if prev.islower() or prev.isdigit():
-            if ch.isupper():
-                split = True
+        if (prev.isdigit() and ch.isalpha()) or (
+            prev.isalpha() and ch.isdigit()
+        ):
+            split = True
+        elif prev.islower() and ch.isupper():
+            split = True
         elif prev.isupper() and ch.isupper():
             # Peek: UPPER run ending before UpperLower (``HTMLParser``).
             if index + 1 < len(word) and word[index + 1].islower():
@@ -7526,7 +7536,9 @@ def _camel_case_parts_with_offsets(word: str) -> tuple[tuple[str, int], ...]:
     """Like ``_split_camel_case_word`` but keep original-case parts + offsets."""
     if not word:
         return ()
-    if word.isupper() or word.islower() or word.isdigit():
+    if word.isdigit():
+        return ((word, 0),)
+    if word.isalpha() and (word.isupper() or word.islower()):
         return ((word, 0),)
     parts: list[tuple[str, int]] = []
     start = 0
@@ -7534,9 +7546,12 @@ def _camel_case_parts_with_offsets(word: str) -> tuple[tuple[str, int], ...]:
         prev = word[index - 1]
         ch = word[index]
         split = False
-        if prev.islower() or prev.isdigit():
-            if ch.isupper():
-                split = True
+        if (prev.isdigit() and ch.isalpha()) or (
+            prev.isalpha() and ch.isdigit()
+        ):
+            split = True
+        elif prev.islower() and ch.isupper():
+            split = True
         elif prev.isupper() and ch.isupper():
             if index + 1 < len(word) and word[index + 1].islower():
                 split = True
@@ -9004,6 +9019,16 @@ def _alias_billing_suffix_index(text: str) -> tuple[bool, ...]:
                 billing_at[token_start + offset] = True
         else:
             folded = token.casefold()
+            # Pre-strip trailing digits once (O(n)) so ``FeE`` + ``2`` * n
+            # does not re-walk the digit run for every suffix (quadratic).
+            digits_start = len(folded)
+            while digits_start > 0 and folded[digits_start - 1].isdigit():
+                digits_start -= 1
+            alpha_prefix = (
+                folded[:digits_start]
+                if digits_start > 0 and folded[:digits_start].isalpha()
+                else None
+            )
             for offset in range(len(token)):
                 suffix = folded[offset:]
                 if not suffix:
@@ -9012,9 +9037,9 @@ def _alias_billing_suffix_index(text: str) -> tuple[bool, ...]:
                     suffix
                 ) or _alias_folded_has_billing_compound(suffix):
                     billing_at[token_start + offset] = True
-                else:
-                    stripped = _alias_strip_trailing_digits(suffix)
-                    if stripped != suffix and stripped and (
+                elif alpha_prefix is not None and offset < digits_start:
+                    stripped = alpha_prefix[offset:]
+                    if stripped and (
                         _alias_folded_is_claim_billing_financial(stripped)
                         or _alias_folded_has_billing_compound(stripped)
                     ):
