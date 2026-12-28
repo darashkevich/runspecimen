@@ -4416,30 +4416,48 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
     return False
 
 
-# Structural from→to amount range: bare ``from <num> to <num>`` or any
-# alphabetic glue into ``from`` (``wentfrom 12 to 18`` / ``increasedfrom
-# 12 to 18`` / ``slid from 18 to 12``). Optional direction words
-# (``up`` / ``down``) may sit before ``to`` (``from 12 up to 18``).
-# Verb identity is not consulted — adjacent synonyms cannot bypass by
-# swapping the change lemma.
-# Directional glue before the second operand: spaced ``up to`` / ``down to``,
-# glued ``upto`` / ``downto``, bare ``to``, ``by`` (``from 12 by 18``), and
-# dash-range connectors (ASCII ``-``, hyphen ``‐``, non-breaking ``‑``,
-# figure ``‒``, en ``–``, em ``—``, Unicode minus ``−``) with optional
-# spaces (``from 12-18`` / ``from 12 – 18`` / ``from 12—18``). NFKC may
-# map non-breaking hyphen to ``‐``, so both forms stay listed. ``\s*``
-# (not ``\s+``) around ``from`` and the direction preposition so glued
-# operands on either side still match (``from12to18`` / ``from12-18`` /
-# ``from 12upto18`` / ``from 12 to18`` / ``from12 to 18``). Word-boundary
-# safety plus the required second operand keep lone brands
+# Structural from→to amount range: bare ``from <num1> <bridge> <num2>`` or
+# any alphabetic glue into ``from`` (``wentfrom 12 to 18`` /
+# ``increasedfrom 12 to 18`` / ``slid from 18 to 12``). Verb identity is
+# not consulted — adjacent synonyms cannot bypass by swapping the change
+# lemma.
+#
+# The bridge is structural, not an allowlist of connectors: after
+# ``from <amount1>``, ANY short non-digit run that reaches ``<amount2>``
+# is a price-change surface. That permanently closes connector
+# whack-a-mole (``to`` / ``by`` / dash / ``through`` / ``thru`` /
+# ``until`` / ``till`` / ``into`` / ``up to`` / ``/`` / ``~`` / ``..`` /
+# ``...`` / ``→`` / ``->`` / ``=>`` / ``⇒`` / ``➜`` / ``:`` / …).
+#
+# Bridge shapes (ordered):
+# * whitespace-introduced non-digit run (``from 12 through 18`` /
+#   ``from 12 up to 18`` / ``from 12 - 18`` / ``from 12 / 18``);
+# * multi-dot ellipsis (``from 12..18`` / ``from 12...18``) — a lone
+#   ``.`` / ``,`` is *not* a bridge so decimal amounts (``from 12.50`` /
+#   ``from 12,50``) stay a single operand;
+# * glued punctuation/symbol or letter run that does not start with
+#   decimal ``.`` / ``,`` (``from 12/18`` / ``from 12~18`` /
+#   ``from 12→18`` / ``from 12->18`` / ``from 12-18`` /
+#   ``from12to18`` / ``from 12upto18`` / ``from 12through18``).
+#
+# ``\s*`` after ``from`` keeps glued left operands matching
+# (``from12to18`` / ``from12-18`` / ``from12/18``). Word-boundary safety
+# plus the required second operand keep lone brands
 # (``From12 Coffee`` / ``Upto18 Fitness``) from matching.
-# Dash connectors between from/to amount endpoints (incl. NFKC hyphen ``‐``).
-_MERCHANT_FROM_TO_AMOUNT_DASH_CLASS = r"[-‐‑‒–—−]"
+_MERCHANT_FROM_TO_AMOUNT_BRIDGE = (
+    r"(?:"
+    r"\s+[^\d]{0,20}?"
+    r"|"
+    r"[.]{2,}[^\d]{0,10}?"
+    r"|"
+    r"[^\d\s.,][^\d]{0,15}?"
+    r")"
+)
 _MERCHANT_FROM_TO_AMOUNT_RE = re.compile(
     r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s*"
-    r"(\d+(?:[.,]\d+)*)\s*(?:(?:(?:up|down)\s*)?to|by|"
-    + _MERCHANT_FROM_TO_AMOUNT_DASH_CLASS
-    + r")\s*(\d+(?:[.,]\d+)*)"
+    r"(\d+(?:[.,]\d+)*)"
+    + _MERCHANT_FROM_TO_AMOUNT_BRIDGE
+    + r"(\d+(?:[.,]\d+)*)"
 )
 # Reverse operand order: ``to <num> from <num>`` (``increased to 18 from 12``).
 # Same ``\s*`` symmetry so glued reverse forms (``to18 from 12`` /
@@ -4749,24 +4767,27 @@ def _merchant_from_to_pair_is_clock_schedule(span: str, match: re.Match) -> bool
 def _merchant_span_has_price_change_surface(span: str) -> bool:
     """True when *span* embeds a merchant price/amount from/to change claim.
 
-    Structural rule: any ``[A-Za-z]*from <num> to <num>`` /
-    ``from <num> up to <num>`` / ``from <num>-<num>`` (ASCII / Unicode
-    dash) / ``[A-Za-z]*to <num> from <num>`` surface (spaced
-    ``slid from 18 to 12`` / ``increased to 18 from 12`` /
-    ``from 12 up to 18`` / ``from 12-18`` / ``from 12–18`` or glued
-    ``wentfrom 12 to 18`` / ``from12-18``) is an unsupported
-    range/price-change claim. Calendar-date digit runs are excluded so
-    benign date ranges do not qualify. Hours/schedule context introduced
-    by schedule heads (``open from 9 to 5`` / ``hours from 9 to 5``) or a
-    clock marker on the range itself (``9am to 5pm``) stays blankable —
-    but only when the schedule helper validates the **entire** span (a
-    leading ``hours from 9 to 5`` does not short-circuit a trailing
-    ``from 12 to 18`` / ``from 12-18`` / ``$99``). The am/pm clock-pair
-    short-circuit below likewise requires **every** matched from/to pair
-    to be a clock range, so one clean ``9am to 5pm`` never skips a sibling
-    amount range (``9am to 5pm from 12-18``). A clock elsewhere
-    (``Fare increased to 18 from 12 at 5pm``) does not exempt the price
-    change. ``Hourly rate … per hour`` does not.
+    Structural rule: any ``[A-Za-z]*from <num1> <bridge> <num2>`` surface
+    — where *bridge* is any short non-digit run (word prepositions,
+    punctuation, or symbols; not a connector allowlist) — or the reverse
+    ``[A-Za-z]*to <num> from <num>`` surface is an unsupported
+    range/price-change claim (spaced ``slid from 18 to 12`` /
+    ``increased to 18 from 12`` / ``from 12 through 18`` /
+    ``from 12/18`` / ``from 12→18`` / ``from 12-18`` or glued
+    ``wentfrom 12 to 18`` / ``from12-18`` / ``from12/18``). Calendar-date
+    digit runs are excluded so benign date ranges do not qualify.
+    Hours/schedule context introduced by schedule heads
+    (``open from 9 to 5`` / ``hours from 9 to 5``) or a clock marker on
+    the range itself (``9am to 5pm``) stays blankable — but only when the
+    schedule helper validates the **entire** span (a leading
+    ``hours from 9 to 5`` does not short-circuit a trailing
+    ``from 12 to 18`` / ``from 12 through 18`` / ``from 12/18`` /
+    ``from 12-18`` / ``$99``). The am/pm clock-pair short-circuit below
+    likewise requires **every** matched from/to pair to be a clock range,
+    so one clean ``9am to 5pm`` never skips a sibling amount range
+    (``9am to 5pm from 12 through 18`` / ``9am to 5pm from 12/18``). A
+    clock elsewhere (``Fare increased to 18 from 12 at 5pm``) does not
+    exempt the price change. ``Hourly rate … per hour`` does not.
     """
     if _merchant_span_is_hours_schedule_from_to(span):
         return False

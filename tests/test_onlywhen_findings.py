@@ -13927,6 +13927,69 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
 
+    def test_p3_structural_from_amount_bridge_ranges_refused(self) -> None:
+        """Cursor QA P3-1/P3-2: any from-amount bridge refuses (not connector list).
+
+        English range synonyms (``through`` / ``thru`` / ``until`` /
+        ``till`` / ``up to`` / ``into``) and non-dash range punctuation
+        (``/`` / ``~`` / ``..`` / ``...`` / ``→`` / ``->`` / ``=>`` /
+        ``⇒`` / ``➜`` / ``:``) after ``from <num>`` must surface as
+        price-change claims. Clock/schedule spans stay accepted only when
+        the whole-span hours gate holds — a trailing second range never
+        rides a leading ``9am to 5pm`` / ``hours from 9 to 5``.
+        """
+        for alias in (
+            # P3-1 English range synonyms.
+            "increased from 12 through 18",
+            "price from 12 thru 18",
+            "fare from 12 until 18",
+            "9am to 5pm from 12 through 18",
+            "from 12 till 18",
+            "from 12 up to 18",
+            "from 12 into 18",
+            "fare from 12 thru 18",
+            "price from 12 until 18",
+            "wentfrom 12 through 18",
+            "increasedfrom 12 till 18",
+            "from12through18",
+            "from 12through18",
+            # P3-2 non-dash range punctuation / symbols.
+            "increased from 12/18",
+            "fare from 12~18",
+            "price from 12..18",
+            "increased from 12→18",
+            "increased from 12->18",
+            "increased from 12=>18",
+            "9am to 5pm from 12/18",
+            "from 12...18",
+            "from 12⇒18",
+            "from 12➜18",
+            "from 12:18",
+            "from 12 / 18",
+            "from 12 ~ 18",
+            "from12/18",
+            "wentfrom 12/18",
+            "increasedfrom 12→18",
+            # Trailing/smuggled second ranges after clean schedules.
+            "hours from 9 to 5 from 12 through 18",
+            "opening hours from 9 to 5 from 12/18",
+            "hours from 9 to 5 from 12→18",
+            "9am to 5pm from 12 till 18",
+            "9am to 5pm from 12...18",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for ok_alias in (
+            "hours from 9 to 5",
+            "opening hours from 9 to 5",
+            "open from 9 to 5",
+            "9am to 5pm",
+            "From12 Coffee",
+            "Upto18 Fitness",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
     def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
         """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""
         for alias in (
