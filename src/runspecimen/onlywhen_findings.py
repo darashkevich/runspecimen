@@ -4424,16 +4424,21 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
 # swapping the change lemma.
 # Directional glue before the second operand: spaced ``up to`` / ``down to``,
 # glued ``upto`` / ``downto``, bare ``to``, and ``by`` (``from 12 by 18``).
-# ``\s*`` (not ``\s+``) after the preposition so glued second operands
-# (``from 12 upto18`` / ``from 12 downto8`` / ``from 12 by18``) still match.
+# ``\s*`` (not ``\s+``) around ``from`` and the direction preposition so
+# glued operands on either side still match (``from12to18`` /
+# ``from 12upto18`` / ``from 12 to18`` / ``from12 to 18``). Word-boundary
+# safety plus the required second operand keep lone brands
+# (``From12 Coffee`` / ``Upto18 Fitness``) from matching.
 _MERCHANT_FROM_TO_AMOUNT_RE = re.compile(
-    r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s+"
-    r"(\d+(?:[.,]\d+)*)\s+(?:(?:(?:up|down)\s*)?to|by)\s*(\d+(?:[.,]\d+)*)"
+    r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s*"
+    r"(\d+(?:[.,]\d+)*)\s*(?:(?:(?:up|down)\s*)?to|by)\s*(\d+(?:[.,]\d+)*)"
 )
 # Reverse operand order: ``to <num> from <num>`` (``increased to 18 from 12``).
+# Same ``\s*`` symmetry so glued reverse forms (``to18 from 12`` /
+# ``to 18 from12`` / ``to18from12``) refuse.
 _MERCHANT_TO_FROM_AMOUNT_RE = re.compile(
-    r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*to)\s+"
-    r"(\d+(?:[.,]\d+)*)\s+from\s+(\d+(?:[.,]\d+)*)"
+    r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*to)\s*"
+    r"(\d+(?:[.,]\d+)*)\s*from\s*(\d+(?:[.,]\d+)*)"
 )
 # Schedule heads that keep genuine hours/open ranges blankable when they
 # introduce the range (``hours from 9 to 5`` / ``open from 10 to 18`` /

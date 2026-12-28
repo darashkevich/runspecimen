@@ -14339,6 +14339,15 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             "Acme: Fare increased from 12 upto18",
             "Acme: Fare increased from 12 downto8",
             "Acme: Fare increased from 12 by18",
+            # P3 whitespace-symmetry: glued around from / to / upto
+            "Acme: Fare increased from 12upto18",
+            "Acme: Fare increased from 12to18",
+            "Acme: Fare increased from12 to 18",
+            "Acme: Fare increased from12to18",
+            # P2 whitespace-symmetry: glued reverse to←from operands
+            "Acme: Fare increased to18 from 12",
+            "Acme: Fare increased to 18 from12",
+            "Acme: Fare increased to18from12",
             # P2-6: financial transfer/settlement verb coverage
             "Acme: You escrowed 999",
             "Acme: You withheld 999",
@@ -14370,6 +14379,8 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             "Upto18 Fitness",
             "Downto Earth",
             "By18 Studio",
+            # Lone from+digit brand without a paired to/by amount stays blankable
+            "From12 Coffee",
         ):
             with self.subTest(accept=alias):
                 self._accept_unt(alias)
