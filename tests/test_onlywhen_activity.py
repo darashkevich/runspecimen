@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -2990,6 +2991,33 @@ class OnlyWhenActivityAstraRun22Tests(_OnlyWhenActivityWorkspace):
         with self._replaced(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH, b"{}\n"):
             with self.assertRaises(OnlyWhenActivityError):
                 self._verify()
+
+    @posix_only_reason("creating hardlinks needs a privilege on Windows")
+    def test_p2_3_hardlinked_seal_reconciles_after_promote(self) -> None:
+        """Hardlinked approval-bound seal must reconcile after promote.
+
+        ``read_workspace_relpath_bytes`` refuses ``st_nlink > 1``, but
+        ``hash_source`` / ``sha256_file`` still accept the same bytes, so
+        ``seal_is_approved`` alone must not reclassify this as a caller
+        proposal mismatch (Astra run22 P2-3 hardlink residual).
+        """
+        self._through_promote()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        alias = seal_path.parent / "proposal-seal.v1.hardlink-alias.json"
+        try:
+            os.link(seal_path, alias)
+        except OSError as exc:
+            self.skipTest(f"hardlink not supported: {exc}")
+        self.addCleanup(lambda: alias.unlink(missing_ok=True))
+        self.assertGreater(seal_path.stat().st_nlink, 1)
+        self.assertEqual(seal_path.read_bytes(), alias.read_bytes())
+        for view in (self._derive(), self._verify()):
+            self.assertTrue(view.needs_reconciliation)
+            self.assertIn(
+                view.state,
+                {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+            )
+            self.assertFalse(activity_state_is_verified(view))
 
     # -- P2-4 -----------------------------------------------------------------
 

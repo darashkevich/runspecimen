@@ -540,6 +540,21 @@ def _parse_proposal_arg(proposal: Union[Proposal, Mapping[str, Any]]) -> Proposa
     raise OnlyWhenActivityError("proposal must be a Proposal or mapping")
 
 
+# Distinct refuse so Outcome Check can reconcile an unreadable / hardlinked /
+# structurally invalid *stored* seal after promote without treating it as a
+# caller proposal rewrite (Astra run22 P2-3 hardlink residual).
+_SEAL_STORAGE_UNREADABLE_OR_INVALID = (
+    "approval-bound proposal seal unreadable or invalid; refuse Outcome Check"
+)
+_SEAL_CALLER_MISMATCH = (
+    "proposal does not match approval-bound seal; refuse Outcome Check"
+)
+
+
+class _SealStorageUnreadable(OnlyWhenActivityError):
+    """Stored seal cannot be compared to the caller (hardlink / IO / parse)."""
+
+
 def _require_proposal_matches_approval_bound_seal(
     workspace: Path,
     binding: BudgetApproveBinding,
@@ -550,6 +565,12 @@ def _require_proposal_matches_approval_bound_seal(
     Same gate as ``onlywhen_approve._assert_proposal_matches_approval_bound_seal``
     so changed money / operation / target cannot mint verified under the
     original authorization (Astra P1).
+
+    Distinguishes stored-seal unreadability (hardlink / IO / parse /
+    structurally invalid) from a readable seal that disagrees with the caller,
+    so post-promote Outcome Check can reconcile the former without consulting
+    ``seal_is_approved`` (``hash_source`` / ``sha256_file`` do not refuse
+    hardlinks).
     """
     seal_failure: Optional[OnlyWhenActivityError] = None
     seal_doc: Optional[Mapping[str, Any]] = None
@@ -558,17 +579,21 @@ def _require_proposal_matches_approval_bound_seal(
         _raw, seal_doc, seal_bytes_sha256 = (
             _approve._read_approval_bound_proposal_seal(workspace)
         )
+    except OnlyWhenApproveError:
+        # Amount-free: snapshot/approve text may name paths; raise outside.
+        seal_failure = _SealStorageUnreadable(_SEAL_STORAGE_UNREADABLE_OR_INVALID)
+    if seal_failure is not None:
+        raise seal_failure
+    assert seal_doc is not None
+    try:
         _approve._assert_proposal_matches_approval_bound_seal(
             parsed, binding, seal_doc=seal_doc
         )
     except OnlyWhenApproveError:
         # Amount-free: seal/proposal asserts may echo money via str(exc)/cause.
-        seal_failure = OnlyWhenActivityError(
-            "proposal does not match approval-bound seal; refuse Outcome Check"
-        )
+        seal_failure = OnlyWhenActivityError(_SEAL_CALLER_MISMATCH)
     if seal_failure is not None:
         raise seal_failure
-    assert seal_doc is not None
     return seal_doc, seal_bytes_sha256
 
 
@@ -2318,32 +2343,49 @@ def verify_and_seal_budget_activity(
 
     # Astra P1: money/operation/target must match the approval-bound seal.
     # Decide who disagrees before deciding what to do about it (run22 P2-3):
-    #   * the caller's proposal is not the one this binding was prepared for,
-    #     or the seal on disk is the approved one -> the caller is wrong: raise
-    #   * otherwise the stored seal was damaged after approval -> reconcile
-    #     once a promote may have happened, whatever form the damage takes
-    seal_mismatch = OnlyWhenActivityError(
-        "proposal does not match approval-bound seal; refuse Outcome Check"
-    )
+    #   * caller digest disagrees with the binding -> the caller is wrong: raise
+    #   * stored seal unreadable / hardlinked / structurally invalid -> after
+    #     promote, reconcile (do NOT consult seal_is_approved: hash_source /
+    #     sha256_file still accept hardlinked bytes that dirfd reads refuse)
+    #   * readable structurally valid seal disagrees with the caller -> raise
+    #     when approval still covers those bytes; otherwise reconcile after
+    #     promote (damaged-but-parsable seal fields)
+    seal_mismatch = OnlyWhenActivityError(_SEAL_CALLER_MISMATCH)
     if _approve.proposal_seal_sha256(parsed) != binding.proposal_seal_sha256.lower():
         raise seal_mismatch
     seal_bytes_sha256 = ""
     seal_failed = False
+    seal_storage_failed = False
     try:
         _seal_doc, seal_bytes_sha256 = _require_proposal_matches_approval_bound_seal(
             ws, binding, parsed
         )
+    except _SealStorageUnreadable:
+        seal_failed = True
+        seal_storage_failed = True
     except OnlyWhenActivityError:
         seal_failed = True
     if seal_failed:
-        # The approval's source hash covers the seal file, so an approval that
-        # still validates (ignoring its TTL) proves the stored seal genuine.
+        promoted = _promotion_evidence_present(
+            ws, campaign_id=contract.campaign_id, run_id=contract.run_id
+        )
+        if seal_storage_failed:
+            # Hardlink / IO / parse / structurally invalid stored seal.
+            if promoted:
+                return activity_outcome_unknown(
+                    binding.proposal_id,
+                    contract_version=binding.contract_version,
+                    contract_hash=binding.contract_hash.lower(),
+                    campaign_id=contract.campaign_id,
+                    run_id=contract.run_id,
+                )
+            raise seal_mismatch
+        # Readable structurally valid seal vs caller: approval source_hash
+        # still covering the seal proves the stored seal genuine -> caller wrong.
         seal_is_approved = (
             _approval_status(ws, contract, binding, now_unix=0) == _APPROVAL_VALID
         )
-        if not seal_is_approved and _promotion_evidence_present(
-            ws, campaign_id=contract.campaign_id, run_id=contract.run_id
-        ):
+        if not seal_is_approved and promoted:
             return activity_outcome_unknown(
                 binding.proposal_id,
                 contract_version=binding.contract_version,
