@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import multiprocessing
 import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import SRC, RunSpecimenTestCase, approve, base_contract, write_contract
 
@@ -199,6 +201,122 @@ class TestLease(RunSpecimenTestCase):
         self.assertFalse(probe.is_locked_by_other())
         probe.acquire(blocking=False)
         probe.release()
+
+    def _meta_path(self) -> Path:
+        from runspecimen.paths import LEASE_META_FILENAME, workspace_state_root
+
+        return workspace_state_root(self.ws) / LEASE_META_FILENAME
+
+    def _assert_lease_free(self, failed: Lease) -> None:
+        self.assertFalse(failed.held)
+        self.assertIsNone(failed.meta)
+        probe = Lease.for_workspace(self.ws, holder="probe")
+        self.assertFalse(probe.is_locked_by_other())
+
+    def test_failed_metadata_write_keeps_existing_metadata(self) -> None:
+        """ENOSPC must not delete metadata this attempt never wrote (run22 P3-3)."""
+        lease = Lease.for_workspace(self.ws, holder="no-space")
+        meta_path = self._meta_path()
+        earlier = b'{"created_ts":1.0,"holder":"crashed","pid":1}\n'
+        meta_path.write_bytes(earlier)
+        with mock.patch(
+            "runspecimen.lease.atomic_write_json",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            with self.assertRaises(LeaseError) as ctx:
+                lease.acquire()
+        assert isinstance(ctx.exception.__cause__, OSError)
+        self.assertEqual(ctx.exception.__cause__.errno, errno.ENOSPC)
+        self.assertEqual(meta_path.read_bytes(), earlier)
+        self._assert_lease_free(lease)
+
+    @posix_only_reason("creating symlinks needs a privilege on Windows")
+    def test_refused_metadata_symlink_is_not_deleted(self) -> None:
+        """A refused symlink is evidence, not something to clean up (run22 P3-3)."""
+        lease = Lease.for_workspace(self.ws, holder="symlink")
+        meta_path = self._meta_path()
+        target = self.ws / "elsewhere.json"
+        target.write_bytes(b"{}\n")
+        meta_path.symlink_to(target)
+        with self.assertRaises(LeaseError):
+            lease.acquire()
+        self.assertTrue(meta_path.is_symlink())
+        self.assertEqual(target.read_bytes(), b"{}\n")
+        self._assert_lease_free(lease)
+
+    def test_failure_after_metadata_write_removes_only_own_metadata(self) -> None:
+        """Metadata written by the failed attempt must not name a dead holder."""
+        import runspecimen.lease as lease_mod
+
+        original = lease_mod.atomic_write_json
+
+        def _write_then_interrupt(path, doc):
+            original(path, doc)
+            raise KeyboardInterrupt()
+
+        for earlier in (None, b'{"created_ts":1.0,"holder":"crashed","pid":1}\n'):
+            with self.subTest(replaced_existing=earlier is not None):
+                lease = Lease.for_workspace(self.ws, holder="interrupted")
+                if earlier is not None:
+                    self._meta_path().write_bytes(earlier)
+                with mock.patch.object(
+                    lease_mod, "atomic_write_json", _write_then_interrupt
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        lease.acquire()
+                self.assertFalse(self._meta_path().exists())
+                self._assert_lease_free(lease)
+
+    def test_cleanup_errors_do_not_mask_the_original_error(self) -> None:
+        """PermissionError during cleanup must not replace the cause (run22 P3-3)."""
+        import runspecimen.lease as lease_mod
+
+        original_write = lease_mod.atomic_write_json
+        real_flock = lease_mod.flock
+
+        def _refuse_unlock(fd, flags):
+            if flags == lease_mod.LOCK_UN:
+                raise PermissionError("unlock refused")
+            return real_flock(fd, flags)
+
+        for error, expected in (
+            (KeyboardInterrupt(), KeyboardInterrupt),
+            (OSError(errno.EIO, "I/O error"), LeaseError),
+        ):
+
+            def _write_then_fail(path, doc, _error=error):
+                original_write(path, doc)
+                raise _error
+
+            with self.subTest(error=type(error).__name__):
+                lease = Lease.for_workspace(self.ws, holder="masked")
+                with mock.patch.object(
+                    lease_mod, "atomic_write_json", _write_then_fail
+                ), mock.patch.object(
+                    Path, "unlink", side_effect=PermissionError("unlink refused")
+                ) as unlink, mock.patch.object(lease_mod, "flock", _refuse_unlock):
+                    with self.assertRaises(expected) as ctx:
+                        lease.acquire()
+                unlink.assert_called_once()
+                raised = ctx.exception
+                self.assertIs(
+                    raised.__cause__ if expected is LeaseError else raised, error
+                )
+                # Closing the descriptor frees the lock even when unlock failed.
+                self._assert_lease_free(lease)
+
+    def test_uninspectable_metadata_is_left_alone(self) -> None:
+        """If the earlier entry cannot be identified, nothing may be deleted."""
+        lease = Lease.for_workspace(self.ws, holder="blind")
+        meta_path = self._meta_path()
+        meta_path.write_bytes(b"{}\n")
+        with mock.patch.object(
+            lease, "_meta_identity", side_effect=PermissionError("lstat refused")
+        ):
+            with self.assertRaises(LeaseError):
+                lease.acquire()
+        self.assertEqual(meta_path.read_bytes(), b"{}\n")
+        self._assert_lease_free(lease)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Tuple
 
 from runspecimen.atomic import atomic_write_json, read_json_nofollow
 from runspecimen.errors import LeaseError, PathEscapeError
@@ -103,27 +103,63 @@ class Lease:
         # BaseException (KeyboardInterrupt) as well as ordinary errors
         # (Astra run20 P3).
         self._fd = fd
+        may_remove_meta = False
+        previous_meta: Optional[Tuple[int, int]] = None
         try:
+            previous_meta = self._meta_identity()
+            may_remove_meta = True
             self.meta = LeaseMeta(
                 pid=os.getpid(), created_ts=time.time(), holder=self.holder
             )
             atomic_write_json(self.meta_path, self.meta.to_dict())
         except BaseException as exc:
-            try:
-                try:
-                    self.meta_path.unlink()
-                except FileNotFoundError:
-                    pass
-                flock(self._fd, LOCK_UN)
-            finally:
-                os.close(self._fd)
-                self._fd = None
-                self.meta = None
+            self._abandon_acquire(
+                previous_meta=previous_meta, may_remove_meta=may_remove_meta
+            )
             if isinstance(exc, Exception):
                 raise LeaseError(
                     "workspace execution lease metadata failed"
                 ) from exc
             raise
+
+    def _meta_identity(self) -> Optional[Tuple[int, int]]:
+        """Device and inode of the metadata path itself, or None when absent."""
+        try:
+            info = os.lstat(self.meta_path)
+        except FileNotFoundError:
+            return None
+        return (info.st_dev, info.st_ino)
+
+    def _abandon_acquire(
+        self,
+        *,
+        previous_meta: Optional[Tuple[int, int]],
+        may_remove_meta: bool,
+    ) -> None:
+        """Undo a failed acquire without replacing the error that caused it.
+
+        Removes metadata only when this attempt wrote it (Astra run22 P3-3).
+        ``atomic_write_json`` renames a new file into place, so metadata from
+        this attempt has a different inode than whatever was there before; a
+        write that failed earlier leaves the previous entry, or a refused
+        symlink, untouched.
+        """
+        fd = self._fd
+        self._fd = None
+        self.meta = None
+        if fd is None:
+            return
+        try:
+            if may_remove_meta:
+                with contextlib.suppress(Exception):
+                    current_meta = self._meta_identity()
+                    if current_meta is not None and current_meta != previous_meta:
+                        self.meta_path.unlink()
+            with contextlib.suppress(Exception):
+                flock(fd, LOCK_UN)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def release(self) -> None:
         if self._fd is None:

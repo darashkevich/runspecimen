@@ -19,6 +19,8 @@ Test plan (agents must not type APPROVE)
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import json
 import shutil
 import sys
@@ -30,13 +32,19 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.helpers import ROOT, SRC, approve
+from tests.platform_markers import posix_only_reason
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from runspecimen.approve import CONFIRM_PHRASE, latest_approval_event  # noqa: E402
-from runspecimen.certificate import CertificateError  # noqa: E402
-from runspecimen.errors import PathEscapeError, ProvenanceError  # noqa: E402
+from runspecimen.certificate import CertificateError, verify_run_receipt  # noqa: E402
+from runspecimen.errors import (  # noqa: E402
+    PathEscapeError,
+    PostflightError,
+    PreflightError,
+    ProvenanceError,
+)
 from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
@@ -79,6 +87,7 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     verify_and_seal_budget_activity,
 )
 from runspecimen.onlywhen_approve import (  # noqa: E402
+    DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
@@ -88,6 +97,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
     OnlyWhenApproveError,
+    lookup_promote_events_for_binding,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
     proposal_seal_sha256,
@@ -173,6 +183,92 @@ class _OnlyWhenActivityWorkspace(unittest.TestCase):
         )
         self.assertTrue(result.promoted)
         return proposal, binding
+
+    def _prepare_approve_through_postflight(self):
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        postflight(contract_path=contract_path, workspace=self.ws)
+        return proposal, binding
+
+    def _state_dir(self) -> Path:
+        return run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+
+    def _promote_event_body(self, binding, *, after_digest, seal_sha256=None):
+        """Promote body bound to the settled approval, as M1-07 records it."""
+        approval = latest_approval_event(self._state_dir())
+        self.assertIsNotNone(approval)
+        return {
+            "campaign_id": DEFAULT_CAMPAIGN_ID,
+            "run_id": DEFAULT_RUN_ID,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            # Lease-verified seal *file bytes* digest unless a test forges it.
+            "proposal_seal_sha256": seal_sha256
+            or _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH),
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": after_digest,
+        }
+
+    def _append_promote_pair(self, body) -> None:
+        log = EventLog.for_state_dir(self._state_dir())
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+
+    def _plant_promote_pair_before_postflight(self):
+        """Promote pair precedes ``certificate_issued``; all else is genuine.
+
+        ``after_digest`` is the applied output that postflight then certifies,
+        and live holds those exact bytes, so event ordering is the only
+        remaining reason to refuse.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
+        applied_path = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        applied_digest = _sha256_file(applied_path)
+        self._append_promote_pair(
+            self._promote_event_body(binding, after_digest=applied_digest)
+        )
+        cert = postflight(contract_path=contract_path, workspace=self.ws)
+        self.assertEqual(
+            cert["output_digests"][DEFAULT_APPLIED_OUTPUT_RELPATH], applied_digest
+        )
+        shutil.copy2(applied_path, self.live_path)
+        return proposal, binding
+
+    @contextlib.contextmanager
+    def _spy_engine_verify(self):
+        """Run the real engine verify and record each refusal it raises."""
+        refusals = []
+
+        def _spy(*args, **kwargs):
+            try:
+                return verify_run_receipt(*args, **kwargs)
+            except CertificateError as exc:
+                refusals.append(str(exc))
+                raise
+
+        with patch(
+            "runspecimen.onlywhen_activity.verify_run_receipt", side_effect=_spy
+        ):
+            yield refusals
+
+    def _assert_engine_refused_promote_ordering(self, refusals) -> None:
+        self.assertEqual(len(refusals), 1, msg=refusals)
+        self.assertIn("must appear only after certificate_issued", refusals[0])
 
 
 class OnlyWhenActivityStateMachineTests(unittest.TestCase):
@@ -517,41 +613,12 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
 
     def test_promote_before_postflight_refuses_to_seal(self) -> None:
         # Reviewer probe: promote_* before certificate_issued must not seal.
-        proposal = self._proposal_for_live_budget()
-        binding = prepare_budget_approve_binding(
-            self.ws, proposal, now_unix=NOW_UNIX
-        )
-        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
-        approve(self.ws, contract_path, now=float(NOW_UNIX))
-        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        contract = load_contract(contract_path)
-        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
-        approval = latest_approval_event(state_dir)
-        self.assertIsNotNone(approval)
-        after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
-        # Promote events record lease-verified seal *file bytes* digest.
-        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
-        body = {
-            "campaign_id": contract.campaign_id,
-            "run_id": contract.run_id,
-            "approval_event_hash": str(approval.event_hash),
-            "proposal_id": binding.proposal_id,
-            "proposal_revision": binding.proposal_revision,
-            "contract_hash": binding.contract_hash.lower(),
-            "proposal_seal_sha256": seal_bytes_sha256,
-            "before_digest": binding.live_input_sha256.lower(),
-            "after_digest": after_digest,
-        }
-        log = EventLog.for_state_dir(state_dir)
-        log.append(PROMOTE_STARTED_EVENT, dict(body))
-        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
-        postflight(contract_path=contract_path, workspace=self.ws)
-        # Make live look promoted so financial check is not the refusal reason.
-        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
-        view = verify_and_seal_budget_activity(
-            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
-        )
+        proposal, binding = self._plant_promote_pair_before_postflight()
+        with self._spy_engine_verify() as refusals:
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self._assert_engine_refused_promote_ordering(refusals)
         self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
         self.assertFalse(activity_state_is_verified(view))
         self.assertFalse(view.verified)
@@ -1343,45 +1410,19 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
 
     def test_p2_8_promote_before_postflight_not_clean_in_derive(self) -> None:
         # Promote pair before postflight — verification reconciles; derive must too.
-        proposal = self._proposal_for_live_budget()
-        binding = prepare_budget_approve_binding(
-            self.ws, proposal, now_unix=NOW_UNIX
-        )
-        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
-        approve(self.ws, contract_path, now=float(NOW_UNIX))
-        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        contract = load_contract(contract_path)
-        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
-        approval = latest_approval_event(state_dir)
-        self.assertIsNotNone(approval)
-        after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
-        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
-        body = {
-            "campaign_id": contract.campaign_id,
-            "run_id": contract.run_id,
-            "approval_event_hash": str(approval.event_hash),
-            "proposal_id": binding.proposal_id,
-            "proposal_revision": binding.proposal_revision,
-            "contract_hash": binding.contract_hash.lower(),
-            "proposal_seal_sha256": seal_bytes_sha256,
-            "before_digest": binding.live_input_sha256.lower(),
-            "after_digest": after_digest,
-        }
-        log = EventLog.for_state_dir(state_dir)
-        log.append(PROMOTE_STARTED_EVENT, dict(body))
-        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
-        postflight(contract_path=contract_path, workspace=self.ws)
-        shutil.copy2(self.ws / DEFAULT_BUDGET_AFTER_RELPATH, self.live_path)
-
-        derived = derive_budget_activity_state(
-            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
-        )
+        proposal, binding = self._plant_promote_pair_before_postflight()
+        with self._spy_engine_verify() as refusals:
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self._assert_engine_refused_promote_ordering(refusals)
         self.assertEqual(derived.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(derived.needs_reconciliation)
-        view = verify_and_seal_budget_activity(
-            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
-        )
+        with self._spy_engine_verify() as refusals:
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self._assert_engine_refused_promote_ordering(refusals)
         self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(view.needs_reconciliation)
 
@@ -1473,20 +1514,34 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
 
     def test_p3_3_non_hex_certificate_id_reconciles(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
-        with patch(
-            "runspecimen.onlywhen_activity.verify_run_receipt",
-            return_value={"ok": True, "certificate_id": "g" * 64},
-        ):
-            with patch(
-                "runspecimen.onlywhen_activity.load_certificate",
-                return_value={"certificate_id": "g" * 64},
-            ):
-                view = verify_and_seal_budget_activity(
-                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
-                )
-        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
-        self.assertTrue(view.needs_reconciliation)
-        self.assertFalse(activity_state_is_verified(view))
+        promoted_digest = _sha256_file(self.live_path)
+        for bad_id in ("g" * 64, "a" * 63, None):
+            with self.subTest(certificate_id=bad_id):
+                with patch(
+                    "runspecimen.onlywhen_activity.verify_run_receipt",
+                    return_value={"ok": True, "certificate_id": bad_id},
+                ) as engine_verify, patch(
+                    "runspecimen.onlywhen_activity.load_certificate",
+                    return_value={
+                        "certificate_id": bad_id,
+                        "output_digests": {
+                            DEFAULT_APPLIED_OUTPUT_RELPATH: promoted_digest
+                        },
+                    },
+                ), patch(
+                    "runspecimen.onlywhen_activity._recheck_live_after_under_lease",
+                    return_value=(True, None),
+                ) as recheck:
+                    view = verify_and_seal_budget_activity(
+                        self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+                    )
+                # The engine verdict was consumed, and the id check refused
+                # before the pre-mint re-check: nothing else explains recon.
+                engine_verify.assert_called_once()
+                recheck.assert_not_called()
+                self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+                self.assertTrue(view.needs_reconciliation)
+                self.assertFalse(activity_state_is_verified(view))
 
 
 class OnlyWhenActivityAstraRun17Tests(_OnlyWhenActivityWorkspace):
@@ -2161,36 +2216,19 @@ class OnlyWhenActivityAstraRun18Tests(_OnlyWhenActivityWorkspace):
 class OnlyWhenActivityAstraRun20Tests(_OnlyWhenActivityWorkspace):
     """Regressions for Codex Astra run20 DO-NOT-SHIP findings on #136."""
 
-    def _prepare_approve_through_postflight(self):
-        proposal = self._proposal_for_live_budget()
-        binding = prepare_budget_approve_binding(
-            self.ws, proposal, now_unix=NOW_UNIX
-        )
-        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
-        approve(self.ws, contract_path, now=float(NOW_UNIX))
-        preflight(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        run_contract(contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX))
-        postflight(contract_path=contract_path, workspace=self.ws)
-        return proposal, binding
-
     def test_p2_1_verified_requires_certified_applied_equals_promoted_live(
         self,
     ) -> None:
         proposal, binding = self._prepare_approve_through_postflight()
         applied_path = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
-        certified_applied = applied_path.read_bytes()
         after_path = self.ws / DEFAULT_BUDGET_AFTER_RELPATH
-        # Promote substituted after-fixture bytes (same money, different notes).
-        applied_path.write_bytes(after_path.read_bytes())
-        result = promote_authorized_budget_patch(
-            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        # Promote now refuses these bytes (run22 P2-1), so plant the trail an
+        # older build could have recorded: same money, different notes.
+        self.assertNotEqual(_sha256_file(applied_path), _sha256_file(after_path))
+        self._append_promote_pair(
+            self._promote_event_body(binding, after_digest=_sha256_file(after_path))
         )
-        self.assertTrue(result.promoted)
-        # Restore certified applied output; leave promoted live untouched.
-        applied_path.write_bytes(certified_applied)
-        self.assertNotEqual(
-            _sha256_file(applied_path), _sha256_file(self.live_path)
-        )
+        shutil.copy2(after_path, self.live_path)
         derived = derive_budget_activity_state(
             self.ws, binding, proposal, now_unix=NOW_UNIX + 30
         )
@@ -2205,33 +2243,24 @@ class OnlyWhenActivityAstraRun20Tests(_OnlyWhenActivityWorkspace):
 
     def test_p2_2_relaxed_seal_match_cannot_complete_promotion(self) -> None:
         proposal, binding = self._prepare_approve_through_postflight()
-        # Fresh promote_started with wrong seal digest (canonical field digest
-        # instead of seal-file bytes), then set live to after-state.
-        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
-        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
-        approval = latest_approval_event(state_dir)
-        self.assertIsNotNone(approval)
-        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
-        seal_bytes_digest = _sha256_file(seal_path)
+        # A lone promote_started that is genuine except for its seal digest
+        # (canonical field digest, not seal-file bytes), with live already at
+        # the certified after-state. Only seal matching can refuse it.
+        applied_path = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
         canonical_digest = proposal_seal_sha256(proposal)
-        self.assertNotEqual(seal_bytes_digest, canonical_digest)
-        after_digest = _sha256_file(self.ws / DEFAULT_BUDGET_AFTER_RELPATH)
-        body = {
-            "campaign_id": contract.campaign_id,
-            "run_id": contract.run_id,
-            "approval_event_hash": str(approval.event_hash),
-            "proposal_id": binding.proposal_id,
-            "proposal_revision": binding.proposal_revision,
-            "contract_hash": binding.contract_hash.lower(),
-            "proposal_seal_sha256": canonical_digest,
-            "before_digest": binding.live_input_sha256.lower(),
-            "after_digest": after_digest,
-        }
-        log = EventLog.for_state_dir(state_dir)
-        log.append(PROMOTE_STARTED_EVENT, body)
-        self.live_path.write_bytes(
-            (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        self.assertNotEqual(
+            _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH), canonical_digest
         )
+        log = EventLog.for_state_dir(self._state_dir())
+        log.append(
+            PROMOTE_STARTED_EVENT,
+            self._promote_event_body(
+                binding,
+                after_digest=_sha256_file(applied_path),
+                seal_sha256=canonical_digest,
+            ),
+        )
+        shutil.copy2(applied_path, self.live_path)
         with self.assertRaises(OnlyWhenApproveError):
             promote_authorized_budget_patch(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
@@ -2698,6 +2727,726 @@ class OnlyWhenActivityAstraRun20Tests(_OnlyWhenActivityWorkspace):
         assert_activity_transition_allowed(
             ACTIVITY_STATE_OUTCOME_UNKNOWN, ACTIVITY_STATE_CONFLICTED
         )
+
+
+class OnlyWhenActivityAstraRun22Tests(_OnlyWhenActivityWorkspace):
+    """Regressions for Codex Astra run22 findings on #136.
+
+    Where a finding is "Activity says active, production refuses", the test
+    asks production too, so the two cannot drift apart again.
+    """
+
+    LATE = 4_000  # past the 3600 s approval TTL, inside the proposal expiry
+
+    def _prepare(self, **kwargs):
+        self.proposal = self._proposal_for_live_budget()
+        self.binding = prepare_budget_approve_binding(
+            self.ws, self.proposal, now_unix=NOW_UNIX, **kwargs
+        )
+        self.contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+
+    def _approve(self, offset: int = 0) -> None:
+        approve(self.ws, self.contract_path, now=float(NOW_UNIX + offset))
+
+    def _preflight(self, offset: int = 0) -> None:
+        preflight(
+            contract_path=self.contract_path,
+            workspace=self.ws,
+            now=float(NOW_UNIX + offset),
+        )
+
+    def _run(self, offset: int = 0) -> None:
+        run_contract(
+            contract_path=self.contract_path,
+            workspace=self.ws,
+            now=float(NOW_UNIX + offset),
+        )
+
+    def _postflight(self) -> None:
+        postflight(contract_path=self.contract_path, workspace=self.ws)
+
+    def _promote(self, offset: int = 20) -> None:
+        promote_authorized_budget_patch(
+            self.ws, self.binding, self.proposal, now_unix=NOW_UNIX + offset
+        )
+
+    def _through_postflight(self) -> None:
+        self.proposal, self.binding = self._prepare_approve_through_postflight()
+        self.contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+
+    def _through_promote(self) -> None:
+        self._through_postflight()
+        self._promote()
+
+    def _derive(self, offset: int = 30) -> ActivityView:
+        return derive_budget_activity_state(
+            self.ws, self.binding, self.proposal, now_unix=NOW_UNIX + offset
+        )
+
+    def _verify(self, offset: int = 30) -> ActivityView:
+        return verify_and_seal_budget_activity(
+            self.ws, self.binding, self.proposal, now_unix=NOW_UNIX + offset
+        )
+
+    def _assert_view(self, view: ActivityView, state: str, *, recon: bool) -> None:
+        self.assertEqual((view.state, view.needs_reconciliation), (state, recon))
+        self.assertFalse(activity_state_is_verified(view))
+
+    def _assert_history(self, *views: ActivityView) -> None:
+        for previous, nxt in zip(views, views[1:]):
+            if previous.state != nxt.state:
+                record = transition_record(previous, nxt)
+                self.assertEqual(
+                    (record.from_state, record.to_state), (previous.state, nxt.state)
+                )
+
+    def _event_types(self) -> list:
+        log = EventLog.for_state_dir(self._state_dir())
+        return [record.type for record in log.read_all()]
+
+    @contextlib.contextmanager
+    def _replaced(self, path: Path, data: bytes):
+        """Temporarily replace (or create) *path* with *data*."""
+        earlier = path.read_bytes() if path.exists() else None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        try:
+            yield
+        finally:
+            if earlier is None:
+                path.unlink()
+            else:
+                path.write_bytes(earlier)
+
+    # -- P2-1 -----------------------------------------------------------------
+
+    def test_p2_1_promote_refuses_uncertified_bytes_without_side_effects(
+        self,
+    ) -> None:
+        self._through_postflight()
+        applied = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        same_money = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        self.assertNotEqual(applied.read_bytes(), same_money)
+        with self._replaced(applied, same_money):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                self._promote()
+            self.assertIn("certified applied output digest", str(ctx.exception))
+            self._assert_amount_free_exception(ctx.exception)
+        self.assertNotIn(PROMOTE_STARTED_EVENT, self._event_types())
+        self.assertFalse((self.ws / DEFAULT_APPLIED_DIGEST_RELPATH).exists())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        # The refusal consumed nothing: the certified bytes still promote.
+        self._promote()
+        self.assertTrue(activity_state_is_verified(self._verify()))
+
+    def test_p2_1_promote_refuses_without_a_readable_certificate(self) -> None:
+        self._through_postflight()
+        cert_path = self._state_dir() / "certificate.json"
+        with self._replaced(cert_path, b"{}\n"):
+            with self.assertRaises(OnlyWhenApproveError):
+                self._promote()
+        self.assertNotIn(PROMOTE_STARTED_EVENT, self._event_types())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_p2_1_promote_never_completes_or_acknowledges_uncertified_bytes(
+        self,
+    ) -> None:
+        """Recovery and the idempotent ack need the certificate too."""
+        self._through_postflight()
+        after = self.ws / DEFAULT_BUDGET_AFTER_RELPATH
+        body = self._promote_event_body(
+            self.binding, after_digest=_sha256_file(after)
+        )
+        shutil.copy2(after, self.live_path)
+        log = EventLog.for_state_dir(self._state_dir())
+        for event_type, expected in (
+            (PROMOTE_STARTED_EVENT, [PROMOTE_STARTED_EVENT]),
+            (
+                PROMOTE_COMPLETED_EVENT,
+                [PROMOTE_STARTED_EVENT, PROMOTE_COMPLETED_EVENT],
+            ),
+        ):
+            log.append(event_type, dict(body))
+            with self.subTest(trail=expected):
+                with self.assertRaises(OnlyWhenApproveError) as ctx:
+                    self._promote()
+                self.assertIn("certified applied output digest", str(ctx.exception))
+                self.assertEqual(self._event_types()[-len(expected):], expected)
+
+    def test_p2_1_engine_refuses_uncertified_promoted_digest(self) -> None:
+        self._through_postflight()
+        after = self.ws / DEFAULT_BUDGET_AFTER_RELPATH
+        self._append_promote_pair(
+            self._promote_event_body(self.binding, after_digest=_sha256_file(after))
+        )
+        contract = load_contract(self.contract_path)
+        for require_trailing_promote in (False, True):
+            with self.subTest(require_trailing_promote=require_trailing_promote):
+                with self.assertRaises(CertificateError) as ctx:
+                    verify_run_receipt(
+                        workspace=self.ws,
+                        campaign_id=DEFAULT_CAMPAIGN_ID,
+                        run_id=DEFAULT_RUN_ID,
+                        contract=contract,
+                        require_trailing_promote=require_trailing_promote,
+                    )
+                self.assertIn("certified output digest", str(ctx.exception))
+
+    # -- P2-2 -----------------------------------------------------------------
+
+    def test_p2_2_canonical_seal_digest_pair_is_never_clean(self) -> None:
+        self._through_postflight()
+        applied = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        self._append_promote_pair(
+            self._promote_event_body(
+                self.binding,
+                after_digest=_sha256_file(applied),
+                seal_sha256=proposal_seal_sha256(self.proposal),
+            )
+        )
+        shutil.copy2(applied, self.live_path)
+        self.assertEqual(
+            lookup_promote_events_for_binding(
+                self.ws, self.binding, now_unix=NOW_UNIX + 30
+            ),
+            (None, None),
+        )
+        self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTED, recon=True)
+        self._assert_view(self._verify(), ACTIVITY_STATE_EXECUTED, recon=True)
+        self._assert_view(
+            self._derive(self.LATE), ACTIVITY_STATE_EXECUTED, recon=True
+        )
+
+    # -- P2-3 -----------------------------------------------------------------
+
+    def test_p2_3_damaged_seal_fields_reconcile_after_promote(self) -> None:
+        self._through_promote()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        genuine = json.loads(seal_path.read_text(encoding="utf-8"))
+        missing = object()
+        for field, bad in (
+            ("proposal_revision", missing),
+            ("proposal_revision", None),
+            ("operation", missing),
+            ("operation", None),
+            ("target_sha256", "abc"),
+            ("target_sha256", None),
+            ("proposal_seal_sha256", missing),
+            ("contract_version", None),
+            # Well-formed but wrong: the caller's proposal still matches the
+            # binding, so the stored seal is what changed.
+            ("target_sha256", "0" * 64),
+            ("proposal_revision", 7),
+        ):
+            damaged = dict(genuine)
+            if bad is missing:
+                del damaged[field]
+            else:
+                damaged[field] = bad
+            with self.subTest(field=field, bad="missing" if bad is missing else bad):
+                with self._replaced(seal_path, json.dumps(damaged).encode("utf-8")):
+                    for view in (self._derive(), self._verify()):
+                        self.assertTrue(view.needs_reconciliation)
+                        self.assertIn(
+                            view.state,
+                            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+                        )
+                        self.assertFalse(activity_state_is_verified(view))
+        self.assertTrue(activity_state_is_verified(self._verify()))
+
+    def test_p2_3_caller_mismatch_still_raises(self) -> None:
+        self._through_promote()
+        raw = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw["target"] = {
+            "path": DEFAULT_LIVE_BUDGET_RELPATH,
+            "sha256": self.binding.live_input_sha256,
+        }
+        raw["canonical_arguments"] = dict(
+            raw["canonical_arguments"], to_limit="99.00"
+        )
+        changed = parse_proposal(raw)
+        rebound = dataclasses.replace(
+            self.binding, proposal_seal_sha256=proposal_seal_sha256(changed)
+        )
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        for label, binding, seal_bytes in (
+            ("changed proposal", self.binding, seal_path.read_bytes()),
+            ("changed proposal over a damaged seal", self.binding, b"{}\n"),
+            # Re-pointing the binding at the changed proposal must not pass off
+            # the genuine, still-approved seal as the damaged side.
+            ("changed proposal and binding", rebound, seal_path.read_bytes()),
+        ):
+            with self.subTest(label):
+                with self._replaced(seal_path, seal_bytes):
+                    with self.assertRaises(OnlyWhenActivityError) as ctx:
+                        verify_and_seal_budget_activity(
+                            self.ws, binding, changed, now_unix=NOW_UNIX + 30
+                        )
+                self._assert_amount_free_exception(ctx.exception)
+
+    def test_p2_3_damaged_seal_before_any_run_still_raises(self) -> None:
+        self._prepare()
+        self._approve()
+        with self._replaced(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH, b"{}\n"):
+            with self.assertRaises(OnlyWhenActivityError):
+                self._verify()
+
+    # -- P2-4 -----------------------------------------------------------------
+
+    def test_p2_4_run_state_dir_failures_reconcile(self) -> None:
+        self._through_promote()
+        errors = (
+            PathEscapeError("unsafe run state path"),
+            PermissionError(13, "Permission denied"),
+            OSError(5, "Input/output error"),
+        )
+        # ``paths._assert_unlinked`` sits under every ``run_state_dir`` import,
+        # so patching it reaches the approve and approval helpers as well.
+        for target in (
+            "runspecimen.paths._assert_unlinked",
+            "runspecimen.onlywhen_approve.run_state_dir",
+            "runspecimen.onlywhen_activity.run_state_dir",
+        ):
+            for error in errors:
+                with self.subTest(target=target, error=type(error).__name__):
+                    with patch(target, side_effect=error):
+                        views = (self._derive(), self._verify())
+                    for view in views:
+                        self.assertTrue(view.needs_reconciliation)
+                        self.assertIn(
+                            view.state,
+                            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+                        )
+                        self.assertFalse(activity_state_is_verified(view))
+
+    def test_p2_4_unreadable_run_state_is_unknown_in_every_phase(self) -> None:
+        self._prepare()
+        stages = (None, self._approve, self._preflight, self._run, self._postflight)
+        for stage in stages:
+            if stage is not None:
+                stage()
+            readable = self._derive()
+            with self.subTest(state=readable.state):
+                with patch(
+                    "runspecimen.onlywhen_activity.os.lstat",
+                    side_effect=PermissionError(13, "Permission denied"),
+                ):
+                    unreadable = self._derive()
+                self._assert_view(
+                    unreadable, ACTIVITY_STATE_OUTCOME_UNKNOWN, recon=True
+                )
+                self._assert_history(readable, unreadable)
+
+    @posix_only_reason("creating symlinks needs a privilege on Windows")
+    def test_p2_4_symlinked_run_state_root_reconciles(self) -> None:
+        self._through_promote()
+        root = self.ws / ".runspecimen"
+        moved = self.ws / "moved-state"
+        root.rename(moved)
+        root.symlink_to(moved, target_is_directory=True)
+        self._assert_view(self._derive(), ACTIVITY_STATE_OUTCOME_UNKNOWN, recon=True)
+        self._assert_view(self._verify(), ACTIVITY_STATE_OUTCOME_UNKNOWN, recon=True)
+
+    # -- P2-5 -----------------------------------------------------------------
+
+    def test_p2_5_lost_promote_suffix_stays_ambiguous_across_expiry(self) -> None:
+        self._through_promote()
+        executed = self._derive()
+        self._assert_view(executed, ACTIVITY_STATE_EXECUTED, recon=False)
+        log_path = self._state_dir() / "events.jsonl"
+        kept = []
+        for line in log_path.read_bytes().splitlines(keepends=True):
+            kept.append(line)
+            if json.loads(line)["type"] == "certificate_issued":
+                break
+        with self._replaced(log_path, b"".join(kept)):
+            self.assertNotIn(PROMOTE_STARTED_EVENT, self._event_types())
+            views = [
+                look(offset)
+                for offset in (30, self.LATE)
+                for look in (self._derive, self._verify)
+            ]
+            for view in views:
+                self._assert_view(view, ACTIVITY_STATE_OUTCOME_UNKNOWN, recon=True)
+        self._assert_history(executed, views[0], self._derive())
+
+    def test_p2_5_ambiguity_survives_loss_of_the_after_fixture(self) -> None:
+        self._through_run()
+        applied = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        shutil.copy2(applied, self.live_path)
+        (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).unlink()
+
+        def _assert_unknown(witness: str) -> None:
+            for offset in (30, self.LATE):
+                with self.subTest(witness=witness, offset=offset):
+                    self._assert_view(
+                        self._derive(offset),
+                        ACTIVITY_STATE_OUTCOME_UNKNOWN,
+                        recon=True,
+                    )
+
+        _assert_unknown("applied output")
+        self._postflight()
+        applied.unlink()
+        _assert_unknown("certified digest")
+
+    def test_p2_5_expiry_keeps_reconciliation_for_conflicts(self) -> None:
+        self._prepare()
+        self._approve()
+        self._preflight()
+        self._assert_view(
+            self._derive(self.LATE), ACTIVITY_STATE_EXPIRED, recon=False
+        )
+        with self._replaced(self.live_path, b"{}\n"):
+            conflicted = self._derive()
+            expired = self._derive(self.LATE)
+        self._assert_view(conflicted, ACTIVITY_STATE_CONFLICTED, recon=True)
+        self._assert_view(expired, ACTIVITY_STATE_EXPIRED, recon=True)
+        self._assert_history(conflicted, expired)
+
+    # -- P2-6 -----------------------------------------------------------------
+
+    def test_p2_6_expired_prepared_proposal_is_never_awaiting_auth(self) -> None:
+        self._prepare()
+        contract_bytes = self.contract_path.read_bytes()
+        renamed = json.loads(contract_bytes)
+        renamed["run_id"] = "another-run"
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        past_expiry = self.binding.expires_at_unix - NOW_UNIX + 1
+        for label, path, data in (
+            ("intact", self.contract_path, contract_bytes),
+            ("contract newline", self.contract_path, contract_bytes + b"\n"),
+            ("contract unreadable", self.contract_path, b"{"),
+            ("contract identity", self.contract_path, json.dumps(renamed).encode()),
+            ("empty seal", seal_path, b"{}"),
+        ):
+            with self.subTest(label):
+                with self._replaced(path, data):
+                    waiting = self._derive()
+                    expired = self._derive(past_expiry)
+                self._assert_view(waiting, ACTIVITY_STATE_AWAITING_AUTH, recon=False)
+                self._assert_view(expired, ACTIVITY_STATE_EXPIRED, recon=False)
+                self._assert_history(waiting, expired)
+
+    # -- P2-7 -----------------------------------------------------------------
+
+    def _assert_not_launchable(self, active_state: str) -> None:
+        """Preflight refuses, and Activity says so without looking active."""
+        view = self._derive()
+        self._assert_view(view, ACTIVITY_STATE_CONFLICTED, recon=True)
+        with self.assertRaises(PreflightError):
+            self._preflight()
+        self._assert_view(
+            self._derive(self.LATE), ACTIVITY_STATE_EXPIRED, recon=True
+        )
+        assert_activity_transition_allowed(active_state, view.state)
+        assert_activity_transition_allowed(view.state, active_state)
+
+    def test_p2_7_existing_applied_output_is_not_active(self) -> None:
+        self._prepare()
+        self._approve()
+        applied = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        after_bytes = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        for advance, active_state in (
+            (None, ACTIVITY_STATE_AUTHORIZED),
+            (self._preflight, ACTIVITY_STATE_EXECUTING),
+        ):
+            if advance is not None:
+                advance()
+            self._assert_view(self._derive(), active_state, recon=False)
+            for data in (after_bytes, b"unrelated\n"):
+                with self.subTest(state=active_state, planted=data[:9]):
+                    with self._replaced(applied, data):
+                        self._assert_not_launchable(active_state)
+            self._assert_view(self._derive(), active_state, recon=False)
+
+    @posix_only_reason("uses a shell script as the approved executable")
+    def test_p2_7_changed_executable_is_not_active(self) -> None:
+        python_bin = self.ws / "bin" / "python3"
+        python_bin.parent.mkdir()
+        python_bin.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8"
+        )
+        python_bin.chmod(0o755)
+        self._prepare(python_executable=str(python_bin))
+        self._approve()
+        changed = python_bin.read_bytes() + b"# changed after approval\n"
+        for advance, active_state in (
+            (None, ACTIVITY_STATE_AUTHORIZED),
+            (self._preflight, ACTIVITY_STATE_EXECUTING),
+        ):
+            if advance is not None:
+                advance()
+            self._assert_view(self._derive(), active_state, recon=False)
+            with self.subTest(state=active_state):
+                with self._replaced(python_bin, changed):
+                    self._assert_not_launchable(active_state)
+
+    def test_p2_7_running_ignores_its_own_output(self) -> None:
+        """While running, the output appearing is progress, not a conflict."""
+        self._prepare()
+        self._approve()
+        self._preflight()
+        state_path = self._state_dir() / "state.json"
+        state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+        state_doc["phase"] = "running"
+        state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+        after_bytes = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        with self._replaced(self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH, after_bytes):
+            self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTING, recon=False)
+        with patch(
+            "runspecimen.preflight.runtime_provenance",
+            side_effect=ProvenanceError("executable not found on PATH"),
+        ):
+            self._assert_view(self._derive(), ACTIVITY_STATE_CONFLICTED, recon=True)
+
+    # -- P2-8 -----------------------------------------------------------------
+
+    def test_p2_8_foreign_authorization_reference_is_not_active(self) -> None:
+        self._through_postflight()
+        genuine = self.binding
+        self.binding = dataclasses.replace(
+            genuine,
+            authorization_reference=dataclasses.replace(
+                genuine.authorization_reference, contract_hash="0" * 64
+            ),
+        )
+        self._assert_not_resumable()
+        with self.assertRaises(OnlyWhenApproveError):
+            self._promote()
+        self.binding = genuine
+        self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTING, recon=False)
+
+    def _through_run(self) -> None:
+        self._prepare()
+        self._approve()
+        self._preflight()
+        self._run()
+
+    def _assert_not_resumable(self) -> None:
+        self._assert_view(self._derive(), ACTIVITY_STATE_CONFLICTED, recon=True)
+        self._assert_view(
+            self._derive(self.LATE), ACTIVITY_STATE_EXPIRED, recon=True
+        )
+
+    def test_p2_8_completed_run_that_postflight_refuses_is_not_active(self) -> None:
+        applied_relpath = DEFAULT_APPLIED_OUTPUT_RELPATH
+        self._through_run()
+        self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTING, recon=False)
+        applied = self.ws / applied_relpath
+        after = self.ws / DEFAULT_BUDGET_AFTER_RELPATH
+        state_path = self._state_dir() / "state.json"
+        state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+
+        with self.subTest("applied total 1205.0"):
+            loose = applied.read_bytes().replace(b'"1205.00"', b'"1205.0"')
+            with self._replaced(applied, loose):
+                self._assert_not_resumable()
+
+        with self.subTest("applied and expected totals 1206.00"):
+            with self._replaced(
+                applied, applied.read_bytes().replace(b"1205.00", b"1206.00")
+            ), self._replaced(
+                after, after.read_bytes().replace(b"1205.00", b"1206.00")
+            ):
+                self._assert_not_resumable()
+
+        with self.subTest("evaluation left no trace"):
+            self.assertEqual(
+                json.loads(state_path.read_text(encoding="utf-8")), state_doc
+            )
+            self.assertNotIn("postflight_failed", self._event_types())
+            self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTING, recon=False)
+
+        with self.subTest("exit_code=1"):
+            state_path.write_text(
+                json.dumps(dict(state_doc, exit_code=1)), encoding="utf-8"
+            )
+            conflicted = self._derive()
+            self._assert_not_resumable()
+            with self.assertRaises(PostflightError):
+                self._postflight()
+            failed = self._derive()
+            self.assertEqual(failed.state, ACTIVITY_STATE_FAILED)
+            self._assert_history(conflicted, failed)
+
+    def test_p2_8_postflighted_run_that_promote_refuses_is_not_active(self) -> None:
+        self._through_postflight()
+        self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTING, recon=False)
+        applied = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        after = self.ws / DEFAULT_BUDGET_AFTER_RELPATH
+        state_path = self._state_dir() / "state.json"
+        state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+
+        def _assert_promote_refused() -> None:
+            self._assert_not_resumable()
+            with self.assertRaises(OnlyWhenApproveError):
+                self._promote()
+            self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+            self.assertNotIn(PROMOTE_STARTED_EVENT, self._event_types())
+
+        with self.subTest("applied total 1205.0"):
+            loose = applied.read_bytes().replace(b'"1205.00"', b'"1205.0"')
+            with self._replaced(applied, loose):
+                _assert_promote_refused()
+
+        with self.subTest("applied and expected totals 1206.00"):
+            with self._replaced(
+                applied, applied.read_bytes().replace(b"1205.00", b"1206.00")
+            ), self._replaced(
+                after, after.read_bytes().replace(b"1205.00", b"1206.00")
+            ):
+                _assert_promote_refused()
+
+        # Promote trusts the certificate and never rereads these fields, so
+        # Activity is deliberately stricter: contradictory evidence is not clean.
+        for field, bad in (("exit_code", 1), ("run_result", "failed")):
+            with self.subTest(f"{field}={bad}"):
+                with self._replaced(
+                    state_path, json.dumps(dict(state_doc, **{field: bad})).encode()
+                ):
+                    self._assert_not_resumable()
+
+        self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTING, recon=False)
+
+    def test_p2_8_applied_digest_bind_after_interrupted_promote(self) -> None:
+        self._through_postflight()
+        real_append = EventLog.append
+
+        def _interrupt_started(log, event_type, body):
+            if event_type == PROMOTE_STARTED_EVENT:
+                raise KeyboardInterrupt()
+            return real_append(log, event_type, body)
+
+        with patch.object(EventLog, "append", _interrupt_started):
+            with self.assertRaises(KeyboardInterrupt):
+                self._promote()
+        bind_path = self.ws / DEFAULT_APPLIED_DIGEST_RELPATH
+        self.assertTrue(bind_path.exists())
+        # A genuine leftover bind is resumable, and reading it changes nothing.
+        self._assert_view(self._derive(), ACTIVITY_STATE_EXECUTING, recon=False)
+
+        mismatched = json.loads(bind_path.read_text(encoding="utf-8"))
+        mismatched["applied_sha256"] = "0" * 64
+        for label, data in (
+            ("other digest", json.dumps(mismatched).encode("utf-8")),
+            ("not JSON", b"{"),
+        ):
+            with self.subTest(label):
+                with self._replaced(bind_path, data):
+                    self._assert_not_resumable()
+                    with self.assertRaises(OnlyWhenApproveError):
+                        self._promote()
+                    self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        self._promote()
+        self.assertTrue(activity_state_is_verified(self._verify()))
+
+    # -- P2-9 / P3-1 / P3-2 ---------------------------------------------------
+
+    def test_p2_9_malformed_state_json_is_recordable(self) -> None:
+        self._prepare()
+        self._approve()
+        authorized = self._derive()
+        self._assert_view(authorized, ACTIVITY_STATE_AUTHORIZED, recon=False)
+        state_path = self._state_dir() / "state.json"
+        for data in (b"{}", b'{"phase":[]}', b"{", b"[]", b'{"phase":null}'):
+            with self.subTest(data=data):
+                with self._replaced(state_path, data):
+                    malformed = self._derive()
+                self.assertTrue(malformed.needs_reconciliation)
+                self.assertIn(
+                    malformed.state,
+                    {ACTIVITY_STATE_OUTCOME_UNKNOWN, ACTIVITY_STATE_CONFLICTED},
+                )
+                self._assert_history(authorized, malformed, self._derive())
+
+    def test_p3_1_early_outcome_check_keeps_a_recordable_history(self) -> None:
+        self._through_postflight()
+        executing = self._derive()
+        early = self._verify()
+        self._assert_view(executing, ACTIVITY_STATE_EXECUTING, recon=False)
+        self._assert_view(early, ACTIVITY_STATE_OUTCOME_UNKNOWN, recon=True)
+        still_executing = self._derive()
+        self._assert_view(still_executing, ACTIVITY_STATE_EXECUTING, recon=False)
+        self._assert_history(early, self._derive(self.LATE))
+        self._promote()
+        executed = self._derive()
+        verified = self._verify()
+        self._assert_view(executed, ACTIVITY_STATE_EXECUTED, recon=False)
+        self.assertTrue(activity_state_is_verified(verified))
+        self._assert_history(executing, early, still_executing, executed, verified)
+
+    def test_p3_2_approval_refresh_is_recordable(self) -> None:
+        self._prepare()
+        self._approve()
+        history = [self._derive()]
+        for refresh, advance in ((4_000, None), (8_000, self._preflight)):
+            if advance is not None:
+                advance(refresh - 4_000)
+                history.append(self._derive(refresh - 3_990))
+                self._assert_view(history[-1], ACTIVITY_STATE_EXECUTING, recon=False)
+            history.append(self._derive(refresh))
+            self._assert_view(history[-1], ACTIVITY_STATE_EXPIRED, recon=False)
+            self._approve(refresh)
+            history.append(self._derive(refresh + 10))
+            self._assert_view(history[-1], ACTIVITY_STATE_AUTHORIZED, recon=False)
+        self._assert_history(*history)
+
+    def test_p3_2_refresh_while_preflighted_is_recordable(self) -> None:
+        self._prepare()
+        self._approve()
+        self._preflight()
+        executing = self._derive()
+        self._approve(20)
+        refreshed = self._derive()
+        self._assert_view(executing, ACTIVITY_STATE_EXECUTING, recon=False)
+        self._assert_view(refreshed, ACTIVITY_STATE_AUTHORIZED, recon=False)
+        self._assert_history(executing, refreshed)
+
+    def test_transition_map_keeps_its_closed_rules(self) -> None:
+        """Widening for late evidence must not open a shortcut to ``verified``."""
+        from runspecimen.onlywhen_activity import _ALLOWED_TRANSITIONS
+
+        self.assertEqual(
+            [
+                state
+                for state, targets in _ALLOWED_TRANSITIONS.items()
+                if ACTIVITY_STATE_VERIFIED in targets
+            ],
+            [ACTIVITY_STATE_EXECUTED],
+        )
+        for state in (
+            ACTIVITY_STATE_AUTHORIZED,
+            ACTIVITY_STATE_EXECUTING,
+            ACTIVITY_STATE_EXECUTED,
+            ACTIVITY_STATE_OUTCOME_UNKNOWN,
+            ACTIVITY_STATE_EXPIRED,
+            ACTIVITY_STATE_CONFLICTED,
+        ):
+            self.assertNotIn(ACTIVITY_STATE_AWAITING_AUTH, _ALLOWED_TRANSITIONS[state])
+        for state in (ACTIVITY_STATE_VERIFIED, ACTIVITY_STATE_FAILED):
+            self.assertEqual(_ALLOWED_TRANSITIONS[state], frozenset())
+
+    # -- P3-4 -----------------------------------------------------------------
+
+    def test_p3_4_transition_proposal_id_must_be_a_real_string(self) -> None:
+        def _transition(proposal_id) -> ActivityTransition:
+            return ActivityTransition(
+                schema_version=CURRENT_ACTIVITY_SCHEMA_VERSION,
+                proposal_id=proposal_id,
+                from_state=ACTIVITY_STATE_AUTHORIZED,
+                to_state=ACTIVITY_STATE_EXECUTING,
+                verified=False,
+                needs_reconciliation=False,
+                contract_version=1,
+            )
+
+        self.assertEqual(_transition("demo").to_dict()["proposal_id"], "demo")
+        for bad in (None, "", [], ["demo"], {}, {"id": "demo"}, 7, True, "a\x00b"):
+            with self.subTest(proposal_id=bad):
+                with self.assertRaises(OnlyWhenActivityError) as ctx:
+                    _transition(bad)
+                self._assert_amount_free_exception(ctx.exception)
 
 
 class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):

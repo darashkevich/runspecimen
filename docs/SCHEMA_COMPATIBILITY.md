@@ -81,8 +81,11 @@ After the matching `certificate_issued` event, `verify_run_receipt` /
 Each promote event must bind `campaign_id`, `run_id`, the chained approval
 event hash, proposal id/revision, contract digest, `proposal_seal_sha256`
 (lease-verified seal bytes digest), and before/after digests (exact key
-allowlist). `promote_completed` must hash-chain-reference its
-`promote_started` with identical bindings. Refuse extras/duplicates,
+allowlist). `after_digest` must equal the certified digest of the promoted
+output: the certificate's `onlywhen/applied/budget-applied.json` entry, or its
+only `output_digests` entry when that path is absent. `promote_completed` must
+hash-chain-reference its `promote_started` with identical bindings. Refuse
+uncertified promoted bytes, extras/duplicates,
 reordered trails, legacy `onlywhen_budget_promoted`, foreign bindings,
 unknown fields, or any other event type. Plain receipts without a promote
 trail verify exactly as before.
