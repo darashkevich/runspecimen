@@ -13811,6 +13811,34 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
             with self.subTest(refuse=alias):
                 self._refuse_unt(alias)
 
+    def test_run20_p2_thin_refund_status_claims_refuse_unt(self) -> None:
+        """P2-1: bare/thin refund and payment-status colon claims refuse."""
+        for alias in (
+            "Acme: refunded",
+            "Acme: got refunded",
+            "Acme: approved",
+            "Acme: failed",
+            "Acme: declined",
+            "Acme: refunding",
+            "Acme: We refunded you",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_unt(alias)
+
+    def test_run20_p2_multiplier_count_binder_refuse_unt(self) -> None:
+        """P2-2: multiplier-bound counts refuse like plain ``99 charges``."""
+        for alias in (
+            "Acme: 99 charges",
+            "Acme: 99x charges",
+            "Acme: 99* charges",
+            "Acme: 99xcharges",
+            "Acme: 99× charges",
+            "Acme: 99 times charges",
+            "Acme: 99*charges",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_unt(alias)
+
     def test_run20_p3_benign_merchants_accept_unt(self) -> None:
         for alias in (
             "Ross Dress for Less",
@@ -13828,6 +13856,8 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
             "Savers Thrift Store",
             "Savers Health and Beauty",
             "Savers Store",
+            "Save Mart",
+            "Save-A-Lot",
             "The Recorder",
             "Screen Recorder",
             "Disorder Records",
@@ -13849,6 +13879,20 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
         ):
             with self.subTest(accept=alias):
                 self._accept_unt(alias)
+
+    def test_run20_p3_save_merchant_vs_savings_claim(self) -> None:
+        """P3-2: Save Mart / Save-A-Lot accept; savings claims still refuse."""
+        for alias in ("Save Mart", "Save-A-Lot", "Savers"):
+            with self.subTest(accept=alias):
+                self._accept_unt(alias)
+        for alias in (
+            "Save 50%",
+            "Save $20",
+            "Acme: YOUSTILLSAVE 50%",
+            "Acme: YOUWILLSTILLSAVE 50%",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_unt(alias)
 
     def test_run20_p2_11_unicode_bridge_scan_terminates(self) -> None:
         """P2-11: alphanumeric non-letters must not hang the bridge scanner."""
@@ -13872,7 +13916,7 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
                 self.assertIsNone(ctx.exception.__context__)
 
     def test_run20_p3_13_mixed_date_scan_near_linear(self) -> None:
-        """P3-13: mixed invalid/valid dates collect-then-sort (not quadratic)."""
+        """P3-13: mixed invalid/valid dates stay near-linear (not quadratic)."""
         import time
 
         def build(n: int) -> str:
@@ -13881,14 +13925,27 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
         # Correctness: mixed invalid prefixes must not hang or drop valids.
         spans = _prose_date_spans(build(20))
         self.assertGreaterEqual(len(spans), 1)
-        # Scaling: 4× input stays near-linear (not n² from bisect.insort shifts).
+        # Scaling: 8× input (500→4000). Bisect extras overlap stays
+        # near-linear (ratio ~15–25); the prior O(n²) extras ``any()``
+        # scan pushed the ratio above ~30 and wall time into the
+        # multi-second regime at n=4000 under load.
         t0 = time.perf_counter()
-        _prose_date_spans(build(50))
+        _prose_date_spans(build(500))
         small_dt = max(time.perf_counter() - t0, 1e-6)
         t1 = time.perf_counter()
-        _prose_date_spans(build(200))
+        _prose_date_spans(build(4000))
         large_dt = time.perf_counter() - t1
-        self.assertLess(large_dt / small_dt, 25.0)
+        self.assertLess(
+            large_dt / small_dt,
+            28.0,
+            f"date scan ratio {large_dt / small_dt:.1f} "
+            f"(small={small_dt:.3f}s large={large_dt:.3f}s)",
+        )
+        self.assertLess(
+            large_dt,
+            2.0,
+            f"n=4000 date scan took {large_dt:.3f}s (quadratic extras regime)",
+        )
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

@@ -3015,6 +3015,9 @@ def _prose_date_spans(text: str) -> list[tuple[int, int]]:
     ]
     # Collect structural peels first; overlap-filter against a sorted view
     # only after the scan so mixed inputs do not pay quadratic shifts.
+    # Extras stay sorted/non-overlapping (left-to-right append) so each
+    # overlap probe is O(log n) via bisect — not O(n) linear scans that
+    # make large peel inputs quadratic (P3-1).
     extras: list[tuple[int, int]] = []
     spans.sort()
     i = 0
@@ -3027,11 +3030,9 @@ def _prose_date_spans(text: str) -> list[tuple[int, int]]:
         if end is None:
             end = _prose_match_numeric_date_at(text, i)
         if end is not None:
-            # Overlap against baseline regex spans and already-accepted extras
-            # in the left-to-right order (extras are appended in order).
-            if not _prose_sorted_spans_overlap(i, end, spans) and not any(
-                not (end <= es or ee <= i) for es, ee in extras
-            ):
+            if not _prose_sorted_spans_overlap(
+                i, end, spans
+            ) and not _prose_sorted_spans_overlap(i, end, extras):
                 extras.append((i, end))
             i = end
             continue
@@ -4438,6 +4439,62 @@ _COUNT_PHRASE_BRACKET_PAIRS: tuple[tuple[str, str], ...] = (
 # ``99 - monthly - charges``). Dashes are delimiters here; compound hyphens
 # inside a modifier word (``semi-annual``) stay in the word scan below.
 _COUNT_PHRASE_LIGHT_SEPS: frozenset[str] = frozenset("/|-–—")
+# Multiplier binders between a count digit and its count noun
+# (``99x charges`` / ``99* charges`` / ``99×charges`` / ``99 times charges``).
+# Symbol forms and the letter ``x`` / word ``times``; product versions like
+# ``Office 365`` never reach this peel because they lack a following count
+# noun. Benign merchants (``Audi A4`` / ``Eurostar 24``) stay unbound.
+_COUNT_MULTIPLIER_SYMBOLS: frozenset[str] = frozenset({"*", "×", "x", "X"})
+_COUNT_MULTIPLIER_WORDS: frozenset[str] = frozenset(
+    {"x", "times", "time", "multiplied"}
+)
+
+
+def _skip_count_multiplier_binder(text: str, start: int) -> int:
+    """Advance past one optional multiplier binder after a count digit.
+
+    Peels ``*`` / ``×`` / ``x`` / ``times`` (with optional surrounding
+    whitespace) so ``99x charges``, ``99*charges``, ``99× charges``, and
+    ``99 times charges`` bind like plain ``99 charges``. Returns *start*
+    unchanged when no binder is present. Does not consume a trailing count
+    noun glued after ``x`` (``99xcharges``) — callers peel that letter and
+    re-scan the noun.
+    """
+    n = len(text)
+    i = start
+    scanned = 0
+    while i < n and text[i].isspace() and scanned < _PROSE_NEXT_WORD_SEP_CAP:
+        i += 1
+        scanned += 1
+    if i >= n:
+        return start
+    # Symbol multipliers (``*`` / ``×``) or a lone letter ``x``/``X``.
+    if text[i] in _COUNT_MULTIPLIER_SYMBOLS:
+        # Glued ``x`` + letters (``99xcharges``): peel only the binder letter
+        # when the remainder is a count noun; otherwise leave intact.
+        if text[i] in {"x", "X"} and i + 1 < n and text[i + 1].isalpha():
+            j = i + 1
+            while j < n and text[j].isalpha():
+                j += 1
+            if text[i + 1 : j].casefold() in _PROSE_COUNT_NOUNS:
+                return i + 1
+            return start
+        return i + 1
+    # Word multipliers (``times`` / ``time`` / ``multiplied`` / spaced ``x``).
+    if text[i].isalpha():
+        j = i
+        while j < n and text[j].isalpha():
+            j += 1
+        word = text[i:j].casefold()
+        if word in _COUNT_MULTIPLIER_WORDS:
+            # ``times`` is also a count noun; only peel when a charge-count
+            # noun follows (``99 times charges``), not bare ``99 times``.
+            if word in {"time", "times"}:
+                nxt = _next_count_phrase_word(text, j)
+                if nxt is None or nxt[0] not in _PROSE_CHARGE_COUNT_NOUNS:
+                    return start
+            return j
+    return start
 
 
 def _next_count_phrase_word(text: str, start: int) -> Optional[tuple[str, int]]:
@@ -4688,23 +4745,31 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
     (``99 (monthly) charges`` / ``99[monthly] charges`` /
     ``99 - monthly - charges`` / ``99 (monthly) / recurring charges`` /
     ``99{monthly} charges`` / ``(99) charges``). Also binds glued
-    ``99charges`` when the letter tail is exactly a count noun, and any
-    alphabetic glue before digits in any case (``incurred99`` /
-    ``Incurred99`` / ``TOTALED99`` / ``YouIncurred99 monthly charges``).
-    Product-line nouns after glued brand versions (``Office365 Services``)
-    stay unbound like spaced ``Office 365 Services``. Any ordinary
-    alphabetic / hyphenated word may intervene (not an adjective
-    allowlist). Walks until a count noun or phrase break;
-    ``_COUNT_NOUN_MODIFIER_MAX`` is only a scan-cost cap. Only whitespace /
-    bracket groups / light separators may separate phrase words, so
-    digit-bearing merchants (``3M``, ``7-Eleven``, ``Coiffeur 24``) and
-    clause text after a trailing merchant number stay unbound. Product-name
-    counts that continue a prior letter word (``Microsoft 365 Services`` /
-    ``Office 365 Business Services``) stay unbound unless the digit is a
-    phrase head (``You incurred 99 monthly charges`` / ``Acme: 3 charges``).
+    ``99charges`` when the letter tail is exactly a count noun, multiplier
+    binders (``99x charges`` / ``99* charges`` / ``99xcharges`` /
+    ``99× charges`` / ``99 times charges``), and any alphabetic glue before
+    digits in any case (``incurred99`` / ``Incurred99`` / ``TOTALED99`` /
+    ``YouIncurred99 monthly charges``). Product-line nouns after glued brand
+    versions (``Office365 Services``) stay unbound like spaced
+    ``Office 365 Services``. Any ordinary alphabetic / hyphenated word may
+    intervene (not an adjective allowlist). Walks until a count noun or
+    phrase break; ``_COUNT_NOUN_MODIFIER_MAX`` is only a scan-cost cap. Only
+    whitespace / bracket groups / light separators / one multiplier binder
+    may separate phrase words, so digit-bearing merchants (``3M``,
+    ``7-Eleven``, ``Coiffeur 24``) and clause text after a trailing merchant
+    number stay unbound. Product-name counts that continue a prior letter
+    word (``Microsoft 365 Services`` / ``Office 365 Business Services``)
+    stay unbound unless the digit is a phrase head
+    (``You incurred 99 monthly charges`` / ``Acme: 3 charges``).
     """
-    # Glued count noun immediately after the digit (``99charges``).
-    if end < len(text) and text[end].isalpha():
+    # Optional multiplier binder immediately after the digit (``99x…`` /
+    # ``99*…`` / ``99×…`` / ``99 times …``). Peeled before glued / spaced
+    # noun scans so multiplier forms refuse like plain ``99 charges``.
+    peeled = _skip_count_multiplier_binder(text, end)
+    scan_end = peeled if peeled != end else end
+    # Glued count noun immediately after the digit (``99charges``) or after
+    # a peeled multiplier letter (``99xcharges``).
+    if scan_end < len(text) and text[scan_end].isalpha():
         run_start = end
         if end > 0 and text[end - 1].isdigit():
             run_start = end - 1
@@ -4718,16 +4783,20 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
                 and _count_glued_left_light_word(text, run_start) is None
             ):
                 return None
-        word_end = end
+        word_end = scan_end
         while word_end < len(text) and text[word_end].isalpha():
             word_end += 1
-        word = text[end:word_end].casefold()
+        word = text[scan_end:word_end].casefold()
         if word in _PROSE_COUNT_NOUNS:
             if _count_noun_binds_after_digit(
                 text, run_start, word, immediate=True
             ):
                 return word
-        return None
+        # Multiplier peel moved the scan point; fall through to the spaced
+        # modifier walk from the peeled index. Without a peel, a non-count
+        # letter tail (``99xbox``) stays unbound.
+        if peeled == end:
+            return None
     run_start = end
     if end > 0 and text[end - 1].isdigit():
         # Walk back through the digit run; letter immediately before means
@@ -4748,8 +4817,12 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
         run_start = end
         while run_start > 0 and text[run_start - 1].isdigit():
             run_start -= 1
-    pos = end
+    pos = scan_end
     modifiers = 0
+    # A peeled multiplier counts as an intervening binder, not an immediate
+    # bare count — still bind at phrase heads (``Acme: 99x charges``).
+    if peeled != end:
+        modifiers = 1
     for _ in range(1 + _COUNT_NOUN_MODIFIER_MAX):
         nxt = _next_count_phrase_word(text, pos)
         if nxt is None:
@@ -4761,7 +4834,8 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
             # product names (``Microsoft 365 Services`` /
             # ``24 Hour Fitness Services``) stay unbound while
             # ``You incurred 99 monthly charges`` / ``Incurred99 charges``
-            # bind.
+            # bind. Multiplier-bound forms (``99x charges``) bind when the
+            # digit is a phrase head.
             if not _count_noun_binds_after_digit(
                 text, run_start, word, immediate=(modifiers == 0)
             ):
@@ -8807,18 +8881,87 @@ def _alias_digit_free_save_surfaces(word: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+# Imperative / promo tails that keep a leading ``Save`` token as a savings
+# claim (``Save now`` / ``Save more``) rather than a grocery brand.
+_ALIAS_SAVE_CLAIM_CONTINUATION_WORDS: frozenset[str] = frozenset(
+    {
+        "now",
+        "today",
+        "more",
+        "big",
+        "money",
+        "cash",
+        "off",
+        "percent",
+        "pct",
+        "upto",
+        "up",
+        "least",
+        "atleast",
+        "on",
+        "at",
+        "with",
+        "when",
+        "while",
+        "every",
+        "each",
+        "all",
+        "your",
+        "our",
+        "my",
+        "extra",
+        "huge",
+        "great",
+        "better",
+        "best",
+    }
+)
+
+
+def _alias_is_benign_save_merchant_name(text: str) -> bool:
+    """True when ``Save`` is a brand prefix, not a savings claim.
+
+    ``Save Mart`` / ``Save-A-Lot`` accept; ``Save 50%`` / ``Save $20`` /
+    ``Save now`` / bare ``Save`` / fused ``YOUSTILLSAVE`` refuse. Requires at
+    least one trailing letter token, no digits / percent / currency markers,
+    and no promo-claim continuation words after ``Save``.
+    """
+    nfkc = unicodedata.normalize("NFKC", text)
+    if any(ch.isdigit() for ch in nfkc):
+        return False
+    if any(ch in "%％$€£¥₹₩" for ch in nfkc):
+        return False
+    raw_words = [match.group(0) for match in _LETTER_WORD_RE.finditer(nfkc)]
+    if len(raw_words) < 2 or raw_words[0].casefold() != "save":
+        return False
+    for token in raw_words[1:]:
+        folded = token.casefold()
+        if not folded.isalpha():
+            return False
+        if folded in _SAVE_CLAIM_WORDS or folded in _PROMISSORY_CLAIM_WORDS:
+            return False
+        if folded in _ALIAS_SAVE_CLAIM_CONTINUATION_WORDS:
+            return False
+        if folded in _ALIAS_CLAIM_STEMS_EXACT or folded in _ALIAS_CLAIM_STEMS_SUBSTR:
+            return False
+    return True
+
+
 def _alias_has_disallowed_claim_wording(text: str) -> Optional[str]:
     """Refuse save/guarantee/subscription/cancel wording in merchant aliases.
 
     Matches exact tokens, camelCase parts (``YouWillSave`` / ``SaveNow``),
     glued hosts (``WeGuarantee`` / ``youwillsave50`` / ``savenow``), and
     digit-stripped skeletons. Ordinary merchants that merely contain the
-    letters ``save`` inside a longer word (``Specsavers``) stay intact.
+    letters ``save`` inside a longer word (``Specsavers`` / ``Savers``) stay
+    intact. Grocery brands whose first token is ``Save`` (``Save Mart`` /
+    ``Save-A-Lot``) stay intact while ``Save 50%`` / ``Save $20`` still refuse.
 
     CamelCase splitting must run on **original-case** letter runs; casefolded
     ``_prose_letter_tokens`` alone makes ``_split_camel_case_word`` a no-op.
     """
     nfkc = unicodedata.normalize("NFKC", text)
+    benign_save = _alias_is_benign_save_merchant_name(nfkc)
     # Original-case letter runs (not casefolded) so camelCase boundaries remain.
     raw_words = [match.group(0) for match in _LETTER_WORD_RE.finditer(nfkc)]
     expanded: list[str] = []
@@ -8827,24 +8970,32 @@ def _alias_has_disallowed_claim_wording(text: str) -> Optional[str]:
         expanded.extend(_split_camel_case_word(word))
     for word in expanded:
         if word in _ALIAS_CLAIM_STEMS_EXACT:
+            if benign_save and word in _SAVE_CLAIM_WORDS:
+                continue
             return word
         for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
             if stem in word:
+                if benign_save and stem in {"saving", "savings"}:
+                    continue
                 return stem
         # Per-token fused save before full-text skeleton collapse. Leading
         # merchant prefixes are peeled so ``acmeyouwillsave`` still matches
         # while ``specsavers`` does not.
-        for surface in _alias_digit_free_save_surfaces(word):
-            if _ALIAS_FUSED_SAVE_RE.search(surface):
-                return "save"
+        if not benign_save:
+            for surface in _alias_digit_free_save_surfaces(word):
+                if _ALIAS_FUSED_SAVE_RE.search(surface):
+                    return "save"
     skeleton = claim_text_skeleton(nfkc)
     digit_free = "".join(ch for ch in skeleton if not ch.isdigit())
     for stem in _ALIAS_CLAIM_STEMS_SUBSTR:
         if stem in digit_free:
+            if benign_save and stem in {"saving", "savings"}:
+                continue
             return stem
-    for surface in _alias_digit_free_save_surfaces(digit_free):
-        if _ALIAS_FUSED_SAVE_RE.search(surface) is not None:
-            return "save"
+    if not benign_save:
+        for surface in _alias_digit_free_save_surfaces(digit_free):
+            if _ALIAS_FUSED_SAVE_RE.search(surface) is not None:
+                return "save"
     return None
 
 
@@ -10897,6 +11048,58 @@ _ALIAS_FINANCIAL_SENTENCE_OBJECTS: frozenset[str] = frozenset(
         "credits",
     }
 )
+# Light fillers that may thinly qualify a bare refund/status claim
+# (``got refunded`` / ``just approved``) without introducing a full clause.
+_ALIAS_FINANCIAL_STATUS_FILLERS: frozenset[str] = frozenset(
+    {
+        "got",
+        "get",
+        "gets",
+        "getting",
+        "gotten",
+        "was",
+        "were",
+        "is",
+        "are",
+        "been",
+        "be",
+        "being",
+        "just",
+        "already",
+        "fully",
+        "still",
+        "now",
+        "today",
+        "successfully",
+        "partially",
+        "completely",
+        "a",
+        "an",
+        "the",
+    }
+)
+_ALIAS_FINANCIAL_STATUS_SUBJECTS: frozenset[str] = frozenset(
+    {"we", "you", "they", "i", "he", "she", "it", "your", "our"}
+)
+_ALIAS_FINANCIAL_STRONG_STEMS: tuple[str, ...] = (
+    "refund",
+    "reimburse",
+    "decline",
+    "reject",
+    "approve",
+    "fail",
+    "deny",
+)
+
+
+def _alias_token_is_strong_financial_status(token: str) -> bool:
+    """True when *token* is a strong refund / payment-status verb form."""
+    if token in _ALIAS_FINANCIAL_SENTENCE_PARTICIPLES:
+        return True
+    return any(
+        _alias_token_matches_financial_stem(token, stem)
+        for stem in _ALIAS_FINANCIAL_STRONG_STEMS
+    )
 
 
 def _alias_clause_is_financial_sentence(rest: str) -> bool:
@@ -10905,6 +11108,8 @@ def _alias_clause_is_financial_sentence(rest: str) -> bool:
     ``All charges were refunded`` / ``We refunded your payment`` /
     ``We refunded you`` / ``Your payment was declined`` /
     ``Your payment was approved`` / ``Your payment failed`` refuse;
+    thin status claims (``refunded`` / ``got refunded`` / ``approved`` /
+    ``failed`` / ``declined`` / ``refunding``) also refuse.
     ``3 charges`` / ``November total was 99`` / ordinary ``All Star Billing``
     merchants stay for other gates.
     """
@@ -10914,15 +11119,7 @@ def _alias_clause_is_financial_sentence(rest: str) -> bool:
     # Strong participles / refund / payment-status verbs — not bare count
     # nouns like ``charges`` that also stem-match ``charge``.
     has_strong_participle = any(
-        token in _ALIAS_FINANCIAL_SENTENCE_PARTICIPLES
-        or _alias_token_matches_financial_stem(token, "refund")
-        or _alias_token_matches_financial_stem(token, "reimburse")
-        or _alias_token_matches_financial_stem(token, "decline")
-        or _alias_token_matches_financial_stem(token, "reject")
-        or _alias_token_matches_financial_stem(token, "approve")
-        or _alias_token_matches_financial_stem(token, "fail")
-        or _alias_token_matches_financial_stem(token, "deny")
-        for token in tokens
+        _alias_token_is_strong_financial_status(token) for token in tokens
     )
     has_weak_billing = any(
         _alias_token_matches_financial_stem(token, "bill")
@@ -10958,11 +11155,23 @@ def _alias_clause_is_financial_sentence(rest: str) -> bool:
             return len(tokens) >= 2
         # Pronoun / subject + strong refund/status verb without a named
         # financial object still asserts a payment event.
-        if any(
-            token in {"we", "you", "they", "i", "he", "she", "it", "your", "our"}
-            for token in tokens
-        ):
+        if any(token in _ALIAS_FINANCIAL_STATUS_SUBJECTS for token in tokens):
             return len(tokens) >= 2
+        # Thin / bare status claims: ``refunded`` / ``got refunded`` /
+        # ``approved`` / ``failed`` / ``declined`` / ``refunding``. Every
+        # non-filler token must itself be a strong status verb so ordinary
+        # multi-word merchants never match.
+        non_filler = [
+            token
+            for token in tokens
+            if token not in _ALIAS_FINANCIAL_STATUS_FILLERS
+            and token not in _ALIAS_FINANCIAL_STATUS_SUBJECTS
+            and token not in _ALIAS_FINANCIAL_SENTENCE_OBJECTS
+        ]
+        if non_filler and all(
+            _alias_token_is_strong_financial_status(token) for token in non_filler
+        ):
+            return True
     return False
 
 
