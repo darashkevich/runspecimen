@@ -13670,6 +13670,16 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "Acme: adjustedfrom 12 to 18",
             "Acme: migrated from 12 to 18",
             "Acme: from 12 to 18",
+            # Cursor QA P2: schedule-head fillers must not exempt price ranges.
+            "Acme: open source from12to18",
+            "Acme: open source from 12to18",
+            "Acme: hours rate from12to18",
+            "Acme: schedule price from 12to18",
+            "Acme: closing sale from12to18",
+            "Acme: opens today from12to18",
+            "Acme: hours Fare increased from 12to18",
+            "Acme: open fare from12 to18",
+            "Acme: Fare increased hours from 12to18",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -13686,6 +13696,45 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "Acme: hours from 9to5",
             "Acme: open from10 to18",
             "Acme: open from 10to18",
+            # Bare / spaced schedule controls (no merchant prefix)
+            "Hours from9to5",
+            "hours from 9to5",
+            "open from10 to18",
+            "open from 10to18",
+            "Hours from 9 to 5",
+            "open from 10 to 18",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
+    def test_p2_schedule_from_to_filler_smuggling_refused(self) -> None:
+        """Cursor QA P2: arbitrary/financial fillers cannot schedule-exempt ranges."""
+        for alias in (
+            "Acme: open source from12to18",
+            "Acme: open source from 12to18",
+            "Acme: hours rate from12to18",
+            "Acme: schedule price from 12to18",
+            "Acme: closing sale from12to18",
+            "Acme: opens today from12to18",
+            "Acme: hours Fare increased from 12to18",
+            "Acme: open fare from12 to18",
+            "Acme: Fare increased hours from 12to18",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for ok_alias in (
+            "Hours from9to5",
+            "hours from 9to5",
+            "open from10 to18",
+            "open from 10to18",
+            "Hours from 9 to 5",
+            "open from 10 to 18",
+            "Acme: Hours from9to5",
+            "Acme: hours from 9to5",
+            "Acme: open from10 to18",
+            "Acme: open from 10to18",
+            "Acme: hours from 9 to 5",
+            "Acme: open from 10 to 18",
         ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)

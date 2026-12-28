@@ -4466,10 +4466,12 @@ _MERCHANT_HOURS_CLOCK_RE = re.compile(
 )
 # ``hours from 9 to 5`` / ``open from 10 to 18`` / ``hours 9 to 5``.
 # ``\s*`` (not ``\s+``) after optional ``from`` and around ``to`` so glued
-# schedule operands still exempt (``Hours from9to5`` / ``hours from 9to5`` /
+# schedule operands still match (``Hours from9to5`` / ``hours from 9to5`` /
 # ``open from10 to18`` / ``open from 10to18``). Schedule heads stay spaced
 # (``\s+``) so bare price-change claims without a head (``Fare increased
 # from 12to18``) keep refusing via ``_MERCHANT_FROM_TO_AMOUNT_RE``.
+# Fillers between the head and the range are captured and validated in
+# ``_merchant_span_is_hours_schedule_from_to`` — never arbitrary words.
 _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE = re.compile(
     r"(?i)(?:^|(?<![A-Za-z0-9]))(?:{})\s+".format(
         "|".join(
@@ -4477,20 +4479,138 @@ _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE = re.compile(
             for tok in sorted(_MERCHANT_HOURS_SCHEDULE_HEADS, key=len, reverse=True)
         )
     )
-    + r"(?:[A-Za-z]+\s+){0,2}"
-    + r"(?:from\s*)?\d+(?:[.,]\d+)*\s*to\s*\d+(?:[.,]\d+)*"
+    # Never let fillers swallow ``from`` — that token belongs to the range.
+    + r"(?P<fillers>(?:(?!from\b)[A-Za-z]+\s+){0,2})"
+    + r"(?P<range>(?:from\s*)?\d+(?:[.,]\d+)*\s*to\s*\d+(?:[.,]\d+)*)"
+)
+# Fully spaced ``from <num> to <num>`` / ``<num> to <num>`` ranges may keep
+# at most two schedule/day fillers (``opens today from 9 to 5``). Glued
+# ranges (missing whitespace around ``from`` / ``to``) require the head to
+# sit immediately before the range — no fillers.
+_MERCHANT_HOURS_SCHEDULE_SPACED_RANGE_RE = re.compile(
+    r"(?i)^(?:from\s+)?\d+(?:[.,]\d+)*\s+to\s+\d+(?:[.,]\d+)*$"
+)
+_MERCHANT_HOURS_SCHEDULE_DAY_FILLERS: frozenset[str] = frozenset(
+    {
+        "today",
+        "tomorrow",
+        "yesterday",
+        "daily",
+        "nightly",
+        "weekly",
+        "weekday",
+        "weekdays",
+        "weekend",
+        "weekends",
+        "morning",
+        "afternoon",
+        "evening",
+        "night",
+        "noon",
+        "midnight",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "mon",
+        "tue",
+        "tues",
+        "wed",
+        "thu",
+        "thur",
+        "thurs",
+        "fri",
+        "sat",
+        "sun",
+    }
+)
+# Price-change / financial / billing tokens that fail-close the hours
+# schedule exemption anywhere in the alias (``Fare increased hours from
+# 12to18`` / ``hours rate from12to18`` / ``closing sale from12to18``).
+_MERCHANT_HOURS_SCHEDULE_FINANCIAL_BLOCKERS: frozenset[str] = frozenset(
+    {
+        "fare",
+        "fares",
+        "rate",
+        "rates",
+        "price",
+        "prices",
+        "priced",
+        "pricing",
+        "sale",
+        "sales",
+        "fee",
+        "fees",
+        "cost",
+        "costs",
+        "charge",
+        "charges",
+        "increased",
+        "decreased",
+        "raised",
+        "dropped",
+        "rose",
+        "fell",
+        "hiked",
+        "cut",
+        "cuts",
+        "plan",
+        "plans",
+        "tier",
+        "tiers",
+        "bill",
+        "bills",
+        "billing",
+        "billed",
+    }
+)
+_MERCHANT_HOURS_SCHEDULE_FINANCIAL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:{})\b".format(
+        "|".join(
+            re.escape(tok)
+            for tok in sorted(
+                _MERCHANT_HOURS_SCHEDULE_FINANCIAL_BLOCKERS, key=len, reverse=True
+            )
+        )
+    )
 )
 
 
 def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     """True when a from/to numeric range is clearly hours/schedule context.
 
-    Schedule heads that introduce the range qualify. A clock token
-    elsewhere in the span (``… at 5pm``) does **not** by itself exempt a
-    fare/price from/to change. A lone ``hour`` / ``hourly`` / ``per hour``
-    unit on a price-change claim does not.
+    Schedule heads that introduce the range qualify only when:
+
+    * the alias has no price-change / financial / billing blockers; and
+    * glued ``from…to…`` ranges (missing whitespace around ``from`` / ``to``)
+      have the head immediately before the range (no filler words); and
+    * fully spaced ``from <num> to <num>`` ranges use only schedule/day
+      allowlisted fillers (never arbitrary ``[A-Za-z]+`` words).
+
+    A clock token elsewhere in the span (``… at 5pm``) does **not** by
+    itself exempt a fare/price from/to change. A lone ``hour`` /
+    ``hourly`` / ``per hour`` unit on a price-change claim does not.
     """
-    return _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE.search(span) is not None
+    if _MERCHANT_HOURS_SCHEDULE_FINANCIAL_RE.search(span) is not None:
+        return False
+    match = _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE.search(span)
+    if match is None:
+        return False
+    filler_words = [part for part in match.group("fillers").split() if part]
+    range_text = match.group("range")
+    fully_spaced = (
+        _MERCHANT_HOURS_SCHEDULE_SPACED_RANGE_RE.fullmatch(range_text) is not None
+    )
+    if not fully_spaced:
+        # Glued schedule operands: head must abut the range.
+        return not filler_words
+    return all(
+        word.casefold() in _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS
+        for word in filler_words
+    )
 
 
 def _merchant_from_to_pair_is_clock_schedule(span: str, match: re.Match) -> bool:
