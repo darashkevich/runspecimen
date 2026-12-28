@@ -13681,6 +13681,11 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "Acme: open from 9 to 5",
             "Acme: 9am to 5pm",
             "Acme: hours 9 to 5",
+            # P2 whitespace-symmetry: glued schedule from/to operands
+            "Acme: Hours from9to5",
+            "Acme: hours from 9to5",
+            "Acme: open from10 to18",
+            "Acme: open from 10to18",
         ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
@@ -14438,6 +14443,11 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             "hours from 9 to 5",
             "Acme: hours from 9 to 5",
             "Acme: open from 10 to 18",
+            # P2 whitespace-symmetry: glued schedule from/to operands
+            "Acme: Hours from9to5",
+            "Acme: hours from 9to5",
+            "Acme: open from10 to18",
+            "Acme: open from 10to18",
         ):
             with self.subTest(accept=alias):
                 self._accept_unt(alias)

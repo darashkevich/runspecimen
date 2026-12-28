@@ -4465,6 +4465,11 @@ _MERCHANT_HOURS_CLOCK_RE = re.compile(
     r"(?i)\b\d{1,2}\s*(?:[:.]\s*\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b"
 )
 # ``hours from 9 to 5`` / ``open from 10 to 18`` / ``hours 9 to 5``.
+# ``\s*`` (not ``\s+``) after optional ``from`` and around ``to`` so glued
+# schedule operands still exempt (``Hours from9to5`` / ``hours from 9to5`` /
+# ``open from10 to18`` / ``open from 10to18``). Schedule heads stay spaced
+# (``\s+``) so bare price-change claims without a head (``Fare increased
+# from 12to18``) keep refusing via ``_MERCHANT_FROM_TO_AMOUNT_RE``.
 _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE = re.compile(
     r"(?i)(?:^|(?<![A-Za-z0-9]))(?:{})\s+".format(
         "|".join(
@@ -4473,7 +4478,7 @@ _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE = re.compile(
         )
     )
     + r"(?:[A-Za-z]+\s+){0,2}"
-    + r"(?:from\s+)?\d+(?:[.,]\d+)*\s+to\s+\d+(?:[.,]\d+)*"
+    + r"(?:from\s*)?\d+(?:[.,]\d+)*\s*to\s*\d+(?:[.,]\d+)*"
 )
 
 
