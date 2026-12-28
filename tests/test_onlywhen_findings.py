@@ -13297,6 +13297,46 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
 
+    def _uncertain_with_alias(self, alias: str):
+        row = ChargeRow(
+            "r1",
+            "2026-11-03",
+            alias,
+            "cat",
+            Decimal("12.00"),
+            "EUR",
+            "synthetic",
+            "12.00",
+        )
+        return build_uncertain_merchant_match_finding(
+            (row,),
+            source_relpath=self.source,
+            candidate_alias=alias,
+        )
+
+    def _november_with_alias(self, alias: str):
+        text = self.csv_text.replace("Northline Transit", alias)
+        charges = analyze_charges_csv_text(text)
+        return build_november_total_finding(
+            charges, source_relpath=self.source
+        )
+
+    def _refuse_count_across_builders(self, alias: str) -> None:
+        """False glued counts refuse on uncertain, November, and top-merchant."""
+        with self.assertRaises(OnlyWhenFindingError) as ctx_u:
+            self._uncertain_with_alias(alias)
+        self.assertIn("count", str(ctx_u.exception).lower())
+        with self.assertRaises(OnlyWhenFindingError) as ctx_n:
+            self._november_with_alias(alias)
+        self.assertIn("count", str(ctx_n.exception).lower())
+        cites = self._three_cites(alias)
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx_t:
+            self._monthly(cites, summary=summary)
+        self.assertIn("count", str(ctx_t.exception).lower())
+
     def test_p2_3_structural_alpha_glue_before_count_noun_refused(self) -> None:
         """P2-3: any alphabetic glue before digits+count-noun refuses."""
         for alias in (
@@ -13309,6 +13349,16 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "Acme: You booked99 annual charges",
             "Acme: accrued99 extra charges",
             "Acme: tabulated99 recurring charges",
+            # Titlecase / ALLCAPS must not bypass via brand carve-out.
+            "Incurred99 charges",
+            "TOTALED99 charges",
+            "Acme: Reported99 charges",
+            "Acme: COUNTED99 charges",
+            "Posted99 charges",
+            "Logged99 charges",
+            "BOOKED99 charges",
+            "Accrued99 charges",
+            "Summed99 charges",
         ):
             with self.subTest(refuse=alias):
                 cites = self._three_cites(alias)
@@ -13327,6 +13377,52 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "Office365 Services",
         ):
             with self.subTest(accept=ok_alias):
+                cites_ok = self._three_cites(ok_alias)
+                self._monthly(
+                    cites_ok,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
+                    ),
+                )
+
+    def test_p2_3_titlecase_allcaps_glued_count_refused_across_builders(
+        self,
+    ) -> None:
+        """P2: capitalization must not carve out glued counts before nouns.
+
+        If lowercase ``foo99 charges`` refuses, Titlecase / ALLCAPS forms
+        must also refuse on uncertain, November, and top-merchant builders.
+        Glued product brands (``Office365 Services``) stay accepted.
+        """
+        for alias in (
+            "Incurred99 charges",
+            "TOTALED99 charges",
+            "Acme: Reported99 charges",
+            "BOOKED99 charges",
+            "Summed99 charges",
+            # Arbitrary Titlecase / ALLCAPS stems (not a verb allowlist).
+            "Foo99 charges",
+            "FOO99 charges",
+            "Widget99 charges",
+            "WIDGET99 charges",
+            "Acme: COUNTED99 charges",
+            "Posted99 charges",
+            "Logged99 charges",
+            "Accrued99 charges",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_count_across_builders(alias)
+        for ok_alias in (
+            "Office365 Services",
+            "Office 365 Services",
+            "Microsoft 365 Services",
+            "3M",
+            "7-Eleven",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+                self._uncertain_with_alias(ok_alias)
+                self._november_with_alias(ok_alias)
                 cites_ok = self._three_cites(ok_alias)
                 self._monthly(
                     cites_ok,

@@ -4463,22 +4463,11 @@ _COUNT_PHRASE_LEFT_LIGHT_WORDS: frozenset[str] = frozenset(
 )
 
 
-def _count_glued_left_is_benign_merchant_prefix(raw: str) -> bool:
-    """True for single-token Titlecase/ALLCAPS brand glues (``Office365``).
-
-    Camel-glued claim verbs (``YouIncurred99``) split into multiple parts and
-    stay as count cues; lowercase glues (``totaled99`` / ``reported99``) are
-    never benign. Digit-leading merchants (``3M`` / ``7-Eleven``) never reach
-    this helper.
-    """
-    if not raw or not raw.isalpha():
-        return False
-    parts = _split_camel_case_word(raw)
-    if len(parts) != 1:
-        return False
-    if raw.isupper():
-        return True
-    return raw[0].isupper() and (len(raw) == 1 or raw[1:].islower())
+# Product-line nouns that continue a glued brand+version token
+# (``Office365 Services``). Bind only at true phrase heads (``3 services`` /
+# ``Counts: 2 services``), matching spaced ``Office 365 Services``. Case of
+# the glued stem must never carve out ordinary count nouns (``charges``).
+_PROSE_PRODUCT_VERSION_NOUNS: frozenset[str] = frozenset({"service", "services"})
 
 
 def _count_glued_left_light_word(text: str, digit_start: int) -> Optional[str]:
@@ -4486,11 +4475,13 @@ def _count_glued_left_light_word(text: str, digit_start: int) -> Optional[str]:
 
     Structural count-cue rule: any ``[A-Za-z]+\\d+`` run that sits before a
     count noun (see ``_bound_count_noun_after``) binds as a glued count claim
-    — ``incurred99`` / ``totaled99`` / ``reported99`` / ``YouIncurred99`` —
-    without relying on a closed verb allowlist. Benign merchant/product
-    glues (``Office365 Services``) and spaced product versions
-    (``Office 365 Services``) stay unbound; digit-leading merchants
-    (``3M`` / ``7-Eleven``) never hit this glue path.
+    — ``incurred99`` / ``Incurred99`` / ``TOTALED99`` / ``YouIncurred99`` —
+    without relying on a closed verb allowlist or capitalization. Case must
+    never turn a refused count claim into an accepted one. Spaced product
+    versions (``Office 365 Services``) stay unbound via phrase-head checks;
+    glued product-line nouns (``Office365 Services``) stay unbound via
+    ``_PROSE_PRODUCT_VERSION_NOUNS``. Digit-leading merchants (``3M`` /
+    ``7-Eleven``) never hit this glue path.
     """
     if digit_start <= 0 or not text[digit_start - 1].isalpha():
         return None
@@ -4499,10 +4490,24 @@ def _count_glued_left_light_word(text: str, digit_start: int) -> Optional[str]:
         j -= 1
     if j > 0 and text[j - 1].isalnum():
         return None
-    raw = text[j:digit_start]
-    if _count_glued_left_is_benign_merchant_prefix(raw):
-        return None
-    return raw.casefold()
+    return text[j:digit_start].casefold()
+
+
+def _count_noun_binds_after_digit(
+    text: str, run_start: int, word: str
+) -> bool:
+    """True when *word* after a digit run at *run_start* is a bound count.
+
+    Ordinary count nouns bind at phrase heads or after any alphabetic glue
+    (case-insensitive). Product-line nouns (``service`` / ``services``) bind
+    only at phrase heads so glued brand versions (``Office365 Services``)
+    mirror spaced ``Office 365 Services``.
+    """
+    phrase_head = _count_digit_left_is_phrase_head(text, run_start)
+    glued = _count_glued_left_light_word(text, run_start)
+    if word in _PROSE_PRODUCT_VERSION_NOUNS:
+        return phrase_head
+    return phrase_head or glued is not None
 
 
 def _count_digit_left_is_phrase_head(text: str, start: int) -> bool:
@@ -4541,9 +4546,10 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
     ``99 - monthly - charges`` / ``99 (monthly) / recurring charges`` /
     ``99{monthly} charges`` / ``(99) charges``). Also binds glued
     ``99charges`` when the letter tail is exactly a count noun, and any
-    alphabetic glue before digits (``incurred99`` / ``totaled99`` /
-    ``YouIncurred99 monthly charges``) unless the glue is a benign
-    Titlecase/ALLCAPS brand (``Office365 Services``). Any ordinary
+    alphabetic glue before digits in any case (``incurred99`` /
+    ``Incurred99`` / ``TOTALED99`` / ``YouIncurred99 monthly charges``).
+    Product-line nouns after glued brand versions (``Office365 Services``)
+    stay unbound like spaced ``Office 365 Services``. Any ordinary
     alphabetic / hyphenated word may intervene (not an adjective
     allowlist). Walks until a count noun or phrase break;
     ``_COUNT_NOUN_MODIFIER_MAX`` is only a scan-cost cap. Only whitespace /
@@ -4561,8 +4567,8 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
             run_start = end - 1
             while run_start > 0 and text[run_start - 1].isdigit():
                 run_start -= 1
-            # Benign brand glues (``Office365``) stay unbound; any other
-            # alphabetic glue before digits binds as a count cue.
+            # Mid-token digit runs (letter after a prior digit glue) stay
+            # unbound; any clean alphabetic glue is a count cue below.
             if (
                 run_start > 0
                 and text[run_start - 1].isalpha()
@@ -4574,18 +4580,16 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
             word_end += 1
         word = text[end:word_end].casefold()
         if word in _PROSE_COUNT_NOUNS:
-            if (
-                _count_digit_left_is_phrase_head(text, run_start)
-                or _count_glued_left_light_word(text, run_start) is not None
-            ):
+            if _count_noun_binds_after_digit(text, run_start, word):
                 return word
         return None
     run_start = end
     if end > 0 and text[end - 1].isdigit():
         # Walk back through the digit run; letter immediately before means
         # the run is glued inside an alphanumeric token. Structural count
-        # cues (any non-brand alphabetic glue) still bind (``incurred99`` /
-        # ``totaled99``); benign brands (``Office365``) stay unbound.
+        # cues (any alphabetic glue, any case) still bind (``incurred99`` /
+        # ``Incurred99`` / ``TOTALED99``); product-line nouns after glued
+        # brands (``Office365 Services``) stay unbound below.
         run_start = end - 1
         while run_start > 0 and text[run_start - 1].isdigit():
             run_start -= 1
@@ -4607,14 +4611,12 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
             return None
         word, word_end = nxt
         if word in _PROSE_COUNT_NOUNS:
-            # Both bare and modified counts require a phrase head so product
-            # names (``Microsoft 365 Services``) stay unbound while
-            # ``Acme: 3 charges`` / ``You incurred 99 monthly charges`` /
-            # ``(99) charges`` / ``incurred99 charges`` bind.
-            if not (
-                _count_digit_left_is_phrase_head(text, run_start)
-                or _count_glued_left_light_word(text, run_start) is not None
-            ):
+            # Both bare and modified counts require a phrase head or glued
+            # count cue so product names (``Microsoft 365 Services`` /
+            # ``Office365 Services``) stay unbound while ``Acme: 3 charges`` /
+            # ``You incurred 99 monthly charges`` / ``(99) charges`` /
+            # ``Incurred99 charges`` / ``TOTALED99 charges`` bind.
+            if not _count_noun_binds_after_digit(text, run_start, word):
                 return None
             return word
         modifiers += 1
