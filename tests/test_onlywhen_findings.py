@@ -13739,6 +13739,49 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
 
+    def test_p2_schedule_prefix_allowlist_refuses_promo_pricing_words(self) -> None:
+        """Cursor QA P2: unknown promo/pricing words before schedule heads refuse.
+
+        Structural allowlist (schedule heads ∪ day fillers) — not blocklist
+        growth — keeps ``discount`` / ``premium`` / ``tariff`` / … from
+        smuggling a from/to amount range through the hours exemption.
+        Non-clock endpoints (``999`` / ``1999``) also refuse.
+        """
+        for alias in (
+            "discount hours from 12 to 18",
+            "premium hours from12to18",
+            "tariff open from 10 to 18",
+            "surcharge schedule from 12 to 18",
+            "markup opens today from 9 to 5",
+            "deal open from 12 to 18",
+            "offer closing from 12 to 18",
+            "rebate hours from 9 to 5",
+            "coupon open from10to18",
+            "Acme: discount hours from 12 to 18",
+            "Acme: hours from 999 to 1999",
+            "hours from 999 to 1999",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for ok_alias in (
+            "Hours from9to5",
+            "hours from 9to5",
+            "open from10 to18",
+            "open from 10to18",
+            "Hours from 9 to 5",
+            "open from 10 to 18",
+            "Acme: Hours from9to5",
+            "Acme: hours from 9to5",
+            "Acme: open from10 to18",
+            "Acme: open from 10to18",
+            "Acme: hours from 9 to 5",
+            "Acme: open from 10 to 18",
+            "Acme: open from 9 to 5",
+            "Acme: hours 9 to 5",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
     def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
         """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""
         for alias in (

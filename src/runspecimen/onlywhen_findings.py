@@ -4530,6 +4530,8 @@ _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS: frozenset[str] = frozenset(
 # Price-change / financial / billing tokens that fail-close the hours
 # schedule exemption anywhere in the alias (``Fare increased hours from
 # 12to18`` / ``hours rate from12to18`` / ``closing sale from12to18``).
+# Kept as defense-in-depth; the structural allowlist below is the primary
+# gate against unknown promo/pricing words before a schedule head.
 _MERCHANT_HOURS_SCHEDULE_FINANCIAL_BLOCKERS: frozenset[str] = frozenset(
     {
         "fare",
@@ -4577,6 +4579,41 @@ _MERCHANT_HOURS_SCHEDULE_FINANCIAL_RE = re.compile(
         )
     )
 )
+# Structural allowlist for every alphabetic token before the from/to
+# numbers in a schedule clause: schedule heads plus day/schedule fillers.
+# Unknown words (``discount`` / ``premium`` / ``tariff`` / ``deal`` / …)
+# before the head fail closed — blocklist growth is not required.
+_MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST: frozenset[str] = (
+    _MERCHANT_HOURS_SCHEDULE_HEADS | _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS
+)
+_MERCHANT_HOURS_SCHEDULE_RANGE_ENDS_RE = re.compile(
+    r"(?i)^(?:from\s*)?(\d+(?:[.,]\d+)*)\s*to\s*(\d+(?:[.,]\d+)*)$"
+)
+_MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+")
+
+
+def _merchant_hours_schedule_clause(span: str) -> str:
+    """Return the schedule clause for allowlist checks.
+
+    Existing benign accepts use a single merchant-label ``:``
+    (``Acme: hours from 9 to 5``). When exactly one ``:`` is present, only
+    the portion after it is checked so the brand label is not treated as
+    an unknown pre-head word. Otherwise the full span is the clause
+    (``Hours from 9 to 5``). Merchant names immediately before a schedule
+    head without a ``:`` separator are not accepted unless tested.
+    """
+    if span.count(":") == 1:
+        return span.split(":", 1)[1].strip()
+    return span.strip()
+
+
+def _merchant_hours_are_clock_endpoints(left: str, right: str) -> bool:
+    """True when both endpoints are integer clock hours in ``0..24``."""
+    if not (left.isdigit() and right.isdigit()):
+        return False
+    left_n = int(left)
+    right_n = int(right)
+    return 0 <= left_n <= 24 and 0 <= right_n <= 24
 
 
 def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
@@ -4585,6 +4622,12 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     Schedule heads that introduce the range qualify only when:
 
     * the alias has no price-change / financial / billing blockers; and
+    * in the schedule clause (after a single ``:`` merchant label, else the
+      full span), every alphabetic token before the from/to numbers belongs
+      to ``{schedule heads ∪ day/schedule fillers}`` — no unknown promo /
+      pricing words before the schedule head; and
+    * both endpoints are integer clock hours (``0 <= n <= 24``, no
+      decimals); and
     * glued ``from…to…`` ranges (missing whitespace around ``from`` / ``to``)
       have the head immediately before the range (no filler words); and
     * fully spaced ``from <num> to <num>`` ranges use only schedule/day
@@ -4596,11 +4639,30 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     """
     if _MERCHANT_HOURS_SCHEDULE_FINANCIAL_RE.search(span) is not None:
         return False
-    match = _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE.search(span)
+    clause = _merchant_hours_schedule_clause(span)
+    match = _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE.search(clause)
     if match is None:
+        return False
+    # Every alphabetic token before the range numbers must be allowlisted
+    # (schedule head + optional day/schedule fillers only).
+    before_range = clause[: match.start("range")]
+    before_words = _MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE.findall(before_range)
+    if not before_words or any(
+        word.casefold() not in _MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST
+        for word in before_words
+    ):
+        return False
+    if not any(
+        word.casefold() in _MERCHANT_HOURS_SCHEDULE_HEADS for word in before_words
+    ):
         return False
     filler_words = [part for part in match.group("fillers").split() if part]
     range_text = match.group("range")
+    ends = _MERCHANT_HOURS_SCHEDULE_RANGE_ENDS_RE.fullmatch(range_text)
+    if ends is None or not _merchant_hours_are_clock_endpoints(
+        ends.group(1), ends.group(2)
+    ):
+        return False
     fully_spaced = (
         _MERCHANT_HOURS_SCHEDULE_SPACED_RANGE_RE.fullmatch(range_text) is not None
     )
