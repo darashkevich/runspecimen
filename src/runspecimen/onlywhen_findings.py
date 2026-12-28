@@ -4430,20 +4430,41 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
 # (``increased through 18 from 12`` / ``by 18 from 12``).
 #
 # ``\s*`` after ``from`` keeps glued left operands matching
-# (``from12`` / ``from12to18``). Lone single-number brands
-# (``From12 Coffee`` / ``Upto18 Fitness``) stay blankable: they lack a
-# second amount. Whole-span hours/schedule exemptions still apply before
-# this scan. Calendar-date digit runs do not count as amounts.
+# (``from12`` / ``from12to18``). Optional currency / sign / paren / dash
+# wrappers may sit between ``from`` and the digit body
+# (``from -12`` / ``from +12`` / ``from (12)`` / ``from –12`` /
+# ``from −12`` / ``from $12`` / ``from -$12``) — character-class star
+# only, still O(n). Lone single-number brands (``From12 Coffee`` /
+# ``Upto18 Fitness``) stay blankable: they lack a second amount.
+# Whole-span hours/schedule exemptions still apply before this scan.
+# Calendar-date digit runs do not count as amounts.
 #
 # Both alternatives are strictly linear: the letterful arm starts only at
 # non-alnum boundaries (one attempt per word); the digit-glued arm is a
 # fixed-width lookbehind. Amount capture has no nested quantifiers.
+# Wrapper class: prose sign chars (``Pd`` / ``+`` / ``U+2212`` / NFKC
+# ``-``/``+``), currency symbols, and opening ``(`` / ``[``.
+_MERCHANT_AMOUNT_WRAPPER_CLASS = "".join(
+    re.escape(ch)
+    for ch in sorted(
+        _PROSE_SIGN_CHARS | _ALIAS_CURRENCY_SYMBOLS | frozenset("([")
+    )
+)
 _MERCHANT_FROM_AMOUNT_RE = re.compile(
     r"(?i)(?:"
     r"(?:^|(?<![A-Za-z0-9]))[A-Za-z]*from"
     r"|"
     r"(?<=\d)from"
     r")\s*"
+    rf"[{_MERCHANT_AMOUNT_WRAPPER_CLASS}]*"
+    r"(\d+(?:[.,]\d+)*)"
+)
+# Companion amounts use the same optional wrappers so signed /
+# parenthesized / currency-prefixed integers (``-18`` / ``(18)`` /
+# ``$18`` / ``–18``) count the same as bare digit bodies. Capture group 1
+# is always the digit body (date-span checks stay digit-bounded).
+_MERCHANT_COMPANION_AMOUNT_RE = re.compile(
+    rf"[{_MERCHANT_AMOUNT_WRAPPER_CLASS}]*"
     r"(\d+(?:[.,]\d+)*)"
 )
 # Schedule heads that keep genuine hours/open ranges blankable when they
@@ -4729,17 +4750,22 @@ def _merchant_span_has_price_change_surface(span: str) -> bool:
     """True when *span* embeds a merchant price/amount from/to change claim.
 
     Structural rule: a from-amount (``[A-Za-z]*from <num>`` / glued
-    ``from<num>`` / digit-glued ``…Nfrom<num>``) plus any other distinct
+    ``from<num>`` / digit-glued ``…Nfrom<num>`` / wrapped
+    ``from -12`` / ``from (12)`` / ``from $12``) plus any other distinct
     numeric amount anywhere before or after it — with any non-digit
     text/punctuation between them, unbounded length — is an unsupported
-    range/price-change claim. Covers forward and reverse order without a
-    connector allowlist or bridge-length cap (``slid from 18 to 12`` /
-    ``increased to 18 from 12`` / ``increased through 18 from 12`` /
-    ``by 18 from 12`` / ``from 12 through 18`` / ``from 12/18`` /
-    ``from 12→18`` / ``from 12-18`` / ``from 12`` + long filler + ``18`` /
-    glued ``wentfrom 12 to 18`` / ``from12-18`` / ``to18from12``).
-    Calendar-date digit runs are excluded so benign date ranges do not
-    qualify. Hours/schedule context introduced by schedule heads
+    range/price-change claim. Companion amounts may also carry optional
+    currency / sign / paren / dash wrappers (``to -18`` / ``to (18)`` /
+    ``to $18`` / reverse ``to -18 from -12``). Covers forward and reverse
+    order without a connector allowlist or bridge-length cap
+    (``slid from 18 to 12`` / ``increased to 18 from 12`` /
+    ``increased through 18 from 12`` / ``by 18 from 12`` /
+    ``from 12 through 18`` / ``from 12/18`` / ``from 12→18`` /
+    ``from 12-18`` / ``from 12`` + long filler + ``18`` / glued
+    ``wentfrom 12 to 18`` / ``from12-18`` / ``to18from12`` /
+    ``from -12 to 18`` / ``price from -12 to -8``). Calendar-date digit
+    runs are excluded so benign date ranges do not qualify.
+    Hours/schedule context introduced by schedule heads
     (``open from 9 to 5`` / ``hours from 9 to 5``) stays blankable — but
     only when the schedule helper validates the **entire** span (a
     leading ``hours from 9 to 5`` does not short-circuit a trailing
@@ -4766,9 +4792,11 @@ def _merchant_span_has_price_change_surface(span: str) -> bool:
     if len(from_amounts) >= 2:
         return True
     from_start, from_end = from_amounts[0]
-    # Linear pass: any non-date amount outside the sole from-amount span.
-    for match in _BARE_DIGIT_NUM_RE.finditer(span):
-        start, end = match.start(), match.end()
+    # Linear pass: any non-date amount (bare or wrapper-prefixed) outside
+    # the sole from-amount digit span. Group 1 is the digit body so
+    # ``-18`` / ``(18)`` / ``$18`` compare as digit spans.
+    for match in _MERCHANT_COMPANION_AMOUNT_RE.finditer(span):
+        start, end = match.start(1), match.end(1)
         if _merchant_amount_in_date_span(start, end, date_spans):
             continue
         if end <= from_start or start >= from_end:

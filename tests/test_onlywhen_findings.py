@@ -14051,6 +14051,51 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
                 f"companion scan scaling too steep: {t_l / t_s:.1f}x",
             )
 
+    def test_p3_from_amount_sign_paren_dash_wrappers_refused(self) -> None:
+        """P3: sign / paren / dash / currency wrappers after ``from`` refuse.
+
+        ``_MERCHANT_FROM_AMOUNT_RE`` must not require digits immediately
+        after ``from\\s*`` — intervening ``-`` / ``+`` / ``(`` / en-dash /
+        Unicode minus / currency symbols must still surface a from-amount
+        so the companion scan refuses integer-only price-change claims
+        that ``_ALIAS_MONEY_AMOUNT_RE`` (fractional only) would miss.
+        Hours schedules and single-number brands stay accepted.
+        """
+        for alias in (
+            "from -12 to 18",
+            "from +12 to +18",
+            "from (12) to (18)",
+            "fare from (12) to (18)",
+            "from –12 to 18",
+            "from −12 to 18",
+            "increased from -12 through 18",
+            "price from -12 to -8",
+            # Currency / reverse / wrapped companions.
+            "from $12 to $18",
+            "from -$12 to -$8",
+            "increased to -18 from -12",
+            "increased to (18) from (12)",
+            "fare from (−12) to (18)",
+        ):
+            with self.subTest(refuse=alias):
+                self.assertTrue(
+                    _merchant_span_has_price_change_surface(alias),
+                    msg=f"expected price-change surface for {alias!r}",
+                )
+                self._refuse_alias(alias)
+        for ok_alias in (
+            "From12 Coffee",
+            "Upto18 Fitness",
+            "hours from 9 to 5",
+            "open from 10 to 18",
+        ):
+            with self.subTest(accept=ok_alias):
+                self.assertFalse(
+                    _merchant_span_has_price_change_surface(ok_alias),
+                    msg=f"expected blankable for {ok_alias!r}",
+                )
+                self._accept_alias(ok_alias)
+
     def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
         """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""
         for alias in (
