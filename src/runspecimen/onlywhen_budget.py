@@ -1413,40 +1413,235 @@ _BIND_ROW_ID_QUOTED = re.compile(
 # separator + ISO (``invoice_a999_USD.csv`` / ``invoice_Q999_EUR.csv`` /
 # ``invoice_q999.USD.csv`` — separators include ``.``), and currency-symbol
 # forms (``invoice_q999€_final.csv`` / ``€999``).
+#
+# Implemented as a strict O(n) scan — a prior multi-alternative
+# ``\d+…[A-Za-z]{3}`` regex was quadratic on long unresolved keys such as
+# ``a`` + digits (backtracking at every digit start when the ISO suffix
+# never appears).
+_DIAGNOSTIC_CURRENCY_SYMBOLS = frozenset("€$£¥₹₩")
 _DIAGNOSTIC_CURRENCY_SYMBOL_CLASS = r"€$£¥₹₩"
-_DIAGNOSTIC_MONEY_LITERAL = re.compile(
-    r"(?:"
-    rf"[{_DIAGNOSTIC_CURRENCY_SYMBOL_CLASS}]\s*\d+(?:[.,]\d{{1,2}})?"
-    rf"|\d+(?:[.,]\d{{1,2}})?\s*[{_DIAGNOSTIC_CURRENCY_SYMBOL_CLASS}]"
-    rf"|[A-Za-z]\d+(?:[.,]\d+)?\s*[{_DIAGNOSTIC_CURRENCY_SYMBOL_CLASS}]"
-    r"|(?<![A-Za-z0-9])(?:[A-Za-z]{3})?[+-]?\d+(?:[.,]\d{1,2})?(?:[A-Za-z]{3})?(?!\d)|"
-    r"(?:[A-Za-z]{3})\d+(?:[.,]\d+)?|"
-    r"\d+(?:[.,]\d+)?(?:[A-Za-z]{3})|"
-    r"(?<![A-Za-z0-9])[A-Za-z]\d+(?:[.,]\d+)?[_\s.\-]*[A-Za-z]{3}(?![A-Za-z0-9])"
-    r")",
-    re.IGNORECASE,
-)
+
+
+def _diagnostic_is_ascii_alpha(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _diagnostic_is_ascii_alnum(ch: str) -> bool:
+    return ch.isdigit() or _diagnostic_is_ascii_alpha(ch)
+
+
+def _diagnostic_scan_digit_run(text: str, start: int) -> int:
+    """Return end index of a digit run starting at *start* (start if none)."""
+    i = start
+    n = len(text)
+    while i < n and text[i].isdigit():
+        i += 1
+    return i
+
+
+def _diagnostic_scan_amount_number(text: str, start: int) -> int:
+    """Scan ``digits`` / ``digits[.,]digits`` from *start*; return end index."""
+    n = len(text)
+    if start >= n or not text[start].isdigit():
+        return start
+    end = _diagnostic_scan_digit_run(text, start)
+    if end < n and text[end] in ".,":
+        frac = _diagnostic_scan_digit_run(text, end + 1)
+        if frac > end + 1:
+            return frac
+    return end
+
+
+def _diagnostic_scan_iso_prefix(text: str, pos: int) -> int:
+    """If ``text[pos:pos+3]`` is an ASCII ISO-like code, return pos+3 else pos."""
+    if pos + 3 > len(text):
+        return pos
+    a, b, c = text[pos], text[pos + 1], text[pos + 2]
+    if (
+        _diagnostic_is_ascii_alpha(a)
+        and _diagnostic_is_ascii_alpha(b)
+        and _diagnostic_is_ascii_alpha(c)
+    ):
+        return pos + 3
+    return pos
 
 
 def _redact_diagnostic_money_literals(text: str) -> str:
-    """Replace cent / glued-ISO / currency-symbol money literals in diagnostics."""
+    """Replace cent / glued-ISO / currency-symbol money literals in diagnostics.
+
+    Strictly linear in ``len(text)``: one left-to-right scan marks money
+    spans, then a second pass emits ``<amount>`` replacements. Long
+    unresolved evidence keys (``a`` + thousands of digits) must stay O(n).
+    """
     original = str(text)
-    redacted = _DIAGNOSTIC_MONEY_LITERAL.sub("<amount>", original)
-    # Defense in depth: if a money-shaped path still carries digits after the
-    # primary substitution (or matched a letter+digits+ISO/symbol form that
-    # the alternation missed), collapse remaining digit runs.
-    if re.search(r"\d", redacted) and (
-        redacted != original
-        or re.search(
-            rf"(?i)(?:[a-z]{{3}}\d|\d[a-z]{{3}}|[a-z]\d+[_\s.\-]*[a-z]{{3}}"
-            rf"|[{_DIAGNOSTIC_CURRENCY_SYMBOL_CLASS}])",
-            original,
-        )
-    ):
-        redacted = re.sub(r"\d+(?:[.,]\d+)?", "<amount>", redacted)
-        redacted = re.sub(
-            rf"[{_DIAGNOSTIC_CURRENCY_SYMBOL_CLASS}]", "", redacted
-        )
+    n = len(original)
+    if n == 0:
+        return original
+
+    redact = [False] * n
+
+    def mark(lo: int, hi: int) -> None:
+        if hi <= lo:
+            return
+        for j in range(lo, hi):
+            redact[j] = True
+
+    i = 0
+    while i < n:
+        ch = original[i]
+
+        # Currency symbol + optional space + number.
+        if ch in _DIAGNOSTIC_CURRENCY_SYMBOLS:
+            j = i + 1
+            while j < n and original[j] in " \t":
+                j += 1
+            num_end = _diagnostic_scan_amount_number(original, j)
+            if num_end > j:
+                mark(i, num_end)
+                i = num_end
+                continue
+            # Bare currency alone must stay (``€total``).
+            i += 1
+            continue
+
+        # Number + optional space + currency symbol.
+        if ch.isdigit():
+            num_end = _diagnostic_scan_amount_number(original, i)
+            j = num_end
+            while j < n and original[j] in " \t":
+                j += 1
+            if j < n and original[j] in _DIAGNOSTIC_CURRENCY_SYMBOLS:
+                mark(i, j + 1)
+                i = j + 1
+                continue
+
+            # Optional ISO suffix glued to the number (``999EUR`` / ``12.00EUR``).
+            iso_end = _diagnostic_scan_iso_prefix(original, num_end)
+            if iso_end > num_end and (
+                iso_end >= n or not _diagnostic_is_ascii_alnum(original[iso_end])
+            ):
+                left_ok = i == 0 or not _diagnostic_is_ascii_alnum(original[i - 1])
+                # Also allow letter-glued majors only when ISO owns the amount
+                # (``invoiceEUR999`` handled via ISO-prefix path below).
+                if left_ok:
+                    mark(i, iso_end)
+                    i = iso_end
+                    continue
+
+            # Boundary-isolated number (optional sign already consumed as
+            # non-alnum left). Matches prior ``(?<![A-Za-z0-9])…\d+…`` alt so
+            # ``amount-39.csv`` / ``…-2026.csv`` redact.
+            left_boundary = i == 0 or not _diagnostic_is_ascii_alnum(
+                original[i - 1]
+            )
+            right_boundary = num_end >= n or not original[num_end].isdigit()
+            if left_boundary and right_boundary:
+                # Optional leading ``+`` / ``-`` already outside the digit run.
+                mark(i, num_end)
+                i = num_end
+                continue
+
+            # No money span from this digit — advance past the whole run so
+            # ``a``+digits never retries at each digit (O(n) not O(n²)).
+            i = num_end if num_end > i else i + 1
+            continue
+
+        # ISO code + number (``EUR999`` / ``EUR999.00``), including letter-
+        # glued hosts (``invoiceEUR999.00``).
+        if _diagnostic_is_ascii_alpha(ch):
+            iso_end = _diagnostic_scan_iso_prefix(original, i)
+            if iso_end > i:
+                num_end = _diagnostic_scan_amount_number(original, iso_end)
+                if num_end > iso_end:
+                    mark(i, num_end)
+                    i = num_end
+                    continue
+
+            # Letter + digits + optional decimal + separators + ISO
+            # (``a999_USD`` / ``q999.USD`` / ``q999€``).
+            if i + 1 < n and original[i + 1].isdigit():
+                left_ok = i == 0 or not _diagnostic_is_ascii_alnum(original[i - 1])
+                if left_ok:
+                    num_end = _diagnostic_scan_amount_number(original, i + 1)
+                    # Currency symbol immediately / after spaces.
+                    j = num_end
+                    while j < n and original[j] in " \t":
+                        j += 1
+                    if j < n and original[j] in _DIAGNOSTIC_CURRENCY_SYMBOLS:
+                        mark(i, j + 1)
+                        i = j + 1
+                        continue
+                    # Separators then ISO3.
+                    k = num_end
+                    while k < n and original[k] in "_\t .-" :
+                        k += 1
+                    iso2 = _diagnostic_scan_iso_prefix(original, k)
+                    if iso2 > k and (
+                        iso2 >= n or not _diagnostic_is_ascii_alnum(original[iso2])
+                    ):
+                        mark(i, iso2)
+                        i = iso2
+                        continue
+            i += 1
+            continue
+
+        # Optional signed amount: ``+`` / ``-`` before digits at a boundary.
+        if ch in "+-" and i + 1 < n and original[i + 1].isdigit():
+            left_ok = i == 0 or not _diagnostic_is_ascii_alnum(original[i - 1])
+            if left_ok:
+                num_end = _diagnostic_scan_amount_number(original, i + 1)
+                iso_end = _diagnostic_scan_iso_prefix(original, num_end)
+                if iso_end > num_end and (
+                    iso_end >= n or not _diagnostic_is_ascii_alnum(original[iso_end])
+                ):
+                    mark(i, iso_end)
+                    i = iso_end
+                    continue
+                mark(i, num_end)
+                i = num_end
+                continue
+
+        i += 1
+
+    if not any(redact):
+        # Nothing marked. Bare currency cues alone must not rewrite the
+        # string (``€total`` stays); only digit-bearing money spans redact.
+        return original
+
+    # Emit redacted text; consecutive marked spans collapse to one ``<amount>``.
+    pieces: list[str] = []
+    i = 0
+    while i < n:
+        if redact[i]:
+            j = i
+            while j < n and redact[j]:
+                j += 1
+            pieces.append("<amount>")
+            i = j
+            continue
+        pieces.append(original[i])
+        i += 1
+
+    redacted = "".join(pieces)
+    # Defense in depth: if digits remain after a money-shaped redaction,
+    # collapse leftover digit runs and strip leftover currency symbols.
+    if any(ch.isdigit() for ch in redacted):
+        out: list[str] = []
+        i = 0
+        m = len(redacted)
+        while i < m:
+            ch = redacted[i]
+            if ch in _DIAGNOSTIC_CURRENCY_SYMBOLS:
+                i += 1
+                continue
+            if ch.isdigit():
+                end = _diagnostic_scan_amount_number(redacted, i)
+                out.append("<amount>")
+                i = end
+                continue
+            out.append(ch)
+            i += 1
+        redacted = "".join(out)
     return redacted
 
 
@@ -1834,8 +2029,8 @@ _CLAIM_MONTH_BOUNDARY_RE = re.compile(
 )
 # Right-glued continuations that make an abbreviated/full month a claim edge.
 # Includes compound financial wording (``novemberspend`` / ``novemberbills`` /
-# ``novemberpayments`` / ``decemberfees``) while ordinary merchant tails
-# (``Juneberry`` / ``Marchesa``) stay unsplit.
+# ``novemberpayments`` / ``novemberexpenses`` / ``decemberfees``) while
+# ordinary merchant tails (``Juneberry`` / ``Marchesa``) stay unsplit.
 _CLAIM_MONTH_GLUE_RIGHT_STEMS: frozenset[str] = frozenset(
     {
         "total",
@@ -1852,9 +2047,22 @@ _CLAIM_MONTH_GLUE_RIGHT_STEMS: frozenset[str] = frozenset(
         "payment",
         "fees",
         "fee",
+        "expenses",
+        "expense",
+        "costs",
+        "cost",
+        "debits",
+        "debit",
+        "receipts",
+        "receipt",
+        "outlays",
+        "outlay",
+        "purchases",
+        "purchase",
     }
 )
-# Left-glued claim stems (``chargesnovember`` / ``spendnovember``).
+# Left-glued claim stems (``chargesnovember`` / ``spendnovember`` /
+# ``expensesnovember``).
 _CLAIM_MONTH_GLUE_LEFT_STEMS: frozenset[str] = frozenset(
     {
         "total",
@@ -1871,6 +2079,18 @@ _CLAIM_MONTH_GLUE_LEFT_STEMS: frozenset[str] = frozenset(
         "payment",
         "fees",
         "fee",
+        "expenses",
+        "expense",
+        "costs",
+        "cost",
+        "debits",
+        "debit",
+        "receipts",
+        "receipt",
+        "outlays",
+        "outlay",
+        "purchases",
+        "purchase",
     }
 )
 
@@ -1906,16 +2126,20 @@ def _parse_glued_six_digit_period(six: str) -> Optional[str]:
 
 
 # Broad year band used only to detect period-*shaped* (incl. invalid/OOR)
-# compact tokens so ``202613`` / ``199912`` fail closed instead of vanishing.
-_PERIOD_SHAPE_YEAR_MIN = _CLAIM_YEAR_MIN - 50
-_PERIOD_SHAPE_YEAR_MAX = _CLAIM_YEAR_MAX + 50
+# compact tokens so ``202613`` / ``199912`` / ``194912`` fail closed instead
+# of vanishing. Cover all 19xx / 20xx / 21xx planning-era years (not only
+# ``_CLAIM_YEAR_MIN ± 50``, which previously missed ``194912``).
+_PERIOD_SHAPE_YEAR_MIN = 1900
+_PERIOD_SHAPE_YEAR_MAX = 2199
 
 
 def _glued_six_digit_looks_like_calendar_period(six: str) -> bool:
     """True when *six* is shaped like YYYYMM/MMYYYY (valid or invalid).
 
     Reference-like runs (``123456`` / ``000123``) stay False so they do not
-    invent period defects beside a real ``202611`` claim.
+    invent period defects beside a real ``202611`` claim. Out-of-range but
+    period-shaped years (``194912`` / ``215013``) return True so the defect
+    gate can refuse them.
     """
     if len(six) != 6 or not six.isdigit():
         return False
@@ -2165,18 +2389,28 @@ def _surface_claims_observed_total(collapsed: str) -> bool:
     # preceding reference (``ref-123456-202611-total`` / ``000123-202611-total``)
     # cannot hide the valid calendar period (greedy period+total matchers
     # would capture the reference first and skip past ``202611``).
+    # Period-*shaped* but invalid/OOR tokens (``194912-total`` / ``202613``)
+    # must also claim so the defect gate can refuse them.
     for six in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(collapsed):
-        if _parse_glued_six_digit_period(six.group(1)) is None:
+        token = six.group(1)
+        if (
+            _parse_glued_six_digit_period(token) is None
+            and not _glued_six_digit_looks_like_calendar_period(token)
+        ):
             continue
         if _AFTER_GLUED_PERIOD_TOTAL_RE.match(collapsed[six.end() :]) is not None:
             return True
     # Total-then-glued: scan every six-digit token after each ``total`` word
     # so a later reference number (``total-202611-ref-123456``) cannot hide
-    # the valid calendar period.
+    # the valid calendar period. Invalid/OOR shaped tokens (``total-194912``)
+    # likewise claim so the period defect gate runs.
     for total_match in _TOTAL_WORD_BOUNDARY_RE.finditer(collapsed):
         rest = collapsed[total_match.end() :]
         for six in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(rest):
-            if _parse_glued_six_digit_period(six.group(1)) is not None:
+            token = six.group(1)
+            if _parse_glued_six_digit_period(token) is not None:
+                return True
+            if _glued_six_digit_looks_like_calendar_period(token):
                 return True
     return False
 
@@ -2372,7 +2606,8 @@ def _surface_has_period_claim_defect(text: str) -> bool:
     Observed-total claims must refuse (not silently discard) standalone
     years without a month, invalid months (``00`` / ``13``), years outside
     ``2000..2100`` (e.g. ``1999``), and invalid/out-of-range compact
-    ``YYYYMM`` / ``MMYYYY`` tokens (``202613`` / ``132026`` / ``199912``).
+    ``YYYYMM`` / ``MMYYYY`` tokens (``202613`` / ``132026`` / ``199912`` /
+    ``194912`` / other 19xx–21xx period-shaped years).
     """
     for surface in _claim_recognition_surfaces(text):
         folded = surface.casefold()
@@ -2587,9 +2822,13 @@ def _load_evidence_index_for_sources(
     if bindings is not None:
         missing = set(sources) - set(bindings)
         if missing:
+            safe_missing = [
+                _redact_diagnostic_money_literals(path)
+                for path in sorted(missing)
+            ]
             raise OnlyWhenBudgetError(
                 "evidence_hashes missing sealed digest for source(s): "
-                f"{sorted(missing)!r}"
+                f"{safe_missing!r}"
             )
     merged: dict[str, Any] = {}
     for source in sorted(set(sources)):

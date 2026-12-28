@@ -4356,10 +4356,9 @@ class OnlyWhenBudgetAstraRun20OpenP2Tests(unittest.TestCase):
                     r"observed total|every evidence row|complete|period",
                 )
                 self.assertNotIn("30.00", str(ctx.exception))
-        # Invalid / unrelated 6-digit runs must not invent a total claim.
+        # Unrelated reference-like 6-digit runs must not invent a total claim.
         for fid in (
             "123456-total",
-            "201313-total",
             "order-999999",
             "total999999",
         ):
@@ -4370,6 +4369,18 @@ class OnlyWhenBudgetAstraRun20OpenP2Tests(unittest.TestCase):
                 )
                 self.assertEqual(
                     budget_mod._extract_claimed_year_months(fid), set()
+                )
+        # Period-shaped but invalid/OOR compact tokens (``201313`` / ``194912``)
+        # must claim so the defect gate can refuse them (run21 / run26).
+        for fid in ("201313-total", "194912-total", "total-201313"):
+            with self.subTest(defect_claim=fid):
+                self.assertTrue(
+                    budget_mod._text_claims_observed_total(fid),
+                    msg=f"{fid!r} must claim so the period defect gate runs",
+                )
+                self.assertTrue(
+                    budget_mod._surface_has_period_claim_defect(fid),
+                    msg=f"{fid!r} must be a period claim defect",
                 )
 
 
@@ -5043,6 +5054,210 @@ class OnlyWhenBudgetAstraRun21PrSpecificTests(unittest.TestCase):
         err_build = str(ctx_build.exception)
         self.assertNotIn("999.00", err_build)
         self.assertNotIn("999", err_build)
+
+
+class OnlyWhenBudgetAstraRun26PrSpecificTests(unittest.TestCase):
+    """Codex Astra run26 — close remaining PR-specific P2/P3 on #133."""
+
+    def _partial_november_merchant_observation(self, *, finding_id: str):
+        return OnlyWhenBudgetCursorSourceQaDoNotShipTests(
+        )._partial_november_merchant_observation(finding_id=finding_id)
+
+    def _assert_refuses_partial_on_all_paths(
+        self, proposal, finding, *, pattern: str
+    ) -> None:
+        OnlyWhenBudgetAstraRun21PrSpecificTests(
+        )._assert_refuses_partial_on_all_paths(
+            proposal, finding, pattern=pattern
+        )
+
+    def test_p2_01_month_expenses_compounds_trigger_completeness_seal(
+        self,
+    ) -> None:
+        # ``novemberexpenses-total`` previously skipped the seal so partial
+        # €30 of €39 opened. Compound ``<month><expenses/spend/…>`` forms
+        # must trigger monthly completeness without splitting merchants.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for fid in (
+            "novemberexpenses-total",
+            "novemberexpense-total",
+            "novembercosts-total",
+            "expensesnovember-total",
+            "total-novemberexpenses",
+            "decemberexpenses-total",
+            "novemberoutlays-total",
+            "novemberpurchases-total",
+            "novemberdebits-total",
+            "novemberreceipts-total",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(
+                    budget_mod._text_claims_observed_total(fid),
+                    msg=f"{fid!r} must claim observed/monthly total",
+                )
+                finding = self._partial_november_merchant_observation(
+                    finding_id=fid
+                )
+                self._assert_refuses_partial_on_all_paths(
+                    proposal,
+                    finding,
+                    pattern=(
+                        r"observed total|every evidence row|complete|period"
+                    ),
+                )
+        for merchant in (
+            "Juneberry",
+            "Marchesa",
+            "Walmart",
+            "Decathlon",
+            "Maycostco",
+            "Costco",
+        ):
+            with self.subTest(merchant=merchant):
+                self.assertFalse(
+                    budget_mod._text_claims_observed_total(merchant)
+                )
+                self.assertEqual(
+                    budget_mod._extract_claimed_month_numbers(merchant), set()
+                )
+
+    def test_p2_02_out_of_range_compact_period_194912_refuses(self) -> None:
+        # ``monthly-total-194912`` previously skipped the period defect gate
+        # (shape band started at 1950). 19xx / 21xx compact tokens must refuse.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        full = findings_from_fixture_pack(ROOT)[0]
+        for fid in (
+            "monthly-total-194912",
+            "monthly-total-190001",
+            "monthly-total-219912",
+            "total-194912",
+            "monthly-total-121949",
+        ):
+            with self.subTest(finding_id=fid):
+                self.assertTrue(budget_mod._text_claims_observed_total(fid))
+                self.assertTrue(
+                    budget_mod._surface_has_period_claim_defect(fid),
+                    msg=f"{fid!r} must be a period claim defect",
+                )
+                finding = make_finding(
+                    finding_id=fid,
+                    kind=full.kind,
+                    certainty=full.certainty,
+                    title=full.title,
+                    summary=full.summary,
+                    currency=full.currency,
+                    amount=full.amount,
+                    evidence=full.evidence,
+                    calculation=full.calculation,
+                    labels=full.labels,
+                )
+                self._assert_refuses_partial_on_all_paths(
+                    proposal,
+                    finding,
+                    pattern=r"period|year-month|observed total",
+                )
+        # Non-period reference-like six-digit runs still do not invent defects.
+        self.assertFalse(
+            budget_mod._glued_six_digit_looks_like_calendar_period("123456")
+        )
+        self.assertFalse(
+            budget_mod._surface_has_period_claim_defect("monthly-total-123456")
+        )
+
+    def test_p3_01_missing_evidence_filenames_redact_amounts(self) -> None:
+        # Missing sealed-digest diagnostics must redact money-shaped paths
+        # the same way unresolved evidence_hashes keys do.
+        money_path = (
+            "docs/onlywhen/fixtures/statements/invoice_EUR999.00.csv"
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._load_evidence_index_for_sources(
+                ROOT,
+                [money_path],
+                byte_limit=1_000_000,
+                evidence_bindings={},
+            )
+        err = str(ctx.exception)
+        self.assertNotIn("999.00", err)
+        self.assertNotIn("999", err)
+        self.assertNotIn("EUR999", err)
+        self.assertIn("<amount>", err)
+
+        # Currency-symbol filenames on the unresolved-key path.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        for key in (
+            "invoice_€999.00.csv",
+            "invoice_$999.50.csv",
+            "charges-€30-of-€39.csv",
+        ):
+            with self.subTest(key=key):
+                with self.assertRaises(OnlyWhenBudgetError) as ctx_key:
+                    budget_mod._operator_selected_evidence_bindings(
+                        parse_proposal(
+                            {
+                                **proposal.to_dict(),
+                                "evidence_hashes": {key: "a" * 64},
+                            }
+                        )
+                    )
+                err_key = str(ctx_key.exception)
+                self.assertNotIn("999", err_key)
+                self.assertNotIn("30", err_key)
+                self.assertNotIn("39", err_key)
+                self.assertNotIn("€", err_key)
+                self.assertNotIn("$", err_key)
+
+    def test_p2_03_unresolved_evidence_key_redaction_is_linear(self) -> None:
+        # Letter + long digit run previously made diagnostic redaction
+        # quadratic (~4x when length doubled; ~12s @ 16k). Must stay
+        # near-linear through 16k characters on the unresolved-key path.
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        # Warm up so first-sample noise does not dominate tiny baselines.
+        warm = "a" + ("1" * 2047)
+        budget_mod._redact_diagnostic_money_literals(warm)
+        sizes = (1024, 2048, 4096, 8192, 16350)
+        times = []
+        for n in sizes:
+            key = "a" + ("1" * (n - 1))
+            self.assertEqual(len(key), n)
+            t0 = time.perf_counter()
+            safe = budget_mod._redact_diagnostic_money_literals(key)
+            # Unresolved bare key path (same redaction helper).
+            with self.assertRaises(OnlyWhenBudgetError):
+                budget_mod._operator_selected_evidence_bindings(
+                    parse_proposal(
+                        {
+                            **proposal.to_dict(),
+                            "evidence_hashes": {key: "a" * 64},
+                        }
+                    )
+                )
+            elapsed = time.perf_counter() - t0
+            times.append(elapsed)
+            self.assertEqual(safe, key)
+            # Absolute ceiling: pre-fix was ~12s at 16k; stay well under 1s.
+            self.assertLess(elapsed, 1.0)
+        # Doubling n must not roughly quadruple runtime (floor avoids flaky
+        # ratios when both samples are sub-millisecond).
+        for i in range(len(times) - 1):
+            self.assertLess(
+                times[i + 1],
+                max(0.05, times[i] * 3.5),
+                msg=(
+                    f"redaction/validation grew too fast from n={sizes[i]} "
+                    f"({times[i]:.4f}s) to n={sizes[i + 1]} ({times[i + 1]:.4f}s)"
+                ),
+            )
+        # End-to-end: 16x length must stay far below quadratic (~256x).
+        self.assertLess(times[-1], max(0.05, times[0] * 40))
 
 
 if __name__ == "__main__":
