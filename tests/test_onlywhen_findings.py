@@ -14054,8 +14054,8 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
     def test_p3_from_amount_sign_paren_dash_wrappers_refused(self) -> None:
         """P3: sign / paren / dash / currency wrappers after ``from`` refuse.
 
-        ``_MERCHANT_FROM_AMOUNT_RE`` must not require digits immediately
-        after ``from\\s*`` — intervening ``-`` / ``+`` / ``(`` / en-dash /
+        ``_MERCHANT_FROM_AMOUNT_RE`` accepts any non-alnum separator after
+        ``from`` — intervening ``-`` / ``+`` / ``(`` / en-dash /
         Unicode minus / currency symbols must still surface a from-amount
         so the companion scan refuses integer-only price-change claims
         that ``_ALIAS_MONEY_AMOUNT_RE`` (fractional only) would miss.
@@ -14095,6 +14095,70 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
                     msg=f"expected blankable for {ok_alias!r}",
                 )
                 self._accept_alias(ok_alias)
+
+    def test_p3_from_amount_any_non_alnum_separator_refused(self) -> None:
+        """P3: any non-alnum separator after ``from`` refuses (no punct allowlist).
+
+        Brace / slash / tilde / equals / angle / at wrappers between
+        ``from`` and an integer body must surface a from-amount +
+        companion — not fail open because they were missing from a
+        punctuation allowlist. Single-number brands and whole-span
+        hours/open schedules stay blankable. Adversarial wrapper filler
+        (``from 12`` + ``$`` × 20000) must stay near-linear.
+        """
+        import time
+
+        for alias in (
+            "from {12} to 18",
+            "from /12 to 18",
+            "fare from /12 to /18",
+            "price from {12} to {18}",
+            "from ~12 to 18",
+            "from =12 to 18",
+            "from <12> to 18",
+            "from@12 to 18",
+        ):
+            with self.subTest(refuse=alias):
+                self.assertTrue(
+                    _merchant_span_has_price_change_surface(alias),
+                    msg=f"expected price-change surface for {alias!r}",
+                )
+                self._refuse_alias(alias)
+        for ok_alias in (
+            "From12 Coffee",
+            "Upto18 Fitness",
+            "hours from 9 to 5",
+            "open from 10 to 18",
+        ):
+            with self.subTest(accept=ok_alias):
+                self.assertFalse(
+                    _merchant_span_has_price_change_surface(ok_alias),
+                    msg=f"expected blankable for {ok_alias!r}",
+                )
+                self._accept_alias(ok_alias)
+
+        # Wrapper-filler ReDoS shape: old prefix-class finditer was ~5s+.
+        filler = "from 12" + ("$" * 20_000)
+        t0 = time.perf_counter()
+        hit = _merchant_span_has_price_change_surface(filler)
+        elapsed = time.perf_counter() - t0
+        self.assertFalse(hit, msg="single amount + wrapper filler stays blankable")
+        self.assertLess(
+            elapsed,
+            0.25,
+            f"wrapper-filler scan took {elapsed:.3f}s (expected O(n) ms)",
+        )
+        # Slash-padded from-amount + companion must still refuse quickly.
+        padded = "from " + ("/" * 20_000) + "12 to 18"
+        t1 = time.perf_counter()
+        hit_pad = _merchant_span_has_price_change_surface(padded)
+        elapsed_pad = time.perf_counter() - t1
+        self.assertTrue(hit_pad)
+        self.assertLess(
+            elapsed_pad,
+            0.25,
+            f"slash-padded from-amount scan took {elapsed_pad:.3f}s",
+        )
 
     def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
         """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""

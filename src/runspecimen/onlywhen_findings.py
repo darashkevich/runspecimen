@@ -4429,44 +4429,35 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
 # long whitespace filler / …) and reverse-order forms
 # (``increased through 18 from 12`` / ``by 18 from 12``).
 #
-# ``\s*`` after ``from`` keeps glued left operands matching
-# (``from12`` / ``from12to18``). Optional currency / sign / paren / dash
-# wrappers may sit between ``from`` and the digit body
-# (``from -12`` / ``from +12`` / ``from (12)`` / ``from –12`` /
-# ``from −12`` / ``from $12`` / ``from -$12``) — character-class star
-# only, still O(n). Lone single-number brands (``From12 Coffee`` /
-# ``Upto18 Fitness``) stay blankable: they lack a second amount.
-# Whole-span hours/schedule exemptions still apply before this scan.
-# Calendar-date digit runs do not count as amounts.
+# After ``from``, any non-alphanumeric separator run (``[^A-Za-z0-9]*``)
+# may sit before the digit body — not a punctuation allowlist. That
+# covers glued operands (``from12`` / ``from12to18``), signed /
+# currency / paren / brace / slash / tilde / angle wrappers
+# (``from -12`` / ``from $12`` / ``from (12)`` / ``from {12}`` /
+# ``from /12`` / ``from ~12`` / ``from <12>`` / ``from@12``), and
+# keeps lone single-number brands blankable (``From12 Coffee`` /
+# ``Upto18 Fitness`` lack a second amount). Whole-span hours/schedule
+# exemptions still apply before this scan. Calendar-date digit runs
+# do not count as amounts.
 #
-# Both alternatives are strictly linear: the letterful arm starts only at
+# Both arms are strictly linear: the letterful arm starts only at
 # non-alnum boundaries (one attempt per word); the digit-glued arm is a
-# fixed-width lookbehind. Amount capture has no nested quantifiers.
-# Wrapper class: prose sign chars (``Pd`` / ``+`` / ``U+2212`` / NFKC
-# ``-``/``+``), currency symbols, and opening ``(`` / ``[``.
-_MERCHANT_AMOUNT_WRAPPER_CLASS = "".join(
-    re.escape(ch)
-    for ch in sorted(
-        _PROSE_SIGN_CHARS | _ALIAS_CURRENCY_SYMBOLS | frozenset("([")
-    )
-)
+# fixed-width lookbehind. Separator + amount capture has no nested
+# quantifiers. Companion amounts are bare digit bodies only — wrappers
+# are non-digit so they never need a prefix class (and a prefix class
+# star under ``finditer`` would be quadratic on wrapper filler).
 _MERCHANT_FROM_AMOUNT_RE = re.compile(
     r"(?i)(?:"
     r"(?:^|(?<![A-Za-z0-9]))[A-Za-z]*from"
     r"|"
     r"(?<=\d)from"
-    r")\s*"
-    rf"[{_MERCHANT_AMOUNT_WRAPPER_CLASS}]*"
+    r")[^A-Za-z0-9]*"
     r"(\d+(?:[.,]\d+)*)"
 )
-# Companion amounts use the same optional wrappers so signed /
-# parenthesized / currency-prefixed integers (``-18`` / ``(18)`` /
-# ``$18`` / ``–18``) count the same as bare digit bodies. Capture group 1
-# is always the digit body (date-span checks stay digit-bounded).
-_MERCHANT_COMPANION_AMOUNT_RE = re.compile(
-    rf"[{_MERCHANT_AMOUNT_WRAPPER_CLASS}]*"
-    r"(\d+(?:[.,]\d+)*)"
-)
+# Companion amounts are bare digit bodies (date-span checks stay
+# digit-bounded). Leading wrappers (``-18`` / ``(18)`` / ``$18`` /
+# ``{18}`` / ``/18``) are non-digit so they do not need a prefix class.
+_MERCHANT_COMPANION_AMOUNT_RE = re.compile(r"(\d+(?:[.,]\d+)*)")
 # Schedule heads that keep genuine hours/open ranges blankable when they
 # introduce the range (``hours from 9 to 5`` / ``open from 10 to 18`` /
 # ``hours 9 to 5``). A bare unit ``hour`` / ``hourly`` elsewhere in the
@@ -4749,21 +4740,24 @@ def _merchant_amount_in_date_span(
 def _merchant_span_has_price_change_surface(span: str) -> bool:
     """True when *span* embeds a merchant price/amount from/to change claim.
 
-    Structural rule: a from-amount (``[A-Za-z]*from <num>`` / glued
-    ``from<num>`` / digit-glued ``…Nfrom<num>`` / wrapped
-    ``from -12`` / ``from (12)`` / ``from $12``) plus any other distinct
+    Structural rule: a from-amount (``[A-Za-z]*from`` + any non-alnum
+    separator + digit body / glued ``from<num>`` / digit-glued
+    ``…Nfrom<num>`` / wrapped ``from -12`` / ``from (12)`` / ``from $12``
+    / ``from {12}`` / ``from /12`` / ``from@12``) plus any other distinct
     numeric amount anywhere before or after it — with any non-digit
     text/punctuation between them, unbounded length — is an unsupported
-    range/price-change claim. Companion amounts may also carry optional
-    currency / sign / paren / dash wrappers (``to -18`` / ``to (18)`` /
-    ``to $18`` / reverse ``to -18 from -12``). Covers forward and reverse
-    order without a connector allowlist or bridge-length cap
+    range/price-change claim. Companion amounts are bare digit bodies;
+    leading wrappers (``to -18`` / ``to (18)`` / ``to $18`` / ``to /18`` /
+    reverse ``to -18 from -12``) are non-digit and need no prefix class.
+    Covers forward and reverse order without a connector allowlist,
+    wrapper-punctuation allowlist, or bridge-length cap
     (``slid from 18 to 12`` / ``increased to 18 from 12`` /
     ``increased through 18 from 12`` / ``by 18 from 12`` /
     ``from 12 through 18`` / ``from 12/18`` / ``from 12→18`` /
     ``from 12-18`` / ``from 12`` + long filler + ``18`` / glued
     ``wentfrom 12 to 18`` / ``from12-18`` / ``to18from12`` /
-    ``from -12 to 18`` / ``price from -12 to -8``). Calendar-date digit
+    ``from -12 to 18`` / ``price from -12 to -8`` /
+    ``from {12} to 18`` / ``fare from /12 to /18``). Calendar-date digit
     runs are excluded so benign date ranges do not qualify.
     Hours/schedule context introduced by schedule heads
     (``open from 9 to 5`` / ``hours from 9 to 5``) stays blankable — but
@@ -4792,9 +4786,9 @@ def _merchant_span_has_price_change_surface(span: str) -> bool:
     if len(from_amounts) >= 2:
         return True
     from_start, from_end = from_amounts[0]
-    # Linear pass: any non-date amount (bare or wrapper-prefixed) outside
-    # the sole from-amount digit span. Group 1 is the digit body so
-    # ``-18`` / ``(18)`` / ``$18`` compare as digit spans.
+    # Linear pass: any non-date digit body outside the sole from-amount
+    # digit span. Wrappers are non-digit so ``-18`` / ``(18)`` / ``$18`` /
+    # ``{18}`` / ``/18`` still compare as bare digit spans.
     for match in _MERCHANT_COMPANION_AMOUNT_RE.finditer(span):
         start, end = match.start(1), match.end(1)
         if _merchant_amount_in_date_span(start, end, date_spans):
