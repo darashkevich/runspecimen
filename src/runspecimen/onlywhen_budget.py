@@ -1410,13 +1410,14 @@ _BIND_ROW_ID_QUOTED = re.compile(
 # non-boundary so quoted row_id redaction owns ``item_EUR999,00``).
 # Also cover integer / single-fraction forms (``EUR999`` / ``EUR999.5``),
 # letter-glued ISO+digits (``invoiceEUR999.00``), and letter-glued integer +
-# separator + ISO (``invoice_a999_USD.csv`` / ``invoice_Q999_EUR.csv``).
+# separator + ISO (``invoice_a999_USD.csv`` / ``invoice_Q999_EUR.csv`` /
+# ``invoice_q999.USD.csv`` — separators include ``.``).
 _DIAGNOSTIC_MONEY_LITERAL = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9])(?:[A-Za-z]{3})?[+-]?\d+(?:[.,]\d{1,2})?(?:[A-Za-z]{3})?(?!\d)|"
     r"(?:[A-Za-z]{3})\d+(?:[.,]\d+)?|"
     r"\d+(?:[.,]\d+)?(?:[A-Za-z]{3})|"
-    r"(?<![A-Za-z0-9])[A-Za-z]\d+(?:[.,]\d+)?[_\s\-]*[A-Za-z]{3}(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])[A-Za-z]\d+(?:[.,]\d+)?[_\s.\-]*[A-Za-z]{3}(?![A-Za-z0-9])"
     r")",
     re.IGNORECASE,
 )
@@ -1432,7 +1433,7 @@ def _redact_diagnostic_money_literals(text: str) -> str:
     if re.search(r"\d", redacted) and (
         redacted != original
         or re.search(
-            r"(?i)(?:[a-z]{3}\d|\d[a-z]{3}|[a-z]\d+[_\s\-]*[a-z]{3})",
+            r"(?i)(?:[a-z]{3}\d|\d[a-z]{3}|[a-z]\d+[_\s.\-]*[a-z]{3})",
             original,
         )
     ):
@@ -1771,10 +1772,12 @@ _GLUED_SIX_DIGIT_PERIOD_TOTAL_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 # ``total202611`` / ``total_202611`` / ``total-112026`` (total before glued).
-_TOTAL_THEN_GLUED_SIX_DIGIT_PERIOD_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9]){_TOTAL_WORD}"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"(\d{{6}})(?![a-z0-9])",
+# Note: do not use a single greedy ``(SEP alnum)* SEP? (dddddd)`` matcher —
+# it would skip a valid ``YYYYMM`` / ``MMYYYY`` to capture a later reference
+# number (``total-202611-ref-123456``). Callers scan six-digit tokens after
+# each ``total`` word instead (see ``_surface_claims_observed_total``).
+_TOTAL_WORD_BOUNDARY_RE = re.compile(
+    rf"(?<![a-z0-9]){_TOTAL_WORD}(?![a-z0-9])",
     re.IGNORECASE,
 )
 # Fully glued ``observednovembertotal`` / ``observedtotal`` (no separators).
@@ -1801,19 +1804,29 @@ _CLAIM_NUMERIC_MY_RE = re.compile(
 # Glued ``YYYYMM`` / ``MMYYYY`` (``202611`` / ``112026``); month/year validated.
 _CLAIM_GLUED_SIX_DIGIT_RE = re.compile(r"(?<![a-z0-9])(\d{6})(?![a-z0-9])")
 _CLAIM_LETTER_DIGIT_SPLIT_RE = re.compile(r"([A-Za-z])(\d)|(\d)([A-Za-z])")
-# Glued expansion uses full month names + ``monthly`` only. Three-letter
-# abbreviations (``mar`` / ``dec`` / ``nov``) stay out so ordinary merchants
-# (``Walmart`` / ``Market`` / ``Marriott`` / ``Decathlon``) are not split.
-_CLAIM_EXPAND_MONTH_ALT = "|".join(
-    sorted(
-        (name for name in _MONTH_NAME_TO_NUM if len(name) > 3),
-        key=len,
-        reverse=True,
-    )
-)
-_CLAIM_BOUNDARY_TOKENS_RE = re.compile(
-    rf"(?:observed|{_CLAIM_EXPAND_MONTH_ALT}|monthly|totals?)",
+# Core claim tokens always expanded when glued (``observednovember`` /
+# ``novembertotal``). Month names (full + abbrev) use a separate pass that
+# only splits at left token boundaries when the right side is a claim stem
+# (``novcharges`` / ``novembertotal``) — not inside ordinary merchants
+# (``Juneberry`` / ``Marchesa`` / ``Walmart`` / ``Decathlon``).
+_CLAIM_CORE_BOUNDARY_RE = re.compile(
+    r"(?:observed|monthly|totals?)",
     re.IGNORECASE,
+)
+_CLAIM_MONTH_BOUNDARY_RE = re.compile(
+    rf"(?:{_MONTH_NAMES_ALT})",
+    re.IGNORECASE,
+)
+# Right-glued continuations that make an abbreviated/full month a claim edge.
+_CLAIM_MONTH_GLUE_RIGHT_STEMS: frozenset[str] = frozenset(
+    {
+        "total",
+        "totals",
+        "charges",
+        "spending",
+        "observed",
+        "monthly",
+    }
 )
 
 
@@ -1868,17 +1881,87 @@ def _expand_glued_letter_digit_boundaries(text: str) -> str:
     return _CLAIM_LETTER_DIGIT_SPLIT_RE.sub(_split, text)
 
 
+def _month_glue_right_is_claim_stem(text: str, end: int) -> bool:
+    """True when text at *end* starts a claim stem or a year digit run.
+
+    Allows glued stem chains (``spendingtotal``) so ``novspendingtotal``
+    expands like ``nov spending total``.
+    """
+    if end >= len(text):
+        return False
+    if text[end].isdigit():
+        return True
+    rest = text[end:].casefold()
+    for stem in sorted(_CLAIM_MONTH_GLUE_RIGHT_STEMS, key=len, reverse=True):
+        if not rest.startswith(stem):
+            continue
+        after = end + len(stem)
+        if after >= len(text) or not text[after].isalpha():
+            return True
+        if _month_glue_right_is_claim_stem(text, after):
+            return True
+    return False
+
+
+def _numeric_ym_match_is_money_fraction(folded: str, match: Any) -> bool:
+    """True when a ``YYYY.MM`` match is a ``NNNN.CC`` money amount.
+
+    Dot-separated calendar periods continue into claim tokens
+    (``2026.11-total`` / ``2026.11.total``). A terminal ``2000.03`` /
+    ``2025.00`` money major must not invent March / year periods.
+    """
+    year_end = match.end(1)
+    if year_end >= len(folded) or folded[year_end] != ".":
+        return False
+    month_end = match.end(2)
+    if match.end(2) - match.start(2) != 2:
+        return False
+    if month_end >= len(folded):
+        return True
+    if folded[month_end] not in ".-_ \t":
+        return True
+    rest = folded[month_end:].lstrip(".-_ \t")
+    if not rest:
+        return True
+    if rest.startswith(("total", "totals", "observed", "monthly")):
+        return False
+    if rest[0].isdigit():
+        return False
+    return True
+
+
 def _expand_glued_claim_token_boundaries(text: str) -> str:
     """Insert spaces at glued observed/month/total token edges.
 
     Uses finditer + explicit alnum checks (not variable-width lookbehind) so
-    ``observednovember-total`` / ``novembertotal`` / ``decembertotal2026``
-    participate in both claim recognition and period extraction.
+    ``observednovember-total`` / ``novembertotal`` / ``novcharges-total``
+    participate in both claim recognition and period extraction. Month
+    names (including abbreviations) only split when left-bounded and either
+    already right-bounded or glued to a claim stem / digit — so ordinary
+    merchants (``Juneberry`` / ``Marchesa`` / ``Walmart`` / ``Decathlon``)
+    stay intact.
     """
+    spans: list[tuple[int, int]] = []
+    for match in _CLAIM_CORE_BOUNDARY_RE.finditer(text):
+        spans.append(match.span())
+    for match in _CLAIM_MONTH_BOUNDARY_RE.finditer(text):
+        start, end = match.span()
+        if start > 0 and text[start - 1].isalnum():
+            continue
+        if end < len(text) and text[end].isalnum():
+            if not _month_glue_right_is_claim_stem(text, end):
+                continue
+        spans.append((start, end))
+    if not spans:
+        return text
+    spans.sort(key=lambda item: (item[0], item[1]))
     pieces: list[str] = []
     last = 0
-    for match in _CLAIM_BOUNDARY_TOKENS_RE.finditer(text):
-        start, end = match.span()
+    for start, end in spans:
+        if start < last:
+            # Overlap with a prior longer match (e.g. ``sept`` inside
+            # ``september`` already emitted) — skip.
+            continue
         if start > last:
             pieces.append(text[last:start])
         if pieces and pieces[-1] and pieces[-1][-1].isalnum():
@@ -1944,11 +2027,14 @@ def _surface_claims_observed_total(collapsed: str) -> bool:
     for match in _GLUED_SIX_DIGIT_PERIOD_TOTAL_CLAIM_RE.finditer(collapsed):
         if _parse_glued_six_digit_period(match.group(1)) is not None:
             return True
-    for match in _TOTAL_THEN_GLUED_SIX_DIGIT_PERIOD_CLAIM_RE.finditer(
-        collapsed
-    ):
-        if _parse_glued_six_digit_period(match.group(1)) is not None:
-            return True
+    # Total-then-glued: scan every six-digit token after each ``total`` word
+    # so a later reference number (``total-202611-ref-123456``) cannot hide
+    # the valid calendar period.
+    for total_match in _TOTAL_WORD_BOUNDARY_RE.finditer(collapsed):
+        rest = collapsed[total_match.end() :]
+        for six in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(rest):
+            if _parse_glued_six_digit_period(six.group(1)) is not None:
+                return True
     return False
 
 
@@ -1966,6 +2052,8 @@ def _extract_claimed_month_numbers(text: str) -> set[str]:
     for surface in _claim_recognition_surfaces(text):
         folded = surface.casefold()
         for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
+            if _numeric_ym_match_is_money_fraction(folded, match):
+                continue
             year = match.group(1)
             month_num = int(match.group(2))
             if _plausible_claim_year(year) and 1 <= month_num <= 12:
@@ -1994,6 +2082,8 @@ def _extract_claimed_year_months(text: str) -> set[str]:
         years: set[str] = set()
         months: set[str] = set()
         for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
+            if _numeric_ym_match_is_money_fraction(folded, match):
+                continue
             year = match.group(1)
             month_num = int(match.group(2))
             if _plausible_claim_year(year) and 1 <= month_num <= 12:
@@ -2071,6 +2161,65 @@ def _finding_claimed_month_numbers(finding: Finding) -> set[str]:
     return claimed
 
 
+def _surface_has_period_claim_defect(text: str) -> bool:
+    """True when *text* names an invalid / bare / out-of-range period token.
+
+    Observed-total claims must refuse (not silently discard) standalone
+    years without a month, invalid months (``00`` / ``13``), and years
+    outside ``2000..2100`` (e.g. ``1999``).
+    """
+    for surface in _claim_recognition_surfaces(text):
+        folded = surface.casefold()
+        years_in_valid_periods: set[str] = set()
+        for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
+            if _numeric_ym_match_is_money_fraction(folded, match):
+                continue
+            year = match.group(1)
+            month_num = int(match.group(2))
+            if not _plausible_claim_year(year) or not (1 <= month_num <= 12):
+                return True
+            years_in_valid_periods.add(year)
+        for match in _CLAIM_NUMERIC_MY_RE.finditer(folded):
+            month_num = int(match.group(1))
+            year = match.group(2)
+            if not _plausible_claim_year(year) or not (1 <= month_num <= 12):
+                return True
+            years_in_valid_periods.add(year)
+        for match in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(folded):
+            period = _parse_glued_six_digit_period(match.group(1))
+            if period is not None:
+                years_in_valid_periods.add(period.split("-", 1)[0])
+        # Cartesian valid periods from named months + years also bind years.
+        named_months: set[str] = set()
+        for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
+            key = match.group(1).casefold()
+            if key in _MONTH_NAME_TO_NUM:
+                named_months.add(_MONTH_NAME_TO_NUM[key])
+        bare_years: set[str] = set()
+        for match in _CLAIM_YEAR_TOKEN_RE.finditer(folded):
+            year = match.group(1)
+            if _year_token_looks_like_money_major(folded, match.end(1)):
+                continue
+            if not _plausible_claim_year(year):
+                return True
+            bare_years.add(year)
+        if named_months:
+            years_in_valid_periods |= bare_years
+        # Standalone in-range year with no month binding is a defect.
+        for year in bare_years:
+            if year not in years_in_valid_periods:
+                return True
+    return False
+
+
+def _finding_has_period_claim_defect(finding: Finding) -> bool:
+    """True when any period-claim surface has an invalid/bare year or month."""
+    return any(
+        _surface_has_period_claim_defect(surface)
+        for surface in _finding_period_claim_surfaces(finding)
+    )
+
+
 def _title_claims_observed_total(title: str) -> bool:
     """True for ``Observed total`` / ``{Month} observed total`` (NFKC-safe).
 
@@ -2081,11 +2230,15 @@ def _title_claims_observed_total(title: str) -> bool:
 
 
 def _normalize_id_separators_for_claim(text: str) -> str:
-    """Turn id separators into spaces so ``november-observed-total`` claims."""
+    """Turn id separators into spaces so ``november-observed-total`` claims.
+
+    Hyphen and underscore are separators. Decimal points are preserved so
+    money majors (``2025.00`` / ``2000.03``) are not rewritten into bare
+    years / month numbers; numeric periods still match via ``.`` in
+    ``_CLAIM_SEP_PLUS`` on the collapsed surface.
+    """
     collapsed = _collapse_title_whitespace(text)
-    separated = (
-        collapsed.replace("-", " ").replace("_", " ").replace(".", " ")
-    )
+    separated = collapsed.replace("-", " ").replace("_", " ")
     return " ".join(separated.split())
 
 
@@ -2135,6 +2288,11 @@ def _assert_monthly_observed_total_cites_complete_month(
     """
     if not _finding_claims_observed_total(finding):
         return
+    if _finding_has_period_claim_defect(finding):
+        raise OnlyWhenBudgetError(
+            f"findings[{finding_index}] observed total claimed period "
+            "does not match cited evidence year-month"
+        )
     cited_months: set[str] = set()
     cited_sources: set[str] = set()
     cited_ids: set[str] = set()
@@ -2208,6 +2366,7 @@ def _load_evidence_index_for_sources(
             )
     merged: dict[str, Any] = {}
     for source in sorted(set(sources)):
+        safe_source = _redact_diagnostic_money_literals(source)
         read_failure: Optional[OnlyWhenBudgetError] = None
         try:
             raw = read_workspace_relpath_bytes(
@@ -2218,7 +2377,7 @@ def _load_evidence_index_for_sources(
                 exc, relpath=source, byte_limit=byte_limit
             )
             read_failure = _budget_error_without_chain(
-                f"evidence source read refused for {source!r}: {detail}"
+                f"evidence source read refused for {safe_source!r}: {detail}"
             )
         if read_failure is not None:
             raise read_failure
@@ -2227,7 +2386,7 @@ def _load_evidence_index_for_sources(
             actual = _sha256_hex(raw)
             if actual != expected:
                 raise OnlyWhenBudgetError(
-                    f"evidence source {source!r} does not match sealed "
+                    f"evidence source {safe_source!r} does not match sealed "
                     "evidence_hashes"
                 )
         csv_failure: Optional[OnlyWhenBudgetError] = None
@@ -2238,7 +2397,8 @@ def _load_evidence_index_for_sources(
             # Amount-free: malformed CSV / unclosed quotes / duplicate headers
             # must not echo cell payloads that may name money tokens.
             csv_failure = _budget_error_without_chain(
-                f"evidence source {source!r} refused: malformed or invalid CSV"
+                f"evidence source {safe_source!r} refused: "
+                "malformed or invalid CSV"
             )
         if csv_failure is not None:
             raise csv_failure
@@ -2247,7 +2407,8 @@ def _load_evidence_index_for_sources(
         # warning payloads (they may name refused money tokens).
         if analysis.warnings:
             raise OnlyWhenBudgetError(
-                f"evidence source {source!r} has dropped or unparsed charge rows"
+                f"evidence source {safe_source!r} has dropped or "
+                "unparsed charge rows"
             )
         index_failure: Optional[OnlyWhenBudgetError] = None
         try:
@@ -2258,7 +2419,7 @@ def _load_evidence_index_for_sources(
             # Amount-free: Finding messages may name merchant / money tokens
             # (e.g. NUL merchant alias). Callers expect OnlyWhenBudgetError.
             index_failure = _budget_error_without_chain(
-                f"evidence source {source!r} refused: invalid evidence rows"
+                f"evidence source {safe_source!r} refused: invalid evidence rows"
             )
         if index_failure is not None:
             raise index_failure
@@ -2530,6 +2691,7 @@ def _budget_snapshot_refusal_detail(
     """Map snapshot refusals to path-safe budget error detail (no abs paths)."""
     text = str(exc)
     lowered = text.lower()
+    safe_path = _redact_diagnostic_money_literals(relpath)
     if "byte_limit" in lowered:
         limit = byte_limit
         if limit is None:
@@ -2540,11 +2702,12 @@ def _budget_snapshot_refusal_detail(
             return f"source exceeds per-file byte_limit ({limit})"
         return "source exceeds per-file byte_limit"
     if "hardlink" in lowered or "st_nlink" in lowered:
-        return f"refusing hardlinked inode alias for {relpath!r}"
+        return f"refusing hardlinked inode alias for {safe_path!r}"
     if "symlink" in lowered or "symbolic link" in lowered:
-        return f"refusing symlink for {relpath!r}"
+        return f"refusing symlink for {safe_path!r}"
     # Workspace-relative label only — never echo snapshot abs path_label.
-    return f"path refused for {relpath!r}"
+    # Also redact money-shaped filename segments (``invoice_EUR999.00.csv``).
+    return f"path refused for {safe_path!r}"
 
 
 def load_budget_document_nofollow(
@@ -2994,6 +3157,9 @@ def open_proposal_card(
     card: ProposalCard,
     *,
     now_unix: Optional[int] = None,
+    workspace: Optional[Union[Path, str]] = None,
+    proposal: Optional[Proposal] = None,
+    byte_limit: int = DEFAULT_PER_FILE_BYTE_LIMIT,
 ) -> ActivityView:
     """Open a proposal card for review.
 
@@ -3003,6 +3169,11 @@ def open_proposal_card(
     (``expires_at_unix <= now_unix``). Finding prose is re-derived via
     ``finding_prose_display_lines`` and compared; raw prose fields are never
     accepted.
+
+    Cards with findings require *workspace* + sealed *proposal* so evidence
+    binding and the monthly observed-total completeness seal re-run on open
+    (tampered / partial / contradictory period findings refuse even when
+    ``ProposalCard`` construction was bypassed).
     """
     if not isinstance(card, ProposalCard):
         raise OnlyWhenBudgetError("card must be a ProposalCard")
@@ -3024,6 +3195,23 @@ def open_proposal_card(
     if len(rebuilt) > _MAX_CARD_FINDINGS:
         raise OnlyWhenBudgetError(
             f"findings exceeds max {_MAX_CARD_FINDINGS}"
+        )
+    if rebuilt:
+        if workspace is None or proposal is None:
+            raise OnlyWhenBudgetError(
+                "opening a proposal card with findings requires workspace "
+                "and sealed proposal for evidence binding"
+            )
+        if not isinstance(proposal, Proposal):
+            raise OnlyWhenBudgetError("proposal must be a Proposal")
+        evidence_bindings = _operator_selected_evidence_bindings(proposal)
+        _bind_card_findings(
+            rebuilt,
+            evidence_index=None,
+            workspace=workspace,
+            byte_limit=byte_limit,
+            allowed_sources=frozenset(evidence_bindings),
+            evidence_bindings=evidence_bindings,
         )
     derived_lines: list[tuple[str, str]] = []
     open_prose_failure: Optional[OnlyWhenBudgetError] = None

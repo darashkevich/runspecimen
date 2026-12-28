@@ -7488,12 +7488,63 @@ def _text_has_savings_guarantee_cooccurrence(text: str) -> Optional[str]:
 
 
 def _split_camel_case_word(word: str) -> tuple[str, ...]:
-    """Split ``YouWillSave`` into ``('you', 'will', 'save')`` (casefolded)."""
+    """Split ``YouWillSave`` into ``('you', 'will', 'save')`` (casefolded).
+
+    Uniform-case runs (ALLCAPS / alllower / digits-only) return a single
+    part in O(n) — regex CamelCase scanners are quadratic on long uppercase
+    tokens (``A`` * n) via overlapping ``[A-Z]+`` backtracking.
+    """
     if not word:
         return ()
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1\n\2", word)
-    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1\n\2", spaced)
-    return tuple(part.casefold() for part in spaced.split("\n") if part)
+    if word.isupper() or word.islower() or word.isdigit():
+        return (word.casefold(),)
+    # Linear scan: split on lower/digit→Upper and UPPER→UpperLower edges.
+    parts: list[str] = []
+    buf: list[str] = [word[0]]
+    for index in range(1, len(word)):
+        prev = word[index - 1]
+        ch = word[index]
+        split = False
+        if prev.islower() or prev.isdigit():
+            if ch.isupper():
+                split = True
+        elif prev.isupper() and ch.isupper():
+            # Peek: UPPER run ending before UpperLower (``HTMLParser``).
+            if index + 1 < len(word) and word[index + 1].islower():
+                split = True
+        if split:
+            parts.append("".join(buf))
+            buf = [ch]
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return tuple(part.casefold() for part in parts if part)
+
+
+def _camel_case_parts_with_offsets(word: str) -> tuple[tuple[str, int], ...]:
+    """Like ``_split_camel_case_word`` but keep original-case parts + offsets."""
+    if not word:
+        return ()
+    if word.isupper() or word.islower() or word.isdigit():
+        return ((word, 0),)
+    parts: list[tuple[str, int]] = []
+    start = 0
+    for index in range(1, len(word)):
+        prev = word[index - 1]
+        ch = word[index]
+        split = False
+        if prev.islower() or prev.isdigit():
+            if ch.isupper():
+                split = True
+        elif prev.isupper() and ch.isupper():
+            if index + 1 < len(word) and word[index + 1].islower():
+                split = True
+        if split:
+            parts.append((word[start:index], start))
+            start = index
+    parts.append((word[start:], start))
+    return tuple(parts)
 
 
 # Fused save stem in alphanumeric skeleton:
@@ -8929,14 +8980,45 @@ def _alias_billing_suffix_index(text: str) -> tuple[bool, ...]:
     Built in one linear pass over the collapsed token stream (no 16-token
     cap, no per-match rescan). ``flags[i]`` matches
     ``_alias_trailing_has_claim_billing_token(text[i:])`` for match ends and
-    other token boundaries.
+    mid-token positions (``12 Cadence2Fee`` ends the ISO stem inside the
+    alphanumeric token, so billing must be visible from ``2Fee`` onward).
     """
     collapsed, mapping = _alias_collapse_dotted_initialism_mapped(text)
     n_col = len(collapsed)
     billing_at = [False] * (n_col + 1)
     for match in _ALIAS_TRAILING_TOKEN_SPLIT_RE.finditer(collapsed):
-        if _alias_token_is_claim_billing_financial(match.group(0)):
-            billing_at[match.start()] = True
+        token = match.group(0)
+        token_start = match.start()
+        if not _alias_token_is_claim_billing_financial(token):
+            continue
+        # Mid-token marks: from token start through the leftmost billing
+        # CamelCase part (``Cadence2Fee`` → mark through ``Fee``), or every
+        # offset whose casefolded suffix is itself billing (``monthlyfee``).
+        leftmost_billing_offset: Optional[int] = None
+        for part, offset in _camel_case_parts_with_offsets(token):
+            if _alias_token_is_claim_billing_financial(part):
+                leftmost_billing_offset = offset
+                break
+        if leftmost_billing_offset is not None:
+            for offset in range(0, leftmost_billing_offset + 1):
+                billing_at[token_start + offset] = True
+        else:
+            folded = token.casefold()
+            for offset in range(len(token)):
+                suffix = folded[offset:]
+                if not suffix:
+                    continue
+                if _alias_folded_is_claim_billing_financial(
+                    suffix
+                ) or _alias_folded_has_billing_compound(suffix):
+                    billing_at[token_start + offset] = True
+                else:
+                    stripped = _alias_strip_trailing_digits(suffix)
+                    if stripped != suffix and stripped and (
+                        _alias_folded_is_claim_billing_financial(stripped)
+                        or _alias_folded_has_billing_compound(stripped)
+                    ):
+                        billing_at[token_start + offset] = True
     suffix_col = [False] * (n_col + 1)
     for i in range(n_col - 1, -1, -1):
         suffix_col[i] = billing_at[i] or suffix_col[i + 1]
@@ -9266,10 +9348,17 @@ def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
             # Bare ISO after amount / prep run (``999 in USD``).
             return True
         end = match.end()
+        # Avoid ``text[end:]`` copies on every merchant match (quadratic on
+        # ``1 Cadence `` * n). The trailing-billing index answers in O(1);
+        # ``after`` is only needed for the Euro-noun carve-out.
+        after = ""
+        word = f"{iso}{suffix}".casefold()
+        if word in _ALIAS_BARE_CURRENCY_NAME_WORDS:
+            after = text[end:]
         if _alias_currency_letter_suffix_is_money(
             iso,
             suffix,
-            text[end:],
+            after,
             trailing_billing=lambda pos=end: _trailing_has_billing(pos),
         ):
             return True
