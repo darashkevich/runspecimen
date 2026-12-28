@@ -90,6 +90,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     _prose_gap_letter_words,
     _prose_version_end_positions,
     _require_finding_id,
+    _alias_has_structural_iso_alpha_digit_bridge,
     _alias_scan_alpha_bridge_tokens,
     allowed_finding_expression,
     allowed_finding_summaries,
@@ -14334,6 +14335,10 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             "Acme: Fare increased from 12 upto 18",
             "Acme: Fare increased from 12 downto 8",
             "Acme: Fare increased from 12 by 18",
+            # P2-A: glued second operands (no space after upto/downto/by)
+            "Acme: Fare increased from 12 upto18",
+            "Acme: Fare increased from 12 downto8",
+            "Acme: Fare increased from 12 by18",
             # P2-6: financial transfer/settlement verb coverage
             "Acme: You escrowed 999",
             "Acme: You withheld 999",
@@ -14343,6 +14348,9 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             "Acme: You forfeited 999",
             "Acme: You pledged 999",
             "Acme: You staked 999",
+            # P3-B: base / 3sg stake inflections
+            "Acme: You stake 999",
+            "Acme: You stakes 999",
             # P3-1: bare / standalone obfuscated fee fragments
             "(F+E+E)",
             "(F*E*E)",
@@ -14358,6 +14366,10 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             "C++",
             "A/B",
             "Budget Plus",
+            # P2-A: directional preposition tokens alone are not from→to claims
+            "Upto18 Fitness",
+            "Downto Earth",
+            "By18 Studio",
         ):
             with self.subTest(accept=alias):
                 self._accept_unt(alias)
@@ -14546,6 +14558,75 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             f"money overlap scaling too steep: ratio={read_ratio:.2f}",
         )
         self.assertLess(t_l, 5.0, f"n=1600 money extract took {t_l:.3f}s")
+
+    def test_run21_p3a_digit_iso_filler_scan_linear(self) -> None:
+        """P3-A: digit→ISO filler windows examine each token once (O(n)).
+
+        Re-scanning the cumulative ``tokens`` list every window made
+        ``time(1600)/time(400) ≈ 15``; the incremental check keeps token
+        examinations linear in filler count.
+        """
+        import time
+
+        def count_trailing_iso_exams(n_fillers: int) -> tuple[int, float, bool]:
+            fillers = " ".join("x" for _ in range(n_fillers))
+            text = f"999 {fillers} USD"
+            counter = {"n": 0}
+            orig = _onlywhen_findings._alias_token_has_trailing_iso
+
+            def _counting(token: str) -> bool:
+                counter["n"] += 1
+                return orig(token)
+
+            _onlywhen_findings._alias_token_has_trailing_iso = _counting
+            try:
+                t0 = time.perf_counter()
+                hit = _alias_has_structural_iso_alpha_digit_bridge(text)
+                elapsed = time.perf_counter() - t0
+            finally:
+                _onlywhen_findings._alias_token_has_trailing_iso = orig
+            return counter["n"], elapsed, hit
+
+        exams_s, _t_s, hit_s = count_trailing_iso_exams(400)
+        exams_l, t_l, hit_l = count_trailing_iso_exams(1600)
+        self.assertTrue(hit_s)
+        self.assertTrue(hit_l)
+        # Each filler token is examined once on the trailing-ISO arm.
+        self.assertLessEqual(
+            exams_s,
+            400 + 8,
+            f"n=400 trailing exams unexpectedly high: {exams_s}",
+        )
+        self.assertLessEqual(
+            exams_l,
+            1600 + 8,
+            f"n=1600 trailing exams unexpectedly high: {exams_l}",
+        )
+        quadratic = 1600 * 1599 // 2
+        self.assertLess(
+            exams_l,
+            quadratic // 4,
+            f"digit→ISO filler exams look quadratic: exams={exams_l}",
+        )
+        # 4× fillers → ~4× exams (linear); quadratic would be ~16×.
+        exam_ratio = exams_l / max(exams_s, 1)
+        self.assertLess(
+            exam_ratio,
+            6.0,
+            f"digit→ISO filler exam scaling too steep: "
+            f"exams(1600)/exams(400)={exam_ratio:.2f} "
+            f"(exams400={exams_s} exams1600={exams_l})",
+        )
+        self.assertGreater(
+            exam_ratio,
+            2.5,
+            f"unexpectedly flat filler exam work: ratio={exam_ratio:.2f}",
+        )
+        self.assertLess(
+            t_l,
+            5.0,
+            f"n=1600 digit→ISO filler scan took {t_l:.3f}s",
+        )
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

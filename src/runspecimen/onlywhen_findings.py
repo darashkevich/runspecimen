@@ -4226,6 +4226,8 @@ _MERCHANT_PAYMENT_AMOUNT_VERBS: frozenset[str] = frozenset(
         "pledges",
         "pledging",
         "staked",
+        "stake",
+        "stakes",
         "staking",
     }
 )
@@ -4422,9 +4424,11 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
 # swapping the change lemma.
 # Directional glue before the second operand: spaced ``up to`` / ``down to``,
 # glued ``upto`` / ``downto``, bare ``to``, and ``by`` (``from 12 by 18``).
+# ``\s*`` (not ``\s+``) after the preposition so glued second operands
+# (``from 12 upto18`` / ``from 12 downto8`` / ``from 12 by18``) still match.
 _MERCHANT_FROM_TO_AMOUNT_RE = re.compile(
     r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s+"
-    r"(\d+(?:[.,]\d+)*)\s+(?:(?:(?:up|down)\s*)?to|by)\s+(\d+(?:[.,]\d+)*)"
+    r"(\d+(?:[.,]\d+)*)\s+(?:(?:(?:up|down)\s*)?to|by)\s*(\d+(?:[.,]\d+)*)"
 )
 # Reverse operand order: ``to <num> from <num>`` (``increased to 18 from 12``).
 _MERCHANT_TO_FROM_AMOUNT_RE = re.compile(
@@ -11517,8 +11521,9 @@ def _alias_has_structural_iso_alpha_digit_bridge(text: str) -> bool:
             # ``999 payable at the counter in USD`` / long filler runs like
             # ``999 a b c … u USD``: any bridge token may be the ISO (not
             # only the final token). Continue past the short bridge window
-            # across the full remaining clause in O(n) — each call advances
-            # ``cursor``, so there is no quadratic backtracking.
+            # across the full remaining clause in true O(n): each window's
+            # tokens are examined once (running checks; no cumulative
+            # re-scan of prior windows), and each call advances ``cursor``.
             cursor = after
             while True:
                 if any(
@@ -11532,12 +11537,11 @@ def _alias_has_structural_iso_alpha_digit_bridge(text: str) -> bool:
                 more = _alias_scan_alpha_bridge_tokens(text, cursor, n)
                 if more is None:
                     break
-                extra_tokens, cursor = more
-                if not extra_tokens:
+                tokens, cursor = more
+                if not tokens:
                     break
                 # Stop if a digit appears before further letters — handled
                 # by the outer digit-run scan.
-                tokens.extend(extra_tokens)
             i = j
             continue
         # ISO → alphabetic bridge → digit.
