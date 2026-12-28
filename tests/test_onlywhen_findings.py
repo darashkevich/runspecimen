@@ -92,6 +92,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     _require_finding_id,
     _alias_has_structural_iso_alpha_digit_bridge,
     _alias_scan_alpha_bridge_tokens,
+    _merchant_span_has_price_change_surface,
     allowed_finding_expression,
     allowed_finding_summaries,
     allowed_finding_titles,
@@ -13928,18 +13929,22 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
                 self._accept_alias(ok_alias)
 
     def test_p3_structural_from_amount_bridge_ranges_refused(self) -> None:
-        """Cursor QA P3-1/P3-2: any from-amount bridge refuses (not connector list).
+        """Cursor QA P3-1/P3-2: any from-amount companion refuses (not connector list).
 
         English range synonyms (``through`` / ``thru`` / ``until`` /
         ``till`` / ``up to`` / ``into``) and non-dash range punctuation
         (``/`` / ``~`` / ``..`` / ``...`` / ``→`` / ``->`` / ``=>`` /
         ``⇒`` / ``➜`` / ``:``) after ``from <num>`` must surface as
-        price-change claims. Clock/schedule spans stay accepted only when
-        the whole-span hours gate holds — a trailing second range never
-        rides a leading ``9am to 5pm`` / ``hours from 9 to 5``.
+        price-change claims. Reverse-order companions before ``from``
+        (``through 18 from 12`` / ``by 18 from 12``) refuse the same way —
+        not only ``[A-Za-z]*to … from``. Unbounded non-digit bridges
+        (long filler words / ``x`` runs past the old 20-char cap) refuse
+        too. Clock/schedule spans stay accepted only when the whole-span
+        hours gate holds — a trailing second range never rides a leading
+        ``9am to 5pm`` / ``hours from 9 to 5``.
         """
         for alias in (
-            # P3-1 English range synonyms.
+            # P3-1 English range synonyms (forward).
             "increased from 12 through 18",
             "price from 12 thru 18",
             "fare from 12 until 18",
@@ -13953,6 +13958,12 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "increasedfrom 12 till 18",
             "from12through18",
             "from 12through18",
+            # P3-1 reverse-order companions (not connector-specific).
+            "increased through 18 from 12",
+            "increased thru 18 from 12",
+            "increased until 18 from 12",
+            "increased till 18 from 12",
+            "by 18 from 12",
             # P3-2 non-dash range punctuation / symbols.
             "increased from 12/18",
             "fare from 12~18",
@@ -13970,6 +13981,9 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "from12/18",
             "wentfrom 12/18",
             "increasedfrom 12→18",
+            # P3-2 unbounded whitespace/word bridges (old 20-char cap).
+            "from 12 extraordinarilylongword 18",
+            "from 12 " + ("x" * 25) + " 18",
             # Trailing/smuggled second ranges after clean schedules.
             "hours from 9 to 5 from 12 through 18",
             "opening hours from 9 to 5 from 12/18",
@@ -13989,6 +14003,53 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
         ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
+
+    def test_p3_from_amount_companion_scan_linear(self) -> None:
+        """P3-2: long from→amount bridges refuse in near-linear time (no ReDoS)."""
+        import time
+
+        def build(n: int) -> str:
+            return "from 12 " + ("x" * n) + " 18"
+
+        # Correctness on the residual P3-2 repro shapes.
+        self.assertTrue(
+            _merchant_span_has_price_change_surface(
+                "from 12 extraordinarilylongword 18"
+            )
+        )
+        self.assertTrue(
+            _merchant_span_has_price_change_surface("from 12 " + ("x" * 25) + " 18")
+        )
+        for reverse in (
+            "increased through 18 from 12",
+            "increased thru 18 from 12",
+            "increased until 18 from 12",
+            "increased till 18 from 12",
+            "by 18 from 12",
+        ):
+            with self.subTest(reverse=reverse):
+                self.assertTrue(_merchant_span_has_price_change_surface(reverse))
+        # Positive controls stay off this surface.
+        for ok in ("From12 Coffee", "Upto18 Fitness", "hours from 9 to 5"):
+            with self.subTest(accept=ok):
+                self.assertFalse(_merchant_span_has_price_change_surface(ok))
+
+        t0 = time.perf_counter()
+        hit_s = _merchant_span_has_price_change_surface(build(2_000))
+        t_s = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        hit_l = _merchant_span_has_price_change_surface(build(20_000))
+        t_l = time.perf_counter() - t1
+        self.assertTrue(hit_s)
+        self.assertTrue(hit_l)
+        # 10× input must not explode (nested-quantifier ReDoS would).
+        self.assertLess(t_l, 1.0, f"n=20000 companion scan took {t_l:.3f}s")
+        if t_s > 0.0005:
+            self.assertLess(
+                t_l / t_s,
+                50.0,
+                f"companion scan scaling too steep: {t_l / t_s:.1f}x",
+            )
 
     def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
         """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""

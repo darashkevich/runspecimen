@@ -4416,55 +4416,35 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
     return False
 
 
-# Structural from→to amount range: bare ``from <num1> <bridge> <num2>`` or
-# any alphabetic glue into ``from`` (``wentfrom 12 to 18`` /
-# ``increasedfrom 12 to 18`` / ``slid from 18 to 12``). Verb identity is
-# not consulted — adjacent synonyms cannot bypass by swapping the change
-# lemma.
-#
-# The bridge is structural, not an allowlist of connectors: after
-# ``from <amount1>``, ANY short non-digit run that reaches ``<amount2>``
-# is a price-change surface. That permanently closes connector
-# whack-a-mole (``to`` / ``by`` / dash / ``through`` / ``thru`` /
-# ``until`` / ``till`` / ``into`` / ``up to`` / ``/`` / ``~`` / ``..`` /
-# ``...`` / ``→`` / ``->`` / ``=>`` / ``⇒`` / ``➜`` / ``:`` / …).
-#
-# Bridge shapes (ordered):
-# * whitespace-introduced non-digit run (``from 12 through 18`` /
-#   ``from 12 up to 18`` / ``from 12 - 18`` / ``from 12 / 18``);
-# * multi-dot ellipsis (``from 12..18`` / ``from 12...18``) — a lone
-#   ``.`` / ``,`` is *not* a bridge so decimal amounts (``from 12.50`` /
-#   ``from 12,50``) stay a single operand;
-# * glued punctuation/symbol or letter run that does not start with
-#   decimal ``.`` / ``,`` (``from 12/18`` / ``from 12~18`` /
-#   ``from 12→18`` / ``from 12->18`` / ``from 12-18`` /
-#   ``from12to18`` / ``from 12upto18`` / ``from 12through18``).
+# Structural from-amount price-change surface: a span embeds a from-amount
+# (``from <num>`` / ``from<num>`` / alphabetic glue ``wentfrom 12`` /
+# ``increasedfrom 12`` / digit-glued reverse ``to18from12``) AND any other
+# distinct numeric amount anywhere before OR after that from-amount.
+# The gap between amounts is unbounded non-digit text/punctuation — no
+# bridge-length cap, no connector allowlist — scanned in O(n) without
+# nested quantifiers. That permanently closes forward and reverse
+# connector whack-a-mole (``to`` / ``by`` / ``through`` / ``thru`` /
+# ``until`` / ``till`` / ``into`` / ``up to`` / dash / ``/`` / ``~`` /
+# ``..`` / ``...`` / ``→`` / ``->`` / ``=>`` / ``⇒`` / ``➜`` / ``:`` /
+# long whitespace filler / …) and reverse-order forms
+# (``increased through 18 from 12`` / ``by 18 from 12``).
 #
 # ``\s*`` after ``from`` keeps glued left operands matching
-# (``from12to18`` / ``from12-18`` / ``from12/18``). Word-boundary safety
-# plus the required second operand keep lone brands
-# (``From12 Coffee`` / ``Upto18 Fitness``) from matching.
-_MERCHANT_FROM_TO_AMOUNT_BRIDGE = (
-    r"(?:"
-    r"\s+[^\d]{0,20}?"
+# (``from12`` / ``from12to18``). Lone single-number brands
+# (``From12 Coffee`` / ``Upto18 Fitness``) stay blankable: they lack a
+# second amount. Whole-span hours/schedule exemptions still apply before
+# this scan. Calendar-date digit runs do not count as amounts.
+#
+# Both alternatives are strictly linear: the letterful arm starts only at
+# non-alnum boundaries (one attempt per word); the digit-glued arm is a
+# fixed-width lookbehind. Amount capture has no nested quantifiers.
+_MERCHANT_FROM_AMOUNT_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:^|(?<![A-Za-z0-9]))[A-Za-z]*from"
     r"|"
-    r"[.]{2,}[^\d]{0,10}?"
-    r"|"
-    r"[^\d\s.,][^\d]{0,15}?"
-    r")"
-)
-_MERCHANT_FROM_TO_AMOUNT_RE = re.compile(
-    r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s*"
+    r"(?<=\d)from"
+    r")\s*"
     r"(\d+(?:[.,]\d+)*)"
-    + _MERCHANT_FROM_TO_AMOUNT_BRIDGE
-    + r"(\d+(?:[.,]\d+)*)"
-)
-# Reverse operand order: ``to <num> from <num>`` (``increased to 18 from 12``).
-# Same ``\s*`` symmetry so glued reverse forms (``to18 from 12`` /
-# ``to 18 from12`` / ``to18from12``) refuse.
-_MERCHANT_TO_FROM_AMOUNT_RE = re.compile(
-    r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*to)\s*"
-    r"(\d+(?:[.,]\d+)*)\s*from\s*(\d+(?:[.,]\d+)*)"
 )
 # Schedule heads that keep genuine hours/open ranges blankable when they
 # introduce the range (``hours from 9 to 5`` / ``open from 10 to 18`` /
@@ -4487,15 +4467,13 @@ _MERCHANT_HOURS_SCHEDULE_HEADS: frozenset[str] = frozenset(
         "scheduled",
     }
 )
-_MERCHANT_HOURS_CLOCK_RE = re.compile(
-    r"(?i)\b\d{1,2}\s*(?:[:.]\s*\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b"
-)
 # ``hours from 9 to 5`` / ``open from 10 to 18`` / ``hours 9 to 5``.
 # ``\s*`` (not ``\s+``) after optional ``from`` and around ``to`` so glued
 # schedule operands still match (``Hours from9to5`` / ``hours from 9to5`` /
 # ``open from10 to18`` / ``open from 10to18``). Schedule heads stay spaced
 # (``\s+``) so bare price-change claims without a head (``Fare increased
-# from 12to18``) keep refusing via ``_MERCHANT_FROM_TO_AMOUNT_RE``.
+# from 12to18``) keep refusing via the structural from-amount companion
+# scan in ``_merchant_span_has_price_change_surface``.
 # Fillers between the head and the range are captured and validated in
 # ``_merchant_span_is_hours_schedule_from_to`` — never arbitrary words.
 _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE = re.compile(
@@ -4740,74 +4718,62 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     return _merchant_hours_schedule_trailing_ok(clause[match.end() :])
 
 
-def _merchant_from_to_pair_is_clock_schedule(span: str, match: re.Match) -> bool:
-    """True when a from/to digit pair is itself a clock/hours schedule.
-
-    Both endpoints look like clock hours (1–2 digits) and a clock marker
-    (``am`` / ``pm``) is attached to an endpoint inside or immediately after
-    the matched range (``9am to 5pm`` / ``9 to 5 pm``). A clock elsewhere
-    in the alias (``Fare increased to 18 from 12 at 5pm``) does not qualify.
-    """
-    left, right = match.group(1), match.group(2)
-    if not (left.isdigit() and right.isdigit()):
-        return False
-    if len(left) > 2 or len(right) > 2:
-        return False
-    # Clock marker on the matched phrase itself (``9am to 5`` / ``9 to 5pm``).
-    if _MERCHANT_HOURS_CLOCK_RE.search(match.group(0)):
-        return True
-    # Trailing am/pm glued to the right endpoint just after the match
-    # (``from 9 to 5 pm``) — not an arbitrary later clock token.
-    tail = span[match.end() : match.end() + 6]
-    return (
-        re.match(r"(?i)\s*(?:a\.?m\.?|p\.?m\.?)\b", tail) is not None
-    )
+def _merchant_amount_in_date_span(
+    start: int, end: int, date_spans: Sequence[tuple[int, int]]
+) -> bool:
+    """True when ``[start, end)`` lies entirely inside a calendar-date span."""
+    return any(ds <= start and end <= de for ds, de in date_spans)
 
 
 def _merchant_span_has_price_change_surface(span: str) -> bool:
     """True when *span* embeds a merchant price/amount from/to change claim.
 
-    Structural rule: any ``[A-Za-z]*from <num1> <bridge> <num2>`` surface
-    — where *bridge* is any short non-digit run (word prepositions,
-    punctuation, or symbols; not a connector allowlist) — or the reverse
-    ``[A-Za-z]*to <num> from <num>`` surface is an unsupported
-    range/price-change claim (spaced ``slid from 18 to 12`` /
-    ``increased to 18 from 12`` / ``from 12 through 18`` /
-    ``from 12/18`` / ``from 12→18`` / ``from 12-18`` or glued
-    ``wentfrom 12 to 18`` / ``from12-18`` / ``from12/18``). Calendar-date
-    digit runs are excluded so benign date ranges do not qualify.
-    Hours/schedule context introduced by schedule heads
-    (``open from 9 to 5`` / ``hours from 9 to 5``) or a clock marker on
-    the range itself (``9am to 5pm``) stays blankable — but only when the
-    schedule helper validates the **entire** span (a leading
-    ``hours from 9 to 5`` does not short-circuit a trailing
+    Structural rule: a from-amount (``[A-Za-z]*from <num>`` / glued
+    ``from<num>`` / digit-glued ``…Nfrom<num>``) plus any other distinct
+    numeric amount anywhere before or after it — with any non-digit
+    text/punctuation between them, unbounded length — is an unsupported
+    range/price-change claim. Covers forward and reverse order without a
+    connector allowlist or bridge-length cap (``slid from 18 to 12`` /
+    ``increased to 18 from 12`` / ``increased through 18 from 12`` /
+    ``by 18 from 12`` / ``from 12 through 18`` / ``from 12/18`` /
+    ``from 12→18`` / ``from 12-18`` / ``from 12`` + long filler + ``18`` /
+    glued ``wentfrom 12 to 18`` / ``from12-18`` / ``to18from12``).
+    Calendar-date digit runs are excluded so benign date ranges do not
+    qualify. Hours/schedule context introduced by schedule heads
+    (``open from 9 to 5`` / ``hours from 9 to 5``) stays blankable — but
+    only when the schedule helper validates the **entire** span (a
+    leading ``hours from 9 to 5`` does not short-circuit a trailing
     ``from 12 to 18`` / ``from 12 through 18`` / ``from 12/18`` /
-    ``from 12-18`` / ``$99``). The am/pm clock-pair short-circuit below
-    likewise requires **every** matched from/to pair to be a clock range,
-    so one clean ``9am to 5pm`` never skips a sibling amount range
-    (``9am to 5pm from 12 through 18`` / ``9am to 5pm from 12/18``). A
-    clock elsewhere (``Fare increased to 18 from 12 at 5pm``) does not
-    exempt the price change. ``Hourly rate … per hour`` does not.
+    ``from 12-18`` / ``$99``). A bare clock pair without a from-amount
+    (``9am to 5pm``) is not this surface. A clock elsewhere
+    (``Fare increased to 18 from 12 at 5pm``) does not exempt the price
+    change. ``Hourly rate … per hour`` does not. Lone single-number
+    brands (``From12 Coffee`` / ``Upto18 Fitness``) stay blankable.
     """
     if _merchant_span_is_hours_schedule_from_to(span):
         return False
-    matches = list(_MERCHANT_FROM_TO_AMOUNT_RE.finditer(span)) + list(
-        _MERCHANT_TO_FROM_AMOUNT_RE.finditer(span)
-    )
-    if not matches:
-        return False
-    if all(_merchant_from_to_pair_is_clock_schedule(span, m) for m in matches):
-        return False
     date_spans = _prose_date_spans(span)
-    digit_matches = [
-        match
-        for match in _BARE_DIGIT_NUM_RE.finditer(span)
-        if not any(ch in ".," for ch in match.group(0))
-        and not any(
-            ds <= match.start() and match.end() <= de for ds, de in date_spans
+    from_amounts = [
+        (match.start(1), match.end(1))
+        for match in _MERCHANT_FROM_AMOUNT_RE.finditer(span)
+        if not _merchant_amount_in_date_span(
+            match.start(1), match.end(1), date_spans
         )
     ]
-    return len(digit_matches) >= 2
+    if not from_amounts:
+        return False
+    # Two from-amounts are already companions for each other (O(1) after scan).
+    if len(from_amounts) >= 2:
+        return True
+    from_start, from_end = from_amounts[0]
+    # Linear pass: any non-date amount outside the sole from-amount span.
+    for match in _BARE_DIGIT_NUM_RE.finditer(span):
+        start, end = match.start(), match.end()
+        if _merchant_amount_in_date_span(start, end, date_spans):
+            continue
+        if end <= from_start or start >= from_end:
+            return True
+    return False
 
 
 def _span_has_percent_marker(span: str, tokens: Sequence[str]) -> bool:
