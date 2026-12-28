@@ -229,10 +229,12 @@ CLOUD_PERIOD_LABEL_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 # Opaque cloud preview ids only: allowlisted handoff id, or ``pa-<hex>`` with
 # at least one digit 0-9. Letter-only hex words (``pa-decafcafe``) are refused
 # so merchant-derived tokens cannot survive fresh construction or reconstruction.
-# Digit-bearing bodies with ≥4-letter runs (``pa-deadcafe01``) are refused by
+# Digit-bearing bodies that embed high-risk merchant roots (``pa-deadcafe01``)
+# or short low-entropy merchant-code shapes (``pa-ab12cd34``) are refused by
 # ``_require_cloud_preview_id`` on every path, including reconstruction without
-# source rows. Hyphenated dictionary words (``pa-cafe-alba``, ``pa-alba``) are
-# also refused.
+# source rows. Classic opaque hexspeak (``pa-deadbeef01`` / ``pa-abcdef12``)
+# stays accepted. Hyphenated dictionary words (``pa-cafe-alba``, ``pa-alba``)
+# are also refused.
 CLOUD_PREVIEW_ID_RE = re.compile(r"^pa-(?=[a-f0-9]*[0-9])[a-f0-9]{8,64}$")
 CLOUD_ALLOWED_PREVIEW_IDS = frozenset({DEFAULT_NOVEMBER_PREVIEW_ID})
 DEFAULT_CLOUD_DESTINATION_LABEL = "Example Cloud Model"
@@ -256,8 +258,9 @@ _OPAQUE_HEX_SEGMENT_RE = re.compile(
 )
 # Contiguous alphabetic runs inside a segment (for short merchant glue checks).
 _ALPHA_RUN_RE = re.compile(r"[a-z]+", re.IGNORECASE)
-# Structural id prefixes / period words / month numbers are not merchant content
-# (``pa-…`` / ``finding-…`` / ``november`` / ``total`` / ``11`` in default ids).
+# Structural id prefixes / period words / month numbers / descriptive stubs are
+# not merchant content (``pa-…`` / ``finding-…`` / ``november`` / ``total`` /
+# ``11`` / fixed uncertain-match tokens / month abbreviations).
 _FIXED_ID_COMPONENT_SEGMENTS = frozenset(
     {
         "pa",
@@ -266,10 +269,42 @@ _FIXED_ID_COMPONENT_SEGMENTS = frozenset(
         "total",
         "recurring",
         "monthly",
+        # Built-in uncertain-merchant-match finding id tokens (P3-2).
+        "uncertain",
+        "merchant",
+        "match",
+        # Descriptive / aggregate finding-id words (P3-5).
+        "sum",
+        "top",
+        "row",
+        "agg",
+        "min",
+        "max",
+        "avg",
+        "count",
+        # Month abbreviations (``finding-nov-total-2026-11``).
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "may",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "oct",
+        "nov",
+        "dec",
         *(f"{month:02d}" for month in range(1, 13)),
         *(str(month) for month in range(1, 13)),
     }
 )
+# High-risk merchant roots that must not survive inside opaque hex ids on any
+# path (``deadcafe01`` / ``decafcafe01``), including reconstruction without
+# source rows. Classic opaque hexspeak (``deadbeef`` / ``abcdef``) stays OK.
+_HEX_MERCHANT_RISK_ROOTS = frozenset({"cafe", "alba"})
+# Long alphabetic merchant slug glued to trailing digits (``alba2026``).
+_FINDING_ID_ALPHA_DIGIT_GLUE_RE = re.compile(r"^[a-z]{4,}[0-9]+$", re.IGNORECASE)
 # Closed destination labels for cloud intent (no merchant/email free text).
 CLOUD_ALLOWED_DESTINATION_LABELS = frozenset(
     {
@@ -590,36 +625,60 @@ def _strip_exact_calendar_tokens(normalized: str) -> str:
 
 
 def _looks_like_envelope_identifier(text: str) -> bool:
-    """True for preview / finding id shapes (no calendar exemption on 8+ digits)."""
+    """True for preview / finding id shapes (no calendar exemption on 8+ digits).
+
+    Local preview ids without a ``pa-`` / ``finding-`` prefix still skip calendar
+    exemption when they are identifier-shaped (no whitespace), so date leaks
+    like ``november-2026-11-03`` refuse the same way as ``pa-2026-11-03``.
+    """
     if not isinstance(text, str) or not text:
         return False
     folded = text.casefold()
-    return (
+    if (
         folded.startswith("pa-")
         or folded.startswith("finding-")
         or text in CLOUD_ALLOWED_PREVIEW_IDS
-    )
+    ):
+        return True
+    # Identifier-shaped (no whitespace): never calendar-exempt date digits.
+    return not any(ch.isspace() for ch in text)
 
 
 def _compact_grouped_iban_hyphens(normalized: str) -> str:
-    """Join hyphen-grouped IBAN bodies (``RO77-AAAA-AB12-…`` → contiguous)."""
+    """Join hyphen-grouped IBAN bodies (``RO77-AAAA-AB12-…`` → contiguous).
+
+    Collapses repeated hyphen separators first so multi-whitespace / CRLF folds
+    (``AB12--CD34``) still form a single grouped IBAN match.
+    """
+    collapsed = re.sub(r"-{2,}", "-", normalized)
     return _IBAN_GROUPED_HYPHEN_RE.sub(
-        lambda match: match.group(1).replace("-", ""), normalized
+        lambda match: match.group(1).replace("-", ""), collapsed
     )
+
+
+def _opaque_hex_finding_id(text: str) -> bool:
+    """True when text is ``finding-<opaque-hex>`` (digit-bearing, length ≥ 8)."""
+    if not isinstance(text, str) or not text:
+        return False
+    folded = text.casefold()
+    if not folded.startswith("finding-"):
+        return False
+    return _segment_looks_opaque_hex(folded[len("finding-") :])
 
 
 def text_looks_like_account_identifier(text: str) -> bool:
     """Defence-in-depth account-id detector (typed fields are the primary gate)."""
     if not isinstance(text, str) or not text:
         return False
-    # Opaque / allowlisted cloud preview ids are hex (or handoff) shapes that
-    # can look IBAN-like after fold. They still face the eight-digit check —
-    # the opaque exception must not weaken that documented gate (``pa-12345678``
-    # / ``pa-20261103``).
+    # Opaque / allowlisted cloud preview ids and opaque hex finding ids are
+    # hex (or handoff) shapes that can look IBAN-like after fold. They still
+    # face the eight-digit check — the opaque exception must not weaken that
+    # documented gate (``pa-12345678`` / ``pa-20261103``).
     opaque_preview_id = (
         text in CLOUD_ALLOWED_PREVIEW_IDS
         or CLOUD_PREVIEW_ID_RE.fullmatch(text) is not None
     )
+    opaque_finding_hex = _opaque_hex_finding_id(text)
     if _EMAIL_RE.search(text) or _EMAIL_RE.search(_email_scan_text(text)):
         return True
     normalized = _normalize_for_account_scan(text)
@@ -639,7 +698,7 @@ def text_looks_like_account_identifier(text: str) -> bool:
             return True
     # Opaque hex / handoff ids: eight-digit check above still applies; skip
     # only IBAN body matching (hex letter+digit pairs look IBAN-shaped).
-    if opaque_preview_id:
+    if opaque_preview_id or opaque_finding_hex:
         return False
     # Labeled IBAN after separator fold (``Show IBAN RO77…``).
     if _IBAN_LABELED_RE.search(no_seps):
@@ -656,28 +715,62 @@ def text_looks_like_account_identifier(text: str) -> bool:
     iban_grouped = _compact_grouped_iban_hyphens(normalized)
     if iban_grouped != normalized and _IBAN_STANDALONE_RE.search(iban_grouped):
         return True
-    # Calendar-stripped compacted form: only bounded standalone (not body-wide)
-    # so year-month prose cannot create a false IBAN while glued country codes
-    # after fold still match when they remain delimited.
+    # Calendar-stripped compacted form: only when stripping removed a year /
+    # year-month (so ``2026RO77…`` still matches) — never on unchanged prose
+    # that false-positives ``My12recurringcharges`` as an IBAN body.
     calendar_stripped = _strip_calendar_periods_for_iban_scan(no_seps)
-    if calendar_stripped and _IBAN_STANDALONE_RE.search(calendar_stripped):
+    if (
+        calendar_stripped
+        and calendar_stripped != no_seps
+        and _IBAN_STANDALONE_RE.search(calendar_stripped)
+    ):
         return True
     return False
 
 
-def _cloud_preview_hex_looks_merchant_derived(hex_body: str) -> bool:
-    """True when a ``pa-<hex>`` body has a ≥4-letter run (merchant-word shaped).
+def _hex_embeds_merchant_risk_root(hex_body: str) -> bool:
+    """True when an opaque hex body embeds a high-risk merchant root.
 
-    Mixed opaque hex (``ab12cd34…``) stays accepted. Letter-runs of length ≥4
-    (``deadcafe01``, ``decafcafe01``) are refused on every path — including
-    reconstruction without source rows — so merchant-derived hex cannot survive
-    ``preview_from_dict`` / ``CloudDisclosure``.
+    Catches ``deadcafe01`` / ``decafcafe01`` on every path (including
+    reconstruction without source rows) while classic opaque hexspeak
+    (``deadbeef01`` / ``abcdef12``) stays accepted.
     """
     if not isinstance(hex_body, str) or not hex_body:
         return False
+    folded = hex_body.casefold()
+    for match in _ALPHA_RUN_RE.finditer(folded):
+        run = match.group(0)
+        if len(run) < 4:
+            continue
+        for root in _HEX_MERCHANT_RISK_ROOTS:
+            if root in run:
+                return True
+    return False
+
+
+def _cloud_preview_hex_looks_merchant_derived(hex_body: str) -> bool:
+    """True when a ``pa-<hex>`` body looks merchant-derived without row context.
+
+    Refuses:
+    - high-risk merchant roots inside letter runs (``deadcafe01``)
+    - short low-entropy bodies with no ≥4-letter run (``ab12cd34``)
+
+    Accepts classic opaque hexspeak (``deadbeef01`` / ``abcdef12``) and longer
+    mixed opaque hex (``ab12cd34ef56ab78…``).
+    """
+    if not isinstance(hex_body, str) or not hex_body:
+        return False
+    if _hex_embeds_merchant_risk_root(hex_body):
+        return True
+    max_run = 0
     for match in _ALPHA_RUN_RE.finditer(hex_body):
-        if len(match.group(0)) >= 4:
-            return True
+        max_run = max(max_run, len(match.group(0)))
+    # Short merchant-code shaped bodies with 2–3 letter runs (``pa-ab12cd34``)
+    # fail closed on every path, including CloudDisclosure. Pure-digit /
+    # single-letter-alternating opaque ids (``pa-12345678`` / ``pa-a1b2c3d4``)
+    # stay for the eight-digit / opaque gates instead.
+    if len(hex_body) <= 8 and 1 < max_run < 4:
+        return True
     return False
 
 
@@ -837,18 +930,30 @@ def _finding_id_embeds_merchant_token(
     return _id_embeds_merchant_token(finding_id, merchant_tokens)
 
 
+def _finding_id_part_is_structural(part: str) -> bool:
+    """True for fixed finding-id components / calendar year segments."""
+    if not isinstance(part, str) or not part:
+        return False
+    return (
+        part in _FIXED_ID_COMPONENT_SEGMENTS
+        or _FIXED_YEAR_SEGMENT_RE.fullmatch(part) is not None
+    )
+
+
 def _finding_id_suffix_looks_merchant_shaped(finding_id: str) -> bool:
     """True when suffix after ``finding-`` looks like a merchant-derived slug.
 
     Refuses without charge-row context:
     - single alphabetic (+ trailing digits): ``alba`` / ``bp`` / ``bp0``
     - short alpha glued to digits/letters: ``bp0a`` / ``bp0x`` / ``0bp``
+    - long alpha glued to digits: ``alba2026``
     - hyphenated short-alpha + digit segments: ``bp-0`` / ``0-bp``
-    - multi-segment stubs: ``bp2026-11`` / ``bp-november``
+    - multi-segment stubs: ``bp2026-11`` / ``bp-november`` / ``alba2026-11``
+    - opaque hex embedding high-risk merchant roots: ``deadcafe01``
 
-    Descriptive multi-word ids (``november-total-2026-11``) and opaque hex
-    segments stay accepted. Opaque hex is checked first so letter/digit
-    arrangement alone cannot false-positive (``abcdef12``, ``deadbeef01``).
+    Descriptive multi-word ids (``november-total-2026-11`` /
+    ``nov-total-2026-11`` / ``astra-top-agg``) and classic opaque hex
+    (``abcdef12``, ``deadbeef01``) stay accepted.
     """
     if not isinstance(finding_id, str) or not finding_id:
         return False
@@ -859,24 +964,38 @@ def _finding_id_suffix_looks_merchant_shaped(finding_id: str) -> bool:
     if not suffix:
         return False
     parts = [part for part in re.split(r"[._-]+", suffix) if part]
-    # Opaque hex suffixes are never merchant-shaped on the wire path (P3-4).
-    # Real merchant embeds still fail via ``_assert_finding_id_not_merchant_derived``.
+    # Opaque hex: allow classic hexspeak; refuse high-risk merchant roots so
+    # ``finding-deadcafe01`` cannot survive reconstruction without row context.
     if len(parts) == 1 and _segment_looks_opaque_hex(parts[0]):
-        return False
+        return _hex_embeds_merchant_risk_root(parts[0])
     if _FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE.fullmatch(suffix) is not None:
         return True
     if len(parts) == 1:
-        return _segment_has_short_digit_glued_alpha_run(parts[0])
+        if _segment_has_short_digit_glued_alpha_run(parts[0]):
+            return True
+        return _FINDING_ID_ALPHA_DIGIT_GLUE_RE.fullmatch(parts[0]) is not None
     # Multi-segment reconstruction: refuse short merchant stubs even when other
-    # segments look descriptive (``bp-november``, ``bp2026-11``). Long
-    # descriptive words (``november``, ``total``) are not merchant stubs.
+    # segments look descriptive (``bp-november``, ``bp2026-11``). Structural
+    # words (``november``, ``total``, ``nov``, ``sum``) are not merchant stubs.
     for part in parts:
+        if _finding_id_part_is_structural(part):
+            continue
         if _segment_has_short_digit_glued_alpha_run(part):
+            return True
+        if _FINDING_ID_ALPHA_DIGIT_GLUE_RE.fullmatch(part) is not None:
             return True
         if part.isalpha() and 2 <= len(part) <= 3:
             return True
-    alpha_parts = [part for part in parts if part.isalpha()]
-    other_parts = [part for part in parts if not part.isalpha()]
+    alpha_parts = [
+        part
+        for part in parts
+        if part.isalpha() and not _finding_id_part_is_structural(part)
+    ]
+    other_parts = [
+        part
+        for part in parts
+        if not part.isalpha() and not _finding_id_part_is_structural(part)
+    ]
     if not alpha_parts:
         return False
     # Hyphenated merchant slug: every alphabetic segment is short (2–3) and
@@ -1620,38 +1739,50 @@ def _normalize_merchant_alias_key(alias: str) -> str:
     return unicodedata.normalize("NFKC", alias).casefold()
 
 
-def _normalize_category_token(category: str) -> str:
+def _normalize_category_token(
+    category: str, *, soft_hyphen: str = "join"
+) -> str:
     """Normalize a charge category for unrelated / recurring matching.
 
     After NFKC + casefold: map Unicode dashes (Pd), minus (U+2212),
-    whitespace (Z*), Cc (tab / newline / NUL / …), and Cf format controls
-    (ZWSP / BOM / …) — except soft hyphen — plus ``_`` and other punctuation
+    whitespace (Z*), Cc (tab / newline / NUL / …), Cf format controls
+    (ZWSP / BOM / …), symbols (``=`` / Sm*), ``_``, and other punctuation
     (``()`` / ``:`` / ``.`` / quotes) to ``-``, then collapse repeated
-    hyphens. Soft hyphen (U+00AD) is deleted so discretionary hyphenation
-    inside an exclusion token (``non-recur\\u00adring`` / ``gi\\u00adft``)
-    still matches the denylist. Empty / noise-only results stay empty.
+    hyphens. Soft hyphen (U+00AD) defaults to join (delete) so discretionary
+    hyphenation inside an exclusion token (``non-recur\\u00adring`` /
+    ``gi\\u00adft``) still matches the denylist. Pass
+    ``soft_hyphen="delim"`` to treat soft hyphen as a separator so
+    token-boundary cases (``one-off\\u00adbirthday``) keep ``one-off``
+    detectable. Empty / noise-only results stay empty.
 
-    Control / format characters (other than soft hyphen) must become
+    Control / format characters (when not soft-hyphen-join) must become
     separators — not be deleted — so exclusion-token word boundaries survive
     both whitespace (``one-off\\nbirthday``) and invisible glue
-    (``one-off\\u200bbirthday`` / ``one-off\\x00birthday``). Punctuation
-    folding lets note signals like ``birthday dinner (one-off)``,
-    ``one-off: birthday dinner``, and ``non-recurring.`` match the denylist.
+    (``one-off\\u200bbirthday`` / ``one-off\\x00birthday``). Punctuation /
+    symbol folding lets note signals like ``birthday dinner (one-off)``,
+    ``one-off: birthday dinner``, ``one-off=Yes``, and ``non-recurring.``
+    match the denylist.
     """
     if not isinstance(category, str) or not category:
         return ""
-    # Soft hyphen joins spelling variants; other Cc/Cf become separators so
-    # ZWSP / NUL / BOM cannot hide exclusion tokens before word-boundary match.
+    if soft_hyphen not in {"join", "delim"}:
+        soft_hyphen = "join"
+    # Soft hyphen joins spelling variants by default; other Cc/Cf/Sm become
+    # separators so ZWSP / NUL / BOM / ``=`` cannot hide exclusion tokens.
     text = unicodedata.normalize("NFKC", category).casefold()
     out: list[str] = []
     for ch in text:
-        if ch == "\u00ad":  # soft hyphen — join, do not delimit
+        if ch == "\u00ad":  # soft hyphen
+            if soft_hyphen == "join":
+                continue
+            out.append("-")
             continue
         cat = unicodedata.category(ch)
         if (
             ch in {"_", "\u2212"}
             or cat == "Pd"
             or cat.startswith("Z")
+            or cat.startswith("S")
             or cat in {"Cf", "Cc"}
         ):
             out.append("-")
@@ -1675,7 +1806,7 @@ def _category_is_unrelated_purchase(category: str) -> bool:
     category outside the recurring allowlist stay local so Unicode-dash /
     ZWSP variants of ``one-off`` / ``gift`` cannot slip into preview JSON.
     """
-    key = _normalize_category_token(category)
+    key = _normalize_category_token(category, soft_hyphen="join")
     if not key:
         return True
     if key in _UNRELATED_PURCHASE_CATEGORIES:
@@ -1685,13 +1816,8 @@ def _category_is_unrelated_purchase(category: str) -> bool:
     return False
 
 
-def _normalized_text_has_unrelated_signal(text: str) -> bool:
-    """True when normalized free text embeds an unrelated-purchase token.
-
-    Used for charge ``note`` fields (e.g. ``one-off birthday dinner`` on a
-    dining row) so category allowlisting alone cannot disclose one-offs.
-    """
-    key = _normalize_category_token(text)
+def _padded_has_unrelated_token(key: str) -> bool:
+    """True when a normalized key equals or embeds an unrelated-purchase token."""
     if not key:
         return False
     if key in _UNRELATED_PURCHASE_CATEGORIES:
@@ -1700,6 +1826,26 @@ def _normalized_text_has_unrelated_signal(text: str) -> bool:
     for token in _UNRELATED_PURCHASE_CATEGORIES:
         if f"-{token}-" in padded:
             return True
+    return False
+
+
+def _normalized_text_has_unrelated_signal(text: str) -> bool:
+    """True when normalized free text embeds an unrelated-purchase token.
+
+    Used for charge ``note`` fields (e.g. ``one-off birthday dinner`` on a
+    dining row) so category allowlisting alone cannot disclose one-offs.
+    Checks both soft-hyphen join (in-word discretionary hyphenation) and
+    soft-hyphen delimiter (token-boundary) forms so ``gi\\u00adft`` and
+    ``one-off\\u00adbirthday`` both stay local.
+    """
+    if _padded_has_unrelated_token(
+        _normalize_category_token(text, soft_hyphen="join")
+    ):
+        return True
+    if _padded_has_unrelated_token(
+        _normalize_category_token(text, soft_hyphen="delim")
+    ):
+        return True
     return False
 
 
