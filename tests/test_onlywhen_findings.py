@@ -127,6 +127,48 @@ def _assert_claim_or_binder_refuse(test: unittest.TestCase, exc: BaseException, 
     test.assertTrue(ok, msg=str(exc))
 
 
+def _count_prose_date_span_overlap_work(
+    text: str,
+) -> tuple[list[tuple[int, int]], int, int]:
+    """Run ``_prose_date_spans`` while counting overlap probes and span reads.
+
+    Returns ``(spans, overlap_calls, span_item_reads)``. Item reads track the
+    comparisons inside ``_prose_sorted_spans_overlap`` (bisect is O(log n) reads
+    per call; a linear ``any()`` scan is O(n) reads per call).
+    """
+    counter = {"calls": 0, "reads": 0}
+    orig = _onlywhen_findings._prose_sorted_spans_overlap
+
+    class _CountingSpans:
+        __slots__ = ("_spans",)
+
+        def __init__(self, spans: list[tuple[int, int]]) -> None:
+            self._spans = spans
+
+        def __len__(self) -> int:
+            return len(self._spans)
+
+        def __bool__(self) -> bool:
+            return bool(self._spans)
+
+        def __getitem__(self, index: int) -> tuple[int, int]:
+            counter["reads"] += 1
+            return self._spans[index]
+
+    def _counting_overlap(
+        start: int, end: int, spans: list[tuple[int, int]]
+    ) -> bool:
+        counter["calls"] += 1
+        return orig(start, end, _CountingSpans(spans))
+
+    _onlywhen_findings._prose_sorted_spans_overlap = _counting_overlap
+    try:
+        spans = _prose_date_spans(text)
+    finally:
+        _onlywhen_findings._prose_sorted_spans_overlap = orig
+    return spans, counter["calls"], counter["reads"]
+
+
 def _assert_exc_amount_free(
     test: unittest.TestCase, exc: BaseException, *forbidden_amounts: str
 ) -> None:
@@ -13134,35 +13176,49 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 )
 
     def test_p3_13_prose_date_spans_near_linear_scaling(self) -> None:
-        """P3-13: repeated ISO dates scale near-linearly (not O(n·spans))."""
+        """P3-13: repeated ISO dates use O(n log n) overlap work, not O(n²)."""
+        import math
         import time
 
-        def _time_for(repeat: int) -> float:
+        def _work_for(repeat: int) -> tuple[int, int, float]:
             text = "2026-11-03 " * repeat
-            # Warm once so import / cache noise does not dominate.
-            self.assertEqual(len(_prose_date_spans(text)), repeat)
             t0 = time.perf_counter()
-            for _ in range(12):
-                spans = _prose_date_spans(text)
-            elapsed = (time.perf_counter() - t0) / 12
+            spans, calls, reads = _count_prose_date_span_overlap_work(text)
+            elapsed = time.perf_counter() - t0
             self.assertEqual(len(spans), repeat)
-            return elapsed
+            self.assertEqual(calls, repeat)
+            return calls, reads, elapsed
 
-        t_small = _time_for(128)
-        t_large = _time_for(1024)
-        ratio = t_large / max(t_small, 1e-9)
-        # 1024/128 = 8× input; allow modest constant-factor overhead, but
-        # reject the prior ~18× super-linear regime.
+        _calls_s, reads_s, _t_s = _work_for(128)
+        _calls_l, reads_l, t_l = _work_for(1024)
+        # Deterministic gate: bisect overlap stays well below pairwise O(n²).
+        quadratic = 1024 * (1024 - 1) // 2
         self.assertLess(
-            ratio,
-            12.0,
-            f"date-span scaling too steep: t(1024)/t(128)={ratio:.2f} "
-            f"(t128={t_small:.6f}s t1024={t_large:.6f}s)",
+            reads_l,
+            quadratic // 4,
+            f"overlap reads look quadratic: reads={reads_l} "
+            f"quad/4={quadratic // 4}",
+        )
+        # 8× input; O(n log n) ratio ≈ 11, O(n²) ratio ≈ 64.
+        nlogn_ratio = (1024 * math.log2(1024)) / (128 * math.log2(128))
+        read_ratio = reads_l / max(reads_s, 1)
+        self.assertLess(
+            read_ratio,
+            nlogn_ratio * 2.0,
+            f"date-span overlap scaling too steep: reads(1024)/reads(128)="
+            f"{read_ratio:.2f} (nlogn≈{nlogn_ratio:.2f}; "
+            f"reads128={reads_s} reads1024={reads_l})",
         )
         self.assertGreater(
-            ratio,
+            read_ratio,
             4.0,
-            f"unexpectedly flat timing (timer noise?): ratio={ratio:.2f}",
+            f"unexpectedly flat overlap work: ratio={read_ratio:.2f}",
+        )
+        # Generous hang/quadratic safety net (not a tight wall-clock ratio).
+        self.assertLess(
+            t_l,
+            5.0,
+            f"n=1024 ISO date scan took {t_l:.3f}s",
         )
 
     def test_p3_14_three_digit_bound_counts_serialize(self) -> None:
@@ -13955,7 +14011,8 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
                 self.assertIsNone(ctx.exception.__context__)
 
     def test_run20_p3_13_mixed_date_scan_near_linear(self) -> None:
-        """P3-13: mixed invalid/valid dates stay near-linear (not quadratic)."""
+        """P3-13: mixed invalid/valid dates stay O(n log n), not quadratic."""
+        import math
         import time
 
         def build(n: int) -> str:
@@ -13964,26 +14021,49 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
         # Correctness: mixed invalid prefixes must not hang or drop valids.
         spans = _prose_date_spans(build(20))
         self.assertGreaterEqual(len(spans), 1)
-        # Scaling: 8× input (500→4000). Bisect extras overlap stays
-        # near-linear (ratio ~15–25); the prior O(n²) extras ``any()``
-        # scan pushed the ratio above ~30 and wall time into the
-        # multi-second regime at n=4000 under load.
+
+        # Deterministic overlap-work scaling (8× input: 500→4000). Bisect
+        # extras overlap is O(n log n); the prior O(n²) extras ``any()`` scan
+        # made span reads grow like n·(n-1)/2.
         t0 = time.perf_counter()
-        _prose_date_spans(build(500))
-        small_dt = max(time.perf_counter() - t0, 1e-6)
-        t1 = time.perf_counter()
-        _prose_date_spans(build(4000))
-        large_dt = time.perf_counter() - t1
-        self.assertLess(
-            large_dt / small_dt,
-            28.0,
-            f"date scan ratio {large_dt / small_dt:.1f} "
-            f"(small={small_dt:.3f}s large={large_dt:.3f}s)",
+        _spans_s, _calls_s, reads_s = _count_prose_date_span_overlap_work(
+            build(500)
         )
+        _t_s = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        spans_l, calls_l, reads_l = _count_prose_date_span_overlap_work(
+            build(4000)
+        )
+        t_l = time.perf_counter() - t1
+        self.assertGreaterEqual(len(spans_l), 4000)
+        self.assertGreater(calls_l, 0)
+        tokens = 8000  # n invalid peels + n valid dates at n=4000
+        quadratic = tokens * (tokens - 1) // 2
         self.assertLess(
-            large_dt,
-            2.0,
-            f"n=4000 date scan took {large_dt:.3f}s (quadratic extras regime)",
+            reads_l,
+            quadratic // 4,
+            f"mixed date overlap reads look quadratic: reads={reads_l} "
+            f"quad/4={quadratic // 4}",
+        )
+        nlogn_ratio = (4000 * math.log2(4000)) / (500 * math.log2(500))
+        read_ratio = reads_l / max(reads_s, 1)
+        self.assertLess(
+            read_ratio,
+            nlogn_ratio * 2.5,
+            f"mixed date overlap scaling too steep: reads(4000)/reads(500)="
+            f"{read_ratio:.2f} (nlogn≈{nlogn_ratio:.2f}; "
+            f"reads500={reads_s} reads4000={reads_l})",
+        )
+        self.assertGreater(
+            read_ratio,
+            4.0,
+            f"unexpectedly flat mixed-date overlap work: ratio={read_ratio:.2f}",
+        )
+        # Generous hang/quadratic safety net (not a tight wall-clock ratio).
+        self.assertLess(
+            t_l,
+            5.0,
+            f"n=4000 mixed date scan took {t_l:.3f}s",
         )
 
 
