@@ -13825,6 +13825,45 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
             with self.subTest(refuse=alias):
                 self._refuse_unt(alias)
 
+    def test_run20_p2_space_separated_thin_refund_status_refuse_unt(self) -> None:
+        """P2: space-separated thin refund/status claims refuse on both builders.
+
+        Colon peels already catch ``Acme: refunded``. No-delimiter forms
+        (``Acme refunded`` / ``Blue Bottle refunded`` / leading
+        ``got refunded Acme``) must also refuse through uncertain-match and
+        November builders while benign merchants stay intact.
+        """
+        for alias in (
+            "Acme refunded",
+            "Acme approved",
+            "Acme failed",
+            "Acme declined",
+            "Acme refunding",
+            "Acme got refunded",
+            "Acme just approved",
+            "Acme was refunded",
+            "Acme has been refunded",
+            "Acme already declined",
+            "Blue Bottle refunded",
+            "Blue Bottle got refunded",
+            "refunded Acme",
+            "got refunded Acme",
+            "just approved Blue Bottle",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_unt(alias)
+        for alias in (
+            "Audi A4",
+            "Eurostar 24",
+            "All Star Billing",
+            "Total Wine 24",
+            "Save Mart",
+            "Save-A-Lot",
+            "Savers",
+        ):
+            with self.subTest(accept=alias):
+                self._accept_unt(alias)
+
     def test_run20_p2_multiplier_count_binder_refuse_unt(self) -> None:
         """P2-2: multiplier-bound counts refuse like plain ``99 charges``."""
         for alias in (

@@ -11049,7 +11049,8 @@ _ALIAS_FINANCIAL_SENTENCE_OBJECTS: frozenset[str] = frozenset(
     }
 )
 # Light fillers that may thinly qualify a bare refund/status claim
-# (``got refunded`` / ``just approved``) without introducing a full clause.
+# (``got refunded`` / ``just approved`` / ``has been refunded``) without
+# introducing a full clause.
 _ALIAS_FINANCIAL_STATUS_FILLERS: frozenset[str] = frozenset(
     {
         "got",
@@ -11064,6 +11065,10 @@ _ALIAS_FINANCIAL_STATUS_FILLERS: frozenset[str] = frozenset(
         "been",
         "be",
         "being",
+        "has",
+        "have",
+        "had",
+        "having",
         "just",
         "already",
         "fully",
@@ -11100,6 +11105,78 @@ def _alias_token_is_strong_financial_status(token: str) -> bool:
         _alias_token_matches_financial_stem(token, stem)
         for stem in _ALIAS_FINANCIAL_STRONG_STEMS
     )
+
+
+def _alias_tokens_are_thin_financial_status(tokens: Sequence[str]) -> bool:
+    """True when *tokens* are only fillers/subjects + strong status verbs.
+
+    Matches ``refunded`` / ``got refunded`` / ``just approved`` /
+    ``has been declined`` / ``was refunding``. Named financial objects
+    (``charges`` / ``payment``) are not thin — those fuller clauses stay
+    on the object/subject paths. Ordinary merchant tokens (``Acme`` /
+    ``Blue`` / ``Bottle`` / ``Billing``) fail closed so space-separated
+    peels never treat a merchant stem as a status claim.
+    """
+    if not tokens:
+        return False
+    # Thin claims are filler/subject + status verbs only. Spans that still
+    # name a financial object (``successful charges``) are not thin and
+    # must not refuse ``Acme: 3 successful charges`` via a trailing peel.
+    if any(token in _ALIAS_FINANCIAL_SENTENCE_OBJECTS for token in tokens):
+        return False
+    non_filler = [
+        token
+        for token in tokens
+        if token not in _ALIAS_FINANCIAL_STATUS_FILLERS
+        and token not in _ALIAS_FINANCIAL_STATUS_SUBJECTS
+    ]
+    return bool(non_filler) and all(
+        _alias_token_is_strong_financial_status(token) for token in non_filler
+    )
+
+
+def _alias_token_is_merchant_content(token: str) -> bool:
+    """True when *token* is content that can anchor a merchant stem peel."""
+    return (
+        token not in _ALIAS_FINANCIAL_STATUS_FILLERS
+        and token not in _ALIAS_FINANCIAL_STATUS_SUBJECTS
+    )
+
+
+def _alias_has_space_separated_thin_status_claim(text: str) -> bool:
+    """True when a merchant stem is flanked by a thin refund/status claim.
+
+    Colon / dash / paren peels already catch ``Acme: refunded``. This closes
+    the no-delimiter gap: ``Acme refunded``, ``Acme got refunded``,
+    ``Acme just approved``, ``Blue Bottle refunded``, ``refunded Acme``, and
+    ``got refunded Blue Bottle`` refuse. Benign merchants (``Audi A4`` /
+    ``All Star Billing`` / ``Save Mart``) stay intact because they never
+    expose a trailing or leading thin-status token span.
+    """
+    tokens = [word for word, _s, _e in _prose_letter_tokens(text)]
+    if len(tokens) < 2:
+        return False
+    # Trailing thin status after a merchant stem.
+    for split in range(1, len(tokens)):
+        prefix = tokens[:split]
+        suffix = tokens[split:]
+        if (
+            _alias_tokens_are_thin_financial_status(suffix)
+            and not _alias_tokens_are_thin_financial_status(prefix)
+            and any(_alias_token_is_merchant_content(token) for token in prefix)
+        ):
+            return True
+    # Leading thin status before a merchant stem.
+    for split in range(1, len(tokens)):
+        prefix = tokens[:split]
+        suffix = tokens[split:]
+        if (
+            _alias_tokens_are_thin_financial_status(prefix)
+            and not _alias_tokens_are_thin_financial_status(suffix)
+            and any(_alias_token_is_merchant_content(token) for token in suffix)
+        ):
+            return True
+    return False
 
 
 def _alias_clause_is_financial_sentence(rest: str) -> bool:
@@ -11161,16 +11238,7 @@ def _alias_clause_is_financial_sentence(rest: str) -> bool:
         # ``approved`` / ``failed`` / ``declined`` / ``refunding``. Every
         # non-filler token must itself be a strong status verb so ordinary
         # multi-word merchants never match.
-        non_filler = [
-            token
-            for token in tokens
-            if token not in _ALIAS_FINANCIAL_STATUS_FILLERS
-            and token not in _ALIAS_FINANCIAL_STATUS_SUBJECTS
-            and token not in _ALIAS_FINANCIAL_SENTENCE_OBJECTS
-        ]
-        if non_filler and all(
-            _alias_token_is_strong_financial_status(token) for token in non_filler
-        ):
+        if _alias_tokens_are_thin_financial_status(tokens):
             return True
     return False
 
@@ -11282,14 +11350,19 @@ def _alias_has_disallowed_sentence_boundary(text: str) -> bool:
     (``J.Crew``, ``U.S. Bank``) stay intact. Separator-introduced financial
     sentences (``Acme: All…`` / ``Acme - All…`` / ``Acme / all…`` /
     ``Acme ; all…`` / ``Acme | all…``), space-separated whole-alias
-    financial clauses (``Acme refunded all charges``), and bracketed
-    financial clauses also refuse. Domains, ``www.`` / ``mail.`` host
-    labels, and honorifics stay intact.
+    financial clauses (``Acme refunded all charges``), space-separated
+    thin refund/status claims (``Acme refunded`` / ``Blue Bottle
+    refunded`` / ``got refunded Acme``), and bracketed financial clauses
+    also refuse. Domains, ``www.`` / ``mail.`` host labels, and honorifics
+    stay intact.
     """
     if _ALIAS_BANG_Q_BOUNDARY_RE.search(text) is not None:
         return True
     # Whole-alias financial claim sentences (no separator required).
     if _alias_clause_is_financial_sentence(text):
+        return True
+    # No-delimiter thin refund/status claims flanking a merchant stem.
+    if _alias_has_space_separated_thin_status_claim(text):
         return True
     if _alias_has_disallowed_colon_clause(text):
         return True
