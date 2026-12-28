@@ -3000,23 +3000,40 @@ class OnlyWhenActivityAstraRun22Tests(_OnlyWhenActivityWorkspace):
         ``hash_source`` / ``sha256_file`` still accept the same bytes, so
         ``seal_is_approved`` alone must not reclassify this as a caller
         proposal mismatch (Astra run22 P2-3 hardlink residual).
+
+        Plant the hardlink alias *outside* ``contract.source.roots`` so
+        ``source_hash`` is unchanged and approval-at-``now_unix=0`` stays
+        ``valid``. An alias under the seal's parent would change the hash,
+        make approval ``unusable``, and let pre-fix code reconcile for the
+        wrong reason.
         """
+        from runspecimen.onlywhen_activity import (
+            _APPROVAL_VALID,
+            _approval_status,
+        )
+
         self._through_promote()
         seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
-        alias = seal_path.parent / "proposal-seal.v1.hardlink-alias.json"
+        # Sibling temp dir outside the workspace (and source.roots) so the
+        # extra nlink does not change approval source_hash. Same parent FS
+        # as ``self.ws`` keeps ``os.link`` viable.
+        alias_tmp = tempfile.TemporaryDirectory(dir=str(self.ws.parent))
+        self.addCleanup(alias_tmp.cleanup)
+        alias = Path(alias_tmp.name) / "proposal-seal.v1.hardlink-alias.json"
         try:
             os.link(seal_path, alias)
         except OSError as exc:
             self.skipTest(f"hardlink not supported: {exc}")
-        self.addCleanup(lambda: alias.unlink(missing_ok=True))
         self.assertGreater(seal_path.stat().st_nlink, 1)
         self.assertEqual(seal_path.read_bytes(), alias.read_bytes())
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        self.assertEqual(
+            _approval_status(self.ws, contract, self.binding, now_unix=0),
+            _APPROVAL_VALID,
+        )
         for view in (self._derive(), self._verify()):
             self.assertTrue(view.needs_reconciliation)
-            self.assertIn(
-                view.state,
-                {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
-            )
+            self.assertEqual(view.state, ACTIVITY_STATE_OUTCOME_UNKNOWN)
             self.assertFalse(activity_state_is_verified(view))
 
     # -- P2-4 -----------------------------------------------------------------
