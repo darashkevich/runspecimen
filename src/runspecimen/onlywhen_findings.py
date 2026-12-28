@@ -4423,15 +4423,23 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
 # Verb identity is not consulted — adjacent synonyms cannot bypass by
 # swapping the change lemma.
 # Directional glue before the second operand: spaced ``up to`` / ``down to``,
-# glued ``upto`` / ``downto``, bare ``to``, and ``by`` (``from 12 by 18``).
-# ``\s*`` (not ``\s+``) around ``from`` and the direction preposition so
-# glued operands on either side still match (``from12to18`` /
+# glued ``upto`` / ``downto``, bare ``to``, ``by`` (``from 12 by 18``), and
+# dash-range connectors (ASCII ``-``, hyphen ``‐``, non-breaking ``‑``,
+# figure ``‒``, en ``–``, em ``—``, Unicode minus ``−``) with optional
+# spaces (``from 12-18`` / ``from 12 – 18`` / ``from 12—18``). NFKC may
+# map non-breaking hyphen to ``‐``, so both forms stay listed. ``\s*``
+# (not ``\s+``) around ``from`` and the direction preposition so glued
+# operands on either side still match (``from12to18`` / ``from12-18`` /
 # ``from 12upto18`` / ``from 12 to18`` / ``from12 to 18``). Word-boundary
 # safety plus the required second operand keep lone brands
 # (``From12 Coffee`` / ``Upto18 Fitness``) from matching.
+# Dash connectors between from/to amount endpoints (incl. NFKC hyphen ``‐``).
+_MERCHANT_FROM_TO_AMOUNT_DASH_CLASS = r"[-‐‑‒–—−]"
 _MERCHANT_FROM_TO_AMOUNT_RE = re.compile(
     r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s*"
-    r"(\d+(?:[.,]\d+)*)\s*(?:(?:(?:up|down)\s*)?to|by)\s*(\d+(?:[.,]\d+)*)"
+    r"(\d+(?:[.,]\d+)*)\s*(?:(?:(?:up|down)\s*)?to|by|"
+    + _MERCHANT_FROM_TO_AMOUNT_DASH_CLASS
+    + r")\s*(\d+(?:[.,]\d+)*)"
 )
 # Reverse operand order: ``to <num> from <num>`` (``increased to 18 from 12``).
 # Same ``\s*`` symmetry so glued reverse forms (``to18 from 12`` /
@@ -4742,20 +4750,23 @@ def _merchant_span_has_price_change_surface(span: str) -> bool:
     """True when *span* embeds a merchant price/amount from/to change claim.
 
     Structural rule: any ``[A-Za-z]*from <num> to <num>`` /
-    ``from <num> up to <num>`` / ``[A-Za-z]*to <num> from <num>`` surface
-    (spaced ``slid from 18 to 12`` / ``increased to 18 from 12`` /
-    ``from 12 up to 18`` or glued ``wentfrom 12 to 18``) is an unsupported
+    ``from <num> up to <num>`` / ``from <num>-<num>`` (ASCII / Unicode
+    dash) / ``[A-Za-z]*to <num> from <num>`` surface (spaced
+    ``slid from 18 to 12`` / ``increased to 18 from 12`` /
+    ``from 12 up to 18`` / ``from 12-18`` / ``from 12–18`` or glued
+    ``wentfrom 12 to 18`` / ``from12-18``) is an unsupported
     range/price-change claim. Calendar-date digit runs are excluded so
     benign date ranges do not qualify. Hours/schedule context introduced
     by schedule heads (``open from 9 to 5`` / ``hours from 9 to 5``) or a
     clock marker on the range itself (``9am to 5pm``) stays blankable —
     but only when the schedule helper validates the **entire** span (a
     leading ``hours from 9 to 5`` does not short-circuit a trailing
-    ``from 12 to 18`` / ``$99``). The am/pm clock-pair short-circuit below
-    likewise requires **every** matched from/to pair to be a clock range,
-    so one clean ``9am to 5pm`` never skips a sibling amount range. A
-    clock elsewhere (``Fare increased to 18 from 12 at 5pm``) does not
-    exempt the price change. ``Hourly rate … per hour`` does not.
+    ``from 12 to 18`` / ``from 12-18`` / ``$99``). The am/pm clock-pair
+    short-circuit below likewise requires **every** matched from/to pair
+    to be a clock range, so one clean ``9am to 5pm`` never skips a sibling
+    amount range (``9am to 5pm from 12-18``). A clock elsewhere
+    (``Fare increased to 18 from 12 at 5pm``) does not exempt the price
+    change. ``Hourly rate … per hour`` does not.
     """
     if _merchant_span_is_hours_schedule_from_to(span):
         return False

@@ -13872,6 +13872,61 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
 
+    def test_p3_hyphen_en_dash_from_to_ranges_refused(self) -> None:
+        """Cursor QA P3: dash-separated from/to amounts refuse like ``to``.
+
+        ASCII hyphen, en/em dashes, Unicode minus, figure dash, and
+        non-breaking / NFKC hyphen after ``from`` must surface as
+        price-change claims. No existing test accepts bare
+        ``hours from 9-5`` as a whole-span schedule, so dash forms stay
+        fail-closed (including trailing second ranges).
+        """
+        for alias in (
+            # Seven primary repros.
+            "9am to 5pm from 12-18",
+            "9am to 5pm from 12–18",
+            "hours from 9-5 from 12-18",
+            "hours from 9–5 from 12–18",
+            "increased from 12-18",
+            "price from 12-18",
+            "fare from 12-18",
+            # Spaced / Unicode dash variants (with and without spaces).
+            "from 12 - 18",
+            "from 12-18",
+            "from 12–18",
+            "from 12 – 18",
+            "from 12—18",
+            "from 12 — 18",
+            "from 12−18",
+            "from 12 − 18",
+            "from 12‒18",
+            "from 12 ‒ 18",
+            "from 12‑18",
+            "from 12 ‑ 18",
+            "from 12‐18",
+            "from 12 ‐ 18",
+            # Glued / prefixed price-change shapes.
+            "from12-18",
+            "wentfrom 12-18",
+            "increasedfrom 12–18",
+            # Second-range / trailing-digit bypass attempts stay refused.
+            "hours from 9 to 5 from 12-18",
+            "hours from 9 to 5 from 12–18",
+            "opening hours from 9 to 5 from 12—18",
+            "9am to 5pm from 12 − 18",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        # Word-``to`` whole-span schedules remain accepted.
+        for ok_alias in (
+            "hours from 9 to 5",
+            "opening hours from 9 to 5",
+            "open from 9 to 5",
+            "9am to 5pm",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
     def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
         """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""
         for alias in (
