@@ -13122,6 +13122,301 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 self._refuse_alias(alias)
 
 
+class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
+    """Structural closeouts for remaining P2-1/3/5/10 and P3-4 on PR #130."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.csv_text = NOVEMBER.read_text(encoding="utf-8")
+        self.north = EvidenceCitation(
+            row_id="charge-2",
+            amount=Decimal("18.00"),
+            currency="EUR",
+            merchant_alias="Northline Transit",
+            date="2026-11-14",
+            source_relpath=self.source,
+        )
+        self.stream = EvidenceCitation(
+            row_id="charge-3",
+            amount=Decimal("9.00"),
+            currency="EUR",
+            merchant_alias="Streamlight Media",
+            date="2026-11-22",
+            source_relpath=self.source,
+        )
+
+    def _refuse_alias(self, alias: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "merchant alias" in msg
+            or "money surface" in msg
+            or "sentence" in msg
+            or "claim text" in msg
+            or "transaction date" in msg,
+            msg=str(ctx.exception),
+        )
+
+    def _accept_alias(self, alias: str) -> None:
+        cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias=alias,
+            date="2026-11-03",
+            source_relpath=self.source,
+        )
+        self.assertEqual(cite.merchant_alias, alias)
+
+    def _three_cites(
+        self, alias: str, *, amount: Decimal = Decimal("12.00")
+    ) -> tuple[EvidenceCitation, ...]:
+        return (
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=amount,
+                currency="EUR",
+                merchant_alias=alias,
+                date="2026-11-03",
+                source_relpath=self.source,
+            ),
+            self.north,
+            self.stream,
+        )
+
+    def _monthly(
+        self,
+        cites: tuple[EvidenceCitation, ...],
+        *,
+        summary: Optional[str] = None,
+    ) -> Finding:
+        total = sum((c.amount for c in cites), Decimal("0.00"))
+        steps = tuple(
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for cite in cites
+        ) + (
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label(cites),
+                amount=total,
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in cites),
+            ),
+        )
+        return make_finding(
+            finding_id="finding-structural-closeout",
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_OBSERVED,
+            title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            summary=summary
+            or render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, cites),
+            currency="EUR",
+            amount=total,
+            evidence=cites,
+            calculation=CalculationTrace(
+                expression=render_finding_expression(cites, amount=total),
+                result_amount=total,
+                result_currency="EUR",
+                steps=steps,
+            ),
+            labels=(LABEL_OBSERVATION,),
+        )
+
+    def test_p2_1_structural_iso_billing_label_bridges_refused(self) -> None:
+        """P2-1: any alphabetic ISO↔digit billing bridge refuses (not a synonym list)."""
+        for alias in (
+            "Acme: USD tax999",
+            "Acme: USDtax999",
+            "Acme: USD tip999",
+            "Acme: USDtip999",
+            "Acme: USD vat999",
+            "Acme: USD gst999",
+            "Acme: USD hst999",
+            "Acme: USD duty999",
+            "Acme: USD levy999",
+            "Acme: USD toll999",
+            "Acme: USD fine999",
+            "Acme: USD rent999",
+            "Acme: USD fare999",
+            "Acme: USD rate999",
+            "Acme: USD cost999",
+            "Acme: USD bill999",
+            "Acme: USD paid999",
+            "Acme: USD net999",
+            "Acme: USD bal999",
+            "Acme: USD amt999",
+            "Acme: USD sum999",
+            "Acme: USD tot999",
+            "Acme: USD fee999",
+            "Acme: USD price999",
+            "Acme: USD spend999",
+            "Acme: USD total999",
+            "Acme: USD charge999",
+            "Acme: USD credit999",
+            "Acme: USD debit999",
+            "Acme: USD refund999",
+            "Acme: USD bonus999",
+            "Acme: USD rebate999",
+            "Acme: USD margin999",
+            "Acme: USD markup999",
+            "Acme: USD surcharge999",
+            "Acme: 999 tax USD",
+            "Acme: 999tipUSD",
+            "Acme: 999 vat USD",
+            "Acme: 999levyUSD",
+            # Unseen adjacent variants (not in the seed synonym list).
+            "Acme: USD royalty999",
+            "Acme: USDexcise999",
+            "Acme: 999 withhold USD",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for ok_alias in (
+            "USD Cafe",
+            "EUR Shop",
+            "Acme: USD Cafe 12",
+            "Acme: EUR Shop 24",
+            "12 Cadence",
+            "Coiffeur 24",
+            "9 Audible",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
+    def test_p2_3_structural_alpha_glue_before_count_noun_refused(self) -> None:
+        """P2-3: any alphabetic glue before digits+count-noun refuses."""
+        for alias in (
+            "Acme: YouIncurred99 monthly charges",
+            "Acme: You totaled99 charges",
+            "Acme: You reported99 charges",
+            # Unseen adjacent verbs / camel glues.
+            "Acme: YouLogged99 weekly charges",
+            "Acme: You counted99 charges",
+            "Acme: You booked99 annual charges",
+            "Acme: accrued99 extra charges",
+            "Acme: tabulated99 recurring charges",
+        ):
+            with self.subTest(refuse=alias):
+                cites = self._three_cites(alias)
+                summary = render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(cites, summary=summary)
+                self.assertIn("count", str(ctx.exception).lower())
+        for ok_alias in (
+            "Acme: 3 charges",
+            "3M",
+            "7-Eleven",
+            "Office 365 Services",
+            "Microsoft 365 Services",
+            "Office365 Services",
+        ):
+            with self.subTest(accept=ok_alias):
+                cites_ok = self._three_cites(ok_alias)
+                self._monthly(
+                    cites_ok,
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites_ok
+                    ),
+                )
+
+    def test_p2_5_structural_total_movement_and_camel_total_refused(self) -> None:
+        """P2-5: camel *Total heads + any movement/state verb after total refuse."""
+        for alias in (
+            "Acme: November total soared to 99 today",
+            "Acme: November total plummeted to 99 today",
+            "Acme: November total settled at 99 today",
+            "Acme: NovemberTotal climbed to 99 today",
+            "Acme: MonthlyTotal rose to 99 today",
+            "Acme: SpendTotal fell to 99 today",
+            # Unseen movement / state verbs (not in prior verb lists).
+            "Acme: November total ballooned to 99 today",
+            "Acme: November total cratered to 99 today",
+            "Acme: November total hovered near 99 today",
+            "Acme: November total landed at 99 today",
+            "Acme: NovemberTotal vaulted past 99 today",
+            "Acme: November total rocketed to 99 today",
+        ):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._monthly(self._three_cites(alias))
+                msg = str(ctx.exception).lower()
+                self.assertTrue(
+                    "residual" in msg
+                    or "equation" in msg
+                    or "money" in msg
+                    or "adjacent" in msg,
+                    msg=str(ctx.exception),
+                )
+        for ok_alias in ("Total Foods", "Sum Ltd", "Acme Cafe"):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
+    def test_p2_10_structural_from_to_amount_ranges_refused(self) -> None:
+        """P2-10: any *from <num> to <num> refuses; hours/schedule stays accepted."""
+        for alias in (
+            "Acme: Price slid from 18 to 12",
+            "Acme: wentfrom 12 to 18",
+            "Acme: increasedfrom 12 to 18",
+            # Unseen glued / synonym variants.
+            "Acme: Price tumbled from 18 to 12",
+            "Acme: driftedfrom 12 to 18",
+            "Acme: adjustedfrom 12 to 18",
+            "Acme: migrated from 12 to 18",
+            "Acme: from 12 to 18",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._monthly(self._three_cites(alias))
+        for ok_alias in (
+            "Acme: hours from 9 to 5",
+            "Acme: open from 10 to 18",
+            "Acme: open from 9 to 5",
+            "Acme: 9am to 5pm",
+            "Acme: hours 9 to 5",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
+    def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
+        """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""
+        for alias in (
+            "Acme: 999 Cadence (F.E)",
+            "Acme: 999 Cadence (F_E)",
+            "Acme: 999 Cadence (F|E)",
+            "Acme: 999 Cadence (F\\E)",
+            # Unseen adjacent separators / pads.
+            "Acme: 999 Cadence (F.E.)",
+            "Acme: 999 Cadence (F__E)",
+            "Acme: 999 Cadence (F||E)",
+            "Acme: 999 Cadence (F\\\\E)",
+            "Acme: 999 Cadence (F/E)",
+            "Acme: 999 Cadence (F-E)",
+            "Acme: 999 Cadence (F E)",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for ok_alias in ("A/B", "R/D", "AT/T", "12 Cadence"):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)

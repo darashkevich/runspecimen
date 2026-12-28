@@ -459,7 +459,10 @@ _ALIAS_CURRENCY_LETTER_PREFIX_ISO_RE = re.compile(
 # Optional label/preposition between a digit amount and an ISO code.
 # Covers ``999 in USD``, ``999 of EUR``, ``999 (currency USD)``, ``999 using USD``,
 # money-noun bridges (``999 due in USD`` / ``USD fee 999``), and composed
-# runs (``999 denominated in USD`` / ``999 in USDMonthly``).
+# runs (``999 denominated in USD`` / ``999 in USDMonthly``). Broader
+# ISO↔digit alphabetic bridges (``USD tax999`` / ``999 tip USD``) are
+# handled by the structural linear scanner below — not by widening this
+# alternation into open ``[A-Za-z]+`` (which backtracks catastrophically).
 _ALIAS_CURRENCY_AMOUNT_PREP_ALT = (
     r"(?:in|of|as|using|with|via|for|currency|currencies|code|codes|"
     r"iso|denomination|denominated|priced|quoted|"
@@ -499,6 +502,36 @@ _ALIAS_CURRENCY_CODE_AMOUNT_RE = re.compile(
     rf")",
     re.IGNORECASE,
 )
+# Venue / retail nouns that may sit between an ISO code and a trailing store
+# number without forming a money surface (``USD Cafe 12`` / ``EUR Shop 24``).
+# Fail-closed: any other alphabetic bridge (tax/tip/vat/fee/…) refuses.
+_ALIAS_ISO_DIGIT_BRIDGE_MERCHANT_NOUNS: frozenset[str] = frozenset(
+    _ALIAS_EURO_MERCHANT_NOUNS
+    | {
+        "pub",
+        "restaurant",
+        "bistro",
+        "diner",
+        "deli",
+        "kitchen",
+        "gallery",
+        "studio",
+        "pharmacy",
+        "clinic",
+        "salon",
+        "spa",
+        "gym",
+        "fitness",
+        "alps",
+        "plaza",
+        "mall",
+        "boutique",
+        "atelier",
+    }
+)
+# Cap alphabetic bridge tokens / length for the linear ISO↔digit scanner.
+_ALIAS_ISO_DIGIT_BRIDGE_MAX_TOKENS = 4
+_ALIAS_ISO_DIGIT_BRIDGE_MAX_TOKEN_LEN = 24
 # Digit↔symbol with the same bounded sep (covers ``12-€``, ``€-12``, ``£/12``).
 _ALIAS_CURRENCY_SYMBOL_CLASS = r"€$£¥₹₩"
 _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
@@ -4038,98 +4071,65 @@ def _merchant_span_has_payment_amount_surface(span: str) -> bool:
     return False
 
 
-# Change / movement verbs that head unsupported from/to amount claims
-# (``Price increased from 12 to 18`` / ``went from 12 to 18`` /
-# ``jumped from 12 to 18``). ``price`` itself is optional.
-_MERCHANT_PRICE_CHANGE_VERBS: frozenset[str] = frozenset(
+# Structural from→to amount range: bare ``from <num> to <num>`` or any
+# alphabetic glue into ``from`` (``wentfrom 12 to 18`` / ``increasedfrom
+# 12 to 18`` / ``slid from 18 to 12``). Verb identity is not consulted —
+# adjacent synonyms cannot bypass by swapping the change lemma.
+_MERCHANT_FROM_TO_AMOUNT_RE = re.compile(
+    r"(?i)(?:^|(?<![A-Za-z0-9]))(?:[A-Za-z]*from)\s+"
+    r"(\d+(?:[.,]\d+)*)\s+to\s+(\d+(?:[.,]\d+)*)"
+)
+# Hours / schedule / clock context that keeps benign ranges blankable
+# (``open from 9 to 5`` / ``hours from 9 to 5`` / ``9am to 5pm``).
+_MERCHANT_HOURS_SCHEDULE_TOKENS: frozenset[str] = frozenset(
     {
-        "increase",
-        "increases",
-        "increased",
-        "increasing",
-        "decrease",
-        "decreases",
-        "decreased",
-        "decreasing",
-        "drop",
-        "drops",
-        "dropped",
-        "dropping",
-        "reduce",
-        "reduces",
-        "reduced",
-        "reducing",
-        "raise",
-        "raises",
-        "raised",
-        "raising",
-        "lower",
-        "lowers",
-        "lowered",
-        "lowering",
-        "fall",
-        "falls",
-        "fell",
-        "fallen",
-        "falling",
-        "rise",
-        "rises",
-        "rose",
-        "risen",
-        "rising",
-        "cut",
-        "cuts",
-        "cutting",
-        "change",
-        "changes",
-        "changed",
-        "changing",
-        "go",
-        "goes",
-        "went",
-        "going",
-        "gone",
-        "move",
-        "moves",
-        "moved",
-        "moving",
-        "shift",
-        "shifts",
-        "shifted",
-        "shifting",
-        "jump",
-        "jumps",
-        "jumped",
-        "jumping",
-        "climb",
-        "climbs",
-        "climbed",
-        "climbing",
-        "grow",
-        "grows",
-        "grew",
-        "grown",
-        "growing",
-        "up",
-        "down",
+        "hour",
+        "hours",
+        "open",
+        "opens",
+        "opened",
+        "opening",
+        "close",
+        "closes",
+        "closed",
+        "closing",
+        "schedule",
+        "schedules",
+        "scheduled",
+        "am",
+        "pm",
+        "a.m",
+        "p.m",
+        "o'clock",
+        "oclock",
     }
 )
+_MERCHANT_HOURS_CLOCK_RE = re.compile(
+    r"(?i)\b\d{1,2}\s*(?:[:.]\s*\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b"
+)
+
+
+def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
+    """True when a from/to numeric range is clearly hours/schedule context."""
+    if _MERCHANT_HOURS_CLOCK_RE.search(span):
+        return True
+    tokens = [word for word, _s, _e in _prose_letter_tokens(span)]
+    return any(token in _MERCHANT_HOURS_SCHEDULE_TOKENS for token in tokens)
 
 
 def _merchant_span_has_price_change_surface(span: str) -> bool:
     """True when *span* embeds a merchant price/amount from/to change claim.
 
-    Covers ``Price increased from 12 to 18``, ``Price went from 12 to 18``,
-    and verb-only ``increased from 12 to 18`` / ``went from 12 to 18`` so
-    both operands stay visible to the same-merchant from/to gate instead of
-    being blanked as merchant-name digits. Calendar-date digit runs are
-    excluded so benign date ranges do not qualify; hours-only
-    ``from 9 to 5`` without a change verb also stays blankable.
+    Structural rule: any ``[A-Za-z]*from <num> to <num>`` surface (spaced
+    ``slid from 18 to 12`` or glued ``wentfrom 12 to 18`` /
+    ``increasedfrom 12 to 18``) is an unsupported range/price-change claim.
+    Calendar-date digit runs are excluded so benign date ranges do not
+    qualify. Hours/schedule context (``open from 9 to 5`` /
+    ``hours from 9 to 5`` / ``9am to 5pm``) stays blankable.
     """
-    tokens = [word for word, _s, _e in _prose_letter_tokens(span)]
-    if "from" not in tokens or "to" not in tokens:
+    if _merchant_span_is_hours_schedule_from_to(span):
         return False
-    if not any(token in _MERCHANT_PRICE_CHANGE_VERBS for token in tokens):
+    if _MERCHANT_FROM_TO_AMOUNT_RE.search(span) is None:
         return False
     date_spans = _prose_date_spans(span)
     digit_matches = [
@@ -4463,24 +4463,46 @@ _COUNT_PHRASE_LEFT_LIGHT_WORDS: frozenset[str] = frozenset(
 )
 
 
-def _count_glued_left_light_word(text: str, digit_start: int) -> Optional[str]:
-    """Return a count-phrase light word glued immediately before *digit_start*.
+def _count_glued_left_is_benign_merchant_prefix(raw: str) -> bool:
+    """True for single-token Titlecase/ALLCAPS brand glues (``Office365``).
 
-    Closes ``incurred99`` / ``had99`` / ``billed99`` so the digit still binds
-    as a count head. Ordinary alnum merchant glues (``Office365``) return
-    ``None`` because the left word is not a light/count-cue verb.
+    Camel-glued claim verbs (``YouIncurred99``) split into multiple parts and
+    stay as count cues; lowercase glues (``totaled99`` / ``reported99``) are
+    never benign. Digit-leading merchants (``3M`` / ``7-Eleven``) never reach
+    this helper.
+    """
+    if not raw or not raw.isalpha():
+        return False
+    parts = _split_camel_case_word(raw)
+    if len(parts) != 1:
+        return False
+    if raw.isupper():
+        return True
+    return raw[0].isupper() and (len(raw) == 1 or raw[1:].islower())
+
+
+def _count_glued_left_light_word(text: str, digit_start: int) -> Optional[str]:
+    """Return an alphabetic prefix glued immediately before *digit_start*.
+
+    Structural count-cue rule: any ``[A-Za-z]+\\d+`` run that sits before a
+    count noun (see ``_bound_count_noun_after``) binds as a glued count claim
+    — ``incurred99`` / ``totaled99`` / ``reported99`` / ``YouIncurred99`` —
+    without relying on a closed verb allowlist. Benign merchant/product
+    glues (``Office365 Services``) and spaced product versions
+    (``Office 365 Services``) stay unbound; digit-leading merchants
+    (``3M`` / ``7-Eleven``) never hit this glue path.
     """
     if digit_start <= 0 or not text[digit_start - 1].isalpha():
         return None
     j = digit_start
     while j > 0 and text[j - 1].isalpha():
         j -= 1
-    word = text[j:digit_start].casefold()
-    if word not in _COUNT_PHRASE_LEFT_LIGHT_WORDS:
-        return None
     if j > 0 and text[j - 1].isalnum():
         return None
-    return word
+    raw = text[j:digit_start]
+    if _count_glued_left_is_benign_merchant_prefix(raw):
+        return None
+    return raw.casefold()
 
 
 def _count_digit_left_is_phrase_head(text: str, start: int) -> bool:
@@ -4518,10 +4540,12 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
     (``99 (monthly) charges`` / ``99[monthly] charges`` /
     ``99 - monthly - charges`` / ``99 (monthly) / recurring charges`` /
     ``99{monthly} charges`` / ``(99) charges``). Also binds glued
-    ``99charges`` when the letter tail is exactly a count noun, and glued
-    count-cue verbs (``incurred99 monthly charges`` / ``had99 charges``).
-    Any ordinary alphabetic / hyphenated word may intervene (not an
-    adjective allowlist). Walks until a count noun or phrase break;
+    ``99charges`` when the letter tail is exactly a count noun, and any
+    alphabetic glue before digits (``incurred99`` / ``totaled99`` /
+    ``YouIncurred99 monthly charges``) unless the glue is a benign
+    Titlecase/ALLCAPS brand (``Office365 Services``). Any ordinary
+    alphabetic / hyphenated word may intervene (not an adjective
+    allowlist). Walks until a count noun or phrase break;
     ``_COUNT_NOUN_MODIFIER_MAX`` is only a scan-cost cap. Only whitespace /
     bracket groups / light separators may separate phrase words, so
     digit-bearing merchants (``3M``, ``7-Eleven``, ``Coiffeur 24``) and
@@ -4537,7 +4561,8 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
             run_start = end - 1
             while run_start > 0 and text[run_start - 1].isdigit():
                 run_start -= 1
-            # Ordinary alnum glues stay unbound; count-cue verbs bind.
+            # Benign brand glues (``Office365``) stay unbound; any other
+            # alphabetic glue before digits binds as a count cue.
             if (
                 run_start > 0
                 and text[run_start - 1].isalpha()
@@ -4558,8 +4583,9 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
     run_start = end
     if end > 0 and text[end - 1].isdigit():
         # Walk back through the digit run; letter immediately before means
-        # the run is glued inside an alphanumeric merchant token unless the
-        # left word is a count-cue / light verb (``incurred99``).
+        # the run is glued inside an alphanumeric token. Structural count
+        # cues (any non-brand alphabetic glue) still bind (``incurred99`` /
+        # ``totaled99``); benign brands (``Office365``) stay unbound.
         run_start = end - 1
         while run_start > 0 and text[run_start - 1].isdigit():
             run_start -= 1
@@ -4799,61 +4825,116 @@ def _is_soft_intervening_adverb(word: str) -> bool:
     return len(word) >= 4 and word.endswith("ly")
 
 
-def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> bool:
-    """True when a residual digit sits after ``total/sum … <verb>``.
+# Light prepositions that close a short-total movement/state claim after a
+# total head (``total soared to 99`` / ``total settled at 99`` /
+# ``total grew above 99`` / ``total fell by 99``). Not a verb list — any
+# alphabetic word(s) before these preps still bind.
+_RESIDUAL_TOTAL_CLAIM_PREPS: frozenset[str] = frozenset(
+    {
+        "to",
+        "at",
+        "by",
+        "above",
+        "below",
+        "over",
+        "under",
+        "near",
+        "around",
+        "past",
+    }
+)
+# Suffixes that mark camel-glued / compounded total heads after casefolding
+# (``novembertotal`` / ``monthlytotal`` / ``spendtotal`` / ``novembertotals``).
+_RESIDUAL_TOTAL_HEAD_SUFFIXES: tuple[str, ...] = (
+    "totals",
+    "total",
+    "amounts",
+    "amount",
+    "sums",
+    "sum",
+)
 
-    Closes false short totals that never extract as money figures
-    (``November total is 99 today`` / ``November total was 99 today`` /
-    ``November total was actually 99 today`` / ``November total reached 99`` /
-    ``November total stands at 99`` / ``November total sits at 99`` /
-    ``November total stays at 99`` / ``November total remains at 99`` /
-    ``November total hit 99`` / ``November total topped 99`` /
-    ``November total has been 99`` / ``November total climbed to 99`` /
-    ``November total fell to 99`` / ``November total grew to 99`` /
-    ``November total jumped to 99`` / ``November total averaged 99``)
-    while leaving ordinary 1–2 digit identifiers alone when no total-claim
-    equality / movement context is present.
+
+def _residual_token_is_strict_total_head(word: str) -> bool:
+    """True for total/amount heads that bound a short-total claim leftward.
+
+    Includes bare ``total`` / ``amount``, claim complements (``november``),
+    single-total lemmas (``tally``), and camel-/suffix-glued heads
+    (``novembertotal`` / ``spendtotal``). Excludes sum-family *verbs*
+    (``summed`` / ``summing``) so they can still act as content predicates
+    in ``November total summed to 99``.
+    """
+    if word in {"total", "totals", "amount", "amounts"}:
+        return True
+    if word in _PROSE_TOTAL_CLAIM_COMPLEMENTS or word in _PROSE_SINGLE_TOTAL_LEMMAS:
+        return True
+    if _prose_is_total_star(word) or _prose_is_amount_star(word):
+        return True
+    for suffix in _RESIDUAL_TOTAL_HEAD_SUFFIXES:
+        if len(word) > len(suffix) and word.endswith(suffix):
+            return True
+    return False
+
+
+def _residual_digit_in_total_claim_predicate(text: str, digit_start: int) -> bool:
+    """True when a residual digit sits after a structural short-total claim.
+
+    Closes false short totals that never extract as money figures:
+
+    * equality / state (``November total is 99`` / ``… was actually 99`` /
+      ``… has been 99`` / ``… stands at 99``)
+    * movement with prep (``… soared to 99`` / ``… plummeted to 99`` /
+      ``… settled at 99`` / ``… fell by 99`` / ``… grew above 99``)
+    * transitive verb (``… exceeded 99`` / ``… hit 99`` / ``… topped 99``)
+    * sum-family predicates (``… summed to 99``)
+    * camel-glued heads (``NovemberTotal climbed to 99``)
+
+    Structural shape (no closed movement-verb list):
+
+    ``<total-head> <1-2 alphabetic words> (?:to|at|by|…)? <number>``
+
+    Ordinary 1–2 digit identifiers without a total-claim head stay unbound.
     """
     left_tokens = [
         word for word, _start, _end in _prose_letter_tokens(text[:digit_start])
     ]
     if not left_tokens:
         return False
-    eq_heads = _PROSE_EQ_LEMMA_TOKENS | frozenset(
-        {"to", "at", "has", "have", "had", "been", "being"}
-    )
-    # Walk back through soft adverbs / light prepositions so ``is now 99`` /
-    # ``was actually 99`` / ``stands at 99`` / ``sits at 99`` / ``has been 99`` /
-    # ``climbed to 99`` / ``fell by 99`` / ``grew above 99`` bind like bare
-    # ``is 99`` / ``was 99``.
-    soft_skip = frozenset(
-        {
-            "at",
-            "to",
-            "by",
-            "above",
-            "below",
-            "over",
-            "under",
-            "been",
-            "being",
-        }
-    )
+    # Trailing preps / participle ``been`` may sit between the verb and the
+    # number (``soared to 99`` / ``has been 99`` / ``stands at 99``). Do not
+    # soft-skip finite auxiliaries ``has`` / ``have`` / ``had`` — they are
+    # the content verb in ``total has been 99``.
+    soft_skip = _RESIDUAL_TOTAL_CLAIM_PREPS | frozenset({"been", "being"})
     idx = len(left_tokens) - 1
     while idx >= 0 and (
         _is_soft_intervening_adverb(left_tokens[idx])
         or left_tokens[idx] in soft_skip
     ):
         idx -= 1
-    if idx < 0 or left_tokens[idx] not in eq_heads:
+    if idx < 0:
         return False
-    claim_words = (
-        _PROSE_TOTAL_CLAIM_COMPLEMENTS
-        | _PROSE_SUM_FAMILY
-        | _PROSE_SINGLE_TOTAL_LEMMAS
-        | frozenset({"total", "totals", "sum", "sums", "amount", "amounts"})
+    # Consume 1–2 alphabetic content words (any movement / state / equality
+    # / sum lemma) until a strict total head bounds the walk.
+    content = 0
+    while idx >= 0 and content < 2:
+        word = left_tokens[idx]
+        if _is_soft_intervening_adverb(word) or word in soft_skip:
+            idx -= 1
+            continue
+        if _residual_token_is_strict_total_head(word):
+            break
+        content += 1
+        idx -= 1
+    if content == 0:
+        return False
+    # A strict total head must appear at or before the cursor (including a
+    # camel-glued ``novembertotal`` token that stopped the walk).
+    if idx >= 0 and _residual_token_is_strict_total_head(left_tokens[idx]):
+        return True
+    return any(
+        _residual_token_is_strict_total_head(token)
+        for token in left_tokens[: max(idx + 1, 0)]
     )
-    return any(token in claim_words for token in left_tokens[: idx + 1])
 
 
 def _assert_no_residual_digits(
@@ -9796,39 +9877,35 @@ def _alias_token_is_claim_billing_financial(token: str) -> bool:
 _ALIAS_TRAILING_TOKEN_SPLIT_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
+# Single-character punctuation / whitespace separators collapsed inside
+# fee-fragment initialisms (``F.E`` / ``F_E`` / ``F|E`` / ``F\\E`` /
+# ``F/E`` / ``F-E`` / ``F E``). Multi-letter abbreviations (``A/B`` /
+# ``R/D`` / ``AT/T``) stay intact because each side of the sep must be a
+# single letter.
+_ALIAS_FEE_FRAGMENT_SEP_CLASS = r"[\s/.\-_\\|]"
+_ALIAS_FEE_FRAGMENT_INITIALISM_RE = re.compile(
+    rf"(?<![A-Za-z0-9])(?:[A-Za-z]{_ALIAS_FEE_FRAGMENT_SEP_CLASS}+)"
+    rf"{{1,}}[A-Za-z]\.?(?![A-Za-z0-9])"
+)
+
+
 def _alias_collapse_dotted_initialism(text: str) -> str:
     """Collapse fragmented letter initialisms into joined letters.
 
-    Covers dotted (``F.E.E.`` / ``F.E.`` / ``F.E.E``), hyphenated
-    (``F-E-E`` / ``F-E``), slash-separated (``F/E/E`` / ``F/E`` /
-    ``F/E/E/E``), and spaced (``F E E`` / ``F  E  E`` / ``F E``)
-    single-letter runs so billing stems like ``fee`` still refuse after
-    tokenization. Two-letter fragments (``F/E``) are included so short
-    fee-stem prefixes are visible to the billing check (P3-4).
+    Structurally normalizes every single-character punctuation/whitespace
+    separator (``[\\s/.\\-_\\\\|]+``) between single letters so fee fragments
+    refuse uniformly: dotted (``F.E.E.`` / ``F.E``), hyphenated (``F-E-E`` /
+    ``F-E``), slash (``F/E`` / ``F/E/E/E``), underscore (``F_E``), pipe
+    (``F|E``), backslash (``F\\E``), and spaced (``F E E`` / ``F  E``).
+    Two-letter fragments (``F/E``) are included so short fee-stem prefixes
+    are visible to the billing check (P3-4). Multi-letter abbreviations
+    (``A/B`` / ``R/D`` / ``AT/T``) are not single-letter runs and stay
+    intact. A lone honorific ``A.`` is not joined (needs ≥2 letters).
     """
-    collapsed = re.sub(
-        # Keep ``{2,}`` so a lone ``A.`` honorific / initial is not joined;
-        # ``F.E.`` / ``F.E.E.`` still collapse for fee-fragment checks.
-        r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?\.?",
+    return _ALIAS_FEE_FRAGMENT_INITIALISM_RE.sub(
         lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
         text,
     )
-    collapsed = re.sub(
-        r"\b(?:[A-Za-z]-)+[A-Za-z]\b",
-        lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
-        collapsed,
-    )
-    collapsed = re.sub(
-        r"\b(?:[A-Za-z]/)+[A-Za-z]\b",
-        lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
-        collapsed,
-    )
-    collapsed = re.sub(
-        r"\b(?:[A-Za-z]\s+)+[A-Za-z]\b",
-        lambda match: re.sub(r"[^A-Za-z]", "", match.group(0)),
-        collapsed,
-    )
-    return collapsed
 
 
 # Compact billing stems whose single-letter fragments / repeated-letter
@@ -10178,6 +10255,138 @@ def _alias_letter_prefix_iso_is_money(prefix: str, iso: str) -> bool:
     return True
 
 
+def _alias_iso_digit_bridges_are_merchant_nouns(words: Sequence[str]) -> bool:
+    """True when every alphabetic bridge token is an ordinary venue noun.
+
+    Used so ``USD Cafe 12`` / ``EUR Shop 24`` stay intact while any
+    billing/tax/money label bridge (``USD tax999`` / ``USDtip999`` /
+    ``999 vat USD``) refuses without maintaining a closed synonym list.
+    """
+    if not words:
+        return False
+    return all(
+        word.casefold() in _ALIAS_ISO_DIGIT_BRIDGE_MERCHANT_NOUNS for word in words
+    )
+
+
+def _alias_scan_alpha_bridge_tokens(
+    text: str, start: int, end: int
+) -> Optional[tuple[list[str], int]]:
+    """Scan up to four alphabetic tokens forward from *start* toward *end*.
+
+    Returns ``(tokens, next_index)`` when 1–4 letter tokens are found with
+    only non-alnum separators between them (glued = zero-width sep). Returns
+    ``None`` when the span is empty, hits a digit early, exceeds caps, or
+    contains no letters. *next_index* is the first index after the last
+    token (already advanced past trailing separators).
+    """
+    tokens: list[str] = []
+    i = start
+    while i < end and not text[i].isalnum():
+        i += 1
+    while i < end and len(tokens) < _ALIAS_ISO_DIGIT_BRIDGE_MAX_TOKENS:
+        if text[i].isdigit():
+            break
+        if not text[i].isalpha():
+            while i < end and not text[i].isalnum():
+                i += 1
+            continue
+        j = i
+        while j < end and text[j].isalpha():
+            j += 1
+        if j - i > _ALIAS_ISO_DIGIT_BRIDGE_MAX_TOKEN_LEN:
+            return None
+        tokens.append(text[i:j])
+        i = j
+        while i < end and not text[i].isalnum():
+            i += 1
+    if not tokens:
+        return None
+    return tokens, i
+
+
+def _alias_iso_code_at(text: str, index: int) -> Optional[str]:
+    """Return the ISO code if *index* starts a known 3-letter code."""
+    if index < 0 or index + 3 > len(text):
+        return None
+    if index > 0 and text[index - 1].isalnum():
+        return None
+    candidate = text[index : index + 3]
+    if not candidate.isalpha():
+        return None
+    if candidate.upper() not in KNOWN_ISO4217_CODES:
+        return None
+    return candidate
+
+
+def _alias_token_has_trailing_iso(token: str) -> bool:
+    """True when *token* is ``<label><ISO>`` with a non-empty alphabetic label.
+
+    Closes glued digit→label→ISO surfaces (``999tipUSD`` / ``999levyUSD``)
+    where the ISO is fused onto the billing label in one letter run.
+    """
+    if len(token) <= 3 or not token.isalpha():
+        return False
+    return token[-3:].upper() in KNOWN_ISO4217_CODES
+
+
+def _alias_has_structural_iso_alpha_digit_bridge(text: str) -> bool:
+    """True for structural ISO↔digit alphabetic bridges (any label family).
+
+    Linear O(n) scan — no open regex quantifiers — covering glued and
+    spaced forms in either order (``USD tax999`` / ``USDtip999`` /
+    ``999 vat USD`` / ``999levyUSD`` / ``USD royalty999``) without
+    enumerating billing synonyms. Ordinary venue nouns between an ISO
+    code and a trailing store number (``USD Cafe 12``) are carved out on
+    the ISO→digit arm only; digit→ISO bridges always refuse.
+    """
+    n = len(text)
+    i = 0
+    while i < n:
+        # Digit run → alphabetic bridge → ISO (spaced or glued).
+        if text[i].isdigit():
+            j = i
+            while j < n and (text[j].isdigit() or text[j] in ".,"):
+                j += 1
+            bridged = _alias_scan_alpha_bridge_tokens(text, j, n)
+            if bridged is not None:
+                tokens, after = bridged
+                # Spaced ``999 tax USD``: ISO is its own final token after
+                # at least one billing/label token.
+                if (
+                    len(tokens) >= 2
+                    and tokens[-1].upper() in KNOWN_ISO4217_CODES
+                ):
+                    return True
+                # Glued ``999tipUSD``: final token ends with an ISO code.
+                if _alias_token_has_trailing_iso(tokens[-1]):
+                    return True
+                # Bridge tokens then a separate ISO (rare sep-only tail).
+                if _alias_iso_code_at(text, after) is not None:
+                    return True
+            i = j
+            continue
+        # ISO → alphabetic bridge → digit.
+        iso = _alias_iso_code_at(text, i)
+        if iso is not None:
+            after_iso = i + 3
+            # Direct sep+digit is handled by the main amount regex; here
+            # require at least one alphabetic bridge token.
+            bridged = _alias_scan_alpha_bridge_tokens(text, after_iso, n)
+            if bridged is not None:
+                tokens, after = bridged
+                k = after
+                while k < n and not text[k].isalnum():
+                    k += 1
+                if k < n and text[k].isdigit():
+                    if not _alias_iso_digit_bridges_are_merchant_nouns(tokens):
+                        return True
+            i = after_iso
+            continue
+        i += 1
+    return False
+
+
 def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
     """True when *text* embeds a digit↔ISO money surface (not ordinary words)."""
     for match in _ALIAS_CURRENCY_LETTER_PREFIX_ISO_RE.finditer(text):
@@ -10185,6 +10394,8 @@ def _alias_has_disallowed_currency_code_amount(text: str) -> bool:
             match.group("money_prefix"), match.group("prefix_iso")
         ):
             return True
+    if _alias_has_structural_iso_alpha_digit_bridge(text):
+        return True
     for match in _ALIAS_CURRENCY_CODE_AMOUNT_RE.finditer(text):
         iso = match.group("iso_code")
         suffix = match.group("iso_suffix")
