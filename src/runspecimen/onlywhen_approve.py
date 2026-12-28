@@ -1436,6 +1436,7 @@ def _find_promote_events_for_auth(
     contract: Contract,
     approval_event_hash: str,
     verified_seal_bytes_sha256: str,
+    allow_seal_bytes_relax: bool = False,
 ) -> Tuple[Optional[Any], Optional[Any]]:
     """Return (promote_started, promote_completed) for this authorization.
 
@@ -1450,9 +1451,11 @@ def _find_promote_events_for_auth(
     (pre-identity schema) still match on ``run_id`` alone — a documented residual
     that cannot be tightened further without rewriting historical event bodies.
 
-    When a strict seal-bytes match finds nothing, retries without the seal-bytes
-    pin so post-promote seal file drift cannot hide an existing trail (Astra P2).
-    Callers must reconcile (never mint verified) when the seal bytes drifted.
+    Strict seal-file bytes matching is the default. When
+    ``allow_seal_bytes_relax`` is True (Activity derive/verify only), a second
+    scan without the seal-bytes pin surfaces trails after post-promote seal
+    file drift so Activity can reconcile — never mint verified, and never use
+    a relaxed match to complete promotion recovery (Astra run20 P2).
     """
     log = _verified_event_log(state_dir)
     if not log.path.exists():
@@ -1467,8 +1470,10 @@ def _find_promote_events_for_auth(
     )
     if started is not None or completed is not None:
         return started, completed
-    # Seal byte drift (e.g. trailing newline): still surface the auth-bound
-    # trail so Activity can reconcile instead of rewriting to awaiting_auth.
+    if not allow_seal_bytes_relax:
+        return None, None
+    # Activity-only: seal byte drift (e.g. trailing newline) must still surface
+    # the auth-bound trail for reconciliation — never for promote completion.
     return _scan_promote_events_for_auth(
         log,
         binding=binding,
@@ -1506,12 +1511,15 @@ def _promote_events_from_seal_and_log(
     approval_rec = latest_approval_event(state_dir)
     if approval_rec is None:
         raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+    # Activity derive/verify may relax seal-bytes matching to surface trails
+    # after seal file drift; promote recovery must never use this path.
     return _find_promote_events_for_auth(
         state_dir,
         binding=binding,
         contract=contract,
         approval_event_hash=str(approval_rec.event_hash),
         verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+        allow_seal_bytes_relax=True,
     )
 
 
@@ -2340,7 +2348,46 @@ def _read_approval_bound_proposal_seal(
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_version mismatch"
         )
+    _assert_proposal_seal_fields_structurally_valid(doc)
     return raw, doc, bytes_digest
+
+
+# Distinct refuse token so Activity can reconcile corrupt stored seals without
+# treating them as a changed caller proposal / money rewrite (Astra run20 P2).
+PROPOSAL_SEAL_STRUCTURALLY_INVALID = (
+    "approval-bound proposal seal has structurally invalid fields"
+)
+
+
+def _assert_proposal_seal_fields_structurally_valid(
+    seal_doc: Mapping[str, Any],
+) -> None:
+    """Refuse array/object typed seal identity fields (corrupt evidence)."""
+    string_fields = (
+        "proposal_id",
+        "operation",
+        "target_path",
+        "target_sha256",
+        "canonical_arguments_sha256",
+        "proposal_seal_sha256",
+    )
+    for key in string_fields:
+        value = seal_doc.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, str):
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+    revision = seal_doc.get("proposal_revision")
+    if revision is not None and (
+        isinstance(revision, bool) or not isinstance(revision, int)
+    ):
+        raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+    contract_version = seal_doc.get("contract_version")
+    if contract_version is not None and (
+        isinstance(contract_version, bool)
+        or not isinstance(contract_version, int)
+    ):
+        raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
 
 
 def _assert_proposal_matches_approval_bound_seal(
@@ -2364,6 +2411,10 @@ def _assert_proposal_matches_approval_bound_seal(
         raise OnlyWhenApproveError(
             "binding proposal_revision mismatch; revision bump requires fresh review"
         )
+
+    # Corrupt stored evidence (wrong JSON types) is distinct from a changed
+    # caller proposal; Activity maps this token to reconciliation.
+    _assert_proposal_seal_fields_structurally_valid(seal_doc)
 
     expected = proposal_seal_document(parsed)
     seal_digest = proposal_seal_sha256(parsed)

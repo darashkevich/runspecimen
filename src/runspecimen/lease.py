@@ -40,11 +40,15 @@ class LeaseMeta:
     def from_dict(cls, data: dict) -> "LeaseMeta":
         if not isinstance(data, dict):
             raise TypeError("lease metadata must be a JSON object")
-        return cls(
-            pid=int(data["pid"]),
-            created_ts=float(data["created_ts"]),
-            holder=str(data["holder"]),
-        )
+        try:
+            pid = int(data["pid"])
+            created_ts = float(data["created_ts"])
+            holder = str(data["holder"])
+        except (OverflowError, ValueError, TypeError, KeyError) as exc:
+            # Infinity / oversized numeric tokens must become the normal
+            # malformed-metadata path (Astra run20 P3), not escape acquire.
+            raise ValueError("malformed lease metadata") from exc
+        return cls(pid=pid, created_ts=created_ts, holder=holder)
 
 
 class Lease:
@@ -95,14 +99,16 @@ class Lease:
                 detail = f" (held by pid={existing.pid} holder={existing.holder!r})"
             raise LeaseError(f"workspace execution lease unavailable{detail}") from exc
         # Hold the fd only after flock succeeds; metadata failure must not
-        # leave the workspace lease stuck (Astra P2/P3).
+        # leave the workspace lease stuck (Astra P2/P3). Cleanup must cover
+        # BaseException (KeyboardInterrupt) as well as ordinary errors
+        # (Astra run20 P3).
         self._fd = fd
         try:
             self.meta = LeaseMeta(
                 pid=os.getpid(), created_ts=time.time(), holder=self.holder
             )
             atomic_write_json(self.meta_path, self.meta.to_dict())
-        except Exception as exc:
+        except BaseException as exc:
             try:
                 try:
                     self.meta_path.unlink()
@@ -113,9 +119,11 @@ class Lease:
                 os.close(self._fd)
                 self._fd = None
                 self.meta = None
-            raise LeaseError(
-                "workspace execution lease metadata failed"
-            ) from exc
+            if isinstance(exc, Exception):
+                raise LeaseError(
+                    "workspace execution lease metadata failed"
+                ) from exc
+            raise
 
     def release(self) -> None:
         if self._fd is None:
@@ -136,19 +144,24 @@ class Lease:
             return None
         try:
             raw = read_json_nofollow(self.meta_path)
-        except PathEscapeError as exc:
-            # Symlink / escape on the meta leaf is a lease refusal, not a
-            # silent miss — callers map this to LeaseError / reconciliation.
-            raise LeaseError(
-                f"refusing to follow a symlink: {self.meta_path}"
-            ) from exc
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except PathEscapeError:
+            # Preserve PathEscapeError for metadata symlink (parent regression
+            # test_latest04_lease_meta_symlink_is_refused / Astra run20 P3).
+            raise
+        except (OSError, ValueError, TypeError, json.JSONDecodeError, OverflowError):
             return None
         if not isinstance(raw, dict):
             return None
         try:
             return LeaseMeta.from_dict(raw)
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            json.JSONDecodeError,
+            OverflowError,
+        ):
             return None
 
     def is_locked_by_other(self) -> bool:

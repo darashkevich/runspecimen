@@ -4,8 +4,9 @@ State machine UI model:
 
   proposed → awaiting_auth → authorized → executing → executed → verified
 
-plus terminal failures (failed / outcome_unknown / rejected / expired /
-revoked / conflicted). Authorize, execute, and verify stay distinct.
+plus terminal failures (failed / rejected / expired / revoked /
+conflicted). ``outcome_unknown`` is recoverable (not terminal). Authorize,
+execute, and verify stay distinct.
 Green ``verified`` appears **only** after a live engine ``verify_run_receipt``
 with ``require_trailing_promote=True`` (exact bound trailing
 ``promote_started`` then ``promote_completed`` after ``certificate_issued``),
@@ -47,6 +48,7 @@ from runspecimen.errors import (
 from runspecimen.hashutil import sha256_bytes
 from runspecimen.lease import hold_workspace_lease
 from runspecimen.onlywhen_approve import (
+    DEFAULT_APPLIED_OUTPUT_RELPATH,
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
@@ -158,6 +160,9 @@ _ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
             ACTIVITY_STATE_FAILED,
             ACTIVITY_STATE_OUTCOME_UNKNOWN,
             ACTIVITY_STATE_CONFLICTED,
+            # Expiry during preflight/run/postflight is a legal terminal
+            # classification for Activity history (Astra run20 P2).
+            ACTIVITY_STATE_EXPIRED,
         }
     ),
     ACTIVITY_STATE_EXECUTED: frozenset(
@@ -203,11 +208,15 @@ def _install_activity_transition_seal_auth() -> Tuple[
     ``marks_activity_verified=True`` — only ``transition_record`` after a
     live Outcome Check seal re-validation can mint a matching token
     (mirrors ``ActivityView`` / ``_outcome_seal`` gating).
+
+    The mint callable requires a live verified ``ActivityView`` so ordinary
+    module-attribute calls cannot mint a verified mark from caller-supplied
+    metadata alone (Astra run20 P3).
     """
     import weakref
 
-    # proposal_id, from_state, to_state, contract_version
-    SealMeta = Tuple[str, str, str, int]
+    # proposal_id, from_state, to_state, contract_version, schema_version
+    SealMeta = Tuple[str, str, str, int, int]
     seal_registry: "weakref.WeakKeyDictionary[object, SealMeta]" = (
         weakref.WeakKeyDictionary()
     )
@@ -217,17 +226,28 @@ def _install_activity_transition_seal_auth() -> Tuple[
 
     def mint_verified_transition_seal(
         *,
-        proposal_id: str,
+        live_view: ActivityView,
         from_state: str,
-        to_state: str,
-        contract_version: int,
     ) -> object:
+        if not isinstance(live_view, ActivityView):
+            raise OnlyWhenActivityError(
+                "verified transition seal requires a live ActivityView"
+            )
+        if not activity_state_is_verified(live_view):
+            raise OnlyWhenActivityError(
+                "verified transition seal requires a sealed live Outcome Check"
+            )
+        if live_view.state != ACTIVITY_STATE_VERIFIED:
+            raise OnlyWhenActivityError(
+                "verified transition seal requires state=verified"
+            )
         seal = _VerifiedTransitionSeal()
         seal_registry[seal] = (
-            proposal_id,
+            live_view.proposal_id,
             from_state,
-            to_state,
-            contract_version,
+            live_view.state,
+            live_view.contract_version,
+            live_view.schema_version,
         )
         return seal
 
@@ -238,6 +258,7 @@ def _install_activity_transition_seal_auth() -> Tuple[
         from_state: str,
         to_state: str,
         contract_version: int,
+        schema_version: int,
     ) -> bool:
         if seal is None or not isinstance(seal, _VerifiedTransitionSeal):
             return False
@@ -252,12 +273,14 @@ def _install_activity_transition_seal_auth() -> Tuple[
             sealed_from,
             sealed_to,
             sealed_contract_version,
+            sealed_schema_version,
         ) = meta
         return (
             sealed_proposal_id == proposal_id
             and sealed_from == from_state
             and sealed_to == to_state
             and sealed_contract_version == contract_version
+            and sealed_schema_version == schema_version
         )
 
     return mint_verified_transition_seal, verified_transition_seal_matches
@@ -299,6 +322,28 @@ class ActivityTransition:
         # Verified claims also require a live Outcome Check seal proof so bare
         # construction / dataclasses.replace cannot emit
         # marks_activity_verified without a registry-backed seal token.
+        # Unsupported / bool schema_version and contract_version are refused
+        # (Astra run20 P3).
+        if isinstance(self.schema_version, bool) or not isinstance(
+            self.schema_version, int
+        ):
+            raise OnlyWhenActivityError(
+                "schema_version must be a JSON integer"
+            )
+        if self.schema_version not in SUPPORTED_ACTIVITY_SCHEMA_VERSIONS:
+            raise OnlyWhenActivityError(
+                f"unsupported activity schema_version: {self.schema_version}"
+            )
+        if isinstance(self.contract_version, bool) or not isinstance(
+            self.contract_version, int
+        ):
+            raise OnlyWhenActivityError(
+                "contract_version must be a JSON integer"
+            )
+        if self.contract_version != CURRENT_CONTRACT_VERSION:
+            raise OnlyWhenActivityError(
+                f"contract_version must be {CURRENT_CONTRACT_VERSION}"
+            )
         if self.from_state not in ACTIVITY_STATES:
             raise OnlyWhenActivityError(f"unknown from_state: {self.from_state!r}")
         if self.to_state not in ACTIVITY_STATES:
@@ -323,6 +368,7 @@ class ActivityTransition:
                 from_state=self.from_state,
                 to_state=self.to_state,
                 contract_version=self.contract_version,
+                schema_version=self.schema_version,
             ):
                 raise OnlyWhenActivityError(
                     "verified transition requires a sealed live Outcome Check"
@@ -351,6 +397,7 @@ class ActivityTransition:
             from_state=self.from_state,
             to_state=self.to_state,
             contract_version=self.contract_version,
+            schema_version=self.schema_version,
         )
         return {
             "schema_kind": SCHEMA_KIND_ACTIVITY_TRANSITION,
@@ -632,11 +679,10 @@ def transition_record(
             raise OnlyWhenActivityError(
                 "verified transition requires a sealed live Outcome Check"
             )
+        # Mint only from the live verified view — never from caller metadata.
         sealed_verified = _mint_verified_transition_seal(
-            proposal_id=nxt.proposal_id,
+            live_view=nxt,
             from_state=from_state,
-            to_state=nxt.state,
-            contract_version=nxt.contract_version,
         )
     # ActivityTransition.__post_init__ re-checks the legal jump + flag invariants.
     return ActivityTransition(
@@ -893,6 +939,8 @@ def activity_outcome_unknown(
 
 # Interpreter-independent JSON nesting cap (match onlywhen_budget / approve).
 _MAX_JSON_NESTING_DEPTH = 64
+# Match onlywhen_budget / approve int-digit gate (Python 3.12+ default 4300).
+_MAX_JSON_INT_DIGITS = 4300
 
 
 def _assert_json_nesting_within_limit(text: str) -> None:
@@ -925,13 +973,32 @@ def _assert_json_nesting_within_limit(text: str) -> None:
                 depth -= 1
 
 
+def _activity_json_parse_int(token: str) -> int:
+    """Refuse oversized JSON integers before ``int()`` (Astra run20 P2)."""
+    body = token[1:] if token.startswith("-") else token
+    if not body.isdigit() or len(body) > _MAX_JSON_INT_DIGITS:
+        raise OnlyWhenActivityError("JSON integer exceeds conversion limits")
+    try:
+        return int(token)
+    except ValueError as exc:
+        raise OnlyWhenActivityError(
+            "JSON integer exceeds conversion limits"
+        ) from exc
+
+
 def _loads_activity_json(text: str) -> Any:
-    """Parse JSON with an explicit nesting limit (Python 3.14-safe)."""
+    """Parse JSON with nesting + int-digit limits (Python 3.9–3.14 safe)."""
     _assert_json_nesting_within_limit(text)
     try:
-        return json.loads(text)
+        return json.loads(text, parse_int=_activity_json_parse_int)
     except RecursionError as exc:
         raise OnlyWhenActivityError("JSON nesting too deep") from exc
+    except ValueError as exc:
+        # Defense: CPython int-digit conversion may still raise ValueError
+        # when parse_int is bypassed or the runtime limit is lower.
+        raise OnlyWhenActivityError(
+            "JSON integer exceeds conversion limits"
+        ) from exc
 
 
 def _load_pinned_contract_nofollow(
@@ -978,7 +1045,14 @@ def _load_pinned_contract_nofollow(
     try:
         text = payload.decode("utf-8")
         data = _loads_activity_json(text)
-    except (UnicodeDecodeError, json.JSONDecodeError, OnlyWhenActivityError):
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        OnlyWhenActivityError,
+        ValueError,
+    ):
+        # ValueError: oversized int string conversion on some CPython builds
+        # (Astra run20 P2) — treat as invalid pinned contract evidence.
         json_failure = OnlyWhenActivityError(
             "pinned contract JSON invalid; refuse Outcome Check"
         )
@@ -1057,7 +1131,7 @@ def _promotion_evidence_present(
     """True when run state suggests promote/completion already happened."""
     try:
         state_dir = run_state_dir(workspace, campaign_id, run_id)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, PathEscapeError):
         return False
     try:
         if (state_dir / "certificate.json").is_file():
@@ -1147,6 +1221,7 @@ def _engine_trailing_promote_ok(
         CertificateError,
         ProvenanceError,
         PathEscapeError,
+        ContractError,
         OverflowError,
         json.JSONDecodeError,
         UnicodeDecodeError,
@@ -1167,6 +1242,7 @@ _EVIDENCE_READ_ERRORS = (
     OnlyWhenActivityError,
     ProvenanceError,
     PathEscapeError,
+    ContractError,
     OverflowError,
     ValueError,
     TypeError,
@@ -1178,6 +1254,128 @@ _EVIDENCE_READ_ERRORS = (
     UnicodeDecodeError,
     RecursionError,
 )
+
+
+def _authorization_settled_under_defaults(workspace: Path) -> bool:
+    """True when default campaign/run shows a settled approval event/file."""
+    try:
+        state_dir = run_state_dir(
+            workspace, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID
+        )
+    except (OSError, ValueError, TypeError, PathEscapeError):
+        return False
+    try:
+        if load_approval(state_dir) is not None:
+            return True
+    except _EVIDENCE_READ_ERRORS:
+        try:
+            if (state_dir / "approval.json").exists():
+                return True
+        except OSError:
+            pass
+    try:
+        return latest_approval_event(state_dir) is not None
+    except _EVIDENCE_READ_ERRORS:
+        return False
+
+
+def _applied_output_resumable(
+    workspace: Path,
+    *,
+    byte_limit: int,
+) -> bool:
+    """True when applied output + after fixture are usable for promote resume.
+
+    Missing / empty-object applied output or missing after fixture must not
+    look like clean resumable ``executing`` (Astra run20 P2).
+    """
+    try:
+        applied_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_APPLIED_OUTPUT_RELPATH, byte_limit=byte_limit
+        )
+        after_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except (
+        OnlyWhenBudgetError,
+        OnlyWhenActivityError,
+        OSError,
+        PathEscapeError,
+        RecursionError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        TypeError,
+    ):
+        return False
+    return budget_documents_financially_equal(applied_doc, after_doc)
+
+
+def _live_matches_after_fixture(
+    workspace: Path,
+    *,
+    byte_limit: int,
+) -> bool:
+    """True when live budget financially equals the expected after fixture."""
+    try:
+        live_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+        )
+        after_doc = load_budget_document_nofollow(
+            workspace, DEFAULT_BUDGET_AFTER_RELPATH, byte_limit=byte_limit
+        )
+    except (
+        OnlyWhenBudgetError,
+        OnlyWhenActivityError,
+        OSError,
+        PathEscapeError,
+        RecursionError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        TypeError,
+    ):
+        return False
+    return budget_documents_financially_equal(live_doc, after_doc)
+
+
+def _certified_applied_matches_promote_after(
+    workspace: Path,
+    *,
+    campaign_id: str,
+    run_id: str,
+    after_digest: str,
+) -> bool:
+    """True when certificate applied digest equals the promote after digest.
+
+    Verified Activity requires promoted live bytes (bound by promote
+    ``after_digest``) to equal the certified applied output digest — financial
+    equality alone is not enough (Astra run20 P2).
+    """
+    expected = str(after_digest).lower()
+    if not expected or len(expected) != 64:
+        return False
+    try:
+        state_dir = run_state_dir(workspace, campaign_id, run_id)
+        cert = load_certificate(state_dir)
+    except (
+        PathEscapeError,
+        OSError,
+        ValueError,
+        TypeError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        OverflowError,
+        RecursionError,
+    ):
+        return False
+    if not isinstance(cert, dict):
+        return False
+    digests = cert.get("output_digests")
+    if not isinstance(digests, dict):
+        return False
+    certified = str(digests.get(DEFAULT_APPLIED_OUTPUT_RELPATH, "")).lower()
+    return bool(certified) and certified == expected
 
 
 def _require_activity_unix_clock(now_unix: Any) -> int:
@@ -1253,16 +1451,38 @@ def derive_budget_activity_state(
         )
 
     ws = resolve_workspace(workspace)
+    auth_settled_defaults = _authorization_settled_under_defaults(ws)
     try:
         contract = _load_pinned_contract_nofollow(ws, byte_limit=byte_limit)
-    except (OnlyWhenActivityError, OSError, PathEscapeError, RecursionError):
-        # After promotion, unreadable contract must not look like clean
-        # awaiting_auth (Astra P2) — surface reconciliation instead.
+    except (OnlyWhenActivityError, OSError, PathEscapeError, RecursionError, ValueError):
+        # After promotion or settled authorization, unreadable contract must
+        # not look like clean awaiting_auth (Astra P2 / run20 P2).
         if _promotion_evidence_anywhere(
             ws, campaign_id=DEFAULT_CAMPAIGN_ID, run_id=DEFAULT_RUN_ID
         ):
             return activity_outcome_unknown(
                 binding.proposal_id,
+                contract_version=binding.contract_version,
+                contract_hash=binding.contract_hash.lower(),
+                campaign_id=DEFAULT_CAMPAIGN_ID,
+                run_id=DEFAULT_RUN_ID,
+            )
+        if auth_settled_defaults:
+            return _base_view(
+                proposal_id=binding.proposal_id,
+                state=ACTIVITY_STATE_CONFLICTED,
+                card_opened=True,
+                needs_reconciliation=True,
+                contract_version=binding.contract_version,
+                contract_hash=binding.contract_hash.lower(),
+                campaign_id=DEFAULT_CAMPAIGN_ID,
+                run_id=DEFAULT_RUN_ID,
+            )
+        if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
+            return _base_view(
+                proposal_id=binding.proposal_id,
+                state=ACTIVITY_STATE_EXPIRED,
+                card_opened=True,
                 contract_version=binding.contract_version,
                 contract_hash=binding.contract_hash.lower(),
                 campaign_id=DEFAULT_CAMPAIGN_ID,
@@ -1280,11 +1500,21 @@ def derive_budget_activity_state(
     ):
         if _promotion_evidence_present(
             ws, campaign_id=DEFAULT_CAMPAIGN_ID, run_id=DEFAULT_RUN_ID
-        ):
+        ) or auth_settled_defaults:
             evidence_campaign_id = DEFAULT_CAMPAIGN_ID
             evidence_run_id = DEFAULT_RUN_ID
 
-    state_dir = run_state_dir(ws, evidence_campaign_id, evidence_run_id)
+    try:
+        state_dir = run_state_dir(ws, evidence_campaign_id, evidence_run_id)
+    except PathEscapeError:
+        # Run-state path escape must reconcile, not escape (Astra run20 P2).
+        return activity_outcome_unknown(
+            binding.proposal_id,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=DEFAULT_CAMPAIGN_ID,
+            run_id=DEFAULT_RUN_ID,
+        )
     promotion_done = _promotion_evidence_anywhere(
         ws, campaign_id=contract.campaign_id, run_id=contract.run_id
     )
@@ -1293,6 +1523,18 @@ def derive_budget_activity_state(
         or contract.campaign_id != DEFAULT_CAMPAIGN_ID
         or contract.run_id != DEFAULT_RUN_ID
     )
+
+    def _conflicted_after_settle() -> ActivityView:
+        return _base_view(
+            proposal_id=binding.proposal_id,
+            state=ACTIVITY_STATE_CONFLICTED,
+            card_opened=True,
+            needs_reconciliation=True,
+            contract_version=binding.contract_version,
+            contract_hash=binding.contract_hash.lower(),
+            campaign_id=evidence_campaign_id,
+            run_id=evidence_run_id,
+        )
 
     # Astra P2: Activity must bind to the exact approved contract (stale
     # prepare with a different TTL/hash must not show authorized). After a
@@ -1322,6 +1564,10 @@ def derive_budget_activity_state(
                 run_id=evidence_run_id,
                 completed_event_hash=completed_hash,
             )
+        if auth_settled_defaults:
+            # Settled authorization + lost/drifted contract evidence must not
+            # move backward to awaiting_auth (Astra run20 P2).
+            return _conflicted_after_settle()
         return activity_awaiting_auth(binding)
 
     # Bind money/operation/target to the approval-bound seal (Astra P1).
@@ -1338,6 +1584,8 @@ def derive_budget_activity_state(
                 campaign_id=contract.campaign_id,
                 run_id=contract.run_id,
             )
+        if auth_settled_defaults:
+            return _conflicted_after_settle()
         return activity_awaiting_auth(binding)
 
     # Distinguish not-yet-approved from settled-but-corrupt/expired (Astra P2).
@@ -1400,7 +1648,20 @@ def derive_budget_activity_state(
         if not isinstance(state_doc, dict):
             raise TypeError("state.json must be a JSON object")
         phase = state_doc.get("phase")
-    except Exception:  # noqa: BLE001 — fail closed to unknown when unreadable
+    except Exception:  # noqa: BLE001 — fail closed when unreadable
+        # After settled authorization, lost state.json must not become
+        # outcome_unknown (illegal from authorized) — conflicted is legal
+        # (Astra run20 P2). After promote, keep outcome_unknown + recon.
+        if promotion_done:
+            return activity_outcome_unknown(
+                binding.proposal_id,
+                contract_version=binding.contract_version,
+                contract_hash=binding.contract_hash.lower(),
+                campaign_id=contract.campaign_id,
+                run_id=contract.run_id,
+            )
+        if approval_settled or auth_settled_defaults:
+            return _conflicted_after_settle()
         return activity_outcome_unknown(
             binding.proposal_id,
             contract_version=binding.contract_version,
@@ -1410,6 +1671,19 @@ def derive_budget_activity_state(
         )
 
     if trail_invalid or trail_unavailable:
+        # After promote, keep outcome_unknown + recon. After settled auth
+        # without a promote side effect, conflicted is the legal forward
+        # state (authorized → outcome_unknown is illegal; Astra run20 P2).
+        if promotion_done:
+            return activity_outcome_unknown(
+                binding.proposal_id,
+                contract_version=binding.contract_version,
+                contract_hash=binding.contract_hash.lower(),
+                campaign_id=contract.campaign_id,
+                run_id=contract.run_id,
+            )
+        if approval_settled or auth_settled_defaults:
+            return _conflicted_after_settle()
         return activity_outcome_unknown(
             binding.proposal_id,
             contract_version=binding.contract_version,
@@ -1448,9 +1722,18 @@ def derive_budget_activity_state(
         ):
             # Align with verification: out-of-order / contradictory trails
             # (promote before certificate_issued, extras after the pair) must
-            # not look like clean executed (Astra P2).
-            needs_recon = (not approval_ok) or (
-                not _engine_trailing_promote_ok(ws, contract)
+            # not look like clean executed (Astra P2). Promoted live bytes
+            # must also equal the certified applied output digest (run20 P2).
+            certified_ok = _certified_applied_matches_promote_after(
+                ws,
+                campaign_id=evidence_campaign_id,
+                run_id=evidence_run_id,
+                after_digest=completed_after,
+            )
+            needs_recon = (
+                (not approval_ok)
+                or (not _engine_trailing_promote_ok(ws, contract))
+                or (not certified_ok)
             )
             return activity_executed(
                 binding,
@@ -1536,9 +1819,12 @@ def derive_budget_activity_state(
             )
         # Lost / corrupt approval evidence must not move backward to
         # awaiting_auth (illegal from authorized) — conflicted is legal.
+        return _conflicted_after_settle()
+
+    def _expired_view() -> ActivityView:
         return _base_view(
             proposal_id=binding.proposal_id,
-            state=ACTIVITY_STATE_CONFLICTED,
+            state=ACTIVITY_STATE_EXPIRED,
             card_opened=True,
             contract_version=binding.contract_version,
             contract_hash=binding.contract_hash.lower(),
@@ -1547,23 +1833,29 @@ def derive_budget_activity_state(
         )
 
     if phase in {"running", "preflighted"}:
+        # Expired or stale pre-execution bindings must not appear active
+        # (Astra run20 P2): mirror production execution authorization.
+        if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
+            return _expired_view()
         if not approval_ok and approval_settled:
             return _expired_or_conflicted_from_settled()
+        if not approval_ok:
+            return activity_outcome_unknown(
+                binding.proposal_id,
+                contract_version=binding.contract_version,
+                contract_hash=binding.contract_hash.lower(),
+                campaign_id=evidence_campaign_id,
+                run_id=evidence_run_id,
+            )
+        if not _live_input_matches_binding(ws, binding, byte_limit=byte_limit):
+            return _conflicted_after_settle()
         return activity_executing(binding)
     if phase in {"completed", "postflighted"}:
         # Normal pre-promotion: run finished, promote trail not yet written.
         # Stay non-terminal so promote-only resume can legally transition to
         # executed — but only when promotion can still resume (Astra P2/P3).
         if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
-            return _base_view(
-                proposal_id=binding.proposal_id,
-                state=ACTIVITY_STATE_EXPIRED,
-                card_opened=True,
-                contract_version=binding.contract_version,
-                contract_hash=binding.contract_hash.lower(),
-                campaign_id=evidence_campaign_id,
-                run_id=evidence_run_id,
-            )
+            return _expired_view()
         if not approval_ok:
             if approval_settled:
                 return _expired_or_conflicted_from_settled()
@@ -1575,41 +1867,33 @@ def derive_budget_activity_state(
                 run_id=evidence_run_id,
             )
         if not _live_input_matches_binding(ws, binding, byte_limit=byte_limit):
-            return _base_view(
-                proposal_id=binding.proposal_id,
-                state=ACTIVITY_STATE_CONFLICTED,
-                card_opened=True,
-                contract_version=binding.contract_version,
-                contract_hash=binding.contract_hash.lower(),
-                campaign_id=evidence_campaign_id,
-                run_id=evidence_run_id,
-            )
+            # Live already equals after-state without a promote trail is an
+            # ambiguous side effect — must reconcile (Astra run20 P2).
+            if _live_matches_after_fixture(ws, byte_limit=byte_limit):
+                return _base_view(
+                    proposal_id=binding.proposal_id,
+                    state=ACTIVITY_STATE_CONFLICTED,
+                    card_opened=True,
+                    needs_reconciliation=True,
+                    contract_version=binding.contract_version,
+                    contract_hash=binding.contract_hash.lower(),
+                    campaign_id=evidence_campaign_id,
+                    run_id=evidence_run_id,
+                )
+            return _conflicted_after_settle()
+        # Missing / invalid applied output must not look resumable (run20 P2).
+        if not _applied_output_resumable(ws, byte_limit=byte_limit):
+            return _conflicted_after_settle()
         return activity_executing(binding)
     if phase in {"approved"} and approval_ok:
         # Never display authorized when execution would refuse (Astra P2):
         # expired proposal/binding or changed live target digest.
         if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
-            return _base_view(
-                proposal_id=binding.proposal_id,
-                state=ACTIVITY_STATE_EXPIRED,
-                card_opened=True,
-                contract_version=binding.contract_version,
-                contract_hash=binding.contract_hash.lower(),
-                campaign_id=evidence_campaign_id,
-                run_id=evidence_run_id,
-            )
+            return _expired_view()
         if not _live_input_matches_binding(
             ws, binding, byte_limit=byte_limit
         ):
-            return _base_view(
-                proposal_id=binding.proposal_id,
-                state=ACTIVITY_STATE_CONFLICTED,
-                card_opened=True,
-                contract_version=binding.contract_version,
-                contract_hash=binding.contract_hash.lower(),
-                campaign_id=evidence_campaign_id,
-                run_id=evidence_run_id,
-            )
+            return _conflicted_after_settle()
         return activity_authorized(binding)
 
     if phase in {"approved"} and approval_settled and not approval_ok:
@@ -1621,6 +1905,16 @@ def derive_budget_activity_state(
     # never rewrite to clean awaiting_auth (illegal backward transition).
     if phase in {"approved", "running", "preflighted", "completed", "postflighted"}:
         return _expired_or_conflicted_from_settled()
+
+    # Settled authorization with missing/unknown phase (e.g. deleted state.json
+    # returning engine default phase "none") must not move backward to
+    # awaiting_auth (Astra run20 P2).
+    if approval_settled or auth_settled_defaults:
+        return _conflicted_after_settle()
+
+    # Prepared but not yet approved: expired proposals must not appear active.
+    if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
+        return _expired_view()
 
     return activity_awaiting_auth(binding)
 
@@ -1730,8 +2024,15 @@ def verify_and_seal_budget_activity(
     contract_failure: Optional[OnlyWhenActivityError] = None
     try:
         contract = _load_pinned_contract_nofollow(ws, byte_limit=byte_limit)
-    except (OnlyWhenActivityError, OSError, PathEscapeError, RecursionError):
+    except (
+        OnlyWhenActivityError,
+        OSError,
+        PathEscapeError,
+        RecursionError,
+        ValueError,
+    ):
         # Amount-free: raise outside except (loader messages are fixed too).
+        # ValueError covers oversized JSON ints on some CPython builds.
         contract_failure = OnlyWhenActivityError(
             "pinned contract missing or unreadable; prepare binding first"
         )
@@ -1811,8 +2112,9 @@ def verify_and_seal_budget_activity(
         )
 
     # Astra P1: money/operation/target must match the approval-bound seal.
-    # Malformed/unreadable seal after promote reconciles (Astra P2); a readable
-    # seal that disagrees with the caller proposal still raises (P1).
+    # Malformed/unreadable/structurally-invalid seal after promote reconciles
+    # (Astra P2 / run20 P2); a readable structurally-valid seal that disagrees
+    # with the caller proposal still raises (changed-money P1).
     seal_bytes_sha256 = ""
     seal_read_failure: Optional[OnlyWhenActivityError] = None
     seal_doc: Optional[Mapping[str, Any]] = None
@@ -1837,12 +2139,30 @@ def verify_and_seal_budget_activity(
             )
         raise seal_read_failure
     match_failure: Optional[OnlyWhenActivityError] = None
+    structural_seal_corrupt = False
     try:
         _approve._assert_proposal_matches_approval_bound_seal(
             parsed, binding, seal_doc=seal_doc
         )
-    except OnlyWhenApproveError:
-        match_failure = OnlyWhenActivityError(
+    except OnlyWhenApproveError as exc:
+        if _approve.PROPOSAL_SEAL_STRUCTURALLY_INVALID in str(exc):
+            structural_seal_corrupt = True
+        else:
+            match_failure = OnlyWhenActivityError(
+                "proposal does not match approval-bound seal; refuse Outcome Check"
+            )
+    if structural_seal_corrupt:
+        if _promotion_evidence_present(
+            ws, campaign_id=contract.campaign_id, run_id=contract.run_id
+        ):
+            return activity_outcome_unknown(
+                binding.proposal_id,
+                contract_version=binding.contract_version,
+                contract_hash=binding.contract_hash.lower(),
+                campaign_id=contract.campaign_id,
+                run_id=contract.run_id,
+            )
+        raise OnlyWhenActivityError(
             "proposal does not match approval-bound seal; refuse Outcome Check"
         )
     if match_failure is not None:
@@ -1910,6 +2230,18 @@ def verify_and_seal_budget_activity(
         )
 
     if started is None and completed is None:
+        # Lost promote suffix with live after-state / certificate still present
+        # is an ambiguous side effect — reconcile (Astra run20 P2).
+        if _promotion_evidence_present(
+            ws, campaign_id=contract.campaign_id, run_id=contract.run_id
+        ) or _live_matches_after_fixture(ws, byte_limit=byte_limit):
+            return activity_outcome_unknown(
+                binding.proposal_id,
+                contract_version=binding.contract_version,
+                contract_hash=binding.contract_hash.lower(),
+                campaign_id=contract.campaign_id,
+                run_id=contract.run_id,
+            )
         # No promote side effect to surface: keep the approval-gate refusal
         # (local-TTY channel pin / missing approval) rather than rewriting it
         # as a generic empty-trail message.
@@ -2043,7 +2375,28 @@ def verify_and_seal_budget_activity(
             needs_reconciliation=True,
         )
 
-    state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    # Promoted live / promote after_digest must equal certified applied output
+    # digest — financial equality alone must not seal verified (run20 P2).
+    if not _certified_applied_matches_promote_after(
+        ws,
+        campaign_id=contract.campaign_id,
+        run_id=contract.run_id,
+        after_digest=completed_after,
+    ):
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
+
+    try:
+        state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
+    except PathEscapeError:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
     # Certificate presence uses engine load_certificate (path API) — accepted
     # T4 residual; authority remains event log + verify_run_receipt below.
     # Malformed / unreadable certificate must reconcile, not escape (Astra P2/P3).
@@ -2064,6 +2417,7 @@ def verify_and_seal_budget_activity(
         PermissionError,
         RecursionError,
         OnlyWhenActivityError,
+        ContractError,
     ):
         return activity_executed(
             binding,
@@ -2090,6 +2444,7 @@ def verify_and_seal_budget_activity(
         CertificateError,
         ProvenanceError,
         PathEscapeError,
+        ContractError,
         OverflowError,
         json.JSONDecodeError,
         UnicodeDecodeError,
@@ -2103,9 +2458,9 @@ def verify_and_seal_budget_activity(
     ):
         # AttributeError: malformed state.json (e.g. JSON array) makes
         # load_state(...).get fail inside verify_run_receipt (Astra P3).
-        # ProvenanceError / PermissionError / PathEscapeError / OverflowError:
-        # unavailable recorded executable, lock/path escape, or huge event
-        # seq tokens must reconcile (Astra P2).
+        # ProvenanceError / PermissionError / PathEscapeError / ContractError /
+        # OverflowError: unavailable recorded executable, lock/path escape,
+        # contract load EIO, or huge event seq tokens must reconcile (Astra P2).
         return activity_executed(
             binding,
             promote_completed_event_hash=str(completed.event_hash),

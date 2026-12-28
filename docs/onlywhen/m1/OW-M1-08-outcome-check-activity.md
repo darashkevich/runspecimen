@@ -14,8 +14,10 @@ Wire the Activity UI model so authorize, execute, and verify stay **distinct**:
 proposed → awaiting_auth → authorized → executing → executed → verified
 ```
 
-Terminal failures: `failed`, `outcome_unknown`, `rejected`, `expired`,
-`revoked`, `conflicted`. Green **verified** appears only after a **live**
+Terminal failures: `failed`, `rejected`, `expired`, `revoked`,
+`conflicted`. `outcome_unknown` is a recoverable unknown (may later move
+to `executed` / `failed` / `conflicted` after promotion recovery) and is
+**not** a terminal failure. Green **verified** appears only after a **live**
 Outcome Check bound to the authorized run and the M1-07 chained
 `promote_started` / `promote_completed` events.
 

@@ -149,6 +149,57 @@ class TestLease(RunSpecimenTestCase):
         self.assertFalse(doc["workspace_lease_held_by_other"])
         self.assertIsNone(doc["lease_meta"])
 
+    def test_lease_meta_overflow_is_malformed_not_escape(self) -> None:
+        """Oversized numeric metadata must not escape acquire (Astra run20 P3)."""
+        from runspecimen.lease import LeaseMeta
+        from runspecimen.paths import LEASE_META_FILENAME, workspace_state_root
+
+        with self.assertRaises(ValueError):
+            LeaseMeta.from_dict(
+                {"pid": 1e400, "created_ts": 1, "holder": "busy"}
+            )
+
+        # Hold the lease, then poison meta with a non-JSON-finite float token
+        # that json.loads accepts as float('inf') and int() overflows on.
+        holder = Lease.for_workspace(self.ws, holder="holder")
+        holder.acquire()
+        try:
+            meta_path = workspace_state_root(self.ws) / LEASE_META_FILENAME
+            meta_path.write_text(
+                '{"pid":1e400,"created_ts":1,"holder":"busy"}\n',
+                encoding="utf-8",
+            )
+            probe = Lease.for_workspace(self.ws, holder="probe")
+            with self.assertRaises(LeaseError) as ctx:
+                probe.acquire(blocking=False)
+            self.assertIn("unavailable", str(ctx.exception).lower())
+            # Malformed meta must not leave OverflowError escaping read_meta.
+            self.assertIsNone(probe.read_meta())
+        finally:
+            holder.release()
+
+    def test_lease_metadata_keyboardinterrupt_releases_lock(self) -> None:
+        """Interrupted meta write must unlock/close then re-raise (run20 P3)."""
+        import runspecimen.lease as lease_mod
+
+        original = lease_mod.atomic_write_json
+
+        def _boom(*_args, **_kwargs):
+            raise KeyboardInterrupt()
+
+        lease_mod.atomic_write_json = _boom  # type: ignore[assignment]
+        lease = Lease.for_workspace(self.ws, holder="interrupt")
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                lease.acquire(blocking=False)
+        finally:
+            lease_mod.atomic_write_json = original
+        self.assertFalse(lease.held)
+        probe = Lease.for_workspace(self.ws, holder="after-interrupt")
+        self.assertFalse(probe.is_locked_by_other())
+        probe.acquire(blocking=False)
+        probe.release()
+
 
 if __name__ == "__main__":
     unittest.main()
