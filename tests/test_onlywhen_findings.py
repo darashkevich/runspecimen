@@ -13835,6 +13835,43 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
 
+    def test_p2_schedule_trailing_range_suffix_refused(self) -> None:
+        """Cursor QA P2: schedule exemption must validate the whole span.
+
+        A leading ``hours from 9 to 5`` must not short-circuit price-change
+        detection for a trailing smuggled range / amount / extra number.
+        """
+        for alias in (
+            "hours from 9 to 5 from 12 to 18",
+            "opening hours from 9 to 5 from 12 to 18",
+            "open hours from 9 to 5 went from 12 to 18",
+            "hours: from 9 to 5 from 99 to 199",
+            "hours from 9 to 5 $99",
+            "hours from 9 to 5 12 to 18",
+            "hours from 9 to 5 discount 50",
+            "opening hours from 9 to 5 $99",
+            "open hours from 9 to 5 12 to 18",
+            "schedule hours from 9 to 5 discount 50",
+            "hours: from 9 to 5 from 12 to 18",
+            "hours from 9 to 5 from12to18",
+            "hours from 9 to 5 rate 18",
+        ):
+            with self.subTest(refuse=alias):
+                self._refuse_alias(alias)
+        for ok_alias in (
+            "hours from 9 to 5",
+            "opening hours from 9 to 5",
+            "open hours from 9 to 5",
+            "schedule hours from 9 to 5",
+            "hours: from 9 to 5",
+            "hours from 9 to 5pm",
+            "hours from 9 to 5 pm",
+            "open from 9 to 5 monday",
+            "opens today from 9 to 5",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
     def test_p3_4_structural_fee_fragment_separators_refused(self) -> None:
         """P3-4: all single-char punct/whitespace fee separators refuse uniformly."""
         for alias in (

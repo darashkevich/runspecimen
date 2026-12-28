@@ -4587,10 +4587,18 @@ _MERCHANT_HOURS_SCHEDULE_FINANCIAL_RE = re.compile(
 _MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST: frozenset[str] = (
     _MERCHANT_HOURS_SCHEDULE_HEADS | _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS
 )
+# After the single clock from/to pair, only am/pm and day/schedule fillers
+# may trail — never a second range, amount, or arbitrary promo word.
+_MERCHANT_HOURS_SCHEDULE_TRAILING_ALLOWLIST: frozenset[str] = (
+    _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS | frozenset({"am", "pm"})
+)
 _MERCHANT_HOURS_SCHEDULE_RANGE_ENDS_RE = re.compile(
     r"(?i)^(?:from\s*)?(\d+(?:[.,]\d+)*)\s*to\s*(\d+(?:[.,]\d+)*)$"
 )
 _MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+")
+_MERCHANT_HOURS_SCHEDULE_TRAILING_AMPM_RE = re.compile(
+    r"(?i)\ba\.?m\.?\b|\bp\.?m\.?\b"
+)
 
 
 def _merchant_hours_are_clock_endpoints(left: str, right: str) -> bool:
@@ -4600,6 +4608,29 @@ def _merchant_hours_are_clock_endpoints(left: str, right: str) -> bool:
     left_n = int(left)
     right_n = int(right)
     return 0 <= left_n <= 24 and 0 <= right_n <= 24
+
+
+def _merchant_hours_schedule_trailing_ok(tail: str) -> bool:
+    """True when schedule-range *tail* has no digits and only allowlisted tokens.
+
+    Whole-span gate: a leading ``hours from 9 to 5`` must not exempt a
+    trailing smuggled range / amount (``… from 12 to 18`` / ``… $99`` /
+    ``… discount 50``). Only ``am`` / ``pm`` and day/schedule fillers may
+    follow the single clock pair; punctuation/whitespace alone is fine.
+    """
+    if any(ch.isdigit() for ch in tail):
+        return False
+
+    def _ampm_token(match: "re.Match[str]") -> str:
+        token = match.group(0).casefold().replace(".", "")
+        return " am " if token.startswith("a") else " pm "
+
+    normalized = _MERCHANT_HOURS_SCHEDULE_TRAILING_AMPM_RE.sub(_ampm_token, tail)
+    words = _MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE.findall(normalized)
+    return all(
+        word.casefold() in _MERCHANT_HOURS_SCHEDULE_TRAILING_ALLOWLIST
+        for word in words
+    )
 
 
 def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
@@ -4623,7 +4654,12 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
       allowlisted schedule heads and day fillers between the first matched
       head and the numbers (``opening hours from 9 to 5`` /
       ``open hours from 9 to 5`` / ``schedule hours from 9 to 5``) — never
-      arbitrary ``[A-Za-z]+`` words.
+      arbitrary ``[A-Za-z]+`` words; and
+    * after that single clock pair the remainder of the NFKC span contains
+      no digits and only allowlisted trailing ``am`` / ``pm`` / day fillers
+      (``hours from 9 to 5pm`` / ``open from 9 to 5 monday``) — never a
+      second range or financial/amount/extra-number suffix
+      (``hours from 9 to 5 from 12 to 18`` / ``hours from 9 to 5 $99``).
 
     A clock token elsewhere in the span (``… at 5pm``) does **not** by
     itself exempt a fare/price from/to change. A lone ``hour`` /
@@ -4664,13 +4700,18 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     )
     if not fully_spaced:
         # Glued schedule operands: head must abut the range.
-        return not filler_words
-    # Multi-head schedules (``opening hours`` / ``open hours`` /
-    # ``schedule hours``) keep every filler in the prefix allowlist.
-    return all(
-        word.casefold() in _MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST
+        if filler_words:
+            return False
+    elif any(
+        word.casefold() not in _MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST
         for word in filler_words
-    )
+    ):
+        # Multi-head schedules (``opening hours`` / ``open hours`` /
+        # ``schedule hours``) keep every filler in the prefix allowlist.
+        return False
+    # Whole-span: one clock pair only — trailing digits / second ranges /
+    # promo-amount suffixes fail closed.
+    return _merchant_hours_schedule_trailing_ok(clause[match.end() :])
 
 
 def _merchant_from_to_pair_is_clock_schedule(span: str, match: re.Match) -> bool:
@@ -4707,7 +4748,12 @@ def _merchant_span_has_price_change_surface(span: str) -> bool:
     range/price-change claim. Calendar-date digit runs are excluded so
     benign date ranges do not qualify. Hours/schedule context introduced
     by schedule heads (``open from 9 to 5`` / ``hours from 9 to 5``) or a
-    clock marker on the range itself (``9am to 5pm``) stays blankable. A
+    clock marker on the range itself (``9am to 5pm``) stays blankable —
+    but only when the schedule helper validates the **entire** span (a
+    leading ``hours from 9 to 5`` does not short-circuit a trailing
+    ``from 12 to 18`` / ``$99``). The am/pm clock-pair short-circuit below
+    likewise requires **every** matched from/to pair to be a clock range,
+    so one clean ``9am to 5pm`` never skips a sibling amount range. A
     clock elsewhere (``Fare increased to 18 from 12 at 5pm``) does not
     exempt the price change. ``Hourly rate … per hour`` does not.
     """
