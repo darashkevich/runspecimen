@@ -13049,11 +13049,19 @@ class OnlyWhenCodexAstraRun19FindingsTests(unittest.TestCase):
                 with self.assertRaises(OnlyWhenFindingError):
                     self._monthly(self._three_cites(alias))
         for ok_alias in (
-            "Acme: hours from 9 to 5",
-            "Acme: open from 10 to 18",
+            "hours from 9 to 5",
+            "open from 10 to 18",
+            "Acme: 9am to 5pm",
         ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
+        # Arbitrary left-of-``:`` labels fail closed (no merchant carve-out).
+        for refuse_alias in (
+            "Acme: hours from 9 to 5",
+            "Acme: open from 10 to 18",
+        ):
+            with self.subTest(refuse=refuse_alias):
+                self._refuse_alias(refuse_alias)
 
     def test_p3_1_operator_like_merchants_accepted(self) -> None:
         """P3-1: Less Is More / Plus500 / AT&T 5G accept."""
@@ -13686,26 +13694,33 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
                 with self.assertRaises(OnlyWhenFindingError):
                     self._monthly(self._three_cites(alias))
         for ok_alias in (
-            "Acme: hours from 9 to 5",
-            "Acme: open from 10 to 18",
-            "Acme: open from 9 to 5",
             "Acme: 9am to 5pm",
-            "Acme: hours 9 to 5",
-            # P2 whitespace-symmetry: glued schedule from/to operands
-            "Acme: Hours from9to5",
-            "Acme: hours from 9to5",
-            "Acme: open from10 to18",
-            "Acme: open from 10to18",
-            # Bare / spaced schedule controls (no merchant prefix)
+            # Bare / spaced schedule controls (no free-text prefix)
             "Hours from9to5",
             "hours from 9to5",
             "open from10 to18",
             "open from 10to18",
             "Hours from 9 to 5",
             "open from 10 to 18",
+            "hours 9 to 5",
+            "open from 9 to 5",
         ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
+        # Synthetic merchant-label ``:`` carve-out removed — fail closed
+        # whenever a from/to amount surface is present (``hours 9 to 5``
+        # without ``from`` is not a price-change surface).
+        for refuse_alias in (
+            "Acme: hours from 9 to 5",
+            "Acme: open from 10 to 18",
+            "Acme: open from 9 to 5",
+            "Acme: Hours from9to5",
+            "Acme: hours from 9to5",
+            "Acme: open from10 to18",
+            "Acme: open from 10to18",
+        ):
+            with self.subTest(refuse=refuse_alias):
+                self._refuse_alias(refuse_alias)
 
     def test_p2_schedule_from_to_filler_smuggling_refused(self) -> None:
         """Cursor QA P2: arbitrary/financial fillers cannot schedule-exempt ranges."""
@@ -13719,6 +13734,13 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "Acme: hours Fare increased from 12to18",
             "Acme: open fare from12 to18",
             "Acme: Fare increased hours from 12to18",
+            # Fail-closed: arbitrary left-of-``:`` labels are not carved out.
+            "Acme: Hours from9to5",
+            "Acme: hours from 9to5",
+            "Acme: open from10 to18",
+            "Acme: open from 10to18",
+            "Acme: hours from 9 to 5",
+            "Acme: open from 10 to 18",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -13729,12 +13751,6 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "open from 10to18",
             "Hours from 9 to 5",
             "open from 10 to 18",
-            "Acme: Hours from9to5",
-            "Acme: hours from 9to5",
-            "Acme: open from10 to18",
-            "Acme: open from 10to18",
-            "Acme: hours from 9 to 5",
-            "Acme: open from 10 to 18",
         ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
@@ -13745,7 +13761,8 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
         Structural allowlist (schedule heads ∪ day fillers) — not blocklist
         growth — keeps ``discount`` / ``premium`` / ``tariff`` / … from
         smuggling a from/to amount range through the hours exemption.
-        Non-clock endpoints (``999`` / ``1999``) also refuse.
+        Non-clock endpoints (``999`` / ``1999``) also refuse. A single ``:``
+        is punctuation only — never a carve-out for free-text labels.
         """
         for alias in (
             "discount hours from 12 to 18",
@@ -13760,6 +13777,27 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "Acme: discount hours from 12 to 18",
             "Acme: hours from 999 to 1999",
             "hours from 999 to 1999",
+            # P2 colon-label smuggling (ASCII + NFKC fullwidth).
+            "discount: hours from 12 to 18",
+            "premium: open from 10 to 18",
+            "tariff: hours from12to18",
+            "Holiday Discount: hours from 12 to 18",
+            "Winter Promo: hours from 12 to 18",
+            "Acme (discount): hours from 12 to 18",
+            "Acme: hours from 9 to 5",
+            "Acme: Hours from9to5",
+            "Acme: hours from 9to5",
+            "Acme: open from10 to18",
+            "Acme: open from 10to18",
+            "Acme: open from 10 to 18",
+            "Acme: open from 9 to 5",
+            # Fullwidth NFKC letters/colon normalize then still refuse.
+            "ｄｉｓｃｏｕｎｔ： hours from 12 to 18",
+            "ｐｒｅｍｉｕｍ： open from 10 to 18",
+            "ｔａｒｉｆｆ： hours from12to18",
+            "Ｈｏｌｉｄａｙ Ｄｉｓｃｏｕｎｔ： hours from 12 to 18",
+            "Ｗｉｎｔｅｒ Ｐｒｏｍｏ： hours from 12 to 18",
+            "Ａｃｍｅ （ｄｉｓｃｏｕｎｔ）： hours from 12 to 18",
         ):
             with self.subTest(refuse=alias):
                 self._refuse_alias(alias)
@@ -13770,14 +13808,29 @@ class OnlyWhenStructuralP2P3CloseoutTests(unittest.TestCase):
             "open from 10to18",
             "Hours from 9 to 5",
             "open from 10 to 18",
-            "Acme: Hours from9to5",
-            "Acme: hours from 9to5",
-            "Acme: open from10 to18",
-            "Acme: open from 10to18",
-            "Acme: hours from 9 to 5",
-            "Acme: open from 10 to 18",
-            "Acme: open from 9 to 5",
-            "Acme: hours 9 to 5",
+            "hours 9 to 5",
+            "open from 9 to 5",
+            # ``:`` between allowlisted tokens remains punctuation.
+            "hours: from 9 to 5",
+            "mon-fri: hours from 9 to 5",
+            # P3 multi-head schedule combinations.
+            "opening hours from 9 to 5",
+            "open hours from 9 to 5",
+            "schedule hours from 9 to 5",
+        ):
+            with self.subTest(accept=ok_alias):
+                self._accept_alias(ok_alias)
+
+    def test_p3_multi_head_schedule_from_to_accepted(self) -> None:
+        """Cursor QA P3: multi-head schedule phrases before clock hours accept."""
+        for ok_alias in (
+            "opening hours from 9 to 5",
+            "open hours from 9 to 5",
+            "schedule hours from 9 to 5",
+            "hours: from 9 to 5",
+            "opening hours: from 9 to 5",
+            "mon-fri: hours from 9 to 5",
+            "opens today from 9 to 5",
         ):
             with self.subTest(accept=ok_alias):
                 self._accept_alias(ok_alias)
@@ -14080,8 +14133,10 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
             "Total Wine 24",
             "Total Foods 24",
             "Total Fitness 24",
-            "Acme: hours from 9 to 5",
-            "Acme: open from 10 to 18",
+            "hours from 9 to 5",
+            "open from 10 to 18",
+            "opening hours from 9 to 5",
+            "hours: from 9 to 5",
             "USD Cafe",
             "EUR Shop",
             "Dr. Pepper",
@@ -14533,13 +14588,17 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             # Prior benign keep-closed
             "Dr. Pepper",
             "hours from 9 to 5",
-            "Acme: hours from 9 to 5",
-            "Acme: open from 10 to 18",
+            "open from 10 to 18",
             # P2 whitespace-symmetry: glued schedule from/to operands
-            "Acme: Hours from9to5",
-            "Acme: hours from 9to5",
-            "Acme: open from10 to18",
-            "Acme: open from 10to18",
+            "Hours from9to5",
+            "hours from 9to5",
+            "open from10 to18",
+            "open from 10to18",
+            # P3 multi-head + allowlisted colon punctuation
+            "opening hours from 9 to 5",
+            "open hours from 9 to 5",
+            "schedule hours from 9 to 5",
+            "hours: from 9 to 5",
         ):
             with self.subTest(accept=alias):
                 self._accept_unt(alias)

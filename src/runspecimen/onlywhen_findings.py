@@ -4580,9 +4580,10 @@ _MERCHANT_HOURS_SCHEDULE_FINANCIAL_RE = re.compile(
     )
 )
 # Structural allowlist for every alphabetic token before the from/to
-# numbers in a schedule clause: schedule heads plus day/schedule fillers.
+# numbers across the full span: schedule heads plus day/schedule fillers.
 # Unknown words (``discount`` / ``premium`` / ``tariff`` / ``deal`` / …)
-# before the head fail closed — blocklist growth is not required.
+# anywhere before the numbers — including left of a ``:`` label separator —
+# fail closed. ``:`` is punctuation only (``hours: from 9 to 5``).
 _MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST: frozenset[str] = (
     _MERCHANT_HOURS_SCHEDULE_HEADS | _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS
 )
@@ -4590,21 +4591,6 @@ _MERCHANT_HOURS_SCHEDULE_RANGE_ENDS_RE = re.compile(
     r"(?i)^(?:from\s*)?(\d+(?:[.,]\d+)*)\s*to\s*(\d+(?:[.,]\d+)*)$"
 )
 _MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+")
-
-
-def _merchant_hours_schedule_clause(span: str) -> str:
-    """Return the schedule clause for allowlist checks.
-
-    Existing benign accepts use a single merchant-label ``:``
-    (``Acme: hours from 9 to 5``). When exactly one ``:`` is present, only
-    the portion after it is checked so the brand label is not treated as
-    an unknown pre-head word. Otherwise the full span is the clause
-    (``Hours from 9 to 5``). Merchant names immediately before a schedule
-    head without a ``:`` separator are not accepted unless tested.
-    """
-    if span.count(":") == 1:
-        return span.split(":", 1)[1].strip()
-    return span.strip()
 
 
 def _merchant_hours_are_clock_endpoints(left: str, right: str) -> bool:
@@ -4622,16 +4608,22 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     Schedule heads that introduce the range qualify only when:
 
     * the alias has no price-change / financial / billing blockers; and
-    * in the schedule clause (after a single ``:`` merchant label, else the
-      full span), every alphabetic token before the from/to numbers belongs
-      to ``{schedule heads ∪ day/schedule fillers}`` — no unknown promo /
-      pricing words before the schedule head; and
+    * every alphabetic token in the full NFKC span before the from/to
+      numbers belongs to ``{schedule heads ∪ day/schedule fillers}`` —
+      ``:`` is punctuation only (``hours: from 9 to 5`` /
+      ``mon-fri: hours from 9 to 5``), never a carve-out for arbitrary
+      left-of-``:`` labels (``discount: hours from …`` fails closed); and
+    * at least one schedule head appears before the numbers; and
     * both endpoints are integer clock hours (``0 <= n <= 24``, no
       decimals); and
     * glued ``from…to…`` ranges (missing whitespace around ``from`` / ``to``)
-      have the head immediately before the range (no filler words); and
-    * fully spaced ``from <num> to <num>`` ranges use only schedule/day
-      allowlisted fillers (never arbitrary ``[A-Za-z]+`` words).
+      have the matched head immediately before the range (no filler words);
+      and
+    * fully spaced ``from <num> to <num>`` ranges may use any combination of
+      allowlisted schedule heads and day fillers between the first matched
+      head and the numbers (``opening hours from 9 to 5`` /
+      ``open hours from 9 to 5`` / ``schedule hours from 9 to 5``) — never
+      arbitrary ``[A-Za-z]+`` words.
 
     A clock token elsewhere in the span (``… at 5pm``) does **not** by
     itself exempt a fare/price from/to change. A lone ``hour`` /
@@ -4639,12 +4631,16 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     """
     if _MERCHANT_HOURS_SCHEDULE_FINANCIAL_RE.search(span) is not None:
         return False
-    clause = _merchant_hours_schedule_clause(span)
+    # ``:`` is punctuation between tokens (``hours: from 9 to 5`` /
+    # ``mon-fri: hours from 9 to 5``), never a carve-out that drops a
+    # free-text left label from the allowlist. Normalize to spaces so the
+    # head/filler regex and alpha-token scan see the same token stream.
+    clause = span.strip().replace(":", " ")
     match = _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE.search(clause)
     if match is None:
         return False
     # Every alphabetic token before the range numbers must be allowlisted
-    # (schedule head + optional day/schedule fillers only).
+    # (schedule heads + day/schedule fillers only).
     before_range = clause[: match.start("range")]
     before_words = _MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE.findall(before_range)
     if not before_words or any(
@@ -4669,8 +4665,10 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
     if not fully_spaced:
         # Glued schedule operands: head must abut the range.
         return not filler_words
+    # Multi-head schedules (``opening hours`` / ``open hours`` /
+    # ``schedule hours``) keep every filler in the prefix allowlist.
     return all(
-        word.casefold() in _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS
+        word.casefold() in _MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST
         for word in filler_words
     )
 
