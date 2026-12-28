@@ -3232,6 +3232,71 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
                 msg=repr(note),
             )
 
+    def test_p2_1_many_soft_hyphen_junctions_still_exclude(self) -> None:
+        """Structural soft-hyphen match: >8 U+00AD must not fall back to all-join.
+
+        Exact run24 follow-up leak: nine soft hyphens forced the old 2^8 cap
+        into all-join / all-delim only, so ``non-recurring`` never surfaced as
+        a hyphen-bounded segment and 87.00 dining leaked into November preview.
+        """
+        charges = _november_charges()
+        # 9 soft hyphens (exact repro) + denser mixed-boundary / adversarial.
+        notes = (
+            # Exact 9-junction repro that leaked under the old 2^8 cap.
+            "non-re\u00adcur\u00adring\u00ada\u00adb\u00adc\u00add\u00ade\u00adf\u00adpayment",
+            # Soft hyphens inside every letter of ``recurring`` + delim before payment.
+            "non-re"
+            + "\u00ad".join(list("curring"))
+            + ("\u00ad" * 3)
+            + "payment",
+            # 20+ soft hyphens with mixed join (inside token) / delim (before payment).
+            "non"
+            + ("\u00ad" * 20)
+            + "recurring"
+            + ("\u00ad" * 5)
+            + "payment",
+            "one"
+            + "\u00ad".join(list("-off"))
+            + ("\u00ad" * 10)
+            + "birthday dinner",
+            "not"
+            + ("\u00ad" * 12)
+            + "recurring"
+            + ("\u00ad" * 40)
+            + "x",
+            "gi"
+            + ("\u00ad" * 100)
+            + "ft"
+            + "\u00ad"
+            + ("y" * 80),
+        )
+        for note in notes:
+            self.assertGreaterEqual(
+                note.count("\u00ad"), 9, msg=repr(note)
+            )
+            party = ChargeRow(
+                row_id="charge-party-many-shy",
+                date="2026-11-24",
+                merchant_alias="Party Cafe",
+                category="dining",
+                amount=Decimal("87.00"),
+                currency="EUR",
+                note=note,
+                raw_amount="87.00",
+            )
+            self.assertEqual(
+                minimize_charge_rows([party]), (), msg=repr(note)
+            )
+            preview = build_november_recurring_preview(
+                list(charges.rows) + [party]
+            )
+            self.assertEqual(len(preview.items), 3, msg=repr(note))
+            self.assertNotIn(
+                Decimal("87.00"),
+                [item.amount for item in preview.items],
+                msg=repr(note),
+            )
+
     def test_p2_2_merchant_derived_cloud_ids_refused_on_reconstruction(
         self,
     ) -> None:

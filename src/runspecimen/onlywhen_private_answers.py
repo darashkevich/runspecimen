@@ -210,14 +210,8 @@ _UNRELATED_PURCHASE_CATEGORIES = frozenset(
     }
 )
 # Explicit negative assignments must NOT treat the row as unrelated
-# (``one-off=no``, ``gift=false``, ``non-recurring=false``).
-_NEGATIVE_UNRELATED_ASSIGNMENT_RE = re.compile(
-    r"(?:^|-)(?:"
-    r"one-off|oneoff|one-time|onetime|gift|unrelated|"
-    r"non-recurring|nonrecurring|not-recurring|notrecurring"
-    r")-(?:no|false|0|off)(?=-|$)",
-    re.IGNORECASE,
-)
+# (``one-off=no``, ``gift=false``, ``non-recurring=false``). Soft-hyphen-aware
+# scrub lives in ``_SOFT_HYPHEN_NEGATIVE_ASSIGNMENT_RE`` (compiled below).
 # Fail-closed allowlist: only these normalized tokens may become Monthly items.
 # Unknown / novel categories stay local as unrelated purchases.
 _RECURRING_PURCHASE_CATEGORIES = frozenset(
@@ -1987,61 +1981,124 @@ def _category_is_unrelated_purchase(category: str) -> bool:
     return False
 
 
-def _scrub_negative_unrelated_assignments(key: str) -> str:
-    """Drop explicit negative flags (``one-off-no`` / ``gift-false``) from a key."""
-    if not key:
-        return ""
-    scrubbed = _NEGATIVE_UNRELATED_ASSIGNMENT_RE.sub("-", key)
-    while "--" in scrubbed:
-        scrubbed = scrubbed.replace("--", "-")
-    return scrubbed.strip("-")
+def _soft_hyphen_token_body_pattern(token: str) -> str:
+    """Regex body for ``token`` where each U+00AD may join or delimit.
+
+    Letters must match; a hard hyphen in the token may be a hard ``-`` or a
+    soft hyphen used as a delimiter. Soft hyphens between atoms are optional
+    (join). Fixed token set → linear in input length (no 2^n expansion).
+    """
+    atoms: list[str] = []
+    for ch in token:
+        if ch == "-":
+            atoms.append(r"(?:-|\u00ad)")
+        else:
+            atoms.append(re.escape(ch))
+    return r"\u00ad*".join(atoms)
 
 
-def _padded_has_unrelated_token(key: str) -> bool:
-    """True when a normalized key equals or embeds an unrelated-purchase token."""
-    if not key:
-        return False
-    key = _scrub_negative_unrelated_assignments(key)
-    if not key:
-        return False
-    if key in _UNRELATED_PURCHASE_CATEGORIES:
-        return True
-    padded = f"-{key}-"
-    for token in _UNRELATED_PURCHASE_CATEGORIES:
-        if f"-{token}-" in padded:
-            return True
-    return False
+def _compile_soft_hyphen_unrelated_patterns():
+    """Compile soft-hyphen-aware negative-scrub + denylist segment matchers."""
+    # Longest first so ``non-recurring`` wins over shorter prefixes in scrub.
+    tokens = tuple(
+        sorted(_UNRELATED_PURCHASE_CATEGORIES, key=len, reverse=True)
+    )
+    bodies = tuple(_soft_hyphen_token_body_pattern(token) for token in tokens)
+    alt = "|".join(bodies)
+    # Boundary soft hyphen counts as a segment delimiter (same as ``-``).
+    boundary = r"(?:^|[-]|\u00ad)"
+    end_boundary = r"(?:$|[-]|\u00ad)"
+    negative = re.compile(
+        boundary
+        + r"(?:"
+        + alt
+        + r")(?:-|\u00ad)(?:no|false|0|off)"
+        + r"(?=[-]|\u00ad|$)",
+        re.IGNORECASE,
+    )
+    token_res = tuple(
+        re.compile(boundary + body + end_boundary, re.IGNORECASE)
+        for body in bodies
+    )
+    return negative, token_res
 
 
-def _soft_hyphen_join_delim_variants(text: str) -> tuple[str, ...]:
-    """Expand soft hyphens into join/delim combinations (cap at 8 soft hyphens).
+_SOFT_HYPHEN_NEGATIVE_ASSIGNMENT_RE, _SOFT_HYPHEN_UNRELATED_TOKEN_RES = (
+    _compile_soft_hyphen_unrelated_patterns()
+)
 
-    Mixed notes such as ``non-recur\\u00adring\\u00adpayment`` need one soft
-    hyphen joined (inside ``recurring``) and the next delimited (before
-    ``payment``) so the exclusion token survives as a hyphen-bounded segment.
+
+def _category_soft_hyphen_skeleton(text: str) -> str:
+    """Normalize like ``_normalize_category_token`` but keep U+00AD.
+
+    Hard separators become ``-``; soft hyphens stay so a later linear scan can
+    treat each as either join (delete) or delimiter without enumerating masks.
+    Soft hyphens adjacent to hard ``-`` are redundant and dropped.
     """
     if not isinstance(text, str) or not text:
-        return ()
-    soft = "\u00ad"
-    if soft not in text:
-        return (text,)
-    parts = text.split(soft)
-    # parts[0] + (join|delim) + parts[1] + ... ; n soft hyphens → n junctions.
-    junctions = len(parts) - 1
-    if junctions <= 0:
-        return (text,)
-    if junctions > 8:
-        # Fall back to all-join and all-delim only (avoid combinatorial blow-up).
-        return (text.replace(soft, ""), text.replace(soft, "-"))
-    variants: list[str] = []
-    for mask in range(1 << junctions):
-        out = [parts[0]]
-        for i in range(junctions):
-            if mask & (1 << i):
-                out.append("-")
-            out.append(parts[i + 1])
-        variants.append("".join(out))
-    return tuple(variants)
+        return ""
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    out: list[str] = []
+    for ch in folded:
+        if ch == "\u00ad":
+            out.append(ch)
+            continue
+        cat = unicodedata.category(ch)
+        if (
+            ch in {"_", "\u2212"}
+            or cat == "Pd"
+            or cat.startswith("Z")
+            or cat.startswith("S")
+            or cat in {"Cf", "Cc"}
+            or cat.startswith("P")
+        ):
+            out.append("-")
+            continue
+        out.append(ch)
+    key = "".join(out)
+    while True:
+        nxt = (
+            key.replace("\u00ad-", "-")
+            .replace("-\u00ad", "-")
+            .replace("--", "-")
+        )
+        if nxt == key:
+            break
+        key = nxt
+    return key.strip("-")
+
+
+def _scrub_soft_hyphen_negative_assignments(skeleton: str) -> str:
+    """Drop ``token-no`` / ``gift-false`` spans; soft hyphens may join or delim."""
+    if not skeleton:
+        return ""
+    key = skeleton
+    while True:
+        nxt = _SOFT_HYPHEN_NEGATIVE_ASSIGNMENT_RE.sub("-", key)
+        while True:
+            collapsed = (
+                nxt.replace("\u00ad-", "-")
+                .replace("-\u00ad", "-")
+                .replace("--", "-")
+            )
+            if collapsed == nxt:
+                break
+            nxt = collapsed
+        nxt = nxt.strip("-")
+        if nxt == key:
+            break
+        key = nxt
+    return key
+
+
+def _skeleton_has_unrelated_token(skeleton: str) -> bool:
+    """True when a denylist token is a soft-hyphen-aware hyphen-bounded segment."""
+    if not skeleton:
+        return False
+    for pattern in _SOFT_HYPHEN_UNRELATED_TOKEN_RES:
+        if pattern.search(skeleton) is not None:
+            return True
+    return False
 
 
 def _normalized_text_has_unrelated_signal(text: str) -> bool:
@@ -2049,34 +2106,23 @@ def _normalized_text_has_unrelated_signal(text: str) -> bool:
 
     Used for charge ``note`` fields (e.g. ``one-off birthday dinner`` on a
     dining row) so category allowlisting alone cannot disclose one-offs.
-    Soft hyphens are expanded across join/delim combinations so mixed cases
-    like ``non-recur\\u00adring\\u00adpayment`` / ``one-o\\u00adff\\u00adbirthday``
-    and ordinary ``one-time`` / ``not recurring`` notes stay local. Explicit
-    negative assignments (``one-off=no``, ``gift=false``) do not count.
+    Soft hyphens are matched structurally in linear time: each U+00AD may join
+    (inside a token) or delimit (token boundary), so mixed cases such as
+    ``non-recur\\u00adring\\u00adpayment`` / ``one-o\\u00adff\\u00adbirthday``
+    and adversarial notes with 9+ soft hyphens stay local without 2^n
+    expansion. Ordinary ``one-time`` / ``not recurring`` notes stay local.
+    Explicit negative assignments (``one-off=no``, ``gift=false``) do not
+    count.
     """
     if not isinstance(text, str) or not text:
         return False
-    # Always check the plain join/delim normalizations (covers ZWSP / punct).
-    candidates = (
-        text,
-        *_soft_hyphen_join_delim_variants(text),
-    )
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        # Force soft hyphens already expanded in variants; still run both modes
-        # so ZWSP / other controls inside the candidate stay covered.
-        if _padded_has_unrelated_token(
-            _normalize_category_token(candidate, soft_hyphen="join")
-        ):
-            return True
-        if _padded_has_unrelated_token(
-            _normalize_category_token(candidate, soft_hyphen="delim")
-        ):
-            return True
-    return False
+    skeleton = _category_soft_hyphen_skeleton(text)
+    if not skeleton:
+        return False
+    skeleton = _scrub_soft_hyphen_negative_assignments(skeleton)
+    if not skeleton:
+        return False
+    return _skeleton_has_unrelated_token(skeleton)
 
 
 def _row_is_unrelated_purchase(row: ChargeRow) -> bool:
