@@ -385,6 +385,11 @@ class CalculationTrace:
             raise OnlyWhenFindingError("calculation.steps must be a tuple")
         if len(self.steps) > _MAX_STEPS:
             raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+        for index, step in enumerate(self.steps):
+            if not isinstance(step, CalculationStep):
+                raise OnlyWhenFindingError(
+                    f"calculation.steps[{index}] must be a CalculationStep"
+                )
         if self.result_amount is not None:
             object.__setattr__(
                 self,
@@ -430,6 +435,15 @@ class Finding:
     labels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        # Canonicalize currency/amount on every construction path (including
+        # dataclasses.replace) so serialize and reload share one digest.
+        currency_v = _require_currency_code(self.currency, "currency")
+        if currency_v != self.currency:
+            object.__setattr__(self, "currency", currency_v)
+        if self.amount is not None:
+            object.__setattr__(
+                self, "amount", _require_money_amount(self.amount, "amount")
+            )
         _validate_finding(self)
 
     def to_dict(self) -> dict[str, Any]:
@@ -753,9 +767,10 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
 def _reject_unknown(
     obj: Mapping[str, Any], allowed: frozenset[str], label: str
 ) -> None:
-    unknown = sorted(set(obj) - allowed)
-    if unknown:
-        raise OnlyWhenFindingError(f"{label} contains unknown field(s)")
+    # Linear scan; do not sort (avoids mixed-type key TypeError and O(n log n)).
+    for key in obj:
+        if not isinstance(key, str) or key not in allowed:
+            raise OnlyWhenFindingError(f"{label} contains unknown field(s)")
 
 
 # ---------------------------------------------------------------------------
@@ -1028,8 +1043,8 @@ def _assert_finding_arithmetic_invariant(
             raise OnlyWhenFindingError(
                 "calculation addends reuse a row_id more than once"
             )
-        evidence_ids = [cite.row_id for cite in evidence]
-        if sorted(addend_ids) != sorted(evidence_ids):
+        # Unique addend IDs + unique citation IDs: set equality is a 1:1 match.
+        if set(addend_ids) != cited_row_id_set:
             raise OnlyWhenFindingError(
                 "calculation addend row_ids must be a 1:1 multiset match "
                 "with evidence citations"
@@ -1470,14 +1485,27 @@ def _assert_expression_is_allowed_template(finding: Finding) -> None:
         )
 
 
+_NOTE_ROW_LABEL_RE = re.compile(r"^Evidence row ([1-9][0-9]*)$")
+
+
+def _require_positive_row_number(row_number: Any, *, label: str) -> int:
+    # bool is a subclass of int; reject it explicitly.
+    if isinstance(row_number, bool) or not isinstance(row_number, int):
+        raise OnlyWhenFindingError(label)
+    if row_number < 1:
+        raise OnlyWhenFindingError(label)
+    return row_number
+
+
 def render_addend_step_label(
     cite: EvidenceCitation, *, row_number: int
 ) -> str:
     """``Evidence row {n} on {date}`` — date is typed; merchant is not rendered."""
     if not isinstance(cite, EvidenceCitation):
         raise OnlyWhenFindingError("addend step label requires a citation")
-    if not isinstance(row_number, int) or row_number < 1:
-        raise OnlyWhenFindingError("evidence row number must be a positive int")
+    _require_positive_row_number(
+        row_number, label="evidence row number must be a positive int"
+    )
     return f"Evidence row {row_number} on {cite.date}"
 
 
@@ -1487,7 +1515,10 @@ def render_sum_step_label(
     certainty: str = CERTAINTY_OBSERVED,
 ) -> str:
     cites = _require_evidence_sequence(evidence, label="sum step labels")
-    estimated = certainty == CERTAINTY_ESTIMATE
+    certainty_v = _require_str(certainty, "certainty")
+    if certainty_v not in KNOWN_CERTAINTIES:
+        raise OnlyWhenFindingError("unknown certainty")
+    estimated = certainty_v == CERTAINTY_ESTIMATE
     try:
         month = _summary_shared_month_name(cites)
     except OnlyWhenFindingError:
@@ -1498,8 +1529,9 @@ def render_sum_step_label(
 
 
 def render_note_step_label(row_number: int) -> str:
-    if not isinstance(row_number, int) or row_number < 1:
-        raise OnlyWhenFindingError("note step row number must be a positive int")
+    _require_positive_row_number(
+        row_number, label="note step row number must be a positive int"
+    )
     return f"Evidence row {row_number}"
 
 
@@ -1514,12 +1546,47 @@ def _evidence_index_maps(
     return index_by_id, evidence_by_id
 
 
-def _allowed_step_labels_with_index(
+def _note_step_label_is_allowed(
+    finding: Finding,
+    step: CalculationStep,
+    index_by_id: Mapping[str, int],
+    evidence_by_id: Mapping[str, EvidenceCitation],
+) -> bool:
+    """Validate a note label in O(1) against the named row (no candidate fan-out)."""
+    if (
+        finding.kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH
+        and step.label == STEP_LABEL_UNCERTAIN_MERCHANT_MATCH
+    ):
+        return True
+    match = _NOTE_ROW_LABEL_RE.fullmatch(step.label)
+    if match is None:
+        return False
+    row_number = int(match.group(1))
+    if row_number > len(finding.evidence):
+        return False
+    if step.label != render_note_step_label(row_number):
+        return False
+    cite = finding.evidence[row_number - 1]
+    if index_by_id.get(cite.row_id) != row_number:
+        return False
+    if step.row_ids and cite.row_id not in step.row_ids:
+        return False
+    if step.row_ids:
+        for rid in step.row_ids:
+            if rid not in evidence_by_id:
+                return False
+    if step.amount is not None and cite.amount != step.amount:
+        return False
+    return True
+
+
+def _discover_allowed_step_labels(
     finding: Finding,
     step: CalculationStep,
     index_by_id: Mapping[str, int],
     evidence_by_id: Mapping[str, EvidenceCitation],
 ) -> frozenset[str]:
+    """Enumerate allowed labels for one step (public discovery; O(rows) worst)."""
     if step.op == _CALC_OP_ADDEND:
         if len(step.row_ids) != 1:
             raise OnlyWhenFindingError(
@@ -1579,18 +1646,47 @@ def allowed_step_labels_for_step(
     if not isinstance(step, CalculationStep):
         raise OnlyWhenFindingError("step must be a CalculationStep")
     index_by_id, evidence_by_id = _evidence_index_maps(finding.evidence)
-    return _allowed_step_labels_with_index(
+    return _discover_allowed_step_labels(
         finding, step, index_by_id, evidence_by_id
     )
 
 
 def _assert_step_labels_are_allowed_templates(finding: Finding) -> None:
-    # Build evidence maps once; per-step checks reuse them (linear in steps+rows).
+    # Linear validation: maps once, sum label once, note labels O(1) each.
     index_by_id, evidence_by_id = _evidence_index_maps(finding.evidence)
+    sum_label: Optional[str] = None
     for index, step in enumerate(finding.calculation.steps):
-        if step.label not in _allowed_step_labels_with_index(
-            finding, step, index_by_id, evidence_by_id
-        ):
+        if not isinstance(step, CalculationStep):
+            raise OnlyWhenFindingError(
+                f"calculation.steps[{index}] must be a CalculationStep"
+            )
+        if step.op == _CALC_OP_SUM:
+            if sum_label is None:
+                sum_label = render_sum_step_label(
+                    finding.evidence, certainty=finding.certainty
+                )
+            ok = step.label == sum_label
+        elif step.op == _CALC_OP_NOTE:
+            ok = _note_step_label_is_allowed(
+                finding, step, index_by_id, evidence_by_id
+            )
+        elif step.op == _CALC_OP_ADDEND:
+            if len(step.row_ids) != 1:
+                raise OnlyWhenFindingError(
+                    "addend step labels require exactly one cited row_id"
+                )
+            cite = evidence_by_id.get(step.row_ids[0])
+            if cite is None:
+                raise OnlyWhenFindingError(
+                    "addend step label cites an unknown evidence row"
+                )
+            row_number = index_by_id[cite.row_id]
+            ok = step.label == render_addend_step_label(
+                cite, row_number=row_number
+            )
+        else:
+            raise OnlyWhenFindingError("unknown calculation op")
+        if not ok:
             raise OnlyWhenFindingError(
                 f"calculation.steps[{index}].label is not an allowed "
                 "finding template"
@@ -1632,6 +1728,11 @@ def _validate_finding(
         raise OnlyWhenFindingError("calculation must be a CalculationTrace")
     if len(finding.calculation.steps) > _MAX_STEPS:
         raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+    for index, step in enumerate(finding.calculation.steps):
+        if not isinstance(step, CalculationStep):
+            raise OnlyWhenFindingError(
+                f"calculation.steps[{index}] must be a CalculationStep"
+            )
 
     kind_v = _require_str(finding.kind, "kind")
     if kind_v not in KNOWN_FINDING_KINDS:
@@ -1750,8 +1851,10 @@ def assert_evidence_bound(
     """Fail closed unless every citation matches real evidence.
 
     Re-runs the shared validation path (including digest ID and templates)
-    then binds against the index.
+    then binds against the index. A missing or non-mapping index refuses.
     """
+    if not isinstance(evidence_index, Mapping):
+        raise OnlyWhenFindingError("evidence index is required")
     _validate_finding(finding, evidence_index=evidence_index)
 
 
@@ -2088,15 +2191,17 @@ def november_finding_from_workspace(
     """Load November charges via nofollow read and build the €39 finding."""
     failed = False
     text: Optional[str] = None
+    charges: Optional[ChargesAnalysis] = None
     try:
         text = load_csv_text_nofollow(
             workspace, november_relpath, byte_limit=byte_limit
         )
+        charges = analyze_charges_csv_text(text)
     except OnlyWhenCsvError:
         failed = True
-    if failed or text is None:
+    if failed or text is None or charges is None:
+        # Raise after leaving the handler so __cause__/__context__ stay empty.
         raise OnlyWhenFindingError("failed to load november charges CSV")
-    charges = analyze_charges_csv_text(text)
     return build_november_total_finding(
         charges,
         source_relpath=november_relpath,
