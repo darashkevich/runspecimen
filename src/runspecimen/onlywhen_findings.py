@@ -46,10 +46,14 @@ linear in input size. Heuristic merchant/prose scanners are intentionally
 absent; evidence-row text has only structural limits (type, length, control
 characters). Every public function and dataclass constructor shares one boundary that
 converts unexpected ``TypeError`` / ``AttributeError`` / ``OverflowError`` /
-``ValueError`` into typed, value-free ``OnlyWhenFindingError`` (empty
-``__cause__`` / ``__context__``). Public containers accept only exact
-built-in ``tuple`` / ``list`` / ``dict``; evidence indexes must be a plain
-``dict``.
+``ValueError`` / ``ArithmeticError`` / ``DecimalException`` into typed,
+value-free ``OnlyWhenFindingError`` (empty ``__cause__`` / ``__context__``).
+Every public entry point (functions, dataclass constructors, and public
+methods such as ``to_dict``) runs under one fixed, private Decimal context
+so money arithmetic, canonicalization, finding IDs, and CSV parsing invoked
+by workspace loaders are identical regardless of the caller's context.
+Public containers accept only exact built-in ``tuple`` / ``list`` / ``dict``;
+evidence indexes must be a plain ``dict``.
 """
 
 from __future__ import annotations
@@ -61,7 +65,17 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import date as calendar_date
-from decimal import Decimal, InvalidOperation
+from decimal import (
+    Context,
+    Decimal,
+    DecimalException,
+    DivisionByZero,
+    FloatOperation,
+    InvalidOperation,
+    Overflow,
+    ROUND_HALF_EVEN,
+    localcontext,
+)
 from pathlib import Path
 from typing import Any, Callable, Mapping, NoReturn, Optional, Sequence, TypeVar, Union
 
@@ -71,6 +85,7 @@ from runspecimen.onlywhen_csv import (
     DEFAULT_NOVEMBER_CHARGES_RELPATH,
     HANDOFF_NOVEMBER_ROW_AMOUNTS_EUR,
     HANDOFF_NOVEMBER_SUM_EUR,
+    SUPPORTED_CSV_SCHEMA_VERSIONS,
     ChargeRow,
     ChargesAnalysis,
     CsvWarning,
@@ -310,7 +325,16 @@ class OnlyWhenFindingError(RunSpecimenError):
 # Public boundary: typed refusals, empty exception chains (C1)
 # ---------------------------------------------------------------------------
 
-_PUBLIC_BOUNDARY_EXCEPTIONS = (TypeError, AttributeError, OverflowError, ValueError)
+# OverflowError is ArithmeticError; listed explicitly for clarity with prior
+# boundary wording. DecimalException is also ArithmeticError.
+_PUBLIC_BOUNDARY_EXCEPTIONS = (
+    TypeError,
+    AttributeError,
+    OverflowError,
+    ValueError,
+    ArithmeticError,
+    DecimalException,
+)
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 _T = TypeVar("_T")
@@ -319,6 +343,22 @@ _T = TypeVar("_T")
 def _raise_invalid_finding_argument() -> NoReturn:
     """Typed public-boundary refusal; call outside ``except`` so chains stay empty."""
     raise OnlyWhenFindingError("invalid finding argument")
+
+
+# Fixed private Decimal context for every public entry point (D1). All fields
+# are set explicitly; never derived from ``getcontext()`` or mutable
+# ``DefaultContext``. Rounded/Inexact/Clamped traps stay off so cent-aligned
+# quantize of exact values cannot escape as Decimal signals.
+_FINDING_DECIMAL_CONTEXT = Context(
+    prec=28,
+    rounding=ROUND_HALF_EVEN,
+    Emin=-999999,
+    Emax=999999,
+    capitals=1,
+    clamp=0,
+    flags=[],
+    traps=[InvalidOperation, DivisionByZero, Overflow, FloatOperation],
+)
 
 
 # Call-local reuse of paths that passed ``validate_onlywhen_relpath``. The
@@ -344,8 +384,16 @@ def _run_with_validated_source_reuse(thunk: Callable[[], _T]) -> _T:
         reuse.clear()
 
 
+def _run_with_finding_decimal_context(thunk: Callable[[], _T]) -> _T:
+    """Run ``thunk`` under a fresh copy of the fixed private Decimal context."""
+    # Fresh copy per call so flags are not shared across calls or threads;
+    # ``localcontext`` restores the caller's context afterward.
+    with localcontext(_FINDING_DECIMAL_CONTEXT.copy()):
+        return thunk()
+
+
 def _call_at_public_boundary(thunk: Callable[[], _T]) -> _T:
-    """Run ``thunk``; convert unexpected builtin failures into typed refusals."""
+    """Run ``thunk`` under fixed Decimal context; convert unexpected failures."""
 
     def bounded() -> _T:
         failed = False
@@ -360,7 +408,9 @@ def _call_at_public_boundary(thunk: Callable[[], _T]) -> _T:
             _raise_invalid_finding_argument()
         return result  # type: ignore[return-value]
 
-    return _run_with_validated_source_reuse(bounded)
+    return _run_with_finding_decimal_context(
+        lambda: _run_with_validated_source_reuse(bounded)
+    )
 
 
 def _public_api(fn: _F) -> _F:
@@ -374,7 +424,7 @@ def _public_api(fn: _F) -> _F:
 
 
 def _wrap_public_dataclass(cls: type) -> type:
-    """Wrap a dataclass ``__init__`` with the shared public boundary."""
+    """Wrap dataclass ``__init__`` and ``to_dict`` with the shared public boundary."""
     original_init = cls.__init__
 
     @functools.wraps(original_init)
@@ -390,9 +440,23 @@ def _wrap_public_dataclass(cls: type) -> type:
             if failed:
                 _raise_invalid_finding_argument()
 
-        _run_with_validated_source_reuse(run)
+        _run_with_finding_decimal_context(
+            lambda: _run_with_validated_source_reuse(run)
+        )
 
     cls.__init__ = wrapped_init  # type: ignore[method-assign]
+
+    original_to_dict = getattr(cls, "to_dict", None)
+    if callable(original_to_dict):
+
+        @functools.wraps(original_to_dict)
+        def wrapped_to_dict(self: Any, *args: Any, **kwargs: Any) -> Any:
+            return _call_at_public_boundary(
+                lambda: original_to_dict(self, *args, **kwargs)
+            )
+
+        cls.to_dict = wrapped_to_dict  # type: ignore[method-assign]
+
     return cls
 
 
@@ -620,7 +684,31 @@ class Finding:
 
 
 def _decimal_str(value: Decimal) -> str:
-    return format(value, "f")
+    """Fixed two-decimal money wire form; independent of Decimal context (D1)."""
+    if type(value) is not Decimal or not value.is_finite():
+        raise OnlyWhenFindingError("amount must be a finite decimal")
+    sign, digits, exp = value.as_tuple()
+    if not isinstance(exp, int):
+        raise OnlyWhenFindingError("amount must be a finite decimal")
+    coeff = 0
+    for digit in digits:
+        coeff = coeff * 10 + int(digit)
+    # cents = coeff * 10**(exp + 2); must be an exact integer number of cents.
+    power = exp + 2
+    if power >= 0:
+        cents = coeff * (10 ** power)
+    else:
+        scale = 10 ** (-power)
+        if coeff % scale != 0:
+            raise OnlyWhenFindingError(
+                f"amount must be a multiple of {_CURRENCY_MINOR_QUANTUM} "
+                "(no sub-cent)"
+            )
+        cents = coeff // scale
+    whole, frac = divmod(cents, 100)
+    if sign:
+        return f"-{whole}.{frac:02d}"
+    return f"{whole}.{frac:02d}"
 
 
 def _require_exact_bool(value: Any, label: str) -> bool:
@@ -1030,8 +1118,9 @@ def _reject_unknown(
     obj: Mapping[str, Any], allowed: frozenset[str], label: str
 ) -> None:
     # Linear scan; do not sort (avoids mixed-type key TypeError and O(n log n)).
+    # Exact ``str`` keys only — refuse str subclasses that compare equal (D3).
     for key in obj:
-        if not isinstance(key, str) or key not in allowed:
+        if type(key) is not str or key not in allowed:
             raise OnlyWhenFindingError(f"{label} contains unknown field(s)")
 
 
@@ -2331,6 +2420,9 @@ def _require_charges_analysis_fields(charges: Any) -> ChargesAnalysis:
         raise OnlyWhenFindingError("charges must be a ChargesAnalysis")
     if type(charges.schema_version) is not int:
         raise OnlyWhenFindingError("charges.schema_version must be an int")
+    # Membership in the CSV module's supported versions (D2).
+    if charges.schema_version not in SUPPORTED_CSV_SCHEMA_VERSIONS:
+        raise OnlyWhenFindingError("unsupported charges.schema_version")
     if type(charges.rows) is not tuple:
         raise OnlyWhenFindingError("charges.rows must be a tuple of ChargeRow")
     _require_csv_warning_tuple(charges.warnings, "charges.warnings")
@@ -2726,7 +2818,8 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
     obj = _require_plain_dict(obj, "finding must be an object")
     _assert_finding_mapping_bounds(obj)
     _reject_unknown(obj, _FINDING_ALLOWED_KEYS, "finding")
-    kind = obj.get("schema_kind")
+    # Exact ``str`` before equality — refuse UserString / str subclasses (D3).
+    kind = _require_str(obj.get("schema_kind"), "schema_kind")
     if kind != SCHEMA_KIND_FINDING:
         raise OnlyWhenFindingError("schema_kind must be onlywhen.finding")
     schema_version = _require_schema_version(obj.get("schema_version"))
