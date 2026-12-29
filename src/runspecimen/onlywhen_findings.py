@@ -1851,6 +1851,10 @@ def _validate_finding(
         _assert_finding_id_matches(finding)
 
     if evidence_index is not None:
+        # Optional on make_finding; when provided it must be a mapping so
+        # _bind_evidence never AttributeErrors on .get (wrong-type public args).
+        if not isinstance(evidence_index, Mapping):
+            raise OnlyWhenFindingError("evidence index is required")
         _bind_evidence(finding, evidence_index)
 
 
@@ -2055,6 +2059,10 @@ def evidence_index_from_charge_rows(
     source_relpath: str,
 ) -> dict[str, EvidenceCitation]:
     """Build a row_id → citation map from parsed charge rows."""
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        raise OnlyWhenFindingError(
+            "evidence rows must be a sequence of ChargeRow values"
+        )
     source = _normalize_source_relpath_field(source_relpath)
     index: dict[str, EvidenceCitation] = {}
     for row in rows:
@@ -2080,6 +2088,14 @@ def serialize_finding(finding: Finding) -> dict[str, Any]:
 
 
 def finding_to_json(finding: Finding, *, indent: Optional[int] = 2) -> str:
+    # bool is a subclass of int; reject it. Non-ints must not reach json.dumps
+    # (which TypeErrors on float/list/object indent and accepts str).
+    if indent is not None and (
+        isinstance(indent, bool) or not isinstance(indent, int)
+    ):
+        raise OnlyWhenFindingError(
+            "finding_to_json indent must be an int or None"
+        )
     return json.dumps(serialize_finding(finding), indent=indent, sort_keys=True)
 
 

@@ -2372,9 +2372,30 @@ class OnlyWhenP3PublicRefusalExactMessageTests(unittest.TestCase):
             "bad",
         )
         self._refuse(
+            lambda: evidence_index_from_charge_rows(
+                None, source_relpath="x.csv"  # type: ignore[arg-type]
+            ),
+            "evidence rows must be a sequence of ChargeRow values",
+            "NoneType",
+            "x.csv",
+        )
+        self._refuse(
+            lambda: evidence_index_from_charge_rows(
+                123, source_relpath="x.csv"  # type: ignore[arg-type]
+            ),
+            "evidence rows must be a sequence of ChargeRow values",
+            "123",
+            "x.csv",
+        )
+        self._refuse(
             lambda: assert_evidence_bound(finding, "bad"),  # type: ignore[arg-type]
             "evidence index is required",
             "bad",
+        )
+        self._refuse(
+            lambda: finding_to_json(finding, indent=1.5),  # type: ignore[arg-type]
+            "finding_to_json indent must be an int or None",
+            "1.5",
         )
 
     # --- CalculationStep / Trace constructors ------------------------------
@@ -3790,6 +3811,535 @@ class OnlyWhenP3PublicRefusalExactMessageTests(unittest.TestCase):
             ),
             "calculation.steps[0] cites a row_id not present in evidence",
         )
+
+    # --- P3-3 unhit public-API raise sites ---------------------------------
+
+    def test_calculation_step_label_max_length_exact(self) -> None:
+        # F:_require_str max-length via CalculationStep.label (was unhit).
+        self._refuse(
+            lambda: CalculationStep(op="note", label="A" * 16385),
+            "calculation.step.label exceeds max length 16384 characters",
+        )
+
+    def test_finding_from_dict_evidence_amount_int_exact(self) -> None:
+        # F:_require_decimal type guard via serialized evidence.amount=12.
+        finding = self._november()
+        obj = serialize_finding(finding)
+        evidence = [dict(row) for row in obj["evidence"]]
+        evidence[0] = dict(evidence[0], amount=12)
+        obj = dict(obj, evidence=evidence)
+        self._refuse(
+            lambda: finding_from_dict(obj),
+            "evidence.amount must be a Decimal or decimal string",
+            "12",
+        )
+
+    def test_sum_amount_must_equal_finding_amount_exact(self) -> None:
+        finding = self._november()
+        steps = list(finding.calculation.steps)
+        steps[-1] = dataclasses.replace(steps[-1], amount=Decimal("40.00"))
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=tuple(steps)
+                ),
+            ),
+            "calculation.steps[3] sum amount must equal finding.amount",
+        )
+
+    def test_amountless_sum_must_equal_cited_evidence_exact(self) -> None:
+        a, b = self._november().evidence[0], self._november().evidence[1]
+        calc = CalculationTrace(
+            expression="cited rows",
+            result_amount=None,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label((a, b)),
+                    amount=Decimal("1.00"),
+                    currency="EUR",
+                    row_ids=(a.row_id, b.row_id),
+                ),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, (a, b)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (a, b)
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=(a, b),
+                calculation=calc,
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            ),
+            "calculation.steps[0] sum amount must equal the sum of "
+            "cited evidence amounts",
+        )
+
+    def test_amountless_sum_subset_row_amounts_exact(self) -> None:
+        a, b = self._november().evidence[0], self._november().evidence[1]
+        total = a.amount + b.amount
+        calc = CalculationTrace(
+            expression="cited rows",
+            result_amount=None,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label((a, b)),
+                    amount=total,
+                    currency="EUR",
+                    row_ids=(a.row_id,),
+                ),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, (a, b)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (a, b)
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=(a, b),
+                calculation=calc,
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            ),
+            "calculation.steps[0] sum amount must equal the sum of its "
+            "cited row amounts for an amount-less finding",
+        )
+
+    def test_finding_constructor_empty_evidence_exact(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: Finding(
+                schema_version=finding.schema_version,
+                finding_id=finding.finding_id,
+                kind=finding.kind,
+                certainty=finding.certainty,
+                title=finding.title,
+                summary=finding.summary,
+                currency=finding.currency,
+                amount=finding.amount,
+                evidence=(),
+                calculation=finding.calculation,
+                labels=finding.labels,
+            ),
+            "finding must cite at least one evidence row",
+        )
+
+    def test_finding_constructor_evidence_exceeds_max_exact(self) -> None:
+        a = self._november().evidence[0]
+        cites = tuple(
+            dataclasses.replace(a, row_id=f"r{i}", amount=Decimal("1.00"))
+            for i in range(257)
+        )
+        self._refuse(
+            lambda: Finding(
+                schema_version=CURRENT_FINDING_SCHEMA_VERSION,
+                finding_id="finding-" + ("0" * 64),
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, cites[:1]),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, cites[:1]
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=cites,
+                calculation=CalculationTrace(
+                    expression="cited rows",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note", label=render_note_step_label(1)
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            ),
+            "finding evidence exceeds max 256",
+        )
+
+    def test_finding_constructor_labels_exceeds_max_exact(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: Finding(
+                schema_version=finding.schema_version,
+                finding_id=finding.finding_id,
+                kind=finding.kind,
+                certainty=finding.certainty,
+                title=finding.title,
+                summary=finding.summary,
+                currency=finding.currency,
+                amount=finding.amount,
+                evidence=finding.evidence,
+                calculation=finding.calculation,
+                labels=tuple(f"L{i}" for i in range(33)),
+            ),
+            "finding labels exceeds max 32",
+        )
+
+    def test_finding_constructor_requires_calculation_trace_exact(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: Finding(
+                schema_version=finding.schema_version,
+                finding_id=finding.finding_id,
+                kind=finding.kind,
+                certainty=finding.certainty,
+                title=finding.title,
+                summary=finding.summary,
+                currency=finding.currency,
+                amount=finding.amount,
+                evidence=finding.evidence,
+                calculation="bad",  # type: ignore[arg-type]
+                labels=finding.labels,
+            ),
+            "finding validation requires a CalculationTrace",
+            "bad",
+        )
+
+    def test_finding_constructor_unknown_kind_certainty_exact(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: Finding(
+                schema_version=finding.schema_version,
+                finding_id=finding.finding_id,
+                kind="nope",
+                certainty=finding.certainty,
+                title=finding.title,
+                summary=finding.summary,
+                currency=finding.currency,
+                amount=finding.amount,
+                evidence=finding.evidence,
+                calculation=finding.calculation,
+                labels=finding.labels,
+            ),
+            "finding validation unknown finding kind",
+            "nope",
+        )
+        self._refuse(
+            lambda: Finding(
+                schema_version=finding.schema_version,
+                finding_id=finding.finding_id,
+                kind=finding.kind,
+                certainty="nope",
+                title=finding.title,
+                summary=finding.summary,
+                currency=finding.currency,
+                amount=finding.amount,
+                evidence=finding.evidence,
+                calculation=finding.calculation,
+                labels=finding.labels,
+            ),
+            "finding validation unknown certainty",
+            "nope",
+        )
+
+    def test_make_finding_wrong_evidence_index_type_exact(self) -> None:
+        finding = self._november()
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        self._refuse(
+            lambda: make_finding(**fields, evidence_index="bad"),  # type: ignore[arg-type]
+            "evidence index is required",
+            "bad",
+        )
+
+
+class OnlyWhenPublicApiWrongTypeSystematicTests(unittest.TestCase):
+    """Substitute wrong types into every public API arg; refuse or succeed cleanly.
+
+    Each public function and dataclass constructor defined in
+    ``onlywhen_findings`` is called with a valid baseline, then each argument
+    is replaced in turn by None / int / float / bool / str / bytes / list /
+    dict / object / lists-of-wrong-types. The result must be a successful
+    return or a value-free ``OnlyWhenFindingError`` (never TypeError /
+    AttributeError, and no ``__cause__`` / ``__context__``).
+    """
+
+    _WRONG_TYPES = (
+        None,
+        123,
+        1.5,
+        True,
+        "bad",
+        b"bad",
+        [],
+        {},
+        object(),
+        [None],
+        [1],
+        ["x"],
+        [object()],
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(charges, source_relpath=SOURCE)
+        index = evidence_index_from_charge_rows(
+            charges.rows, source_relpath=SOURCE
+        )
+        cite = finding.evidence[0]
+        step = finding.calculation.steps[0]
+        solo_calc = CalculationTrace(
+            expression=render_finding_expression((cite,), amount=cite.amount),
+            result_amount=cite.amount,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label((cite,)),
+                    amount=cite.amount,
+                    currency="EUR",
+                    row_ids=(cite.row_id,),
+                ),
+            ),
+        )
+        cls._charges = charges
+        cls._finding = finding
+        cls._index = index
+        cls._cite = cite
+        cls._baselines = cls._build_baselines(
+            charges, finding, index, cite, step, solo_calc
+        )
+
+    @staticmethod
+    def _build_baselines(charges, finding, index, cite, step, solo_calc):
+        """Valid (callable, kwargs) for every public function / dataclass ctor."""
+        baselines = {
+            "EvidenceCitation": (
+                EvidenceCitation,
+                dict(
+                    row_id="charge-1",
+                    amount=Decimal("12.00"),
+                    currency="EUR",
+                    merchant_alias="Cafe Alba",
+                    date="2026-11-03",
+                    source_relpath=SOURCE,
+                ),
+            ),
+            "CalculationStep": (
+                CalculationStep,
+                dict(
+                    op="note",
+                    label=render_note_step_label(1),
+                    amount=None,
+                    currency=None,
+                    row_ids=(),
+                ),
+            ),
+            "CalculationTrace": (
+                CalculationTrace,
+                dict(
+                    expression="cited rows",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note", label=render_note_step_label(1)
+                        ),
+                    ),
+                ),
+            ),
+            "Finding": (
+                Finding,
+                dict(
+                    schema_version=finding.schema_version,
+                    finding_id=finding.finding_id,
+                    kind=finding.kind,
+                    certainty=finding.certainty,
+                    title=finding.title,
+                    summary=finding.summary,
+                    currency=finding.currency,
+                    amount=finding.amount,
+                    evidence=finding.evidence,
+                    calculation=finding.calculation,
+                    labels=finding.labels,
+                ),
+            ),
+            "compute_finding_id": (compute_finding_id, dict(finding=finding)),
+            "allowed_finding_summaries": (
+                allowed_finding_summaries,
+                dict(finding=finding),
+            ),
+            "allowed_finding_titles": (
+                allowed_finding_titles,
+                dict(finding=finding),
+            ),
+            "allowed_finding_expression": (
+                allowed_finding_expression,
+                dict(finding=finding),
+            ),
+            "allowed_step_labels_for_step": (
+                allowed_step_labels_for_step,
+                dict(finding=finding, step=step),
+            ),
+            "assert_evidence_bound": (
+                assert_evidence_bound,
+                dict(finding=finding, evidence_index=index),
+            ),
+            "serialize_finding": (serialize_finding, dict(finding=finding)),
+            "finding_to_json": (
+                finding_to_json,
+                dict(finding=finding, indent=2),
+            ),
+            "claim_text_skeleton": (
+                claim_text_skeleton,
+                dict(text="Observed total"),
+            ),
+            "evidence_index_from_charge_rows": (
+                evidence_index_from_charge_rows,
+                dict(rows=charges.rows[:1], source_relpath=SOURCE),
+            ),
+            "finding_from_dict": (
+                finding_from_dict,
+                dict(obj=serialize_finding(finding)),
+            ),
+            "build_november_total_finding": (
+                build_november_total_finding,
+                dict(charges=charges, source_relpath=SOURCE),
+            ),
+            "build_uncertain_merchant_match_finding": (
+                build_uncertain_merchant_match_finding,
+                dict(
+                    rows=charges.rows[:1],
+                    source_relpath=SOURCE,
+                    candidate_alias=charges.rows[0].merchant_alias,
+                ),
+            ),
+            "november_finding_from_workspace": (
+                november_finding_from_workspace,
+                dict(
+                    workspace=str(ROOT),
+                    november_relpath=SOURCE,
+                    byte_limit=2_000_000,
+                ),
+            ),
+            "findings_from_fixture_pack": (
+                findings_from_fixture_pack,
+                dict(workspace=str(ROOT), byte_limit=2_000_000),
+            ),
+            "render_finding_summary": (
+                render_finding_summary,
+                dict(
+                    kind=SUMMARY_TEMPLATE_TOTAL_ONLY,
+                    evidence=(cite,),
+                    certainty=CERTAINTY_OBSERVED,
+                ),
+            ),
+            "render_finding_title": (
+                render_finding_title,
+                dict(kind=TITLE_TEMPLATE_OBSERVED_TOTAL, evidence=(cite,)),
+            ),
+            "render_finding_expression": (
+                render_finding_expression,
+                dict(evidence=(cite,), amount=cite.amount),
+            ),
+            "render_addend_step_label": (
+                render_addend_step_label,
+                dict(cite=cite, row_number=1),
+            ),
+            "render_sum_step_label": (
+                render_sum_step_label,
+                dict(evidence=(cite,), certainty=CERTAINTY_OBSERVED),
+            ),
+            "render_note_step_label": (
+                render_note_step_label,
+                dict(row_number=1),
+            ),
+            "make_finding": (
+                make_finding,
+                dict(
+                    kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                    certainty=CERTAINTY_OBSERVED,
+                    title=render_finding_title(
+                        TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)
+                    ),
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                    ),
+                    currency="EUR",
+                    amount=cite.amount,
+                    evidence=(cite,),
+                    calculation=solo_calc,
+                    labels=(LABEL_OBSERVATION,),
+                    schema_version=CURRENT_FINDING_SCHEMA_VERSION,
+                    finding_id=None,
+                    evidence_index=None,
+                ),
+            ),
+        }
+        return baselines
+
+    def test_public_api_inventory_is_complete(self) -> None:
+        """Every public function and dataclass ctor in F has a baseline."""
+        expected: set[str] = set()
+        for name, obj in vars(onlywhen_findings_mod).items():
+            if name.startswith("_"):
+                continue
+            if typing.get_origin(obj) is not None:
+                continue
+            if isinstance(obj, type) and obj.__module__ == onlywhen_findings_mod.__name__:
+                if obj is OnlyWhenFindingError:
+                    # Exception ctor accepts arbitrary args; not a typed API.
+                    continue
+                expected.add(name)
+            elif callable(obj) and getattr(obj, "__module__", None) == (
+                onlywhen_findings_mod.__name__
+            ):
+                expected.add(name)
+        self.assertEqual(set(self._baselines), expected)
+
+    def test_wrong_types_refuse_or_succeed_value_free(self) -> None:
+        for api_name, (fn, kwargs) in self._baselines.items():
+            for key in kwargs:
+                for bad in self._WRONG_TYPES:
+                    with self.subTest(api=api_name, arg=key, bad=type(bad).__name__):
+                        mutated = dict(kwargs)
+                        mutated[key] = bad
+                        try:
+                            fn(**mutated)
+                        except OnlyWhenFindingError as exc:
+                            self.assertIsNone(exc.__cause__)
+                            self.assertIsNone(exc.__context__)
+                            self.assertNotIsInstance(exc, TypeError)
+                            self.assertNotIsInstance(exc, AttributeError)
+                            forbidden = [
+                                "AttributeError",
+                                "TypeError",
+                                "NoneType",
+                            ]
+                            if bad is not None and not isinstance(bad, type(None)):
+                                # Do not echo the substituted value (A3).
+                                if isinstance(bad, (str, bytes)):
+                                    if bad:
+                                        forbidden.append(
+                                            bad.decode("utf-8", "replace")
+                                            if isinstance(bad, bytes)
+                                            else bad
+                                        )
+                                elif isinstance(bad, (int, float)) and not isinstance(
+                                    bad, bool
+                                ):
+                                    forbidden.append(str(bad))
+                            _assert_exc_value_free(self, exc, *forbidden)
+                        except Exception as exc:  # noqa: BLE001 — must not leak
+                            self.fail(
+                                f"{api_name}({key}={bad!r}) raised "
+                                f"{type(exc).__name__}: {exc}"
+                            )
 
 
 if __name__ == "__main__":
