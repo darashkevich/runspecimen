@@ -1609,5 +1609,154 @@ class OnlyWhenAmountLessAndNoteTests(unittest.TestCase):
         self.assertIn("Estimate", finding.summary)
 
 
+class OnlyWhenValidationHelperDirectTests(unittest.TestCase):
+    """Direct coverage for validation helpers shadowed by stronger primary checks.
+
+    Template / kind-certainty policy already refuse the same bad inputs through
+    ``make_finding``. These helpers still run on the shared path; without
+    direct calls, disabling them leaves the suite green.
+    """
+
+    def _valid_estimate(self) -> Finding:
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        return make_finding(
+            kind=FINDING_KIND_MONTHLY_TOTAL,
+            certainty=CERTAINTY_ESTIMATE,
+            title=render_finding_title(
+                TITLE_TEMPLATE_MONTHLY_ESTIMATED, finding.evidence
+            ),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+                finding.evidence,
+                certainty=CERTAINTY_ESTIMATE,
+            ),
+            currency=finding.currency,
+            amount=finding.amount,
+            evidence=finding.evidence,
+            calculation=dataclasses.replace(
+                finding.calculation,
+                steps=finding.calculation.steps[:-1]
+                + (
+                    dataclasses.replace(
+                        finding.calculation.steps[-1],
+                        label=render_sum_step_label(
+                            finding.evidence, certainty=CERTAINTY_ESTIMATE
+                        ),
+                    ),
+                ),
+            ),
+            labels=(LABEL_ESTIMATE,),
+        )
+
+    def test_assert_no_observation_wording_for_estimate_refuses_title(self) -> None:
+        est = self._valid_estimate()
+        object.__setattr__(est, "title", "November Observed total")
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
+        self.assertIn("Observation wording", str(ctx.exception))
+
+    def test_assert_no_observation_wording_for_estimate_refuses_summary(self) -> None:
+        est = self._valid_estimate()
+        object.__setattr__(
+            est,
+            "summary",
+            "Observed total: EUR 39.00. Observation only - not a savings claim.",
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
+
+    def test_assert_no_observation_wording_for_estimate_refuses_expression(self) -> None:
+        est = self._valid_estimate()
+        object.__setattr__(
+            est.calculation,
+            "expression",
+            "Observed " + est.calculation.expression,
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
+
+    def test_assert_no_observation_wording_for_estimate_refuses_step_label(
+        self,
+    ) -> None:
+        est = self._valid_estimate()
+        poisoned = dataclasses.replace(
+            est.calculation.steps[-1], label="November Observed total"
+        )
+        object.__setattr__(
+            est,
+            "calculation",
+            dataclasses.replace(
+                est.calculation,
+                steps=est.calculation.steps[:-1] + (poisoned,),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
+
+    def test_assert_no_observation_wording_skips_non_estimate(self) -> None:
+        observed = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        # Observed findings legitimately contain Observation/Observed wording.
+        onlywhen_findings_mod._assert_no_observation_wording_for_estimate(observed)
+
+    def test_assert_no_observation_wording_allows_clean_estimate(self) -> None:
+        onlywhen_findings_mod._assert_no_observation_wording_for_estimate(
+            self._valid_estimate()
+        )
+
+    def test_assert_labels_are_allowed_vocabulary_refuses_unknown(self) -> None:
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        object.__setattr__(finding, "labels", ("not_a_known_label",))
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            onlywhen_findings_mod._assert_labels_are_allowed_vocabulary(finding)
+        self.assertIn("unknown finding label", str(ctx.exception))
+        _assert_exc_value_free(self, ctx.exception, "not_a_known_label")
+
+    def test_assert_labels_are_allowed_vocabulary_accepts_known(self) -> None:
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        onlywhen_findings_mod._assert_labels_are_allowed_vocabulary(finding)
+        object.__setattr__(
+            finding,
+            "labels",
+            (LABEL_ESTIMATE, LABEL_CITED_ROWS, LABEL_OBSERVATION),
+        )
+        onlywhen_findings_mod._assert_labels_are_allowed_vocabulary(finding)
+
+    def test_reject_unknown_refuses_unknown_string_key(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            onlywhen_findings_mod._reject_unknown(
+                {"schema_kind": "onlywhen.finding", "evil_extra": "x"},
+                onlywhen_findings_mod._FINDING_ALLOWED_KEYS,
+                "finding",
+            )
+        self.assertEqual(str(ctx.exception), "finding contains unknown field(s)")
+        _assert_exc_value_free(self, ctx.exception, "evil_extra")
+
+    def test_reject_unknown_refuses_non_string_key(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            onlywhen_findings_mod._reject_unknown(
+                {7: "y"},
+                onlywhen_findings_mod._FINDING_ALLOWED_KEYS,
+                "finding",
+            )
+        self.assertIsInstance(ctx.exception, OnlyWhenFindingError)
+        self.assertNotIsInstance(ctx.exception, TypeError)
+        self.assertEqual(str(ctx.exception), "finding contains unknown field(s)")
+
+    def test_reject_unknown_allows_known_keys(self) -> None:
+        onlywhen_findings_mod._reject_unknown(
+            {"schema_kind": "onlywhen.finding", "kind": "monthly_total"},
+            onlywhen_findings_mod._FINDING_ALLOWED_KEYS,
+            "finding",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
