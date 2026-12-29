@@ -48,6 +48,8 @@ from runspecimen.onlywhen_findings import (
     _require_currency_code,
     _require_finding_id,
     _require_money_amount,
+    assert_evidence_bound,
+    evidence_index_from_charge_rows,
     finding_prose_display_lines,
     serialize_finding,
 )
@@ -235,12 +237,14 @@ CLOUD_PERIOD_LABEL_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 # at least one digit 0-9 and at least one hex letter a-f. Letter-only hex words
 # (``pa-decafcafe``) are refused so merchant-derived tokens cannot survive
 # fresh construction or reconstruction. Digit-bearing bodies that embed
-# high-risk merchant roots (``pa-deadcafe01``), non-allowlisted alphabetic runs
-# of length ≥ 4 (``pa-decaf2026``), or short merchant-code paddings of length
-# 9–15 (``pa-ab12cd34f``) are refused by ``_require_cloud_preview_id`` on every
-# path, including reconstruction without source rows. Classic opaque hex
-# (``pa-1be2fc39`` / ``pa-ab12cd34`` / ``pa-deadbeef01``) stays accepted.
-# Hyphenated dictionary words (``pa-cafe-alba``, ``pa-alba``) are also refused.
+# high-risk merchant roots (``pa-deadcafe01``), unsafe alphabetic runs
+# (``pa-decaf2026``), short low-entropy merchant-code shapes (``pa-ab12cd34``),
+# or short merchant-code paddings of length 9–11 (``pa-ab12cd34f``) are refused
+# by ``_require_cloud_preview_id`` on every path, including reconstruction
+# without source rows. Classic / longer opaque hex (``pa-1be2fc390d27`` /
+# ``pa-09a6dcefb3972b14`` / ``pa-deadbeef01``) stays accepted unless it
+# actually embeds merchant tokens. Hyphenated dictionary words
+# (``pa-cafe-alba``, ``pa-alba``) are also refused.
 CLOUD_PREVIEW_ID_RE = re.compile(
     r"^pa-(?=[a-f0-9]*[0-9])(?=[a-f0-9]*[a-f])[a-f0-9]{8,64}$"
 )
@@ -321,14 +325,25 @@ _DESCRIPTIVE_FINDING_ID_SEGMENTS = frozenset(
         "qa",
         "base",
         "net",
+        # November aggregate / observation vocabulary (non-merchant).
+        "charges",
+        "observation",
+        "average",
+        "subscriptions",
     }
 )
 # High-risk merchant roots that must not survive inside opaque hex ids on any
 # path (``deadcafe01`` / ``decafcafe01``), including reconstruction without
 # source rows. Classic opaque hexspeak (``deadbeef`` / ``abcdef``) stays OK.
 _HEX_MERCHANT_RISK_ROOTS = frozenset({"cafe", "alba"})
-# Allowlisted opaque hexspeak alphabetic runs (≥4 letters). Other ≥4 letter
-# runs inside hex bodies fail closed (``decaf`` in ``pa-decaf2026``).
+# Alphabetic runs (≥4 letters) that are merchant-shaped hex words even when
+# they do not embed a risk root as a substring (``decaf`` in ``pa-decaf2026``).
+# Other ≥4 hex letter runs (``dcef`` / ``beef`` / ``face``) stay accepted so
+# opaque ids like ``pa-09a6dcefb3972b14`` are not false-refused.
+_UNSAFE_OPAQUE_HEX_RUNS = frozenset({"decaf"})
+# Allowlisted classic opaque hexspeak (≥4 letters). Kept for documentation /
+# callers; refusal uses risk roots + ``_UNSAFE_OPAQUE_HEX_RUNS`` instead of
+# fail-closed unknown runs so mixed opaque hex is not over-refused.
 _SAFE_OPAQUE_HEXSPEAK_RUNS = frozenset(
     {
         "deadbeef",
@@ -337,6 +352,10 @@ _SAFE_OPAQUE_HEXSPEAK_RUNS = frozenset(
         "feedface",
     }
 )
+# Standalone / calendar-stripped IBAN bodies need enough digits so English
+# spending prose (``My10subscriptionsinQ1`` / ``…over12monthsin``) cannot
+# false-positive after year stripping. Real IBAN fixtures carry ≥6 digits.
+_IBAN_MIN_BODY_DIGITS = 6
 # Long alphabetic merchant slug glued to trailing digits (``alba2026``).
 _FINDING_ID_ALPHA_DIGIT_GLUE_RE = re.compile(r"^[a-z]{4,}[0-9]+$", re.IGNORECASE)
 # Structural word glued to a calendar year (``november2026`` / ``total2026``).
@@ -675,6 +694,30 @@ def _strip_calendar_periods_for_iban_scan(no_seps: str) -> str:
     return _CALENDAR_YEAR_RE.sub("", stripped)
 
 
+def _iban_body_digit_count(body: str) -> int:
+    """Count ASCII digits in a candidate IBAN body."""
+    if not isinstance(body, str) or not body:
+        return 0
+    return sum(1 for ch in body if ch.isdigit())
+
+
+def _iban_body_looks_plausible(body: str) -> bool:
+    """True when an IBAN-shaped body has enough digits to be a real account id."""
+    return _iban_body_digit_count(body) >= _IBAN_MIN_BODY_DIGITS
+
+
+def _standalone_iban_match(text: str) -> Optional[re.Match[str]]:
+    """Return a digit-dense standalone IBAN match, or None."""
+    if not isinstance(text, str) or not text:
+        return None
+    match = _IBAN_STANDALONE_RE.search(text)
+    if match is None:
+        return None
+    if not _iban_body_looks_plausible(match.group(1)):
+        return None
+    return match
+
+
 def _year_token_adjacent_to_digit_group(text: str, start: int, end: int) -> bool:
     """True when a YYYY span sits next to another digit group via separators."""
     i = start - 1
@@ -823,29 +866,31 @@ def text_looks_like_account_identifier(
     if opaque_preview_id or opaque_finding_hex:
         return False
     # Labeled IBAN after separator fold (``Show IBAN RO77…``).
-    if _IBAN_LABELED_RE.search(no_seps):
+    labeled = _IBAN_LABELED_RE.search(no_seps)
+    if labeled is not None and _iban_body_looks_plausible(labeled.group(1)):
         return True
     # Standalone IBAN with separator boundaries preserved so prose like
     # ``Show RO77AAAA…`` still matches (``Show-`` bounds the body) while
-    # year queries do not glue into a false IBAN on this form.
-    if _IBAN_STANDALONE_RE.search(normalized):
+    # year queries do not glue into a false IBAN on this form. Digit-density
+    # keeps ``My 10 subscriptions in Q1 2026`` from matching after strip.
+    if _standalone_iban_match(normalized) is not None:
         return True
     # Spaced / grouped IBANs (``RO77 AAAA AB12 …``): compact hyphen groups on
     # the normalized form, then reuse the bounded standalone matcher. Avoid a
     # boundary-free body scan on fully compacted text — that false-positives
     # ordinary spending questions (``top 10 subscriptions``, ``my 12 …``).
     iban_grouped = _compact_grouped_iban_hyphens(normalized)
-    if iban_grouped != normalized and _IBAN_STANDALONE_RE.search(iban_grouped):
+    if iban_grouped != normalized and _standalone_iban_match(iban_grouped) is not None:
         return True
     # Calendar-stripped compacted form: only when stripping removed a year /
     # year-month (so ``2026RO77…`` still matches) — never on unchanged prose
-    # that false-positives ``My12recurringcharges`` as an IBAN body. BBAN
-    # digit requirement keeps ``My10subscriptionsin`` from matching.
+    # that false-positives ``My12recurringcharges`` as an IBAN body. Digit
+    # density keeps ``My10…Q1`` / ``…over12months`` from matching.
     calendar_stripped = _strip_calendar_periods_for_iban_scan(no_seps)
     if (
         calendar_stripped
         and calendar_stripped != no_seps
-        and _IBAN_STANDALONE_RE.search(calendar_stripped)
+        and _standalone_iban_match(calendar_stripped) is not None
     ):
         return True
     return False
@@ -876,12 +921,14 @@ def _hex_body_looks_merchant_derived(hex_body: str) -> bool:
 
     Shared by ``pa-<hex>`` cloud ids and ``finding-<hex>`` refs. Refuses:
     - high-risk merchant roots inside letter runs (``deadcafe01``)
-    - alphabetic runs ≥ 4 outside the opaque-hexspeak allowlist (``decaf``)
-    - short merchant-code paddings of length 9–15 with only short runs
+    - unsafe alphabetic runs ≥ 4 (``decaf`` in ``decaf2026``)
+    - short low-entropy bodies with 2–3 letter runs (``ab12cd34``)
+    - short merchant-code paddings of length 9–11 with only short runs
       (``ab12cd34f``)
 
-    Accepts classic opaque hex (``1be2fc39`` / ``ab12cd34`` / ``deadbeef01``)
-    and longer mixed opaque hex (``ab12cd34ef56ab78…``).
+    Accepts longer / classic opaque hex (``1be2fc390d27`` /
+    ``09a6dcefb3972b14`` / ``deadbeef01`` / ``ab12cd34ef56ab78…``) unless
+    they actually embed merchant tokens.
     """
     if not isinstance(hex_body, str) or not hex_body:
         return False
@@ -892,10 +939,15 @@ def _hex_body_looks_merchant_derived(hex_body: str) -> bool:
     for match in _ALPHA_RUN_RE.finditer(folded):
         run = match.group(0)
         max_run = max(max_run, len(run))
-        if len(run) >= 4 and run not in _SAFE_OPAQUE_HEXSPEAK_RUNS:
+        if len(run) >= 4 and run in _UNSAFE_OPAQUE_HEX_RUNS:
             return True
-    # Merchant-code paddings between short opaque (8) and long opaque (≥16).
-    if max_run < 4 and 8 < len(folded) < 16:
+    # Short merchant-code shaped bodies with 2–3 letter runs (``pa-ab12cd34``)
+    # fail closed on every path, including CloudDisclosure / reconstruction.
+    if len(folded) <= 8 and 1 < max_run < 4:
+        return True
+    # Merchant-code paddings just above short opaque (``pa-ab12cd34f``).
+    # Length ≥ 12 opaque fragments (``1be2fc390d27``) stay accepted.
+    if max_run < 4 and 8 < len(folded) < 12:
         return True
     return False
 
@@ -1228,6 +1280,48 @@ def _require_private_answers_finding_id(
             f"{label} must not embed merchant tokens; value refused"
         )
     return value
+
+
+def _assert_attached_finding_evidence_bound(
+    finding: Finding,
+    source_rows: Sequence[ChargeRow],
+    *,
+    label: str,
+) -> None:
+    """Refuse an attached Finding whose citations are not bound to ``source_rows``.
+
+    Calls the same ``assert_evidence_bound`` gate used by findings construction
+    so a November Finding built from an older statement cannot ride along on a
+    corrected preview (stale dates/merchants in display prose).
+    """
+    if not finding.evidence:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached finding must cite evidence; value refused"
+        )
+    sources = {
+        cite.source_relpath
+        for cite in finding.evidence
+        if isinstance(cite.source_relpath, str) and cite.source_relpath
+    }
+    if len(sources) != 1:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached finding evidence source_relpath refused"
+        )
+    source_relpath = next(iter(sources))
+    bind_failed = False
+    try:
+        index = evidence_index_from_charge_rows(
+            source_rows, source_relpath=source_relpath
+        )
+        assert_evidence_bound(finding, index)
+    except OnlyWhenFindingError:
+        # Capture only; findings messages can interpolate merchants/dates.
+        bind_failed = True
+    if bind_failed:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached finding is not bound to preview evidence; "
+            "value refused"
+        )
 
 
 def _assert_finding_not_cloud_bound(
@@ -2008,24 +2102,45 @@ def _compile_soft_hyphen_unrelated_patterns():
     # Boundary soft hyphen counts as a segment delimiter (same as ``-``).
     boundary = r"(?:^|[-]|\u00ad)"
     end_boundary = r"(?:$|[-]|\u00ad)"
+    # False-valued flags may themselves contain soft hyphens (``fa<U+00AD>lse``).
+    false_values = "|".join(
+        (
+            _soft_hyphen_token_body_pattern("false"),
+            _soft_hyphen_token_body_pattern("no"),
+            _soft_hyphen_token_body_pattern("off"),
+            r"0",
+        )
+    )
     negative = re.compile(
         boundary
         + r"(?:"
         + alt
-        + r")(?:-|\u00ad)(?:no|false|0|off)"
-        + r"(?=[-]|\u00ad|$)",
+        + r")(?:-|\u00ad)(?:"
+        + false_values
+        + r")(?=[-]|\u00ad|$)",
+        re.IGNORECASE,
+    )
+    # Negated one-time / gift phrases (``not a one-time purchase``).
+    negated_phrase = re.compile(
+        boundary
+        + r"not(?:-|\u00ad)(?:a(?:-|\u00ad))?(?:"
+        + alt
+        + r")"
+        + end_boundary,
         re.IGNORECASE,
     )
     token_res = tuple(
         re.compile(boundary + body + end_boundary, re.IGNORECASE)
         for body in bodies
     )
-    return negative, token_res
+    return negative, negated_phrase, token_res
 
 
-_SOFT_HYPHEN_NEGATIVE_ASSIGNMENT_RE, _SOFT_HYPHEN_UNRELATED_TOKEN_RES = (
-    _compile_soft_hyphen_unrelated_patterns()
-)
+(
+    _SOFT_HYPHEN_NEGATIVE_ASSIGNMENT_RE,
+    _SOFT_HYPHEN_NEGATED_UNRELATED_PHRASE_RE,
+    _SOFT_HYPHEN_UNRELATED_TOKEN_RES,
+) = _compile_soft_hyphen_unrelated_patterns()
 
 
 def _category_soft_hyphen_skeleton(text: str) -> str:
@@ -2069,12 +2184,19 @@ def _category_soft_hyphen_skeleton(text: str) -> str:
 
 
 def _scrub_soft_hyphen_negative_assignments(skeleton: str) -> str:
-    """Drop ``token-no`` / ``gift-false`` spans; soft hyphens may join or delim."""
+    """Drop negative flags / negated unrelated phrases from a skeleton.
+
+    Removes ``token-no`` / ``gift-false`` (including soft-hyphenated values
+    such as ``gift=fa<U+00AD>lse``) and ``not-a-one-time`` / ``not-one-off``
+    spans so they do not exclude recurring rows. Soft hyphens may join or
+    delimit.
+    """
     if not skeleton:
         return ""
     key = skeleton
     while True:
         nxt = _SOFT_HYPHEN_NEGATIVE_ASSIGNMENT_RE.sub("-", key)
+        nxt = _SOFT_HYPHEN_NEGATED_UNRELATED_PHRASE_RE.sub("-", nxt)
         while True:
             collapsed = (
                 nxt.replace("\u00ad-", "-")
@@ -2111,8 +2233,9 @@ def _normalized_text_has_unrelated_signal(text: str) -> bool:
     ``non-recur\\u00adring\\u00adpayment`` / ``one-o\\u00adff\\u00adbirthday``
     and adversarial notes with 9+ soft hyphens stay local without 2^n
     expansion. Ordinary ``one-time`` / ``not recurring`` notes stay local.
-    Explicit negative assignments (``one-off=no``, ``gift=false``) do not
-    count.
+    Explicit negative assignments (``one-off=no``, ``gift=false``,
+    ``gift=fa\\u00adlse``) and negated one-time phrases
+    (``not a one-time purchase``) do not count.
     """
     if not isinstance(text, str) or not text:
         return False
@@ -2295,6 +2418,15 @@ def build_local_preview(
             finding.finding_id,
             merchant_token_set,
             label="finding.finding_id",
+        )
+        # Bind Finding evidence to the charge rows on this path (same check as
+        # parent ``assert_evidence_bound``). Stale citations (e.g. original
+        # November dates attached after a corrected statement) refuse closed
+        # so display cannot show merchants/dates absent from the preview rows.
+        _assert_attached_finding_evidence_bound(
+            finding,
+            source_rows,
+            label="build_local_preview",
         )
     _assert_finding_not_cloud_bound(
         finding=finding,

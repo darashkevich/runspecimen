@@ -724,11 +724,25 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         keys = [k for k, _ in expected]
         ranks = [FINDING_PROSE_DISPLAY_ORDER.index(k) for k in keys]
         self.assertEqual(ranks, sorted(ranks))
-        # Independent canonical renderer coverage (not only same-helper equality).
-        self.assertEqual(keys[0], "finding_id")
-        self.assertIn("title", keys)
-        self.assertIn("summary", keys)
-        self.assertIn("expression", keys)
+        # Exact T13 key sequence (not merely first-key + membership). A helper
+        # that returns ``(first,) + original`` would duplicate finding_id and
+        # must not pass.
+        self.assertEqual(
+            keys,
+            [
+                "finding_id",
+                "title",
+                "summary",
+                "labels",
+                "expression",
+                "step_labels",
+                "step_labels",
+                "step_labels",
+                "step_labels",
+            ],
+        )
+        self.assertEqual(keys.count("finding_id"), 1)
+        self.assertEqual(len(keys), 9)
 
         # Wire form is a local finding_id ref — not a serialized Finding.
         payload = preview.to_dict()
@@ -805,16 +819,31 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         # (template-rendered claim fields from onlywhen_findings).
         rendered = preview.finding_prose_display_lines()
         rendered_keys = [k for k, _ in rendered]
-        self.assertEqual(rendered_keys[0], "finding_id")
-        self.assertIn("title", rendered_keys)
-        self.assertIn("summary", rendered_keys)
-        self.assertIn("expression", rendered_keys)
+        self.assertEqual(
+            rendered_keys,
+            [
+                "finding_id",
+                "title",
+                "summary",
+                "labels",
+                "expression",
+                "step_labels",
+                "step_labels",
+                "step_labels",
+                "step_labels",
+            ],
+        )
+        self.assertEqual(rendered_keys.count("finding_id"), 1)
         self.assertEqual(rendered, finding_prose_display_lines(finding))
         step_labels = [
             text
             for key, text in rendered
             if key == "step_labels"
         ]
+        self.assertEqual(
+            step_labels.count("Cafe Alba on 2026-11-03"),
+            1,
+        )
         self.assertIn("Cafe Alba on 2026-11-03", step_labels)
         restored = preview_from_dict(payload)
         self.assertIsNone(restored.finding)
@@ -2311,6 +2340,19 @@ class PrivateAnswersAstraRun18FindingsTests(unittest.TestCase):
                 "opaque" in msg or "account" in msg, msg=msg
             )
             self.assertNotIn(stuffed.removeprefix("pa-"), str(ctx.exception))
+            # Reconstruction via preview_from_dict must refuse too (run27 P3-6).
+            payload = dict(payload_base)
+            payload["preview_id"] = stuffed
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
+                preview_from_dict(payload)
+            wire_msg = str(ctx_wire.exception).casefold()
+            self.assertTrue(
+                "opaque" in wire_msg or "account" in wire_msg,
+                msg=wire_msg,
+            )
+            self.assertNotIn(
+                stuffed.removeprefix("pa-"), str(ctx_wire.exception)
+            )
 
         for stuffed in ("pa-ab12345678cd90ef", "pa-deadbeef12345678"):
             self.assertTrue(
@@ -2838,10 +2880,13 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
+        # Short low-entropy merchant-code shapes (``finding-ab12cd34``) refuse
+        # on every path (run22/run27). Longer opaque hex without embedded
+        # merchant tokens stays accepted.
         for fid in (
-            "finding-ab12cd34",
+            "finding-1be2fc390d27",
             "finding-abcdef12",
-            "finding-ab123456",
+            "finding-09a6dcefb3972b14",
             "finding-deadbeef01",
         ):
             suffix = fid[len("finding-") :]
@@ -2926,12 +2971,7 @@ class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
             )
 
     def test_p2_2_merchant_code_cloud_id_refused_on_all_paths(self) -> None:
-        """Merchant-matching ``pa-ab12cd34`` refuses on fresh construction.
-
-        Without fixture merchant context, opaque ``pa-ab12cd34`` is accepted
-        (run24 P3-2). Reconstruction without rows also accepts pure opaque hex;
-        merchant-padded ``pa-ab12cd34f`` / ``pa-decaf2026`` stay refused there.
-        """
+        """``pa-ab12cd34`` refuses on fresh, wire, disclosure, and CloudDisclosure."""
         dest = ModelDestination(kind="cloud", label="Example Cloud Model")
         opaque = "pa-a1b2c3d4e5f67890"
         bad_id = "pa-ab12cd34"
@@ -2951,14 +2991,28 @@ class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
             self.assertIn("merchant", str(ctx_fresh.exception).casefold())
             self.assertNotIn(merchant, str(ctx_fresh.exception).casefold())
 
-        # Without merchant context, pure opaque hex cloud ids are accepted.
-        ok_short = CloudDisclosure(
-            schema_version=1,
-            destination=dest,
-            disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
-            preview_id=bad_id,
-        )
-        self.assertEqual(ok_short.preview_id, bad_id)
+            payload = build_local_preview(
+                charges,
+                preview_id=opaque,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            ).to_dict()
+            payload["preview_id"] = bad_id
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
+                preview_from_dict(payload)
+            self.assertIn("merchant", str(ctx_wire.exception).casefold())
+            self.assertNotIn(merchant, str(ctx_wire.exception).casefold())
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_disc:
+            CloudDisclosure(
+                schema_version=1,
+                destination=dest,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                preview_id=bad_id,
+            )
+        self.assertIn("merchant", str(ctx_disc.exception).casefold())
+        self.assertNotIn("ab12", str(ctx_disc.exception).casefold())
 
         # Longer mixed opaque hex still accepted without merchant context.
         ok = CloudDisclosure(
@@ -2968,8 +3022,6 @@ class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
             preview_id="pa-ab12cd34ef56ab78",
         )
         self.assertEqual(ok.preview_id, "pa-ab12cd34ef56ab78")
-        # Keep opaque handoff path warm for later assertions.
-        self.assertTrue(opaque.startswith("pa-"))
 
     def test_p2_3_finding_reconstruction_refuses_merchant_shaped_ids(
         self,
@@ -3513,11 +3565,14 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
     ) -> None:
         charges = _november_charges()
         dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        # Short low-entropy merchant-code shapes (``pa-ab12cd34``) refuse on
+        # every path (run22 P2-2 / run27 P2-1). Longer opaque hex without
+        # embedded merchant tokens stays accepted (run27 P3-2).
         for pid in (
-            "pa-1be2fc39",
-            "pa-ab123456",
-            "pa-ab12cd34",
+            "pa-1be2fc390d27",
+            "pa-09a6dcefb3972b14",
             "pa-deadbeef01",
+            "pa-ab12cd34ef56ab78",
         ):
             preview = build_local_preview(
                 charges,
@@ -3621,15 +3676,265 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
         preview = build_november_recurring_preview(charges, finding=finding)
         rendered = render_finding_for_private_answers(finding)
         keys = [key for key, _ in rendered]
-        self.assertEqual(keys[0], "finding_id")
-        self.assertIn("title", keys)
-        self.assertIn("summary", keys)
-        self.assertIn("expression", keys)
+        expected_keys = [
+            "finding_id",
+            "title",
+            "summary",
+            "labels",
+            "expression",
+            "step_labels",
+            "step_labels",
+            "step_labels",
+            "step_labels",
+        ]
+        self.assertEqual(keys, expected_keys)
+        self.assertEqual(keys.count("finding_id"), 1)
         preview_keys = [key for key, _ in preview.finding_prose_display_lines()]
-        self.assertEqual(preview_keys[0], "finding_id")
-        self.assertIn("title", preview_keys)
-        self.assertIn("summary", preview_keys)
-        self.assertIn("expression", preview_keys)
+        self.assertEqual(preview_keys, expected_keys)
+        self.assertEqual(preview_keys.count("finding_id"), 1)
+
+
+class PrivateAnswersAstraRun27FindingsTests(unittest.TestCase):
+    """Codex Astra run27 DO-NOT-SHIP closures (0 P1 / 2 P2 / 6 P3)."""
+
+    def test_p2_1_merchant_code_cloud_id_refused_on_reconstruction(self) -> None:
+        """Restored run22 P2-2: merchant-matching ``pa-ab12cd34`` on all paths."""
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        opaque = "pa-a1b2c3d4e5f67890"
+        bad_id = "pa-ab12cd34"
+        for merchant in ("ab12cd34", "ab12"):
+            csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+                "Cafe Alba", merchant
+            )
+            charges = analyze_charges_csv_text(csv_text)
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_fresh:
+                build_local_preview(
+                    charges,
+                    preview_id=bad_id,
+                    period_label="2026-11",
+                    query=DEFAULT_RECURRING_QUERY,
+                    model_destination=dest,
+                )
+            self.assertIn("merchant", str(ctx_fresh.exception).casefold())
+            self.assertNotIn(merchant, str(ctx_fresh.exception).casefold())
+
+            payload = build_local_preview(
+                charges,
+                preview_id=opaque,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            ).to_dict()
+            payload["preview_id"] = bad_id
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
+                preview_from_dict(payload)
+            self.assertIn("merchant", str(ctx_wire.exception).casefold())
+            self.assertNotIn(merchant, str(ctx_wire.exception).casefold())
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_disc:
+            CloudDisclosure(
+                schema_version=1,
+                destination=dest,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                preview_id=bad_id,
+            )
+        self.assertIn("merchant", str(ctx_disc.exception).casefold())
+        self.assertNotIn("ab12", str(ctx_disc.exception).casefold())
+
+    def test_p2_2_stale_finding_refused_when_evidence_dates_diverge(
+        self,
+    ) -> None:
+        """Corrected statement + original Finding must not attach for display."""
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        self.assertIn(
+            "Cafe Alba on 2026-11-03",
+            [text for _, text in finding_prose_display_lines(finding)],
+        )
+        csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+            "2026-11-03", "2026-11-04", 1
+        )
+        corrected = analyze_charges_csv_text(csv_text)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_november_recurring_preview(corrected, finding=finding)
+        self.assertIn("bound", str(ctx.exception).casefold())
+        self.assertNotIn("Cafe Alba", str(ctx.exception))
+        self.assertNotIn("2026-11-03", str(ctx.exception))
+        # Matching statement still attaches.
+        ok = build_november_recurring_preview(charges, finding=finding)
+        self.assertEqual(ok.finding_id, finding.finding_id)
+        self.assertIn(
+            "Cafe Alba on 2026-11-03",
+            [text for _, text in ok.finding_prose_display_lines()],
+        )
+
+    def test_p3_1_quarter_and_months_queries_are_not_account_ids(self) -> None:
+        charges = _november_charges()
+        for query in (
+            "My 10 subscriptions in Q1 2026",
+            "My 10 subscriptions over 12 months in 2026",
+        ):
+            self.assertFalse(
+                text_looks_like_account_identifier(query), msg=query
+            )
+            preview = build_local_preview(
+                charges,
+                preview_id="pa-test",
+                period_label="2026-11",
+                query=query,
+            )
+            self.assertEqual(preview.query, query)
+            restored = preview_from_dict(preview.to_dict())
+            self.assertEqual(restored.query, query)
+
+    def test_p3_2_opaque_hex_ids_accepted_unless_merchant_embedded(
+        self,
+    ) -> None:
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        for pid in ("pa-1be2fc390d27", "pa-09a6dcefb3972b14"):
+            preview = build_local_preview(
+                charges,
+                preview_id=pid,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+            self.assertEqual(preview.preview_id, pid)
+            restored = preview_from_dict(preview.to_dict())
+            self.assertEqual(restored.preview_id, pid)
+        finding = build_november_total_finding(
+            charges,
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        for fid in ("finding-1be2fc390d27", "finding-09a6dcefb3972b14"):
+            ok = dataclasses.replace(finding, finding_id=fid)
+            preview = build_november_recurring_preview(charges, finding=ok)
+            self.assertEqual(preview.finding_id, fid, msg=fid)
+            restored = preview_from_dict(preview.to_dict())
+            self.assertEqual(restored.finding_id, fid, msg=fid)
+
+    def test_p3_3_november_descriptive_finding_ids_accepted(self) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        for fid in (
+            "finding-november-charges",
+            "finding-november-observation",
+            "finding-november-average",
+            "finding-november-subscriptions",
+        ):
+            ok = dataclasses.replace(finding, finding_id=fid)
+            preview = build_november_recurring_preview(charges, finding=ok)
+            self.assertEqual(preview.finding_id, fid, msg=fid)
+            restored = preview_from_dict(preview.to_dict())
+            self.assertEqual(restored.finding_id, fid, msg=fid)
+
+    def test_p3_4_negated_one_time_and_soft_hyphen_false_keep_rows(
+        self,
+    ) -> None:
+        charges = _november_charges()
+        notes = (
+            'recurring subscription, not a one-time purchase',
+            "recurring subscription, gift=fa\u00adlse",
+        )
+        for note in notes:
+            party = ChargeRow(
+                row_id="charge-party-negated",
+                date="2026-11-24",
+                merchant_alias="Party Cafe",
+                category="subscriptions",
+                amount=Decimal("87.00"),
+                currency="EUR",
+                note=note,
+                raw_amount="87.00",
+            )
+            mixed = list(charges.rows) + [party]
+            self.assertEqual(
+                len(minimize_charge_rows(mixed)), 4, msg=repr(note)
+            )
+            local = build_november_recurring_preview(mixed)
+            self.assertEqual(len(local.items), 4, msg=repr(note))
+            self.assertIn(
+                Decimal("87.00"),
+                [item.amount for item in local.items],
+                msg=repr(note),
+            )
+            cloud = build_local_preview(
+                mixed,
+                preview_id="pa-1be2fc390d27",
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=ModelDestination(
+                    kind="cloud", label="Example Cloud Model"
+                ),
+            )
+            self.assertEqual(len(cloud.items), 4, msg=repr(note))
+
+    def test_p3_5_display_helper_exact_key_sequence(self) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        expected_keys = [
+            "finding_id",
+            "title",
+            "summary",
+            "labels",
+            "expression",
+            "step_labels",
+            "step_labels",
+            "step_labels",
+            "step_labels",
+        ]
+        rendered = render_finding_for_private_answers(finding)
+        keys = [key for key, _ in rendered]
+        self.assertEqual(keys, expected_keys)
+        self.assertEqual(keys.count("finding_id"), 1)
+        # A duplicated-first-entry helper would fail these exact assertions.
+        duplicated = (rendered[0],) + rendered
+        self.assertNotEqual(
+            [key for key, _ in duplicated],
+            expected_keys,
+        )
+
+    def test_p3_6_digit_cloud_ids_refused_on_preview_from_dict(self) -> None:
+        charges = _november_charges()
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        payload_base = build_local_preview(
+            charges,
+            preview_id="pa-ab12cd34ef56ab78cd90ef12ab34cd56",
+            period_label="2026-11",
+            query=DEFAULT_RECURRING_QUERY,
+            model_destination=dest,
+        ).to_dict()
+        for stuffed in ("pa-12345678", "pa-20261103"):
+            self.assertTrue(
+                text_looks_like_account_identifier(stuffed), msg=stuffed
+            )
+            payload = dict(payload_base)
+            payload["preview_id"] = stuffed
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(payload)
+            msg = str(ctx.exception).casefold()
+            self.assertTrue(
+                "opaque" in msg or "account" in msg, msg=msg
+            )
+            self.assertNotIn(stuffed.removeprefix("pa-"), str(ctx.exception))
 
 
 class PrivateAnswersWorkspaceTests(unittest.TestCase):
