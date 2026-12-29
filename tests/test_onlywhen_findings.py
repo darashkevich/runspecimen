@@ -1609,125 +1609,167 @@ class OnlyWhenAmountLessAndNoteTests(unittest.TestCase):
         self.assertIn("Estimate", finding.summary)
 
 
-class OnlyWhenValidationHelperDirectTests(unittest.TestCase):
-    """Direct coverage for validation helpers shadowed by stronger primary checks.
+class OnlyWhenPublicValidationGapTests(unittest.TestCase):
+    """Public-API negatives for validators that were the sole refusal for some input.
 
-    Template / kind-certainty policy already refuse the same bad inputs through
-    ``make_finding``. These helpers still run on the shared path; without
-    direct calls, disabling them leaves the suite green.
+    Disable-and-rerun: each test fails the suite if its target helper is no-op'd.
     """
 
-    def _valid_estimate(self) -> Finding:
-        finding = build_november_total_finding(
-            _november_charges(), source_relpath=SOURCE
-        )
-        return make_finding(
-            kind=FINDING_KIND_MONTHLY_TOTAL,
-            certainty=CERTAINTY_ESTIMATE,
-            title=render_finding_title(
-                TITLE_TEMPLATE_MONTHLY_ESTIMATED, finding.evidence
-            ),
-            summary=render_finding_summary(
-                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
-                finding.evidence,
-                certainty=CERTAINTY_ESTIMATE,
-            ),
-            currency=finding.currency,
-            amount=finding.amount,
-            evidence=finding.evidence,
-            calculation=dataclasses.replace(
-                finding.calculation,
-                steps=finding.calculation.steps[:-1]
-                + (
-                    dataclasses.replace(
-                        finding.calculation.steps[-1],
-                        label=render_sum_step_label(
-                            finding.evidence, certainty=CERTAINTY_ESTIMATE
-                        ),
-                    ),
+    def test_invalid_citation_calendar_date_refuses(self) -> None:
+        # _require_citation_date: regex-shaped but non-calendar (month 13 / day 40).
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2024-13-40",
+                source_relpath=SOURCE,
+            )
+        self.assertIn("not a real calendar date", str(ctx.exception))
+        _assert_exc_value_free(self, ctx.exception, "2024-13-40")
+
+    def test_row_id_control_character_refuses(self) -> None:
+        # _require_row_id: control chars are unique to this helper (not length/type).
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-\x01",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=SOURCE,
+            )
+        self.assertIn("control character", str(ctx.exception))
+        _assert_exc_value_free(self, ctx.exception, "charge-", "\x01")
+
+    def test_invalid_note_step_label_refuses(self) -> None:
+        # _note_step_label_is_allowed: sum/addend paths don't exercise the note branch.
+        cite, _calc = _solo_cite_and_calc()
+        bad_calc = CalculationTrace(
+            expression=render_finding_expression((cite,), amount=None),
+            result_amount=None,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="note",
+                    label="Totally free note label",
+                    amount=None,
+                    currency=None,
+                    row_ids=(cite.row_id,),
                 ),
             ),
-            labels=(LABEL_ESTIMATE,),
         )
-
-    def test_assert_no_observation_wording_for_estimate_refuses_title(self) -> None:
-        est = self._valid_estimate()
-        object.__setattr__(est, "title", "November Observed total")
         with self.assertRaises(OnlyWhenFindingError) as ctx:
-            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
-        self.assertIn("Observation wording", str(ctx.exception))
+            make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, (cite,)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (cite,)
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=(cite,),
+                calculation=bad_calc,
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            )
+        self.assertIn("label", str(ctx.exception).lower())
+        self.assertIn("allowed finding template", str(ctx.exception))
 
-    def test_assert_no_observation_wording_for_estimate_refuses_summary(self) -> None:
-        est = self._valid_estimate()
-        object.__setattr__(
-            est,
-            "summary",
-            "Observed total: EUR 39.00. Observation only - not a savings claim.",
-        )
-        with self.assertRaises(OnlyWhenFindingError):
-            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
+    def test_unsupported_schema_version_refuses(self) -> None:
+        cite, calc = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                ),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+                labels=(LABEL_OBSERVATION,),
+                schema_version=99,
+            )
+        self.assertIn("unsupported finding schema_version", str(ctx.exception))
 
-    def test_assert_no_observation_wording_for_estimate_refuses_expression(self) -> None:
-        est = self._valid_estimate()
-        object.__setattr__(
-            est.calculation,
-            "expression",
-            "Observed " + est.calculation.expression,
-        )
-        with self.assertRaises(OnlyWhenFindingError):
-            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
+    def test_unknown_currency_code_refuses(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="AAA",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=SOURCE,
+            )
+        self.assertIn("unknown", str(ctx.exception).lower())
+        self.assertIn("currency", str(ctx.exception).lower())
+        _assert_exc_value_free(self, ctx.exception, "AAA")
 
-    def test_assert_no_observation_wording_for_estimate_refuses_step_label(
-        self,
-    ) -> None:
-        est = self._valid_estimate()
-        poisoned = dataclasses.replace(
-            est.calculation.steps[-1], label="November Observed total"
-        )
-        object.__setattr__(
-            est,
-            "calculation",
-            dataclasses.replace(
-                est.calculation,
-                steps=est.calculation.steps[:-1] + (poisoned,),
-            ),
-        )
-        with self.assertRaises(OnlyWhenFindingError):
-            onlywhen_findings_mod._assert_no_observation_wording_for_estimate(est)
-
-    def test_assert_no_observation_wording_skips_non_estimate(self) -> None:
-        observed = build_november_total_finding(
-            _november_charges(), source_relpath=SOURCE
-        )
-        # Observed findings legitimately contain Observation/Observed wording.
-        onlywhen_findings_mod._assert_no_observation_wording_for_estimate(observed)
-
-    def test_assert_no_observation_wording_allows_clean_estimate(self) -> None:
-        onlywhen_findings_mod._assert_no_observation_wording_for_estimate(
-            self._valid_estimate()
-        )
-
-    def test_assert_labels_are_allowed_vocabulary_refuses_unknown(self) -> None:
+    def test_invalid_decimal_string_refuses_on_deserialize(self) -> None:
         finding = build_november_total_finding(
             _november_charges(), source_relpath=SOURCE
         )
-        object.__setattr__(finding, "labels", ("not_a_known_label",))
+        obj = serialize_finding(finding)
+        obj["amount"] = "not-a-decimal"
         with self.assertRaises(OnlyWhenFindingError) as ctx:
-            onlywhen_findings_mod._assert_labels_are_allowed_vocabulary(finding)
-        self.assertIn("unknown finding label", str(ctx.exception))
-        _assert_exc_value_free(self, ctx.exception, "not_a_known_label")
+            finding_from_dict(obj)
+        self.assertIn("not a valid decimal", str(ctx.exception))
+        _assert_exc_value_free(self, ctx.exception, "not-a-decimal")
 
-    def test_assert_labels_are_allowed_vocabulary_accepts_known(self) -> None:
+    def test_empty_evidence_refuses_public_summary_renderer(self) -> None:
+        # _require_evidence_sequence: cited-rows note skips currency checks, so
+        # empty evidence is refused only here (would render "Cited 0..." otherwise).
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, ())
+        self.assertIn("require cited evidence", str(ctx.exception))
+
+    def test_non_citation_evidence_refuses_public_summary_renderer(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                (SimpleNamespace(currency="EUR"),),  # type: ignore[arg-type]
+            )
+        self.assertIn("EvidenceCitation", str(ctx.exception))
+
+    def test_title_nul_byte_refuses_with_str_diagnostic(self) -> None:
+        # _require_str clean error (templates would also refuse; assert this message).
+        cite, calc = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Observed\x00 total",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                ),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+                labels=(LABEL_OBSERVATION,),
+            )
+        self.assertIn("NUL", str(ctx.exception))
+
+    def test_malformed_finding_id_refuses_with_format_diagnostic(self) -> None:
+        # _require_finding_id_format clean error before digest mismatch.
         finding = build_november_total_finding(
             _november_charges(), source_relpath=SOURCE
         )
-        onlywhen_findings_mod._assert_labels_are_allowed_vocabulary(finding)
-        object.__setattr__(
-            finding,
-            "labels",
-            (LABEL_ESTIMATE, LABEL_CITED_ROWS, LABEL_OBSERVATION),
-        )
-        onlywhen_findings_mod._assert_labels_are_allowed_vocabulary(finding)
+        obj = serialize_finding(finding)
+        obj["finding_id"] = "paid-999/usd"
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(obj)
+        self.assertIn("system-generated", str(ctx.exception))
+        _assert_exc_value_free(self, ctx.exception, "999", "paid-999", "/usd")
+
+
+class OnlyWhenRejectUnknownDirectTests(unittest.TestCase):
+    """Direct coverage for _reject_unknown key typing (deserialize also covers it)."""
 
     def test_reject_unknown_refuses_unknown_string_key(self) -> None:
         with self.assertRaises(OnlyWhenFindingError) as ctx:

@@ -588,10 +588,6 @@ def _normalize_source_relpath_field(source_relpath: Any) -> str:
     return normalized
 
 
-def _require_source_relpath(source_relpath: Any) -> str:
-    return _normalize_source_relpath_field(source_relpath)
-
-
 def _require_row_id(obj: Any, label: str) -> str:
     value = _require_str(obj, label)
     if len(value) > _MAX_ROW_ID_CHARS:
@@ -836,21 +832,6 @@ def _certainty_suffix(certainty: str) -> str:
     if certainty == CERTAINTY_OBSERVED:
         return _SUFFIX_OBSERVATION
     raise OnlyWhenFindingError("certainty does not support amount-bearing suffixes")
-
-
-def _assert_no_observation_wording_for_estimate(finding: Finding) -> None:
-    if finding.certainty != CERTAINTY_ESTIMATE:
-        return
-    surfaces = (
-        finding.title,
-        finding.summary,
-        finding.calculation.expression,
-    ) + tuple(step.label for step in finding.calculation.steps)
-    for text in surfaces:
-        if "Observation" in text or "Observed" in text:
-            raise OnlyWhenFindingError(
-                "estimate findings must not render Observation wording"
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -1444,12 +1425,6 @@ def _assert_title_is_allowed_template(finding: Finding) -> None:
         raise OnlyWhenFindingError("title is not an allowed finding template")
 
 
-def _assert_labels_are_allowed_vocabulary(finding: Finding) -> None:
-    for lab in finding.labels:
-        if lab not in KNOWN_FINDING_LABELS:
-            raise OnlyWhenFindingError("labels contain an unknown finding label")
-
-
 def render_finding_expression(
     evidence: Sequence[EvidenceCitation],
     *,
@@ -1756,12 +1731,10 @@ def _validate_finding(
     )
     _assert_finding_arithmetic_invariant(finding)
     _assert_monthly_total_shared_year_month(finding)
-    _assert_labels_are_allowed_vocabulary(finding)
     _assert_summary_is_allowed_template(finding)
     _assert_title_is_allowed_template(finding)
     _assert_expression_is_allowed_template(finding)
     _assert_step_labels_are_allowed_templates(finding)
-    _assert_no_observation_wording_for_estimate(finding)
 
     if not skip_id_check:
         _require_finding_id_format(finding.finding_id, "finding_id")
@@ -1962,7 +1935,7 @@ def evidence_index_from_charge_rows(
     source_relpath: str,
 ) -> dict[str, EvidenceCitation]:
     """Build a row_id → citation map from parsed charge rows."""
-    source = _require_source_relpath(source_relpath)
+    source = _normalize_source_relpath_field(source_relpath)
     index: dict[str, EvidenceCitation] = {}
     for row in rows:
         if not isinstance(row, ChargeRow):
@@ -2060,7 +2033,7 @@ def build_november_total_finding(
             "november total does not match the handoff finding amount"
         )
 
-    source = _require_source_relpath(source_relpath)
+    source = _normalize_source_relpath_field(source_relpath)
     evidence = tuple(_citation_from_charge(r, source_relpath=source) for r in rows)
     steps = tuple(
         CalculationStep(
@@ -2121,7 +2094,7 @@ def build_uncertain_merchant_match_finding(
     """
     if not rows:
         raise OnlyWhenFindingError("uncertain match requires cited rows")
-    source = _require_source_relpath(source_relpath)
+    source = _normalize_source_relpath_field(source_relpath)
     alias = _require_evidence_text(
         candidate_alias,
         "candidate_alias",
@@ -2261,7 +2234,9 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
                     item.get("merchant_alias"), "evidence.merchant_alias"
                 ),
                 date=_require_str(item.get("date"), "evidence.date"),
-                source_relpath=_require_source_relpath(item.get("source_relpath")),
+                source_relpath=_normalize_source_relpath_field(
+                    item.get("source_relpath")
+                ),
             )
         )
 
