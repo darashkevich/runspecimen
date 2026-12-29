@@ -58,6 +58,7 @@ import functools
 import json
 import re
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation
@@ -365,10 +366,11 @@ def _wrap_public_dataclass(cls: type) -> type:
     return cls
 
 
-class _ValidatedSourceRelpath(str):
-    """Source path that has already passed ``validate_onlywhen_relpath`` (C4)."""
-
-    __slots__ = ()
+# Bounded cache of paths that passed ``validate_onlywhen_relpath``. Entries are
+# inserted only after real validation; public callers cannot inject a skip
+# marker. Reuse keeps batch citation construction O(1) per shared path (C4).
+_MAX_VALIDATED_SOURCE_CACHE = 64
+_validated_source_cache: "OrderedDict[str, str]" = OrderedDict()
 
 
 def _require_exact_tuple_or_list(value: Any, label: str) -> Union[tuple, list]:
@@ -408,8 +410,8 @@ class EvidenceCitation:
     source_relpath: str
 
     def __post_init__(self) -> None:
-        # Always store the validated-path wrapper so batch builders can reuse
-        # one normalization without re-running path validation (C4).
+        # Store the cache-backed validated path so batch builders reuse one
+        # normalization without re-running ``validate_onlywhen_relpath`` (C4).
         object.__setattr__(
             self,
             "source_relpath",
@@ -756,13 +758,17 @@ def _date_year_month(date: str) -> Optional[tuple[int, int]]:
 def _normalize_source_relpath_field(source_relpath: Any) -> str:
     """Validate a source path without retaining exception context.
 
-    Already-validated paths (``_ValidatedSourceRelpath``) return immediately so
-    batch citation construction validates a shared path once (C4).
+    A small module-private cache, keyed by the exact path string and filled
+    only after real ``validate_onlywhen_relpath`` success, lets batch citation
+    construction validate a shared path once (C4). There is no caller-supplied
+    marker that can skip validation.
     """
-    if type(source_relpath) is _ValidatedSourceRelpath:
-        return source_relpath
     if type(source_relpath) is not str or not source_relpath:
         raise OnlyWhenFindingError("source_relpath must be a non-empty string")
+    cached = _validated_source_cache.get(source_relpath)
+    if cached is not None:
+        _validated_source_cache.move_to_end(source_relpath)
+        return cached
     if "\x00" in source_relpath:
         raise OnlyWhenFindingError("source_relpath must not contain NUL bytes")
     if len(source_relpath) > _MAX_STRING_CHARS:
@@ -781,7 +787,10 @@ def _normalize_source_relpath_field(source_relpath: Any) -> str:
         failed = True
     if failed or normalized is None:
         raise OnlyWhenFindingError("invalid source_relpath")
-    return _ValidatedSourceRelpath(normalized)
+    while len(_validated_source_cache) >= _MAX_VALIDATED_SOURCE_CACHE:
+        _validated_source_cache.popitem(last=False)
+    _validated_source_cache[normalized] = normalized
+    return normalized
 
 
 def _require_row_id(obj: Any, label: str) -> str:
@@ -2333,7 +2342,7 @@ def evidence_index_from_charge_rows(
     _require_exact_tuple_or_list(
         rows, "evidence rows must be a sequence of ChargeRow values"
     )
-    # Validate the shared source path once; citations reuse the wrapper (C4).
+    # Validate the shared source path once; citations reuse the cache (C4).
     source = _normalize_source_relpath_field(source_relpath)
     index: dict[str, EvidenceCitation] = {}
     for row in rows:

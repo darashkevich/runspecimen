@@ -5129,6 +5129,153 @@ class OnlyWhenRun33PublicBoundaryAndCoverageTests(unittest.TestCase):
                     len({id(x.source_relpath) for x in index.values()}), 1
                 )
 
+    def test_caller_cannot_skip_source_relpath_validation(self) -> None:
+        """No caller-supplied marker may bypass path validation (P2)."""
+        charges = _november_charges()
+        rows = charges.rows[:1]
+        self.assertFalse(
+            hasattr(onlywhen_findings_mod, "_ValidatedSourceRelpath")
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            evidence_index_from_charge_rows(
+                rows, source_relpath="../evil.csv"
+            )
+        self.assertEqual(str(ctx.exception), "invalid source_relpath")
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+
+        class _ForgedValidatedSourceRelpath(str):
+            __slots__ = ()
+
+        forged = _ForgedValidatedSourceRelpath("../evil.csv")
+        with self.assertRaises(OnlyWhenFindingError) as forged_ctx:
+            evidence_index_from_charge_rows(
+                rows, source_relpath=forged  # type: ignore[arg-type]
+            )
+        self.assertEqual(
+            str(forged_ctx.exception),
+            "source_relpath must be a non-empty string",
+        )
+        self.assertIsNone(forged_ctx.exception.__cause__)
+        self.assertIsNone(forged_ctx.exception.__context__)
+
+        with self.assertRaises(OnlyWhenFindingError) as cite_ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=forged,  # type: ignore[arg-type]
+            )
+        self.assertEqual(
+            str(cite_ctx.exception),
+            "source_relpath must be a non-empty string",
+        )
+
+    # --- C2/C1 ChargeRow + analysis field type guards ---------------------
+
+    def test_charge_row_field_type_guards_refuse(self) -> None:
+        """Every ChargeRow field guard has a negative (category/note/raw_amount)."""
+        charges = _november_charges()
+        base = charges.rows[0]
+        cases = (
+            ("date", None, "charge.date must be a string"),
+            ("merchant_alias", None, "charge.merchant_alias must be a string"),
+            ("category", None, "charge.category must be a string"),
+            ("amount", "12.00", "charge.amount must be a Decimal"),
+            ("currency", None, "charge.currency must be a string"),
+            ("note", None, "charge.note must be a string"),
+            ("raw_amount", None, "charge.raw_amount must be a string"),
+        )
+        for field, bad, message in cases:
+            with self.subTest(field=field):
+                bad_row = dataclasses.replace(base, **{field: bad})
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    evidence_index_from_charge_rows(
+                        [bad_row], source_relpath=SOURCE
+                    )
+                self.assertEqual(str(ctx.exception), message)
+                self.assertIsNone(ctx.exception.__cause__)
+                self.assertIsNone(ctx.exception.__context__)
+
+    def test_charges_analysis_and_warning_field_guards_refuse(self) -> None:
+        """Guards added with _require_* analysis helpers have negatives."""
+        from runspecimen.onlywhen_csv import CsvWarning
+
+        charges = _november_charges()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(
+                dataclasses.replace(charges, schema_version="2"),  # type: ignore[arg-type]
+                source_relpath=SOURCE,
+            )
+        self.assertEqual(
+            str(ctx.exception), "charges.schema_version must be an int"
+        )
+
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(
+                dataclasses.replace(charges, total="bad"),  # type: ignore[arg-type]
+                source_relpath=SOURCE,
+            )
+        self.assertEqual(
+            str(ctx.exception), "charges.total must be a CurrencyTotal"
+        )
+
+        bad_total_currency = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, currency=None),  # type: ignore[arg-type]
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(
+                bad_total_currency, source_relpath=SOURCE
+            )
+        self.assertEqual(
+            str(ctx.exception), "charges.total.currency must be a string"
+        )
+
+        bad_total_amount = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, amount="39.00"),  # type: ignore[arg-type]
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(
+                bad_total_amount, source_relpath=SOURCE
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "charges.total.amount must be a Decimal or None",
+        )
+
+        for field, bad, message in (
+            ("code", None, "charges.warnings warning code must be a string"),
+            (
+                "message",
+                None,
+                "charges.warnings warning message must be a string",
+            ),
+            (
+                "row_ids",
+                None,
+                "charges.warnings warning row_ids must be a tuple",
+            ),
+        ):
+            with self.subTest(warning_field=field):
+                warning = CsvWarning(
+                    code="dup", message="duplicate", row_ids=()
+                )
+                bad_warning = dataclasses.replace(warning, **{field: bad})
+                mutated = dataclasses.replace(
+                    charges, warnings=(bad_warning,)
+                )
+                with self.assertRaises(OnlyWhenFindingError) as warn_ctx:
+                    build_november_total_finding(
+                        mutated, source_relpath=SOURCE
+                    )
+                self.assertEqual(str(warn_ctx.exception), message)
+                self.assertIsNone(warn_ctx.exception.__cause__)
+                self.assertIsNone(warn_ctx.exception.__context__)
+
     # --- C5: plain dict evidence index ------------------------------------
 
     def test_chainmap_evidence_index_refuses(self) -> None:
