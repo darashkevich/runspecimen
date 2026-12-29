@@ -3113,8 +3113,15 @@ class OnlyWhenP3PublicRefusalExactMessageTests(unittest.TestCase):
         )
 
     def test_november_builder_guards_exact(self) -> None:
+        from runspecimen.onlywhen_csv import CsvWarning
+
         charges = _november_charges()
-        warned = dataclasses.replace(charges, warnings=("w",))
+        warned = dataclasses.replace(
+            charges,
+            warnings=(
+                CsvWarning(code="dup", message="duplicate", row_ids=()),
+            ),
+        )
         self._refuse(
             lambda: build_november_total_finding(warned, source_relpath=SOURCE),
             "cannot build observed november total finding when CSV parse "
@@ -4941,6 +4948,343 @@ class OnlyWhenRun32RefusalCoverageTests(unittest.TestCase):
             labels=(LABEL_OBSERVATION,),
         )
         self.assertEqual(finding.currency, "EUR")
+
+
+class OnlyWhenRun33PublicBoundaryAndCoverageTests(unittest.TestCase):
+    """Codex run33 C1–C6: typed public boundary, exact types, coverage gaps."""
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _refuse_value_free(self, fn, *forbidden: str) -> OnlyWhenFindingError:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIsInstance(ctx.exception, TypeError)
+        self.assertNotIsInstance(ctx.exception, AttributeError)
+        self.assertNotIsInstance(ctx.exception, OverflowError)
+        _assert_exc_value_free(self, ctx.exception, *forbidden)
+        return ctx.exception
+
+    # --- C1: shared public boundary + exact containers --------------------
+
+    def test_unhashable_charge_row_id_refuses_typed(self) -> None:
+        charges = _november_charges()
+        bad = dataclasses.replace(charges.rows[0], row_id=[])  # type: ignore[arg-type]
+        exc = self._refuse_value_free(
+            lambda: evidence_index_from_charge_rows(
+                [bad], source_relpath=SOURCE
+            ),
+            "list",
+            "unhashable",
+        )
+        self.assertIn("must be a string", str(exc))
+
+    def test_huge_range_evidence_and_labels_refuse_typed(self) -> None:
+        finding = self._november()
+        big = range(sys.maxsize + 1)
+        self._refuse_value_free(
+            lambda: self._mk(finding, evidence=big),  # type: ignore[arg-type]
+            "OverflowError",
+        )
+        self._refuse_value_free(
+            lambda: self._mk(finding, labels=big),  # type: ignore[arg-type]
+            "OverflowError",
+        )
+        self._refuse_value_free(
+            lambda: render_finding_title(TITLE_TEMPLATE_CITED_ROWS, big),  # type: ignore[arg-type]
+            "OverflowError",
+        )
+
+    def test_custom_sequence_evidence_refuses_exact(self) -> None:
+        class FakeSeq(list):
+            pass
+
+        finding = self._november()
+        fake = FakeSeq(finding.evidence)
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(finding, evidence=fake)  # type: ignore[arg-type]
+        self.assertEqual(
+            str(ctx.exception), "evidence must be a sequence of citations"
+        )
+
+    # --- C2: analysis warning collections ---------------------------------
+
+    def test_malformed_warning_collections_refuse(self) -> None:
+        charges = _november_charges()
+        for bad in (None, False, 0, "", ["w"]):
+            with self.subTest(bad=repr(bad)):
+                mutated = dataclasses.replace(charges, warnings=bad)  # type: ignore[arg-type]
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    build_november_total_finding(mutated, source_relpath=SOURCE)
+                self.assertEqual(
+                    str(ctx.exception),
+                    "charges.warnings must be a tuple of warnings",
+                )
+                self.assertIsNone(ctx.exception.__cause__)
+                self.assertIsNone(ctx.exception.__context__)
+        bad_total = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, warnings=None),  # type: ignore[arg-type]
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(bad_total, source_relpath=SOURCE)
+        self.assertEqual(
+            str(ctx.exception),
+            "charges.total.warnings must be a tuple of warnings",
+        )
+
+    def test_partial_analysis_with_cleared_warnings_still_refuses_types(
+        self,
+    ) -> None:
+        text = NOVEMBER.read_text(encoding="utf-8").rstrip() + (
+            "\n2026-11-25,Cafe,food,unknown,EUR,test\n"
+        )
+        partial = analyze_charges_csv_text(text)
+        self.assertTrue(partial.warnings)
+        cleared = dataclasses.replace(partial, warnings=None)  # type: ignore[arg-type]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(cleared, source_relpath=SOURCE)
+        self.assertEqual(
+            str(ctx.exception),
+            "charges.warnings must be a tuple of warnings",
+        )
+
+    def test_charges_rows_list_refuses_exact(self) -> None:
+        charges = _november_charges()
+        mutated = dataclasses.replace(charges, rows=list(charges.rows))  # type: ignore[arg-type]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(mutated, source_relpath=SOURCE)
+        self.assertEqual(
+            str(ctx.exception), "charges.rows must be a tuple of ChargeRow"
+        )
+
+    # --- C3: canonicalized amount sums ------------------------------------
+
+    def test_uncertain_match_sums_canonicalized_amounts(self) -> None:
+        charges = _november_charges()
+        rows = tuple(
+            dataclasses.replace(row, amount=Decimal(value), raw_amount=value)
+            for row, value in zip(
+                charges.rows,
+                ("9.00000000000000", "2.00"),
+            )
+        )
+        finding = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias=rows[0].merchant_alias,
+        )
+        self.assertEqual(finding.amount, Decimal("11.00"))
+        self.assertEqual(
+            finding.calculation.expression, "€9.00 + €2.00 = €11.00"
+        )
+
+    def test_uncertain_match_large_trailing_zero_amounts_sum(self) -> None:
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-01,Cafe,food,50000000000.0000,EUR,test\n"
+            "2026-11-02,Cafe,food,50000000000.0000,EUR,test\n"
+        )
+        charges = analyze_charges_csv_text(text)
+        self.assertEqual(charges.warnings, ())
+        self.assertTrue(charges.total.confident)
+        finding = build_uncertain_merchant_match_finding(
+            charges.rows,
+            source_relpath=SOURCE,
+            candidate_alias="Cafe",
+        )
+        self.assertEqual(finding.amount, Decimal("100000000000.00"))
+
+    # --- C4: shared source path validated once ----------------------------
+
+    def test_evidence_index_validates_shared_source_path_once(self) -> None:
+        charges = _november_charges()
+        for n in (16, 32, 64):
+            with self.subTest(n=n):
+                source = "a/" * (n // 2 - 1) + "ab"
+                rows = tuple(
+                    dataclasses.replace(charges.rows[0], row_id=f"r{i:03d}")
+                    for i in range(n)
+                )
+                with patch.object(
+                    onlywhen_findings_mod,
+                    "validate_onlywhen_relpath",
+                    wraps=onlywhen_findings_mod.validate_onlywhen_relpath,
+                ) as calls:
+                    index = evidence_index_from_charge_rows(
+                        rows, source_relpath=source
+                    )
+                self.assertEqual(calls.call_count, 1)
+                self.assertEqual(
+                    len({id(x.source_relpath) for x in index.values()}), 1
+                )
+
+    # --- C5: plain dict evidence index ------------------------------------
+
+    def test_chainmap_evidence_index_refuses(self) -> None:
+        from collections import ChainMap
+
+        finding = self._november()
+        index = ChainMap(*({e.row_id: e} for e in finding.evidence))
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict_bound(serialize_finding(finding), index)  # type: ignore[arg-type]
+        self.assertEqual(str(ctx.exception), "evidence index is required")
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, index)  # type: ignore[arg-type]
+        self.assertEqual(str(ctx.exception), "evidence index is required")
+
+    def test_plain_dict_evidence_index_binds(self) -> None:
+        charges = _november_charges()
+        finding = self._november()
+        index = evidence_index_from_charge_rows(
+            charges.rows, source_relpath=SOURCE
+        )
+        self.assertIs(type(index), dict)
+        assert_evidence_bound(finding, index)
+        restored = finding_from_dict_bound(serialize_finding(finding), index)
+        self.assertEqual(restored.finding_id, finding.finding_id)
+
+    # --- C6: seven isolating validation-rule negatives --------------------
+
+    def test_money_coefficient_digit_limit_refuses(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("1.000000000000000"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=SOURCE,
+            )
+        self.assertIn("digit", str(ctx.exception))
+
+    def test_maximum_money_magnitude_refuses(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("1000000000000.01"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=SOURCE,
+            )
+        self.assertIn("magnitude", str(ctx.exception))
+
+    def test_json_indent_above_max_refuses(self) -> None:
+        finding = self._november()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_to_json(finding, indent=65)
+        self.assertEqual(
+            str(ctx.exception),
+            "finding_to_json indent must be between 0 and 64",
+        )
+
+    def test_november_rows_must_be_tuple_not_list(self) -> None:
+        charges = _november_charges()
+        mutated = dataclasses.replace(charges, rows=list(charges.rows))  # type: ignore[arg-type]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(mutated, source_relpath=SOURCE)
+        self.assertEqual(
+            str(ctx.exception), "charges.rows must be a tuple of ChargeRow"
+        )
+
+    def test_citation_amount_normalization_call_site(self) -> None:
+        cite = EvidenceCitation(
+            row_id="charge-1",
+            amount=Decimal("12"),
+            currency="EUR",
+            merchant_alias="Cafe Alba",
+            date="2026-11-03",
+            source_relpath=SOURCE,
+        )
+        self.assertEqual(cite.amount, Decimal("12.00"))
+        self.assertEqual(cite.to_dict()["amount"], "12.00")
+
+    def test_step_amount_normalization_call_site(self) -> None:
+        step = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=Decimal("12"),
+            currency=None,
+            row_ids=(),
+        )
+        self.assertEqual(step.amount, Decimal("12.00"))
+        self.assertEqual(step.to_dict()["amount"], "12.00")
+
+    def test_result_amount_normalization_call_site(self) -> None:
+        calc = CalculationTrace(
+            expression="cited rows",
+            result_amount=Decimal("39"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(op="note", label=render_note_step_label(1)),
+            ),
+        )
+        self.assertEqual(calc.result_amount, Decimal("39.00"))
+        self.assertEqual(calc.to_dict()["result_amount"], "39.00")
+
+    def test_noncanonical_amount_digest_refuses_on_construction(self) -> None:
+        # Isolates amount-normalization assignment: a content digest built from
+        # a noncanonical wire amount must not construct against normalized types.
+        finding = self._november()
+        index = evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+        for which in ("citation", "step", "result"):
+            with self.subTest(which=which):
+                obj = serialize_finding(finding)
+                changes: dict = {}
+                if which == "citation":
+                    obj["evidence"][0]["amount"] = "12"
+                    changes["evidence"] = (
+                        dataclasses.replace(
+                            finding.evidence[0], amount=Decimal("12")
+                        ),
+                        *finding.evidence[1:],
+                    )
+                elif which == "step":
+                    obj["calculation"]["steps"][0]["amount"] = "12"
+                    changes["calculation"] = dataclasses.replace(
+                        finding.calculation,
+                        steps=(
+                            dataclasses.replace(
+                                finding.calculation.steps[0],
+                                amount=Decimal("12"),
+                            ),
+                            *finding.calculation.steps[1:],
+                        ),
+                    )
+                else:
+                    obj["calculation"]["result_amount"] = "39"
+                    changes["calculation"] = dataclasses.replace(
+                        finding.calculation, result_amount=Decimal("39")
+                    )
+                del obj["finding_id"], obj["schema_kind"]
+                obj["domain"] = "onlywhen.finding.v2"
+                fid = "finding-" + sha256_bytes(
+                    canonical_json_bytes(obj)
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding,
+                        finding_id=fid,
+                        evidence_index=index,
+                        **changes,
+                    )
+                self.assertIn(
+                    "provided finding_id does not match typed content digest",
+                    str(ctx.exception),
+                )
 
 
 if __name__ == "__main__":
