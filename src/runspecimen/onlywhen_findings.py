@@ -54,11 +54,11 @@ built-in ``tuple`` / ``list`` / ``dict``; evidence indexes must be a plain
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import json
 import re
 import unicodedata
-from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation
@@ -321,19 +321,46 @@ def _raise_invalid_finding_argument() -> NoReturn:
     raise OnlyWhenFindingError("invalid finding argument")
 
 
+# Call-local reuse of paths that passed ``validate_onlywhen_relpath``. The
+# ContextVar holds a plain dict only for the duration of one outermost public
+# call; nested public entry points share that map. Entries are inserted only
+# after real validation, keyed by the exact path string. Public callers cannot
+# inject a skip marker or retain the map after the call returns (C4).
+_validated_source_reuse: "contextvars.ContextVar[Optional[dict[str, str]]]" = (
+    contextvars.ContextVar("onlywhen_validated_source_reuse", default=None)
+)
+
+
+def _run_with_validated_source_reuse(thunk: Callable[[], _T]) -> _T:
+    """Install call-local path reuse for one public entry; discard afterward."""
+    if _validated_source_reuse.get() is not None:
+        return thunk()
+    reuse: dict[str, str] = {}
+    token = _validated_source_reuse.set(reuse)
+    try:
+        return thunk()
+    finally:
+        _validated_source_reuse.reset(token)
+        reuse.clear()
+
+
 def _call_at_public_boundary(thunk: Callable[[], _T]) -> _T:
     """Run ``thunk``; convert unexpected builtin failures into typed refusals."""
-    failed = False
-    result: Optional[_T] = None
-    try:
-        result = thunk()
-    except OnlyWhenFindingError:
-        raise
-    except _PUBLIC_BOUNDARY_EXCEPTIONS:
-        failed = True
-    if failed:
-        _raise_invalid_finding_argument()
-    return result  # type: ignore[return-value]
+
+    def bounded() -> _T:
+        failed = False
+        result: Optional[_T] = None
+        try:
+            result = thunk()
+        except OnlyWhenFindingError:
+            raise
+        except _PUBLIC_BOUNDARY_EXCEPTIONS:
+            failed = True
+        if failed:
+            _raise_invalid_finding_argument()
+        return result  # type: ignore[return-value]
+
+    return _run_with_validated_source_reuse(bounded)
 
 
 def _public_api(fn: _F) -> _F:
@@ -352,25 +379,21 @@ def _wrap_public_dataclass(cls: type) -> type:
 
     @functools.wraps(original_init)
     def wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
-        failed = False
-        try:
-            original_init(self, *args, **kwargs)
-        except OnlyWhenFindingError:
-            raise
-        except _PUBLIC_BOUNDARY_EXCEPTIONS:
-            failed = True
-        if failed:
-            _raise_invalid_finding_argument()
+        def run() -> None:
+            failed = False
+            try:
+                original_init(self, *args, **kwargs)
+            except OnlyWhenFindingError:
+                raise
+            except _PUBLIC_BOUNDARY_EXCEPTIONS:
+                failed = True
+            if failed:
+                _raise_invalid_finding_argument()
+
+        _run_with_validated_source_reuse(run)
 
     cls.__init__ = wrapped_init  # type: ignore[method-assign]
     return cls
-
-
-# Bounded cache of paths that passed ``validate_onlywhen_relpath``. Entries are
-# inserted only after real validation; public callers cannot inject a skip
-# marker. Reuse keeps batch citation construction O(1) per shared path (C4).
-_MAX_VALIDATED_SOURCE_CACHE = 64
-_validated_source_cache: "OrderedDict[str, str]" = OrderedDict()
 
 
 def _require_exact_tuple_or_list(value: Any, label: str) -> Union[tuple, list]:
@@ -410,8 +433,9 @@ class EvidenceCitation:
     source_relpath: str
 
     def __post_init__(self) -> None:
-        # Store the cache-backed validated path so batch builders reuse one
-        # normalization without re-running ``validate_onlywhen_relpath`` (C4).
+        # Store the call-local reused validated path so batch builders
+        # normalize a shared path once without re-running
+        # ``validate_onlywhen_relpath`` (C4).
         object.__setattr__(
             self,
             "source_relpath",
@@ -758,17 +782,19 @@ def _date_year_month(date: str) -> Optional[tuple[int, int]]:
 def _normalize_source_relpath_field(source_relpath: Any) -> str:
     """Validate a source path without retaining exception context.
 
-    A small module-private cache, keyed by the exact path string and filled
-    only after real ``validate_onlywhen_relpath`` success, lets batch citation
-    construction validate a shared path once (C4). There is no caller-supplied
-    marker that can skip validation.
+    When a public call is active, a call-local reuse map (keyed by the exact
+    path string, filled only after real ``validate_onlywhen_relpath`` success)
+    lets batch citation construction validate a shared path once (C4). The map
+    is discarded when that public call returns. There is no caller-supplied
+    marker that can skip validation, and no module-level mutable path state.
     """
     if type(source_relpath) is not str or not source_relpath:
         raise OnlyWhenFindingError("source_relpath must be a non-empty string")
-    cached = _validated_source_cache.get(source_relpath)
-    if cached is not None:
-        _validated_source_cache.move_to_end(source_relpath)
-        return cached
+    reuse = _validated_source_reuse.get()
+    if reuse is not None:
+        cached = reuse.get(source_relpath)
+        if cached is not None:
+            return cached
     if "\x00" in source_relpath:
         raise OnlyWhenFindingError("source_relpath must not contain NUL bytes")
     if len(source_relpath) > _MAX_STRING_CHARS:
@@ -787,9 +813,8 @@ def _normalize_source_relpath_field(source_relpath: Any) -> str:
         failed = True
     if failed or normalized is None:
         raise OnlyWhenFindingError("invalid source_relpath")
-    while len(_validated_source_cache) >= _MAX_VALIDATED_SOURCE_CACHE:
-        _validated_source_cache.popitem(last=False)
-    _validated_source_cache[normalized] = normalized
+    if reuse is not None:
+        reuse[normalized] = normalized
     return normalized
 
 
@@ -2342,7 +2367,8 @@ def evidence_index_from_charge_rows(
     _require_exact_tuple_or_list(
         rows, "evidence rows must be a sequence of ChargeRow values"
     )
-    # Validate the shared source path once; citations reuse the cache (C4).
+    # Validate the shared source path once; citations reuse the call-local
+    # map (C4).
     source = _normalize_source_relpath_field(source_relpath)
     index: dict[str, EvidenceCitation] = {}
     for row in rows:
