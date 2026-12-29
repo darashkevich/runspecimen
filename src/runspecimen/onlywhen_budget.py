@@ -698,6 +698,12 @@ class ProposalCard:
     rehearsal_authoritative: bool
     contract_version: int
     findings: tuple[Finding, ...] = ()
+    # Sealed proposal identity beyond id/revision — open/reconstruction
+    # refuse when these diverge from the sealed Proposal revision.
+    session_id: str = ""
+    input_hashes: tuple[tuple[str, str], ...] = ()
+    expected_effects: tuple[str, ...] = ()
+    idempotency_key: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -748,6 +754,42 @@ class ProposalCard:
             raise OnlyWhenBudgetError(
                 f"contract_version must be {CURRENT_CONTRACT_VERSION}"
             )
+        session_id = _require_str(self.session_id, "session_id") if self.session_id else ""
+        idempotency_key = (
+            _require_str(self.idempotency_key, "idempotency_key")
+            if self.idempotency_key
+            else ""
+        )
+        if not isinstance(self.input_hashes, tuple):
+            raise OnlyWhenBudgetError(
+                "input_hashes must be a tuple of (name, sha256) pairs"
+            )
+        input_hashes: list[tuple[str, str]] = []
+        for index, item in enumerate(self.input_hashes):
+            if (
+                not isinstance(item, tuple)
+                or len(item) != 2
+                or not isinstance(item[0], str)
+                or not isinstance(item[1], str)
+            ):
+                raise OnlyWhenBudgetError(
+                    f"input_hashes[{index}] must be a (name, sha256) pair"
+                )
+            digest = item[1].lower()
+            if len(digest) != 64 or any(
+                ch not in "0123456789abcdef" for ch in digest
+            ):
+                raise OnlyWhenBudgetError(
+                    f"input_hashes[{index}] digest must be a 64-char hex digest"
+                )
+            input_hashes.append((item[0], digest))
+        if not isinstance(self.expected_effects, tuple):
+            raise OnlyWhenBudgetError("expected_effects must be a tuple of strings")
+        for index, effect in enumerate(self.expected_effects):
+            if not isinstance(effect, str) or not effect:
+                raise OnlyWhenBudgetError(
+                    f"expected_effects[{index}] must be a non-empty string"
+                )
         if not isinstance(self.findings, tuple):
             raise OnlyWhenBudgetError("findings must be a tuple of Finding objects")
         if len(self.findings) > _MAX_CARD_FINDINGS:
@@ -804,6 +846,10 @@ class ProposalCard:
         object.__setattr__(self, "operation", operation)
         object.__setattr__(self, "contract_version", contract_version)
         object.__setattr__(self, "findings", tuple(rebuilt))
+        object.__setattr__(self, "session_id", session_id)
+        object.__setattr__(self, "input_hashes", tuple(input_hashes))
+        object.__setattr__(self, "expected_effects", tuple(self.expected_effects))
+        object.__setattr__(self, "idempotency_key", idempotency_key)
 
     def evidence(self) -> tuple[ProposalCardEvidence, ...]:
         """Evidence links derived from attached findings (not free-form)."""
@@ -867,6 +913,10 @@ class ProposalCard:
                 {"field": name, "text": text} for name, text in prose
             ],
             "contract_version": self.contract_version,
+            "session_id": self.session_id,
+            "input_hashes": {name: digest for name, digest in self.input_hashes},
+            "expected_effects": list(self.expected_effects),
+            "idempotency_key": self.idempotency_key,
         }
 
 
@@ -1197,7 +1247,10 @@ def _require_relpath(path_str: Any, label: str) -> str:
             _require_str(path_str, label), label=label
         )
     except (OnlyWhenSchemaError, PathEscapeError) as exc:
-        raise OnlyWhenBudgetError(f"invalid {label}: {exc}") from exc
+        # Amount-free: path validators may echo untrusted filenames that
+        # embed monetary digit runs (``invoice_EUR999.00.csv``).
+        safe = _redact_diagnostic_money_literals(str(exc))
+        raise OnlyWhenBudgetError(f"invalid {label}: {safe}") from None
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -1571,9 +1624,13 @@ def _redact_diagnostic_money_literals(text: str) -> str:
                         mark(i, j + 1)
                         i = j + 1
                         continue
-                    # Separators then ISO3.
+                    # Any non-alnum separators then ISO3 (``q999.USD`` /
+                    # ``q999(USD)`` / ``q999+USD`` / ``q999/USD`` /
+                    # ``q999=USD`` / ``q999:USD``). Letter-glued majors
+                    # without an ISO cue stay unmarked so ``a``+digits
+                    # unresolved keys remain O(n) no-ops.
                     k = num_end
-                    while k < n and original[k] in "_\t .-" :
+                    while k < n and not _diagnostic_is_ascii_alnum(original[k]):
                         k += 1
                     iso2 = _diagnostic_scan_iso_prefix(original, k)
                     if iso2 > k and (
@@ -2027,43 +2084,44 @@ _CLAIM_MONTH_BOUNDARY_RE = re.compile(
     rf"(?:{_MONTH_NAMES_ALT})",
     re.IGNORECASE,
 )
-# Right-glued continuations that make an abbreviated/full month a claim edge.
-# Includes compound financial wording (``novemberspend`` / ``novemberbills`` /
-# ``novemberpayments`` / ``novemberexpenses`` / ``decemberfees``) while
-# ordinary merchant tails (``Juneberry`` / ``Marchesa``) stay unsplit.
-_CLAIM_MONTH_GLUE_RIGHT_STEMS: frozenset[str] = frozenset(
+# After a *full* month name, optional glued alnum + sep-tokens then
+# ``total`` — closes ``novembersubscriptions-total`` / ``novemberfoo-total``
+# / ``mayxyz-total`` without enumerating stems. Ordinary merchants
+# (``Juneberry`` / ``Marchesa``) lack a trailing total.
+_AFTER_MONTH_TOTAL_CLAIM_RE = re.compile(
+    rf"^(?:[a-z0-9]+)?(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
+    rf"{_TOTAL_WORD}(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# ``total-novembersubscriptions`` / ``total novembersubscriptions``: total
+# leads the month so the glued month compound still expands.
+_BEFORE_MONTH_TOTAL_CLAIM_RE = re.compile(
+    rf"(?<![a-z0-9]){_TOTAL_WORD}"
+    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)$",
+    re.IGNORECASE,
+)
+# Prefix abbreviations that can sit at the start of ordinary words
+# (``mar``/``market``, ``dec``/``decathlon``, ``nov``/``novelty``). These
+# still need an explicit claim-stem check so ``novcharges-total`` expands
+# while ``market`` does not invent March. Full month names use the
+# generic anything→total rule above (no stem list).
+_MONTH_PREFIX_ABBREVS: frozenset[str] = frozenset(
     {
-        "total",
-        "totals",
-        "charges",
-        "charge",
-        "spending",
-        "spend",
-        "observed",
-        "monthly",
-        "bills",
-        "bill",
-        "payments",
-        "payment",
-        "fees",
-        "fee",
-        "expenses",
-        "expense",
-        "costs",
-        "cost",
-        "debits",
-        "debit",
-        "receipts",
-        "receipt",
-        "outlays",
-        "outlay",
-        "purchases",
-        "purchase",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
     }
 )
-# Left-glued claim stems (``chargesnovember`` / ``spendnovember`` /
-# ``expensesnovember``).
-_CLAIM_MONTH_GLUE_LEFT_STEMS: frozenset[str] = frozenset(
+_CLAIM_MONTH_ABBREV_RIGHT_STEMS: frozenset[str] = frozenset(
     {
         "total",
         "totals",
@@ -2126,11 +2184,11 @@ def _parse_glued_six_digit_period(six: str) -> Optional[str]:
 
 
 # Broad year band used only to detect period-*shaped* (incl. invalid/OOR)
-# compact tokens so ``202613`` / ``199912`` / ``194912`` fail closed instead
-# of vanishing. Cover all 19xx / 20xx / 21xx planning-era years (not only
-# ``_CLAIM_YEAR_MIN ± 50``, which previously missed ``194912``).
+# compact tokens so ``202613`` / ``199912`` / ``194912`` / ``220012`` /
+# ``122200`` fail closed instead of vanishing. Cover 19xx–22xx planning-era
+# years (incl. ``22xx`` YYYYMM and ``12yyyy`` MMYYYY shapes).
 _PERIOD_SHAPE_YEAR_MIN = 1900
-_PERIOD_SHAPE_YEAR_MAX = 2199
+_PERIOD_SHAPE_YEAR_MAX = 2299
 
 
 def _glued_six_digit_looks_like_calendar_period(six: str) -> bool:
@@ -2221,47 +2279,101 @@ def _expand_glued_letter_digit_boundaries(text: str) -> str:
     return _CLAIM_LETTER_DIGIT_SPLIT_RE.sub(_split, text)
 
 
-def _month_glue_right_is_claim_stem(text: str, end: int) -> bool:
-    """True when text at *end* starts a claim stem or a year digit run.
+def _after_month_has_total_claim(text: str, end: int) -> bool:
+    """True when text at *end* continues into a month→total claim tail.
 
-    Allows glued stem chains (``spendingtotal``) so ``novspendingtotal``
-    expands like ``nov spending total``.
+    Generic over any intervening alnum (``subscriptions`` / ``foo`` /
+    ``expenses``) so compound ``<month><anything>-total`` forms trigger
+    the completeness seal without an enumerated stem list on full names.
+    """
+    if end > len(text):
+        return False
+    return _AFTER_MONTH_TOTAL_CLAIM_RE.match(text[end:]) is not None
+
+
+def _before_month_has_total_claim(text: str, start: int) -> bool:
+    """True when text before *start* is a ``total``… lead-in to the month."""
+    if start <= 0:
+        return False
+    return _BEFORE_MONTH_TOTAL_CLAIM_RE.search(text[:start]) is not None
+
+
+def _abbrev_month_right_is_claim_stem(text: str, end: int) -> bool:
+    """True when an abbreviated month is glued to a claim stem chain.
+
+    Keeps ``novcharges-total`` / ``novspendingtotal`` working while
+    ``market`` / ``decathlon`` stay unsplit (``mar``/``dec`` prefixes).
     """
     if end >= len(text):
         return False
-    if text[end].isdigit():
-        return True
     rest = text[end:].casefold()
-    for stem in sorted(_CLAIM_MONTH_GLUE_RIGHT_STEMS, key=len, reverse=True):
+    for stem in sorted(_CLAIM_MONTH_ABBREV_RIGHT_STEMS, key=len, reverse=True):
         if not rest.startswith(stem):
             continue
         after = end + len(stem)
         if after >= len(text) or not text[after].isalpha():
             return True
-        if _month_glue_right_is_claim_stem(text, after):
+        if _abbrev_month_right_is_claim_stem(text, after):
             return True
     return False
 
 
-def _month_glue_left_is_claim_stem(text: str, start: int) -> bool:
-    """True when text before *start* ends with a claim stem.
+def _month_glue_right_is_claim_stem(text: str, start: int, end: int) -> bool:
+    """True when text at *end* is a year digit run or a total-claim edge.
 
-    Allows ``chargesnovember`` / ``spendnovember`` to expand like
-    ``charges november`` without splitting ordinary merchants
-    (``Juneberry`` / ``Marchesa``).
+    Full month names (``novembersubscriptions-total`` /
+    ``total-novembersubscriptions``) use the generic anything→total rule.
+    Prefix abbreviations use claim stems so ``market`` does not invent
+    March.
+    """
+    if end >= len(text):
+        return False
+    if text[end].isdigit():
+        return True
+    matched = text[start:end].casefold()
+    if matched in _MONTH_PREFIX_ABBREVS:
+        if text[end].isupper():
+            return _after_month_has_total_claim(text, end)
+        return _abbrev_month_right_is_claim_stem(text, end)
+    if _after_month_has_total_claim(text, end):
+        return True
+    # ``total-novembersubscriptions``: total leads, month glued on the right.
+    return _before_month_has_total_claim(text, start)
+
+
+def _month_glue_left_is_claim_stem(text: str, start: int, end: int) -> bool:
+    """True when a left-glued month still participates in a total claim.
+
+    Allows ``chargesnovember-total`` / ``subscriptionsnovember-total`` to
+    expand when the right side leads to ``total``, without splitting
+    ordinary merchants (``Juneberry`` / ``Marchesa``).
     """
     if start <= 0:
         return False
-    prefix = text[:start].casefold()
-    for stem in sorted(_CLAIM_MONTH_GLUE_LEFT_STEMS, key=len, reverse=True):
-        if not prefix.endswith(stem):
-            continue
-        before = start - len(stem)
-        if before == 0 or not text[before - 1].isalpha():
-            return True
-        if _month_glue_left_is_claim_stem(text, before):
-            return True
-    return False
+    if not text[start - 1].isalpha():
+        return False
+    matched = text[start:end].casefold()
+    if matched in _MONTH_PREFIX_ABBREVS:
+        # Left-glued abbrevs only when a claim stem precedes
+        # (``chargesnov``) and total follows.
+        prefix = text[:start].casefold()
+        stem_ok = False
+        for stem in sorted(
+            _CLAIM_MONTH_ABBREV_RIGHT_STEMS, key=len, reverse=True
+        ):
+            if prefix.endswith(stem):
+                before = start - len(stem)
+                if before == 0 or not text[before - 1].isalpha():
+                    stem_ok = True
+                    break
+        return stem_ok and (
+            _after_month_has_total_claim(text, end)
+            or end >= len(text)
+            or not text[end].isalnum()
+        )
+    # Full month: left glue is a claim edge when the month still reaches
+    # total (right-bounded ``-total`` / glued ``…total`` / sep compounds).
+    return _after_month_has_total_claim(text, end)
 
 
 def _numeric_ym_match_is_money_fraction(folded: str, match: Any) -> bool:
@@ -2308,10 +2420,10 @@ def _expand_glued_claim_token_boundaries(text: str) -> str:
     for match in _CLAIM_MONTH_BOUNDARY_RE.finditer(text):
         start, end = match.span()
         if start > 0 and text[start - 1].isalnum():
-            if not _month_glue_left_is_claim_stem(text, start):
+            if not _month_glue_left_is_claim_stem(text, start, end):
                 continue
         if end < len(text) and text[end].isalnum():
-            if not _month_glue_right_is_claim_stem(text, end):
+            if not _month_glue_right_is_claim_stem(text, start, end):
                 continue
         spans.append((start, end))
     if not spans:
@@ -2535,13 +2647,32 @@ def _mask_merchant_alias_spans(text: str, aliases: Collection[str]) -> str:
     """Blank verified merchant alias spans so they cannot invent calendar claims.
 
     Longest aliases first so ``March of Dimes`` masks before a lone ``March``.
+    Whitespace inside an alias is matched flexibly (``May  Mobility`` vs
+    ``May Mobility``) so template-normalized summaries stay consistent with
+    evidence aliases.
     """
     if not text or not aliases:
         return text
     result = text
     for alias in sorted({a for a in aliases if a}, key=len, reverse=True):
-        if alias in result:
+        parts = alias.split()
+        if not parts:
+            continue
+        if len(parts) == 1 and alias in result:
             result = result.replace(alias, " " * len(alias))
+            continue
+        # Flexible whitespace between tokens; keep total masked width equal
+        # to the matched span so offsets stay stable for later scans.
+        pattern = re.compile(
+            r"(?<![A-Za-z0-9])"
+            + r"\s+".join(re.escape(part) for part in parts)
+            + r"(?![A-Za-z0-9])"
+        )
+
+        def _blank(match: Any) -> str:
+            return " " * (match.end() - match.start())
+
+        result = pattern.sub(_blank, result)
     return result
 
 
@@ -2607,11 +2738,19 @@ def _surface_has_period_claim_defect(text: str) -> bool:
     years without a month, invalid months (``00`` / ``13``), years outside
     ``2000..2100`` (e.g. ``1999``), and invalid/out-of-range compact
     ``YYYYMM`` / ``MMYYYY`` tokens (``202613`` / ``132026`` / ``199912`` /
-    ``194912`` / other 19xx–21xx period-shaped years).
+    ``194912`` / ``220012`` / other 19xx–22xx period-shaped years).
+
+    Bare-year defects are evaluated against the **union** of valid period
+    bindings across claim-recognition surfaces so letter↔digit expansion
+    (``2026-11aggregate-total`` → ``2026-11 aggregate-total``) does not
+    false-refuse a period that another surface already binds.
     """
-    for surface in _claim_recognition_surfaces(text):
+    surfaces = _claim_recognition_surfaces(text)
+    years_in_valid_periods: set[str] = set()
+    bare_years: set[str] = set()
+    for surface in surfaces:
         folded = surface.casefold()
-        years_in_valid_periods: set[str] = set()
+        surface_years: set[str] = set()
         for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
             if _numeric_ym_match_is_money_fraction(folded, match):
                 continue
@@ -2623,7 +2762,7 @@ def _surface_has_period_claim_defect(text: str) -> bool:
             month_num = int(match.group(2))
             if not _plausible_claim_year(year) or not (1 <= month_num <= 12):
                 return True
-            years_in_valid_periods.add(year)
+            surface_years.add(year)
         for match in _CLAIM_NUMERIC_MY_RE.finditer(folded):
             if _digit_run_is_monetary_amount(
                 folded, match.start(1), match.end(2)
@@ -2633,7 +2772,7 @@ def _surface_has_period_claim_defect(text: str) -> bool:
             year = match.group(2)
             if not _plausible_claim_year(year) or not (1 <= month_num <= 12):
                 return True
-            years_in_valid_periods.add(year)
+            surface_years.add(year)
         for match in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(folded):
             if _digit_run_is_monetary_amount(
                 folded, match.start(1), match.end(1)
@@ -2642,7 +2781,7 @@ def _surface_has_period_claim_defect(text: str) -> bool:
             six = match.group(1)
             period = _parse_glued_six_digit_period(six)
             if period is not None:
-                years_in_valid_periods.add(period.split("-", 1)[0])
+                surface_years.add(period.split("-", 1)[0])
             elif _glued_six_digit_looks_like_calendar_period(six):
                 # Invalid / out-of-range compact period in a claim surface —
                 # fail closed (do not silently discard).
@@ -2653,7 +2792,7 @@ def _surface_has_period_claim_defect(text: str) -> bool:
             key = match.group(1).casefold()
             if key in _MONTH_NAME_TO_NUM:
                 named_months.add(_MONTH_NAME_TO_NUM[key])
-        bare_years: set[str] = set()
+        surface_bare: set[str] = set()
         for match in _CLAIM_YEAR_TOKEN_RE.finditer(folded):
             year = match.group(1)
             if _digit_run_is_monetary_amount(
@@ -2664,13 +2803,16 @@ def _surface_has_period_claim_defect(text: str) -> bool:
                 continue
             if not _plausible_claim_year(year):
                 return True
-            bare_years.add(year)
+            surface_bare.add(year)
         if named_months:
-            years_in_valid_periods |= bare_years
-        # Standalone in-range year with no month binding is a defect.
-        for year in bare_years:
-            if year not in years_in_valid_periods:
-                return True
+            surface_years |= surface_bare
+        years_in_valid_periods |= surface_years
+        bare_years |= surface_bare
+    # Standalone in-range year with no month binding on *any* recognition
+    # surface is a defect.
+    for year in bare_years:
+        if year not in years_in_valid_periods:
+            return True
     return False
 
 
@@ -2711,21 +2853,44 @@ def _finding_claim_surfaces(finding: Finding) -> tuple[str, ...]:
     ``-``/``_``/``.`` normalized to spaces) so a displayed id like
     ``november-observed-total`` cannot skip the monthly completeness seal.
     Also covers title, summary, labels, expression, and step labels.
+
+    Verified evidence merchant aliases are masked on title / summary /
+    labels / expression / step labels so ordinary names that begin with
+    ``Total`` (``Total Wine`` / ``Total Fitness`` / ``TotalEnergies``)
+    cannot invent an observed-total claim from a step label like
+    ``Total Wine on 2026-11-14``. ``finding_id`` stays unmasked.
     """
     surfaces: list[str] = []
     finding_id = str(getattr(finding, "finding_id", "") or "")
     if finding_id:
         surfaces.append(finding_id)
         surfaces.append(_normalize_id_separators_for_claim(finding_id))
-    surfaces.append(str(getattr(finding, "title", "") or ""))
-    surfaces.append(str(getattr(finding, "summary", "") or ""))
+    aliases = _finding_evidence_merchant_aliases(finding)
+    surfaces.append(
+        _mask_merchant_alias_spans(
+            str(getattr(finding, "title", "") or ""), aliases
+        )
+    )
+    surfaces.append(
+        _mask_merchant_alias_spans(
+            str(getattr(finding, "summary", "") or ""), aliases
+        )
+    )
     for lab in getattr(finding, "labels", ()) or ():
-        surfaces.append(str(lab))
+        surfaces.append(_mask_merchant_alias_spans(str(lab), aliases))
     calc = getattr(finding, "calculation", None)
     if calc is not None:
-        surfaces.append(str(getattr(calc, "expression", "") or ""))
+        surfaces.append(
+            _mask_merchant_alias_spans(
+                str(getattr(calc, "expression", "") or ""), aliases
+            )
+        )
         for step in getattr(calc, "steps", ()) or ():
-            surfaces.append(str(getattr(step, "label", "") or ""))
+            surfaces.append(
+                _mask_merchant_alias_spans(
+                    str(getattr(step, "label", "") or ""), aliases
+                )
+            )
     return tuple(surfaces)
 
 
@@ -2966,6 +3131,17 @@ def _bind_card_findings(
         raise bind_failure
 
 
+def _sealed_input_hashes_pairs(
+    proposal: Proposal,
+) -> tuple[tuple[str, str], ...]:
+    """Stable (name, sha256) pairs from a sealed proposal's input_hashes."""
+    items = [
+        (str(name), str(digest).lower())
+        for name, digest in sorted(proposal.input_hashes.items())
+    ]
+    return tuple(items)
+
+
 def _assert_card_matches_sealed_proposal(
     *,
     proposal: Proposal,
@@ -2977,6 +3153,10 @@ def _assert_card_matches_sealed_proposal(
     expires_at_unix: int,
     operation: str,
     contract_version: int,
+    session_id: str = "",
+    input_hashes: tuple[tuple[str, str], ...] = (),
+    expected_effects: tuple[str, ...] = (),
+    idempotency_key: str = "",
 ) -> None:
     """Bind reconstructed money/expiry/target to the sealed proposal revision."""
     if not isinstance(proposal, Proposal):
@@ -3008,6 +3188,22 @@ def _assert_card_matches_sealed_proposal(
     if contract_version != proposal.contract_version:
         raise OnlyWhenBudgetError(
             "contract_version must match sealed proposal revision"
+        )
+    if session_id != proposal.session_id:
+        raise OnlyWhenBudgetError(
+            "session_id must match sealed proposal revision"
+        )
+    if input_hashes != _sealed_input_hashes_pairs(proposal):
+        raise OnlyWhenBudgetError(
+            "input_hashes must match sealed proposal revision"
+        )
+    if expected_effects != tuple(proposal.expected_effects):
+        raise OnlyWhenBudgetError(
+            "expected_effects must match sealed proposal revision"
+        )
+    if idempotency_key != proposal.idempotency_key:
+        raise OnlyWhenBudgetError(
+            "idempotency_key must match sealed proposal revision"
         )
     # Same strict canonical-string check as build_proposal_card /
     # assert_proposal_matches_patch — Decimal equality would accept '4E1'
@@ -3355,7 +3551,8 @@ def build_proposal_card(
         try:
             parsed = parse_proposal(proposal)
         except OnlyWhenSchemaError as exc:
-            raise OnlyWhenBudgetError(f"invalid proposal: {exc}") from exc
+            safe = _redact_diagnostic_money_literals(str(exc))
+            raise OnlyWhenBudgetError(f"invalid proposal: {safe}") from None
     elif isinstance(proposal, Proposal):
         parsed = proposal
     else:
@@ -3435,6 +3632,10 @@ def build_proposal_card(
         rehearsal_authoritative=False,
         contract_version=parsed.contract_version,
         findings=tuple(validated_findings),
+        session_id=parsed.session_id,
+        input_hashes=_sealed_input_hashes_pairs(parsed),
+        expected_effects=tuple(parsed.expected_effects),
+        idempotency_key=parsed.idempotency_key,
     )
 
 
@@ -3465,7 +3666,8 @@ def proposal_card_from_dict(
         try:
             sealed = parse_proposal(proposal)
         except OnlyWhenSchemaError as exc:
-            raise OnlyWhenBudgetError(f"invalid proposal: {exc}") from exc
+            safe = _redact_diagnostic_money_literals(str(exc))
+            raise OnlyWhenBudgetError(f"invalid proposal: {safe}") from None
     elif isinstance(proposal, Proposal):
         sealed = proposal
     else:
@@ -3491,6 +3693,10 @@ def proposal_card_from_dict(
         "findings",
         "contract_version",
         "patch",
+        "session_id",
+        "input_hashes",
+        "expected_effects",
+        "idempotency_key",
     }
     _reject_unknown(raw, allowed, "proposal_card")
     kind = _require_str(raw.get("schema_kind"), "schema_kind")
@@ -3535,6 +3741,37 @@ def proposal_card_from_dict(
     target_sha256 = _require_str(target.get("sha256"), "target.sha256")
     expires_at_unix = _require_int(raw.get("expires_at_unix"), "expires_at_unix")
     operation = _require_str(raw.get("operation"), "operation")
+    session_id = _require_str(raw.get("session_id"), "session_id")
+    idempotency_key = _require_str(raw.get("idempotency_key"), "idempotency_key")
+    input_hashes_raw = raw.get("input_hashes")
+    if not isinstance(input_hashes_raw, Mapping):
+        raise OnlyWhenBudgetError("input_hashes must be an object")
+    input_hash_pairs: list[tuple[str, str]] = []
+    for name in sorted(input_hashes_raw):
+        digest = input_hashes_raw[name]
+        if not isinstance(name, str) or not name:
+            raise OnlyWhenBudgetError(
+                "input_hashes keys must be non-empty strings"
+            )
+        if not isinstance(digest, str) or not digest:
+            raise OnlyWhenBudgetError(
+                f"input_hashes[{name!r}] must be a non-empty sha256 hex digest"
+            )
+        digest_l = digest.lower()
+        if len(digest_l) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest_l
+        ):
+            raise OnlyWhenBudgetError(
+                f"input_hashes[{name!r}] must be a 64-char hex digest"
+            )
+        input_hash_pairs.append((name, digest_l))
+    effects_raw = raw.get("expected_effects")
+    if not isinstance(effects_raw, list):
+        raise OnlyWhenBudgetError("expected_effects must be an array")
+    expected_effects = tuple(
+        _require_str(item, f"expected_effects[{i}]")
+        for i, item in enumerate(effects_raw)
+    )
     _assert_card_matches_sealed_proposal(
         proposal=sealed,
         proposal_id=proposal_id,
@@ -3545,6 +3782,10 @@ def proposal_card_from_dict(
         expires_at_unix=expires_at_unix,
         operation=operation,
         contract_version=contract_version,
+        session_id=session_id,
+        input_hashes=tuple(input_hash_pairs),
+        expected_effects=expected_effects,
+        idempotency_key=idempotency_key,
     )
 
     findings_raw = raw.get("findings", [])
@@ -3616,6 +3857,10 @@ def proposal_card_from_dict(
         rehearsal_authoritative=rehearsal_raw,
         contract_version=contract_version,
         findings=tuple(findings),
+        session_id=session_id,
+        input_hashes=tuple(input_hash_pairs),
+        expected_effects=expected_effects,
+        idempotency_key=idempotency_key,
     )
 
 
@@ -3679,6 +3924,10 @@ def open_proposal_card(
             expires_at_unix=card.expires_at_unix,
             operation=card.operation,
             contract_version=card.contract_version,
+            session_id=card.session_id,
+            input_hashes=card.input_hashes,
+            expected_effects=card.expected_effects,
+            idempotency_key=card.idempotency_key,
         )
     if rebuilt:
         if workspace is None or proposal is None:

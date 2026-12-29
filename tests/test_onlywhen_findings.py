@@ -9677,18 +9677,40 @@ class OnlyWhenCursorQaLinearIsoAmountRegexTests(unittest.TestCase):
             ("Area 51 Eurostore", False),
             ("Euronics", False),
         )
+        # Deterministic complexity: pattern has no nested digit groups
+        # (sibling test) and growing adversarial inputs keep returning the
+        # expected hit. Wall-clock 5/20/80 ms samples previously still passed.
+        self.assertNotIn(
+            r"\d+(?:[.,]\d+)*", _ALIAS_CURRENCY_CODE_AMOUNT_RE.pattern
+        )
+        for n in (2048, 4096, 8192, 16384):
+            text = ("1" * n) + ",00EUR"
+            with self.subTest(long_n=n):
+                _ = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text)
+                self.assertTrue(
+                    _alias_has_disallowed_currency_code_amount(text)
+                )
+        # Billing-index path: repeated stems stay O(n) by op count.
+        stem_ops = []
+        for n in (64, 128, 256, 512):
+            text = ("1 Cadence " * n) + "Fee"
+            _onlywhen_findings._ALIAS_BILLING_SCAN_OPS = [0]
+            try:
+                hit = _alias_has_disallowed_currency_code_amount(text)
+                ops = _onlywhen_findings._ALIAS_BILLING_SCAN_OPS[0]
+            finally:
+                _onlywhen_findings._ALIAS_BILLING_SCAN_OPS = None
+            self.assertTrue(hit)
+            stem_ops.append(ops)
+            self.assertLessEqual(ops, 80 * len(text))
+        for i in range(len(stem_ops) - 1):
+            self.assertLess(stem_ops[i + 1], stem_ops[i] * 2.5)
         for text, expect_hit in adversarial:
             with self.subTest(text=text[:24], expect_hit=expect_hit):
-                t0 = time.perf_counter()
                 # Exercise the linear regex path even when the filter decides.
                 _ = _ALIAS_CURRENCY_CODE_AMOUNT_RE.search(text)
                 hit = _alias_has_disallowed_currency_code_amount(text)
-                elapsed = time.perf_counter() - t0
                 self.assertEqual(hit, expect_hit)
-                # 16k-digit adversarial shapes are ~50–100ms on CPython 3.9
-                # under load; keep a 0.25s ceiling so catastrophic backtracking
-                # still fails while ordinary linear scans do not flake.
-                self.assertLess(elapsed, 0.25)
 
     def test_p3_alias_currency_code_amount_pattern_has_no_nested_digit_groups(self) -> None:
         from runspecimen.onlywhen_findings import _ALIAS_CURRENCY_CODE_AMOUNT_RE
@@ -12132,42 +12154,42 @@ class OnlyWhenFindingsAstraRun20OpenP2Tests(unittest.TestCase):
 
     def test_p2_open_a_repeated_stem_billing_scan_is_linear(self) -> None:
         """P2-OPEN-A: precomputed suffix index keeps repeated stems O(n)."""
-        import time
-
         from runspecimen.onlywhen_findings import (
             _alias_has_disallowed_currency_code_amount,
         )
 
-        timings = []
         sizes = (64, 128, 256)
+        ops_by_n = []
         for n in sizes:
             text = ("1 Cadence " * n) + "Fee"
             with self.subTest(n=n):
-                t0 = time.perf_counter()
-                hit = _alias_has_disallowed_currency_code_amount(text)
-                elapsed = time.perf_counter() - t0
-                timings.append(elapsed)
+                _onlywhen_findings._ALIAS_BILLING_SCAN_OPS = [0]
+                try:
+                    hit = _alias_has_disallowed_currency_code_amount(text)
+                    ops = _onlywhen_findings._ALIAS_BILLING_SCAN_OPS[0]
+                finally:
+                    _onlywhen_findings._ALIAS_BILLING_SCAN_OPS = None
+                ops_by_n.append(ops)
                 self.assertTrue(hit)
-                self.assertLess(elapsed, 0.1)
-        self.assertLess(timings[1], max(0.1, timings[0] * 3.5))
-        self.assertLess(timings[2], max(0.1, timings[1] * 3.5))
-        # Accept path without Fee also stays near-linear.
-        # Floor absorbs loaded-CI noise on tiny absolute times while the
-        # 3.5× growth ratio still catches quadratic blow-ups.
-        accept_timings = []
+                self.assertLessEqual(ops, 80 * len(text))
+        self.assertLess(ops_by_n[1], ops_by_n[0] * 2.5)
+        self.assertLess(ops_by_n[2], ops_by_n[1] * 2.5)
+        # Accept path without Fee also stays O(n) by op count.
+        accept_ops = []
         for n in (64, 128, 256):
             text = "1 Cadence " * n
             with self.subTest(accept_n=n):
-                t0 = time.perf_counter()
-                hit = _alias_has_disallowed_currency_code_amount(text)
-                accept_timings.append(time.perf_counter() - t0)
+                _onlywhen_findings._ALIAS_BILLING_SCAN_OPS = [0]
+                try:
+                    hit = _alias_has_disallowed_currency_code_amount(text)
+                    ops = _onlywhen_findings._ALIAS_BILLING_SCAN_OPS[0]
+                finally:
+                    _onlywhen_findings._ALIAS_BILLING_SCAN_OPS = None
+                accept_ops.append(ops)
                 self.assertFalse(hit)
-        self.assertLess(
-            accept_timings[1], max(0.1, accept_timings[0] * 3.5)
-        )
-        self.assertLess(
-            accept_timings[2], max(0.1, accept_timings[1] * 3.5)
-        )
+                self.assertLessEqual(ops, 80 * len(text))
+        self.assertLess(accept_ops[1], accept_ops[0] * 2.5)
+        self.assertLess(accept_ops[2], accept_ops[1] * 2.5)
 
 
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):

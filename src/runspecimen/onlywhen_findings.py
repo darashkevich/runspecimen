@@ -8989,6 +8989,19 @@ def _alias_collapse_dotted_initialism_mapped(
     return "".join(pieces), tuple(mapping)
 
 
+# Test seam: when set to a one-element list, billing-index scans add the
+# number of characters examined / copied into ``counter[0]``. Production
+# leaves this ``None`` (zero overhead beyond the None-check).
+_ALIAS_BILLING_SCAN_OPS: Optional[list[int]] = None
+
+
+def _alias_billing_count_ops(n: int) -> None:
+    """Accumulate *n* deterministic scan ops into the test seam counter."""
+    counter = _ALIAS_BILLING_SCAN_OPS
+    if counter is not None:
+        counter[0] += n
+
+
 def _alias_billing_suffix_index(text: str) -> tuple[bool, ...]:
     """Return per-offset flags: True when ``text[i:]`` has a billing token.
 
@@ -8997,13 +9010,18 @@ def _alias_billing_suffix_index(text: str) -> tuple[bool, ...]:
     ``_alias_trailing_has_claim_billing_token(text[i:])`` for match ends and
     mid-token positions (``12 Cadence2Fee`` ends the ISO stem inside the
     alphanumeric token, so billing must be visible from ``2Fee`` onward).
+
+    Character-copy work is strictly O(n) in ``len(text)``: trailing-digit
+    tails are stripped once per token and never re-sliced per offset.
     """
     collapsed, mapping = _alias_collapse_dotted_initialism_mapped(text)
+    _alias_billing_count_ops(len(text) + len(collapsed))
     n_col = len(collapsed)
     billing_at = [False] * (n_col + 1)
     for match in _ALIAS_TRAILING_TOKEN_SPLIT_RE.finditer(collapsed):
         token = match.group(0)
         token_start = match.start()
+        _alias_billing_count_ops(len(token))
         if not _alias_token_is_claim_billing_financial(token):
             continue
         # Mid-token marks: from token start through the leftmost billing
@@ -9011,42 +9029,66 @@ def _alias_billing_suffix_index(text: str) -> tuple[bool, ...]:
         # offset whose casefolded suffix is itself billing (``monthlyfee``).
         leftmost_billing_offset: Optional[int] = None
         for part, offset in _camel_case_parts_with_offsets(token):
+            _alias_billing_count_ops(len(part))
             if _alias_token_is_claim_billing_financial(part):
                 leftmost_billing_offset = offset
                 break
         if leftmost_billing_offset is not None:
+            _alias_billing_count_ops(leftmost_billing_offset + 1)
             for offset in range(0, leftmost_billing_offset + 1):
                 billing_at[token_start + offset] = True
         else:
             folded = token.casefold()
+            _alias_billing_count_ops(len(folded))
             # Pre-strip trailing digits once (O(n)) so ``FeE`` + ``2`` * n
-            # does not re-walk the digit run for every suffix (quadratic).
+            # does not re-walk or re-copy the digit run for every suffix
+            # (quadratic character copies). Only the alphabetic prefix is
+            # scanned; digit offsets inherit via the suffix OR-scan below
+            # only when a later billing mark exists (they do not here).
             digits_start = len(folded)
             while digits_start > 0 and folded[digits_start - 1].isdigit():
                 digits_start -= 1
-            alpha_prefix = (
-                folded[:digits_start]
-                if digits_start > 0 and folded[:digits_start].isalpha()
-                else None
-            )
-            for offset in range(len(token)):
-                suffix = folded[offset:]
-                if not suffix:
-                    continue
-                if _alias_folded_is_claim_billing_financial(
-                    suffix
-                ) or _alias_folded_has_billing_compound(suffix):
+            _alias_billing_count_ops(len(folded) - digits_start + 1)
+            alpha_end = digits_start if digits_start > 0 else 0
+            # Walk alphabetic offsets only — never ``folded[offset:]`` over
+            # a long digit tail (that alone is Θ(n²) character copies).
+            for offset in range(alpha_end):
+                # Alphabetic stem with trailing digits already stripped.
+                stripped = folded[offset:digits_start]
+                _alias_billing_count_ops(len(stripped))
+                if stripped and (
+                    _alias_folded_is_claim_billing_financial(stripped)
+                    or _alias_folded_has_billing_compound(stripped)
+                ):
                     billing_at[token_start + offset] = True
-                elif alpha_prefix is not None and offset < digits_start:
-                    stripped = alpha_prefix[offset:]
-                    if stripped and (
-                        _alias_folded_is_claim_billing_financial(stripped)
-                        or _alias_folded_has_billing_compound(stripped)
-                    ):
+                    continue
+                # Full remaining alpha (no digit strip) for compounds that
+                # include embedded digits only in the period stem.
+                alpha_suffix = folded[offset:alpha_end]
+                _alias_billing_count_ops(len(alpha_suffix))
+                if alpha_suffix and alpha_suffix != stripped and (
+                    _alias_folded_is_claim_billing_financial(alpha_suffix)
+                    or _alias_folded_has_billing_compound(alpha_suffix)
+                ):
+                    billing_at[token_start + offset] = True
+            # Uniform-case tokens with no trailing digits: check each
+            # alphabetic suffix once (still O(n) for short billing words;
+            # long non-billing alpha falls through cheaply via stem sets).
+            if alpha_end == len(folded):
+                for offset in range(len(folded)):
+                    if billing_at[token_start + offset]:
+                        continue
+                    suffix = folded[offset:]
+                    _alias_billing_count_ops(len(suffix))
+                    if _alias_folded_is_claim_billing_financial(
+                        suffix
+                    ) or _alias_folded_has_billing_compound(suffix):
                         billing_at[token_start + offset] = True
     suffix_col = [False] * (n_col + 1)
+    _alias_billing_count_ops(n_col)
     for i in range(n_col - 1, -1, -1):
         suffix_col[i] = billing_at[i] or suffix_col[i + 1]
+    _alias_billing_count_ops(len(text) + 1)
     return tuple(suffix_col[mapping[i]] for i in range(len(text) + 1))
 
 
