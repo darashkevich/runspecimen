@@ -8834,13 +8834,18 @@ class OnlyWhenAstraD0696e0DoNotShipTests(unittest.TestCase):
                 labels=(LABEL_OBSERVATION,),
             )
         self.assertIn("estimate", str(ctx.exception).lower())
-        # Visibly labeled estimate with estimated title ACCEPTS.
+        # Visibly labeled estimate with estimated title/summary ACCEPTS.
         est = dataclasses.replace(
             november,
             certainty=CERTAINTY_ESTIMATE,
             labels=(LABEL_ESTIMATE, LABEL_OBSERVATION),
             title=render_finding_title(
                 TITLE_TEMPLATE_MONTHLY_ESTIMATED, november.evidence
+            ),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+                november.evidence,
+                certainty=CERTAINTY_ESTIMATE,
             ),
             calculation=CalculationTrace(
                 expression=november.calculation.expression,
@@ -8868,6 +8873,7 @@ class OnlyWhenAstraD0696e0DoNotShipTests(unittest.TestCase):
         self.assertEqual(est.certainty, CERTAINTY_ESTIMATE)
         self.assertIn(LABEL_ESTIMATE, est.labels)
         self.assertIn("estimated", est.title.casefold())
+        self.assertIn("estimated", est.summary.casefold())
         serialize_finding(est)
 
     def test_p3_three_m_builder_end_to_end(self) -> None:
@@ -9358,7 +9364,9 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                     TITLE_TEMPLATE_OBSERVED_TOTAL, self.cites
                 ),
                 summary=render_finding_summary(
-                    SUMMARY_TEMPLATE_TOTAL_ONLY, self.cites
+                    SUMMARY_TEMPLATE_TOTAL_ONLY,
+                    self.cites,
+                    certainty=CERTAINTY_ESTIMATE,
                 ),
                 currency="EUR",
                 amount=Decimal("39.00"),
@@ -9393,7 +9401,9 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
                 TITLE_TEMPLATE_ESTIMATED_TOTAL, self.cites
             ),
             summary=render_finding_summary(
-                SUMMARY_TEMPLATE_TOTAL_ONLY, self.cites
+                SUMMARY_TEMPLATE_TOTAL_ONLY,
+                self.cites,
+                certainty=CERTAINTY_ESTIMATE,
             ),
             currency="EUR",
             amount=Decimal("39.00"),
@@ -9419,6 +9429,7 @@ class OnlyWhenAstra972e2aeDoNotShipTests(unittest.TestCase):
             labels=(LABEL_ESTIMATE,),
         )
         self.assertIn("estimated", est.title.casefold())
+        self.assertIn("estimated", est.summary.casefold())
         serialize_finding(est)
 
     def test_p3_amountless_sum_undercite_refused(self) -> None:
@@ -14580,14 +14591,12 @@ class OnlyWhenCodexAstraRun20FindingsTests(unittest.TestCase):
             f"n=4000 mixed date scan took {t_l:.3f}s",
         )
         # P3-21: ``bisect.insort`` must not be used while building date spans.
+        # Probe is 3.9-safe: count only — never forward ``key=`` (3.10+ only).
         orig_insort = bisect_mod.insort
         insort_calls = {"n": 0}
 
-        def _counting_insort(a, x, lo=0, hi=None, *, key=None):
+        def _counting_insort(*_args, **_kwargs):
             insort_calls["n"] += 1
-            if key is None:
-                return orig_insort(a, x, lo=lo, hi=hi)
-            return orig_insort(a, x, lo=lo, hi=hi, key=key)
 
         bisect_mod.insort = _counting_insort  # type: ignore[assignment]
         try:
@@ -14996,7 +15005,13 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
         )
 
     def test_run21_p3_23_money_figure_overlap_near_linear(self) -> None:
-        """P3-23: covered-span overlap in money extraction is O(n log n)."""
+        """P3-23: covered-span overlap in money extraction is O(n log n).
+
+        Deterministic operation-count gate: every money token must probe the
+        module-level sorted-overlap helper (so an inlined linear ``any()``
+        over ``covered`` that never calls the helper fails ``calls >= figs``),
+        and span-element reads must stay O(n log n).
+        """
         import math
         import time
 
@@ -15023,6 +15038,10 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
                     counter["reads"] += 1
                     return self._spans[index]
 
+                def __iter__(self):
+                    for index in range(len(self._spans)):
+                        yield self[index]
+
             def _counting_overlap(start, end, spans):
                 counter["calls"] += 1
                 return orig(start, end, _CountingSpans(list(spans)))
@@ -15040,12 +15059,34 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
         t_l = time.perf_counter() - t0
         self.assertEqual(figs_s, 200)
         self.assertEqual(figs_l, 1600)
-        self.assertGreater(calls_l, 0)
+        # Covered-overlap must go through the helper once per figure (or more).
+        # An inlined quadratic ``for c in covered`` that skips the helper
+        # yields calls≈0 on euro-only text and fails here.
+        self.assertGreaterEqual(
+            calls_s,
+            figs_s,
+            f"money extract must probe sorted overlap per figure: "
+            f"calls={calls_s} figs={figs_s}",
+        )
+        self.assertGreaterEqual(
+            calls_l,
+            figs_l,
+            f"money extract must probe sorted overlap per figure: "
+            f"calls={calls_l} figs={figs_l}",
+        )
         quadratic = 1600 * 1599 // 2
         self.assertLess(
             reads_l,
             quadratic // 4,
             f"money overlap reads look quadratic: reads={reads_l}",
+        )
+        # Tight O(n log n) bound: bisect reads ≈ c·n·log2(n), not n²/2.
+        log_l = max(1, int(math.log2(figs_l)))
+        self.assertLessEqual(
+            reads_l,
+            figs_l * (log_l + 8) * 3,
+            f"money overlap reads exceed O(n log n) budget: reads={reads_l} "
+            f"budget={figs_l * (log_l + 8) * 3}",
         )
         nlogn_ratio = (1600 * math.log2(1600)) / (200 * math.log2(200))
         read_ratio = reads_l / max(reads_s, 1)
@@ -15123,6 +15164,293 @@ class OnlyWhenCodexAstraRun21FindingsTests(unittest.TestCase):
             t_l,
             5.0,
             f"n=1600 digit→ISO filler scan took {t_l:.3f}s",
+        )
+
+
+class OnlyWhenCodexAstraRun27FindingsTests(unittest.TestCase):
+    """Codex Astra run27 — close remaining P2/P3 findings on PR #130."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.csv_text = NOVEMBER.read_text(encoding="utf-8")
+
+    def _build(self, alias: str = "Northline Transit", mode: str = "N"):
+        text = self.csv_text.replace("Northline Transit", alias)
+        charges = analyze_charges_csv_text(text)
+        if mode == "U":
+            return build_uncertain_merchant_match_finding(
+                charges.rows[1:2],
+                source_relpath=self.source,
+                candidate_alias=alias,
+            )
+        return build_november_total_finding(charges, source_relpath=self.source)
+
+    def test_run27_p2_1_estimate_summary_derived_from_certainty(self) -> None:
+        """P2-1: Observed summary cannot ride on estimate certainty."""
+        finding = self._build()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            dataclasses.replace(
+                finding,
+                certainty=CERTAINTY_ESTIMATE,
+                labels=(LABEL_ESTIMATE,),
+                title=render_finding_title(
+                    TITLE_TEMPLATE_MONTHLY_ESTIMATED, finding.evidence
+                ),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=finding.calculation.steps[:-1]
+                    + (
+                        dataclasses.replace(
+                            finding.calculation.steps[-1],
+                            label=render_sum_step_label(
+                                finding.evidence, certainty=CERTAINTY_ESTIMATE
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        self.assertIn("summary", str(ctx.exception).lower())
+
+        estimated = dataclasses.replace(
+            finding,
+            certainty=CERTAINTY_ESTIMATE,
+            labels=(LABEL_ESTIMATE,),
+            title=render_finding_title(
+                TITLE_TEMPLATE_MONTHLY_ESTIMATED, finding.evidence
+            ),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+                finding.evidence,
+                certainty=CERTAINTY_ESTIMATE,
+            ),
+            calculation=dataclasses.replace(
+                finding.calculation,
+                steps=finding.calculation.steps[:-1]
+                + (
+                    dataclasses.replace(
+                        finding.calculation.steps[-1],
+                        label=render_sum_step_label(
+                            finding.evidence, certainty=CERTAINTY_ESTIMATE
+                        ),
+                    ),
+                ),
+            ),
+        )
+        payload = serialize_finding(estimated)
+        self.assertTrue(payload["summary"].startswith("Estimated "))
+        self.assertNotIn("Observed ", payload["summary"])
+        roundtrip = finding_from_dict(payload)
+        self.assertEqual(roundtrip.certainty, CERTAINTY_ESTIMATE)
+        assert_evidence_bound(
+            roundtrip,
+            evidence_index_from_charge_rows(
+                analyze_charges_csv_text(self.csv_text).rows,
+                source_relpath=self.source,
+            ),
+        )
+        # Deserialize mismatch: Observed summary + estimate certainty.
+        bad = dict(payload)
+        bad["summary"] = render_finding_summary(
+            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+            finding.evidence,
+            certainty=CERTAINTY_OBSERVED,
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx2:
+            finding_from_dict(bad)
+        self.assertIn("summary", str(ctx2.exception).lower())
+
+    def test_run27_p3_1_plus_brand_case_insensitive(self) -> None:
+        for alias in ("BUDGET PLUS", "premium plus", "Budget Plus", "Premium Plus"):
+            with self.subTest(alias=alias):
+                finding = self._build(alias, mode="U")
+                self.assertIn(alias, finding.title)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_run27_p3_2_seven_eleven_gift_card_counts(self) -> None:
+        for alias in ("7 Eleven Gift Card", "7-Eleven Gift Card 24"):
+            with self.subTest(alias=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_run27_p3_3_currency_codes_whole_token_case_consistent(self) -> None:
+        for alias in (
+            "Citron 24",
+            "Saffron 24",
+            "Macaron 24",
+            "Country 24",
+            "TAILLEUR 24",
+            "Tailleur 24",
+            "tailleur 24",
+        ):
+            with self.subTest(alias=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+        for refuse in ("SHOPEUR 12", "paidusd999", "xEUR 30"):
+            with self.subTest(refuse=refuse):
+                with self.assertRaises(OnlyWhenFindingError):
+                    EvidenceCitation(
+                        row_id="charge-1",
+                        amount=Decimal("12.00"),
+                        currency="EUR",
+                        merchant_alias=refuse,
+                        date="2026-11-03",
+                        source_relpath=self.source,
+                    )
+
+    def test_run27_p3_4_save_mart_pharmacy_supermarkets(self) -> None:
+        for alias in (
+            "Save Mart Pharmacy 24",
+            "Save Mart Supermarkets 24",
+            "Save Mart 24",
+        ):
+            with self.subTest(alias=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_run27_p3_5_honorific_allcaps_and_store_number(self) -> None:
+        for alias in (
+            "DR. PEPPER",
+            "ST. LOUIS",
+            "Dr. Pepper 24",
+            "St. Louis 24",
+            "Dr. Pepper",
+            "St. Louis",
+        ):
+            with self.subTest(alias=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_run27_p3_6_unicode_tokenizer_marche(self) -> None:
+        finding = self._build("Marché 24")
+        finding_from_dict(serialize_finding(finding))
+        tokens = _onlywhen_findings._prose_letter_tokens("Marché")
+        self.assertEqual([tok for tok, _s, _e in tokens], ["marché"])
+
+    def test_run27_p3_7_twenty_four_seven_brand_slash(self) -> None:
+        for alias in ("24/7 Fitness", "Cafe 24/7"):
+            with self.subTest(alias=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_run27_p3_8_hours_ampm_and_glued(self) -> None:
+        for alias in (
+            "open from 9am to 5pm",
+            "open from 9 am to 5 pm",
+            "opening hours from9to5",
+            "hours from 9am to 5pm",
+        ):
+            with self.subTest(alias=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_run27_p3_9_mon_fri_hours_schedule(self) -> None:
+        for alias in (
+            "mon-fri: hours from 9 to 5",
+            "mon fri: hours from 9 to 5",
+            "Mon-Fri: hours from 9 to 5",
+        ):
+            with self.subTest(alias=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_run27_p3_10_price_change_date_span_near_linear(self) -> None:
+        """P3-10: date-span membership for from-amounts is O(n), not n(n+1)/2."""
+        import math
+
+        def count_membership_reads(n: int) -> int:
+            text = ("from 1/1/26 " * n).strip()
+            counter = {"reads": 0}
+            orig = _onlywhen_findings._merchant_amount_in_date_span
+
+            class _CountingSpans:
+                __slots__ = ("_spans",)
+
+                def __init__(self, spans):
+                    self._spans = list(spans)
+
+                def __len__(self) -> int:
+                    return len(self._spans)
+
+                def __bool__(self) -> bool:
+                    return bool(self._spans)
+
+                def __getitem__(self, index: int):
+                    counter["reads"] += 1
+                    return self._spans[index]
+
+            def _counting(start, end, date_spans):
+                return orig(start, end, _CountingSpans(date_spans))
+
+            _onlywhen_findings._merchant_amount_in_date_span = _counting
+            try:
+                _merchant_span_has_price_change_surface(text)
+            finally:
+                _onlywhen_findings._merchant_amount_in_date_span = orig
+            return counter["reads"]
+
+        reads_s = count_membership_reads(40)
+        reads_l = count_membership_reads(160)
+        quadratic = 160 * 161 // 2
+        self.assertLess(
+            reads_l,
+            quadratic // 4,
+            f"date-span membership looks quadratic: reads={reads_l}",
+        )
+        # 4× dates → near-linear bisect reads, not 16×.
+        ratio = reads_l / max(reads_s, 1)
+        self.assertLess(
+            ratio,
+            8.0,
+            f"date-span membership scaling too steep: ratio={ratio:.2f}",
+        )
+        self.assertGreater(reads_l, 0)
+        # Bisect budget: reads grow slower than n log n × constant.
+        self.assertLess(
+            reads_l,
+            160 * (max(1, int(math.log2(160))) + 8),
+            f"date-span membership exceeds O(n log n) budget: reads={reads_l}",
+        )
+
+    def test_run27_p3_11_unified_operands_near_linear(self) -> None:
+        """P3-11: covered-span overlap in operand collection is O(n log n)."""
+        import math
+
+        def count_overlap_calls(n: int) -> tuple[int, int]:
+            text = " ".join(f"€{i}.00" for i in range(10, 10 + n)) + " x 42"
+            counter = {"calls": 0}
+            orig = _onlywhen_findings._prose_sorted_spans_overlap
+
+            def _counting(start, end, spans):
+                counter["calls"] += 1
+                return orig(start, end, spans)
+
+            figures, covered = _extract_prose_money_figures(text)
+            _onlywhen_findings._prose_sorted_spans_overlap = _counting
+            try:
+                _collect_unified_equation_operands(
+                    text, figures=figures, covered=covered
+                )
+            finally:
+                _onlywhen_findings._prose_sorted_spans_overlap = orig
+            return counter["calls"], len(figures)
+
+        calls_s, figs_s = count_overlap_calls(32)
+        calls_l, figs_l = count_overlap_calls(256)
+        self.assertEqual(figs_s, 32)
+        self.assertEqual(figs_l, 256)
+        # Old linear ``any()`` did n(n-1)/2 comparisons at 32 citations (561).
+        quadratic = 256 * 255 // 2
+        self.assertLess(
+            calls_l,
+            quadratic // 4,
+            f"operand overlap calls look quadratic: calls={calls_l}",
+        )
+        ratio = calls_l / max(calls_s, 1)
+        nlogn_ratio = (256 * math.log2(256)) / (32 * math.log2(32))
+        self.assertLess(
+            ratio,
+            nlogn_ratio * 4.0,
+            f"operand overlap scaling too steep: ratio={ratio:.2f}",
         )
 
 

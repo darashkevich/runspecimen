@@ -2425,7 +2425,10 @@ _PROSE_DANGLING_OP_RE = re.compile(
 )
 # Bare digit bodies used when scanning residual non-money equations.
 _BARE_DIGIT_NUM_RE = re.compile(r"[0-9]+(?:[.,][0-9]{1,2})?")
-_LETTER_WORD_RE = re.compile(r"[A-Za-z]+")
+# Unicode letter runs (``Marché`` / ``Café`` stay one token; ASCII-only
+# ``[A-Za-z]+`` previously peeled ``Marché`` → ``march`` and false-hit month
+# total-claim complements).
+_LETTER_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 # C1: equality stems (≥4 letters) searched in the de-separated letter stream.
 # Short lexicon words (is/are/so/net/to) stay token-based only.
 _PROSE_EQ_LETTER_STEMS = frozenset(
@@ -4076,6 +4079,9 @@ _MERCHANT_EQUATION_SURFACE_RE = re.compile(
 # Brand-internal hyphen between a digit and a letter (``7-Eleven``) — not
 # arithmetic subtraction. Masked before equation-surface detection.
 _MERCHANT_BRAND_HYPHEN_RE = re.compile(r"(?<=\d)[-−](?=[A-Za-z])")
+# Always-open brand slash (``24/7`` / ``24 / 7``) — not division. Masked
+# before equation-surface detection so ``24/7 Fitness`` stays blankable.
+_MERCHANT_BRAND_SLASH_RE = re.compile(r"(?<=\d)\s*/\s*(?=\d)")
 # Payment / debt verbs that turn a bare integer into an unsupported amount
 # claim inside a merchant span (``You paid 999`` / ``Payment of 999`` /
 # ``You transferred 999`` / ``Balance due 999`` / ``You sent 999`` /
@@ -4315,10 +4321,14 @@ def _merchant_span_has_equation_surface(span: str) -> bool:
     ``Plus Fitness``) stay blankable while ``12 & 18 made 999`` and
     ``12 - 9 -> 999`` still qualify. A lone equality verb introducing a
     bound count phrase (``You made 0 charges``) is not an equation surface.
-    Brand hyphens (``7-Eleven`` / ``7-Eleven Store 123``) are masked so the
-    ordinary brand hyphen is not treated as arithmetic subtraction.
+    Brand hyphens (``7-Eleven`` / ``7-Eleven Store 123``), always-open
+    brand slashes (``24/7 Fitness`` / ``Cafe 24/7``), and day-range hyphens
+    (``mon-fri: hours from 9 to 5``) are masked so ordinary brand /
+    schedule punctuation is not treated as arithmetic.
     """
     masked = _MERCHANT_BRAND_HYPHEN_RE.sub(" ", span)
+    masked = _MERCHANT_BRAND_SLASH_RE.sub(" ", masked)
+    masked = _MERCHANT_DAY_RANGE_HYPHEN_RE.sub(" ", masked)
     if _MERCHANT_EQUATION_SURFACE_RE.search(masked) is None:
         return False
     digit_matches = [
@@ -4479,13 +4489,18 @@ _MERCHANT_HOURS_SCHEDULE_HEADS: frozenset[str] = frozenset(
         "scheduled",
     }
 )
-# ``hours from 9 to 5`` / ``open from 10 to 18`` / ``hours 9 to 5``.
+# Optional am/pm on a clock endpoint (``9am`` / ``9 am`` / ``9a.m.`` /
+# ``5pm`` / ``5 p.m.``). Used inside the schedule range so glued and spaced
+# meridian forms share one exemption with bare ``9 to 5``.
+_MERCHANT_HOURS_SCHEDULE_MERIDIAN = r"(?:\s*(?:a\.?m\.?|p\.?m\.?))?"
+# ``hours from 9 to 5`` / ``open from 10 to 18`` / ``hours 9 to 5`` /
+# ``open from 9am to 5pm`` / ``opening hours from9to5``.
 # ``\s*`` (not ``\s+``) after optional ``from`` and around ``to`` so glued
 # schedule operands still match (``Hours from9to5`` / ``hours from 9to5`` /
-# ``open from10 to18`` / ``open from 10to18``). Schedule heads stay spaced
-# (``\s+``) so bare price-change claims without a head (``Fare increased
-# from 12to18``) keep refusing via the structural from-amount companion
-# scan in ``_merchant_span_has_price_change_surface``.
+# ``open from10 to18`` / ``open from 10to18`` / ``from9to5``). Schedule
+# heads stay spaced (``\s+``) so bare price-change claims without a head
+# (``Fare increased from 12to18``) keep refusing via the structural
+# from-amount companion scan in ``_merchant_span_has_price_change_surface``.
 # Fillers between the head and the range are captured and validated in
 # ``_merchant_span_is_hours_schedule_from_to`` — never arbitrary words.
 _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE = re.compile(
@@ -4497,14 +4512,23 @@ _MERCHANT_HOURS_SCHEDULE_FROM_TO_RE = re.compile(
     )
     # Never let fillers swallow ``from`` — that token belongs to the range.
     + r"(?P<fillers>(?:(?!from\b)[A-Za-z]+\s+){0,2})"
-    + r"(?P<range>(?:from\s*)?\d+(?:[.,]\d+)*\s*to\s*\d+(?:[.,]\d+)*)"
+    + r"(?P<range>(?:from\s*)?\d+(?:[.,]\d+)*"
+    + _MERCHANT_HOURS_SCHEDULE_MERIDIAN
+    + r"\s*to\s*\d+(?:[.,]\d+)*"
+    + _MERCHANT_HOURS_SCHEDULE_MERIDIAN
+    + r")"
 )
 # Fully spaced ``from <num> to <num>`` / ``<num> to <num>`` ranges may keep
 # at most two schedule/day fillers (``opens today from 9 to 5``). Glued
 # ranges (missing whitespace around ``from`` / ``to``) require the head to
-# sit immediately before the range — no fillers.
+# sit immediately before the range — no fillers. Meridian suffixes are
+# allowed on either endpoint.
 _MERCHANT_HOURS_SCHEDULE_SPACED_RANGE_RE = re.compile(
-    r"(?i)^(?:from\s+)?\d+(?:[.,]\d+)*\s+to\s+\d+(?:[.,]\d+)*$"
+    r"(?i)^(?:from\s+)?\d+(?:[.,]\d+)*"
+    + _MERCHANT_HOURS_SCHEDULE_MERIDIAN
+    + r"\s+to\s+\d+(?:[.,]\d+)*"
+    + _MERCHANT_HOURS_SCHEDULE_MERIDIAN
+    + r"$"
 )
 _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS: frozenset[str] = frozenset(
     {
@@ -4542,6 +4566,25 @@ _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS: frozenset[str] = frozenset(
         "sat",
         "sun",
     }
+)
+# Day-range hyphen between alphabetic day tokens (``mon-fri`` / ``Mon-Fri``)
+# — not arithmetic subtraction. Masked so schedule aliases like
+# ``mon-fri: hours from 9 to 5`` stay blankable after the hours exemption.
+_MERCHANT_DAY_RANGE_HYPHEN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:{})[-−](?:{})(?![A-Za-z0-9])".format(
+        "|".join(
+            re.escape(tok)
+            for tok in sorted(
+                _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS, key=len, reverse=True
+            )
+        ),
+        "|".join(
+            re.escape(tok)
+            for tok in sorted(
+                _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS, key=len, reverse=True
+            )
+        ),
+    )
 )
 # Price-change / financial / billing tokens that fail-close the hours
 # schedule exemption anywhere in the alias (``Fare increased hours from
@@ -4609,9 +4652,14 @@ _MERCHANT_HOURS_SCHEDULE_TRAILING_ALLOWLIST: frozenset[str] = (
     _MERCHANT_HOURS_SCHEDULE_DAY_FILLERS | frozenset({"am", "pm"})
 )
 _MERCHANT_HOURS_SCHEDULE_RANGE_ENDS_RE = re.compile(
-    r"(?i)^(?:from\s*)?(\d+(?:[.,]\d+)*)\s*to\s*(\d+(?:[.,]\d+)*)$"
+    r"(?i)^(?:from\s*)?(\d+(?:[.,]\d+)*)"
+    + _MERCHANT_HOURS_SCHEDULE_MERIDIAN
+    + r"\s*to\s*(\d+(?:[.,]\d+)*)"
+    + _MERCHANT_HOURS_SCHEDULE_MERIDIAN
+    + r"$"
 )
-_MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+")
+# Unicode letters so accented schedule words stay intact if they appear.
+_MERCHANT_HOURS_SCHEDULE_ALPHA_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 _MERCHANT_HOURS_SCHEDULE_TRAILING_AMPM_RE = re.compile(
     r"(?i)\ba\.?m\.?\b|\bp\.?m\.?\b"
 )
@@ -4711,19 +4759,16 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
         ends.group(1), ends.group(2)
     ):
         return False
-    fully_spaced = (
-        _MERCHANT_HOURS_SCHEDULE_SPACED_RANGE_RE.fullmatch(range_text) is not None
-    )
-    if not fully_spaced:
-        # Glued schedule operands: head must abut the range.
-        if filler_words:
-            return False
-    elif any(
+    # Spaced and glued ranges share the filler allowlist: multi-head
+    # schedules (``opening hours from 9 to 5`` / ``opening hours from9to5``)
+    # keep every filler in the prefix allowlist. Unknown glued fillers
+    # (``hours rate from12to18``) still fail closed — financial blockers
+    # and the allowlist are the gate, not a blank "no fillers when glued"
+    # rule that also rejected benign ``opening hours from9to5``.
+    if any(
         word.casefold() not in _MERCHANT_HOURS_SCHEDULE_PREFIX_ALLOWLIST
         for word in filler_words
     ):
-        # Multi-head schedules (``opening hours`` / ``open hours`` /
-        # ``schedule hours``) keep every filler in the prefix allowlist.
         return False
     # Whole-span: one clock pair only — trailing digits / second ranges /
     # promo-amount suffixes fail closed.
@@ -4733,8 +4778,27 @@ def _merchant_span_is_hours_schedule_from_to(span: str) -> bool:
 def _merchant_amount_in_date_span(
     start: int, end: int, date_spans: Sequence[tuple[int, int]]
 ) -> bool:
-    """True when ``[start, end)`` lies entirely inside a calendar-date span."""
-    return any(ds <= start and end <= de for ds, de in date_spans)
+    """True when ``[start, end)`` lies entirely inside a calendar-date span.
+
+    ``date_spans`` must be sorted by start ascending (as ``_prose_date_spans``
+    returns). Bisect keeps repeated from-amount / companion probes O(log n)
+    so ``from 1/1/26 `` × n stays near-linear rather than n(n+1)/2.
+    """
+    if not date_spans or start >= end:
+        return False
+    # First span whose end is past ``start`` (could still contain the amount).
+    lo = 0
+    hi = len(date_spans)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if date_spans[mid][1] <= start:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo >= len(date_spans):
+        return False
+    ds, de = date_spans[lo]
+    return ds <= start and end <= de
 
 
 def _merchant_span_has_price_change_surface(span: str) -> bool:
@@ -5402,6 +5466,26 @@ def _bound_count_noun_after(text: str, end: int) -> Optional[str]:
         and text[end + 1].isalpha()
     ):
         return None
+    # Spaced brand digit + proper-noun continuation (``7 Eleven Gift Card``)
+    # matches the hyphenated brand shape: the first following letter word is
+    # a capitalized non-count token, so the digit is a merchant identifier
+    # rather than a count head.
+    if end < len(text) and text[end].isspace():
+        probe = end
+        while probe < len(text) and text[probe].isspace():
+            probe += 1
+        if probe < len(text) and text[probe].isalpha():
+            word_end = probe
+            while word_end < len(text) and text[word_end].isalpha():
+                word_end += 1
+            brand_word = text[probe:word_end]
+            folded = brand_word.casefold()
+            if (
+                folded not in _PROSE_COUNT_NOUNS
+                and brand_word[0].isupper()
+                and len(brand_word) >= 2
+            ):
+                return None
     # Optional multiplier binder immediately after the digit (``99x…`` /
     # ``99*…`` / ``99×…`` / ``99 times …``). Peeled before glued / spaced
     # noun scans so multiplier forms refuse like plain ``99 charges``.
@@ -5530,7 +5614,8 @@ def _bound_count_noun_before(text: str, start: int) -> Optional[str]:
         # Product-line nouns before a store number (``Amazon Web Services 24`` /
         # ``Office 365 Services`` trailing form) stay unbound unless an
         # explicit label separator (``Services: 3``) introduces the digit.
-        if word in _PROSE_PRODUCT_VERSION_NOUNS:
+        # Gift-card product nouns (``7-Eleven Gift Card 24``) share that rule.
+        if word in _PROSE_PRODUCT_VERSION_NOUNS or word in {"card", "cards"}:
             sep_slice = text[i:start]
             if ":" not in sep_slice and "=" not in sep_slice:
                 return None
@@ -8331,6 +8416,11 @@ def _assert_equation_left_right(
 
 
 def _span_overlaps(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    """True when ``[start, end)`` overlaps any span in *spans*.
+
+    Prefer ``_prose_sorted_spans_overlap`` when *spans* are known sorted /
+    non-overlapping (dense money / date / id lists) so probes stay O(log n).
+    """
     return any(start < ex_end and end > ex_start for ex_start, ex_end in spans)
 
 
@@ -8423,24 +8513,41 @@ def _collect_unified_equation_operands(
     operands: list[tuple[Decimal, int, int]] = []
     for (amount, _currency), (start, end) in zip(figures, covered):
         operands.append((amount, start, end))
+    # Sort once so overlap probes stay O(log n) across dense money lists
+    # (P3-11: linear ``any()`` over covered spans was quadratic in citations).
+    covered_sorted = sorted(covered, key=lambda item: item[0])
+    date_spans_sorted = sorted(date_spans, key=lambda item: item[0])
+    allowed_id_sorted = sorted(allowed_id_spans, key=lambda item: item[0])
+    merchant_sorted = sorted(merchant_spans, key=lambda item: item[0])
     for match in _BARE_DIGIT_NUM_RE.finditer(nfkc):
         start, end = match.start(), match.end()
-        if _span_overlaps(start, end, covered):
+        if _prose_sorted_spans_overlap(start, end, covered_sorted):
             continue
-        if _span_overlaps(start, end, date_spans):
+        if _prose_sorted_spans_overlap(start, end, date_spans_sorted):
             continue
-        if _span_overlaps(start, end, allowed_id_spans):
+        if _prose_sorted_spans_overlap(start, end, allowed_id_sorted):
             continue
         # Skip only blankable merchant-name digits (``7-Eleven``). Spans that
         # embed equation / total-claim surfaces stay as operands so
         # ``12 + 18 equals 999`` cannot hide behind merchant masking.
-        if any(
-            span_start <= start
-            and end <= span_end
-            and _merchant_span_digit_blankable(nfkc, span_start, span_end)
-            for span_start, span_end in merchant_spans
-        ):
-            continue
+        # Bisect to the candidate merchant span, then check containment.
+        if merchant_sorted:
+            lo = 0
+            hi = len(merchant_sorted)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if merchant_sorted[mid][1] <= start:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < len(merchant_sorted):
+                span_start, span_end = merchant_sorted[lo]
+                if (
+                    span_start <= start
+                    and end <= span_end
+                    and _merchant_span_digit_blankable(nfkc, span_start, span_end)
+                ):
+                    continue
         if _prose_version_context_at(start, version_ends):
             continue
         body = match.group(0)
@@ -8716,25 +8823,21 @@ def _digitless_fragment_has_dangling_op(fragment: str) -> bool:
             return True
     # Trailing operator word: brand ``Plus`` / ``Less`` / ``Minus`` after a
     # non-financial letterful head stays intact (``Disney Plus`` /
-    # ``Ross Dress for Less`` / ``More or Less``). Titlecase brand pairs
-    # (``Budget Plus`` / ``Premium Plus``) also stay intact even when the
-    # head lemma overlaps a billing denylist token. Lowercase operator uses
-    # (``charges plus``) still refuse.
+    # ``Ross Dress for Less`` / ``More or Less``). Brand pairs keep the same
+    # decision in every casing (``Budget Plus`` / ``BUDGET PLUS`` /
+    # ``premium plus``) even when the head lemma overlaps a billing denylist
+    # token — trailing Plus/Minus/Less after a letterful head is a brand
+    # particle, not a dangling arithmetic op. Lone operator uses without a
+    # letterful head (``plus`` / ``charges +``) still refuse below.
     if tokens:
         last = tokens[-1].rstrip(".,;:!?")
         last_folded = last.casefold()
         if last_folded in {"plus", "minus", "less"} and len(tokens) >= 2:
             head = tokens[-2].rstrip(".,;:!?")
             if head and any(ch.isalpha() for ch in head):
-                # Titlecase brand trailing Plus/Minus/Less.
-                if (
-                    last[:1].isupper()
-                    and (len(last) == 1 or last[1:].islower())
-                    and head[:1].isupper()
-                ):
-                    return False
-                if not _alias_token_is_claim_billing_financial(head):
-                    return False
+                # Letterful head + trailing plus/minus/less is a brand pair
+                # in any casing (not a Titlecase-only carve-out).
+                return False
         if last_folded in {"plus", "minus", "less"}:
             return True
         if last in {"+", "=", "≈", "=>", "→", "⇒"}:
@@ -9690,8 +9793,8 @@ _ALIAS_SAVE_CLAIM_CONTINUATION_WORDS: frozenset[str] = frozenset(
         "best",
     }
 )
-# Trailing brand particles allowed after ``Save`` even when digits follow
-# (``Save Mart 24`` / ``Save-On-Foods`` / ``Save-A-Lot``).
+# Core grocery / retail brand particles that may follow ``Save`` as the
+# primary brand stem (``Save Mart`` / ``Save-A-Lot`` / ``Save-On-Foods``).
 _ALIAS_SAVE_BRAND_PARTICLES: frozenset[str] = frozenset(
     {
         "mart",
@@ -9709,6 +9812,10 @@ _ALIAS_SAVE_BRAND_PARTICLES: frozenset[str] = frozenset(
         "shop",
         "shops",
         "plus",
+        "supermarket",
+        "supermarkets",
+        "pharmacy",
+        "pharmacies",
     }
 )
 
@@ -9716,12 +9823,15 @@ _ALIAS_SAVE_BRAND_PARTICLES: frozenset[str] = frozenset(
 def _alias_is_benign_save_merchant_name(text: str) -> bool:
     """True when ``Save`` is a brand prefix, not a savings claim.
 
-    ``Save Mart`` / ``Save Mart 24`` / ``Save-A-Lot`` / ``Save-On-Foods``
+    ``Save Mart`` / ``Save Mart 24`` / ``Save Mart Pharmacy 24`` /
+    ``Save Mart Supermarkets 24`` / ``Save-A-Lot`` / ``Save-On-Foods``
     accept; ``Save 50%`` / ``Save $20`` / ``Save now`` / bare ``Save`` /
     fused ``YOUSTILLSAVE`` refuse. Requires at least one trailing letter
     token, no percent / currency markers, and no promo-claim continuation
-    words after ``Save``. A trailing store number is allowed when every
-    letter token after ``Save`` is a brand particle.
+    words after ``Save``. A trailing store number is allowed when at least
+    one letter token after ``Save`` is a core brand particle; further
+    descriptive retail nouns stay intact without an exhaustive particle
+    allowlist for every trailing word.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     if any(ch in "%％$€£¥₹₩" for ch in nfkc):
@@ -9729,7 +9839,13 @@ def _alias_is_benign_save_merchant_name(text: str) -> bool:
     raw_words = [match.group(0) for match in _LETTER_WORD_RE.finditer(nfkc)]
     if len(raw_words) < 2 or raw_words[0].casefold() != "save":
         return False
-    has_digit = any(ch.isdigit() for ch in nfkc)
+    # Structural brand stem: at least one core brand particle after ``Save``
+    # (``Mart`` / ``Lot`` / ``Foods`` / …). Later descriptive retail nouns
+    # (``Pharmacy`` / ``Supermarkets``) may follow even with a store number.
+    if not any(
+        tok.casefold() in _ALIAS_SAVE_BRAND_PARTICLES for tok in raw_words[1:]
+    ):
+        return False
     for token in raw_words[1:]:
         folded = token.casefold()
         if not folded.isalpha():
@@ -9739,8 +9855,6 @@ def _alias_is_benign_save_merchant_name(text: str) -> bool:
         if folded in _ALIAS_SAVE_CLAIM_CONTINUATION_WORDS:
             return False
         if folded in _ALIAS_CLAIM_STEMS_EXACT or folded in _ALIAS_CLAIM_STEMS_SUBSTR:
-            return False
-        if has_digit and folded not in _ALIAS_SAVE_BRAND_PARTICLES:
             return False
     return True
 
@@ -10482,8 +10596,14 @@ _ALIAS_DOMAIN_BILLING_PATHS: frozenset[str] = frozenset(
         "statements",
     }
 )
-# Short Titlecase proper-noun token after an honorific / place abbreviation.
-_ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(r"[A-Z][a-z]{0,23}$")
+# Short proper-noun token after an honorific / place abbreviation.
+# Case-insensitive so ``DR. PEPPER`` / ``ST. LOUIS`` match like Titlecase.
+_ALIAS_HONORIFIC_PROPER_NOUN_RE = re.compile(
+    r"[A-Za-z][A-Za-z]{0,23}$", re.UNICODE
+)
+# Optional trailing store / location number after the proper-noun name
+# (``Dr. Pepper 24`` / ``St. Louis 24``).
+_ALIAS_HONORIFIC_TRAILING_STORE_NUM_RE = re.compile(r"^\d{1,4}$")
 _ALIAS_HONORIFIC_MAX_PROPER_NOUNS = 2
 # Month names appear in ``_PROSE_TOTAL_CLAIM_COMPLEMENTS`` as total-claim
 # continuations (``total for November``) but must not refuse honorific
@@ -10872,9 +10992,11 @@ def _alias_tld_trailing_is_safe(text: str, after_tld: int) -> bool:
 def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
     """True when honorific trailing text is 1–2 short proper-noun tokens.
 
-    Accepts ``St. Louis`` / ``Dr. Pepper`` / ``Mt. Hood`` / ``Mr. Coffee``.
+    Accepts ``St. Louis`` / ``Dr. Pepper`` / ``Mt. Hood`` / ``Mr. Coffee``
+    and the same names in any casing (``DR. PEPPER`` / ``ST. LOUIS``) plus
+    an optional trailing store number (``Dr. Pepper 24`` / ``St. Louis 24``).
     Refuses clause / sentence structure (``Dr. All charges were refunded``,
-    ``St. You were overcharged``), 3+ trailing words, and financial /
+    ``St. You were overcharged``), 3+ letterful trailing words, and financial /
     claim / billing / evidence keywords in proper-noun shape
     (``Dr. Observed Total``, ``Dr. Overcharge``, ``Dr. Premium``,
     ``Dr. Deductible``, ``Dr. Expense``).
@@ -10888,8 +11010,6 @@ def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
         if ch in "!?":
             return False
     tokens = rest.split()
-    if len(tokens) > _ALIAS_HONORIFIC_MAX_PROPER_NOUNS:
-        return False
     if not tokens:
         return True
     # Honorifics used as merchant names keep a space before the name
@@ -10897,9 +11017,24 @@ def _alias_honorific_trailing_is_safe(text: str, after_period: int) -> bool:
     # a place/person abbreviation form we carve out.
     if rest[0].isalpha():
         return False
+    # Optional trailing store number after the proper-noun name(s).
+    letterful: list[str] = []
     for token in tokens:
         core = token.rstrip(".,")
-        if not core or _ALIAS_HONORIFIC_PROPER_NOUN_RE.fullmatch(core) is None:
+        if not core:
+            return False
+        if _ALIAS_HONORIFIC_TRAILING_STORE_NUM_RE.fullmatch(core) is not None:
+            # Store numbers may only trail after at least one proper noun.
+            if not letterful:
+                return False
+            continue
+        letterful.append(core)
+    if len(letterful) > _ALIAS_HONORIFIC_MAX_PROPER_NOUNS:
+        return False
+    if not letterful:
+        return False
+    for core in letterful:
+        if _ALIAS_HONORIFIC_PROPER_NOUN_RE.fullmatch(core) is None:
             return False
         if _alias_token_is_claim_billing_financial(core):
             return False
@@ -11484,14 +11619,13 @@ def _alias_whole_is_ordinary_iso_embedded(
         and whole[1:].islower()
     ):
         return True
-    # Titlecase French -eur occupations (not separable hosts like Shop+EUR).
-    # Also accept uniform-case French -eur occupations already allowlisted
-    # above; this branch covers novel Titlecase forms.
+    # French -eur occupations in any uniform casing (``Tailleur`` /
+    # ``TAILLEUR`` / ``tailleur``), not separable hosts like Shop+EUR.
+    # Case must not change the money decision for these ordinary lexemes.
     if (
         iso.casefold() == "eur"
         and len(prefix) >= 4
-        and whole[0].isupper()
-        and whole[1:].islower()
+        and _alias_letter_run_is_uniform_case(whole)
         and prefix.casefold() not in _ALIAS_SEPARABLE_ISO_HOST_STEMS
     ):
         return True
@@ -11503,35 +11637,35 @@ def _alias_letter_prefix_iso_is_money(prefix: str, iso: str) -> bool:
 
     - Money-verb prefixes (``paidusd999`` / ``youpayusd999`` /
       ``balanceusd999`` / ``debitedusd999`` / ``paymentusd999``) always refuse.
-    - Ordinary lexemes that merely end in ISO letters
-      (``COIFFEUR`` / ``CHEVRON`` / ``FLEUR`` / ``Iron`` / ``IRON`` /
-      ``RISK`` / ``BARON``) accept.
     - Separable commercial hosts glued to an ISO (``SHOPEUR`` / ``ACMECAD``)
       refuse.
     - Short fabricated hosts (``xEUR`` / ``XEUR``) refuse.
     - Mixed-case ISO embeddings (``ShopEUR`` / ``shopEUR``) refuse.
-    - Remaining uniform-case letter+ISO+digit surfaces fail closed
-      (``BALANCEUSD999``) rather than accepting unknown prefixes.
+    - Otherwise ISO codes match **whole tokens** only: a multi-letter
+      uniform-case lexeme that merely ends in ISO letters
+      (``Citron`` / ``Country`` / ``Tailleur`` / ``TAILLEUR`` / ``Iron`` /
+      ``COIFFEUR``) is an ordinary merchant word in every casing — not a
+      peeled currency amount. Money-verb / separable-host glue still refuses.
     """
     if _alias_prefix_has_money_verb(prefix):
         return True
-    whole = f"{prefix}{iso}"
-    if _alias_whole_is_ordinary_iso_embedded(whole, prefix, iso):
-        return False
-    if not _alias_letter_run_is_uniform_case(whole):
-        return True
     if prefix.casefold() in _ALIAS_SEPARABLE_ISO_HOST_STEMS:
         return True
+    whole = f"{prefix}{iso}"
+    if not _alias_letter_run_is_uniform_case(whole):
+        return True
+    # Allowlisted / morphological ordinary embeds (``Iron`` / ``Disk`` /
+    # ``Risk`` / French ``-eur``) before the short-host gate so single-letter
+    # ISO peels inside those lexemes are not treated as fabricated ``xEUR``.
+    if _alias_whole_is_ordinary_iso_embedded(whole, prefix, iso):
+        return False
     # Uniform-case short fabricated hosts (``XEUR`` / ``xeur``).
     if len(prefix) <= 1:
         return True
-    # Unknown multi-letter letter+ISO+digit surfaces fail closed as money
-    # in every casing (``DEBTUSD999`` / ``Debtusd999`` / ``debtusd999`` /
-    # ``BALANCEUSD999``). Titlecase alone must never admit an unsupported
-    # currency amount — ordinary incidental lexemes (``Heron`` / ``Apron`` /
-    # ``Pantry`` / ``Baron``) accept only via the allowlist / morphology
-    # checks above.
-    return True
+    # Whole-token rule: remaining multi-letter letter+ISO is an ordinary
+    # lexeme (``Citron`` / ``Country`` / ``Tailleur`` / ``TAILLEUR``), not a
+    # peeled currency amount.
+    return False
 
 
 def _alias_iso_digit_bridges_are_merchant_nouns(words: Sequence[str]) -> bool:
@@ -12990,22 +13124,29 @@ def _render_per_merchant_breakdown(
 
 
 def render_finding_summary(
-    kind: str, evidence: Sequence[EvidenceCitation]
+    kind: str,
+    evidence: Sequence[EvidenceCitation],
+    *,
+    certainty: str = CERTAINTY_OBSERVED,
 ) -> str:
     """Render one closed summary template from cited evidence only.
+
+    Amount-bearing templates derive ``Observed`` vs ``Estimated`` from
+    *certainty* (same rule as titles / sum-step labels). An estimate finding
+    cannot keep an Observed summary surface, and vice versa.
 
     Templates (verbatim shapes; braces are placeholders):
 
     * ``total_only``:
-      ``Observed total {money}. Observation only - not a savings claim.``
+      ``{Observed|Estimated} total {money}. Observation only - not a savings claim.``
     * ``total_with_count``:
-      ``Observed total {money} across {n} {charge|charges}. Observation only - not a savings claim.``
+      ``{Observed|Estimated} total {money} across {n} {charge|charges}. Observation only - not a savings claim.``
     * ``total_with_count_and_top``:
-      ``Observed total {money} across {n} {charge|charges}; top merchant {alias}. Observation only - not a savings claim.``
+      ``{Observed|Estimated} total {money} across {n} {charge|charges}; top merchant {alias}. Observation only - not a savings claim.``
     * ``per_merchant_breakdown`` (one line-item per citation, cite order):
       ``{money} at {alias}, … and {money} at {alias}. Observation only - not a savings claim.``
     * ``monthly_total_equation``:
-      ``Observed {Month} total from {one cited statement row|{word} cited statement rows} ({m1} + … = {total}). Observation only - not a savings claim.``
+      ``{Observed|Estimated} {Month} total from {one cited statement row|{word} cited statement rows} ({m1} + … = {total}). Observation only - not a savings claim.``
     * ``uncertain_merchant_match``:
       ``Rows resemble {alias}, but the merchant match is uncertain. Labeled estimate/observation only - not a cancellable subscription claim.``
     * ``cited_rows_note`` (amount-less findings):
@@ -13017,10 +13158,18 @@ def render_finding_summary(
             f"unknown summary template kind {kind_v!r}; "
             f"known: {sorted(KNOWN_SUMMARY_TEMPLATE_KINDS)}"
         )
+    certainty_v = _require_str(certainty, "certainty")
+    if certainty_v not in KNOWN_CERTAINTIES:
+        raise OnlyWhenFindingError(
+            f"unknown certainty {certainty_v!r}; known: {sorted(KNOWN_CERTAINTIES)}"
+        )
     cites = _require_evidence_sequence(evidence, label="summary templates")
     count = len(cites)
     suffix = _summary_observation_suffix()
     rows_phrase = _summary_cited_rows_noun_phrase(count)
+    total_word = (
+        "Estimated" if certainty_v == CERTAINTY_ESTIMATE else "Observed"
+    )
 
     if kind_v == SUMMARY_TEMPLATE_CITED_ROWS_NOTE:
         return f"Observation of {rows_phrase}. {suffix}"
@@ -13038,15 +13187,16 @@ def render_finding_summary(
     count_noun = _summary_charge_count_noun(count)
 
     if kind_v == SUMMARY_TEMPLATE_TOTAL_ONLY:
-        return f"Observed total {total_money}. {suffix}"
+        return f"{total_word} total {total_money}. {suffix}"
     if kind_v == SUMMARY_TEMPLATE_TOTAL_WITH_COUNT:
         return (
-            f"Observed total {total_money} across {count} {count_noun}. {suffix}"
+            f"{total_word} total {total_money} across {count} {count_noun}. "
+            f"{suffix}"
         )
     if kind_v == SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP:
         alias = _summary_top_merchant_alias(cites)
         return (
-            f"Observed total {total_money} across {count} {count_noun}; "
+            f"{total_word} total {total_money} across {count} {count_noun}; "
             f"top merchant {alias}. {suffix}"
         )
     if kind_v == SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN:
@@ -13059,22 +13209,29 @@ def render_finding_summary(
             _format_summary_money(cite.amount, currency) for cite in cites
         )
         return (
-            f"Observed {month} total from {rows_phrase} "
+            f"{total_word} {month} total from {rows_phrase} "
             f"({addends} = {total_money}). {suffix}"
         )
     raise OnlyWhenFindingError(f"unhandled summary template kind {kind_v!r}")
 
 
 def allowed_finding_summaries(finding: Finding) -> frozenset[str]:
-    """Closed set of summaries allowed for *finding* (evidence-derived)."""
+    """Closed set of summaries allowed for *finding* (evidence-derived).
+
+    Amount-bearing Observed vs Estimated surfaces follow ``finding.certainty``
+    so a mismatched summary refuses on construct / serialize / deserialize.
+    """
     if not isinstance(finding, Finding):
         raise OnlyWhenFindingError("finding must be a Finding")
     evidence = finding.evidence
+    certainty = finding.certainty
     allowed: set[str] = set()
     if finding.kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
         allowed.add(
             render_finding_summary(
-                SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, evidence
+                SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH,
+                evidence,
+                certainty=certainty,
             )
         )
         return frozenset(allowed)
@@ -13082,7 +13239,11 @@ def allowed_finding_summaries(finding: Finding) -> frozenset[str]:
     # prose money must match finding.amount or a single cited amount).
     if finding.amount is None:
         allowed.add(
-            render_finding_summary(SUMMARY_TEMPLATE_CITED_ROWS_NOTE, evidence)
+            render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                evidence,
+                certainty=certainty,
+            )
         )
         return frozenset(allowed)
     for kind in (
@@ -13092,11 +13253,15 @@ def allowed_finding_summaries(finding: Finding) -> frozenset[str]:
         SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN,
         SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
     ):
-        allowed.add(render_finding_summary(kind, evidence))
+        allowed.add(
+            render_finding_summary(kind, evidence, certainty=certainty)
+        )
     try:
         allowed.add(
             render_finding_summary(
-                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, evidence
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+                evidence,
+                certainty=certainty,
             )
         )
     except OnlyWhenFindingError:
@@ -13496,7 +13661,9 @@ def build_november_total_finding(
         certainty=CERTAINTY_OBSERVED,
         title=render_finding_title(TITLE_TEMPLATE_MONTHLY_OBSERVED, evidence),
         summary=render_finding_summary(
-            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, evidence
+            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION,
+            evidence,
+            certainty=CERTAINTY_OBSERVED,
         ),
         currency="EUR",
         amount=HANDOFF_NOVEMBER_SUM_EUR,
@@ -13568,7 +13735,9 @@ def build_uncertain_merchant_match_finding(
         certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
         title=render_finding_title(TITLE_TEMPLATE_UNCERTAIN_MATCH, cites),
         summary=render_finding_summary(
-            SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, cites
+            SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH,
+            cites,
+            certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
         ),
         currency=currency,
         amount=amount,
