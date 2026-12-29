@@ -189,8 +189,9 @@ symlink/path escape tests.
 **Acceptance**
 
 - [x] November €39 finding cites three rows (€12, €18, €9)
-- [x] Uncertain merchant match visibly labeled in fixture test
+- [x] Uncertain merchant match visibly labeled; candidate alias never rendered
 - [x] No “verified savings” language in finding serializer
+- [x] Template-only claim fields (no merchant free text in prose); digest finding IDs
 
 **Size:** M · **Depends on:** OW-M1-04
 
