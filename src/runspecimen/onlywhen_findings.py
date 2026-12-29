@@ -335,7 +335,7 @@ class CalculationStep:
     def __post_init__(self) -> None:
         op_v = _require_str(self.op, "calculation.step.op")
         if op_v not in _KNOWN_CALC_OPS:
-            raise OnlyWhenFindingError("unknown calculation op")
+            raise OnlyWhenFindingError("calculation.step.op is unknown")
         if not isinstance(self.row_ids, tuple):
             raise OnlyWhenFindingError("calculation.step.row_ids must be a tuple")
         if len(self.row_ids) > _MAX_ROW_IDS_PER_STEP:
@@ -392,7 +392,8 @@ class CalculationTrace:
         for index, step in enumerate(self.steps):
             if not isinstance(step, CalculationStep):
                 raise OnlyWhenFindingError(
-                    f"calculation.steps[{index}] must be a CalculationStep"
+                    f"calculation.steps[{index}] must be a CalculationStep "
+                    "instance"
                 )
         if self.result_amount is not None:
             object.__setattr__(
@@ -656,7 +657,9 @@ def _assert_unique_citation_row_ids(
     seen: set[str] = set()
     for cite in evidence:
         if not isinstance(cite, EvidenceCitation):
-            raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+            raise OnlyWhenFindingError(
+                "unique-citation check requires EvidenceCitation entries"
+            )
         if cite.row_id in seen:
             raise OnlyWhenFindingError("duplicate evidence citation row_id")
         seen.add(cite.row_id)
@@ -729,7 +732,7 @@ _BOUNDS_UNKNOWN_FIELD = "<unknown>"
 
 def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
     if not isinstance(obj, Mapping):
-        raise OnlyWhenFindingError("finding must be an object")
+        raise OnlyWhenFindingError("finding bounds check requires an object")
 
     def _walk(
         node: Any,
@@ -855,7 +858,7 @@ def _policy_required_labels(
         FINDING_KIND_MONTHLY_TOTAL,
         FINDING_KIND_MERCHANT_OBSERVATION,
     ):
-        raise OnlyWhenFindingError("unknown finding kind")
+        raise OnlyWhenFindingError("finding policy unknown finding kind")
     if certainty == CERTAINTY_OBSERVED:
         if amount is None:
             return (LABEL_OBSERVATION, LABEL_CITED_ROWS)
@@ -864,7 +867,7 @@ def _policy_required_labels(
         if amount is None:
             return (LABEL_ESTIMATE, LABEL_CITED_ROWS)
         return (LABEL_ESTIMATE,)
-    raise OnlyWhenFindingError("unknown certainty")
+    raise OnlyWhenFindingError("finding policy unknown certainty")
 
 
 def _assert_kind_certainty_labels(
@@ -941,6 +944,8 @@ def _finding_digest_payload(finding: Finding) -> dict[str, Any]:
 
 def compute_finding_id(finding: Finding) -> str:
     """Deterministic ``finding-<sha256>`` from the finding's typed content."""
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("compute_finding_id requires a Finding")
     # Defense in depth (A1): never let UnicodeEncodeError expose the payload.
     encode_failed = False
     digest: Optional[str] = None
@@ -985,7 +990,7 @@ def _assert_finding_arithmetic_invariant(
 ) -> None:
     """Structural amount/currency invariant (construct / replace / bind)."""
     if not isinstance(finding, Finding):
-        raise OnlyWhenFindingError("finding must be a Finding")
+        raise OnlyWhenFindingError("arithmetic invariant requires a Finding")
     evidence = finding.evidence
     calculation = finding.calculation
     if cited_amounts is None:
@@ -1174,7 +1179,8 @@ def _assert_finding_arithmetic_invariant(
                 if step.amount != _quantize_money(cited_step_sum):
                     raise OnlyWhenFindingError(
                         f"calculation.steps[{index}] sum amount must equal "
-                        "the sum of its cited row amounts"
+                        "the sum of its cited row amounts for an amount-less "
+                        "finding"
                     )
 
 
@@ -1247,15 +1253,19 @@ def _require_evidence_sequence(
 ) -> tuple[EvidenceCitation, ...]:
     """Require a non-empty evidence sequence with finding-grade citation rules."""
     if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
-        raise OnlyWhenFindingError(f"{label} require cited evidence")
+        raise OnlyWhenFindingError(f"{label} require a citation sequence")
     if not evidence:
         raise OnlyWhenFindingError(f"{label} require cited evidence")
     if len(evidence) > _MAX_EVIDENCE:
-        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+        raise OnlyWhenFindingError(
+            f"{label} evidence exceeds max {_MAX_EVIDENCE}"
+        )
     cites = tuple(evidence)
     for cite in cites:
         if not isinstance(cite, EvidenceCitation):
-            raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+            raise OnlyWhenFindingError(
+                "template evidence entries must be EvidenceCitation"
+            )
     # Same uniqueness rule as complete findings (A4).
     _assert_unique_citation_row_ids(cites)
     return cites
@@ -1301,7 +1311,7 @@ def render_finding_summary(
         raise OnlyWhenFindingError("unknown summary template kind")
     certainty_v = _require_str(certainty, "certainty")
     if certainty_v not in KNOWN_CERTAINTIES:
-        raise OnlyWhenFindingError("unknown certainty")
+        raise OnlyWhenFindingError("summary template unknown certainty")
     cites = _require_evidence_sequence(evidence, label="summary templates")
     count = len(cites)
     rows_phrase = _summary_cited_rows_noun_phrase(count)
@@ -1367,7 +1377,7 @@ def render_finding_summary(
 
 def allowed_finding_summaries(finding: Finding) -> frozenset[str]:
     if not isinstance(finding, Finding):
-        raise OnlyWhenFindingError("finding must be a Finding")
+        raise OnlyWhenFindingError("allowed_finding_summaries requires a Finding")
     evidence = finding.evidence
     certainty = finding.certainty
     allowed: set[str] = set()
@@ -1446,7 +1456,7 @@ def render_finding_title(
 
 def allowed_finding_titles(finding: Finding) -> frozenset[str]:
     if not isinstance(finding, Finding):
-        raise OnlyWhenFindingError("finding must be a Finding")
+        raise OnlyWhenFindingError("allowed_finding_titles requires a Finding")
     evidence = finding.evidence
     allowed: set[str] = set()
     if finding.kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
@@ -1529,7 +1539,7 @@ def render_finding_expression(
 
 def allowed_finding_expression(finding: Finding) -> str:
     if not isinstance(finding, Finding):
-        raise OnlyWhenFindingError("finding must be a Finding")
+        raise OnlyWhenFindingError("allowed_finding_expression requires a Finding")
     return render_finding_expression(finding.evidence, amount=finding.amount)
 
 
@@ -1578,7 +1588,7 @@ def render_sum_step_label(
     cites = _require_evidence_sequence(evidence, label="sum step labels")
     certainty_v = _require_str(certainty, "certainty")
     if certainty_v not in KNOWN_CERTAINTIES:
-        raise OnlyWhenFindingError("unknown certainty")
+        raise OnlyWhenFindingError("sum step label unknown certainty")
     estimated = certainty_v == CERTAINTY_ESTIMATE
     try:
         month = _summary_shared_month_name(cites)
@@ -1651,12 +1661,12 @@ def _discover_allowed_step_labels(
     if step.op == _CALC_OP_ADDEND:
         if len(step.row_ids) != 1:
             raise OnlyWhenFindingError(
-                "addend step labels require exactly one cited row_id"
+                "addend step label discovery requires exactly one cited row_id"
             )
         cite = evidence_by_id.get(step.row_ids[0])
         if cite is None:
             raise OnlyWhenFindingError(
-                "addend step label cites an unknown evidence row"
+                "addend step label discovery cites an unknown evidence row"
             )
         row_number = index_by_id[cite.row_id]
         return frozenset({render_addend_step_label(cite, row_number=row_number)})
@@ -1696,14 +1706,16 @@ def _discover_allowed_step_labels(
             for row_number in range(1, len(finding.evidence) + 1):
                 allowed.add(render_note_step_label(row_number))
         return frozenset(allowed)
-    raise OnlyWhenFindingError("unknown calculation op")
+    raise OnlyWhenFindingError(
+        "step label discovery does not support this calculation op"
+    )
 
 
 def allowed_step_labels_for_step(
     finding: Finding, step: CalculationStep
 ) -> frozenset[str]:
     if not isinstance(finding, Finding):
-        raise OnlyWhenFindingError("finding must be a Finding")
+        raise OnlyWhenFindingError("allowed_step_labels_for_step requires a Finding")
     if not isinstance(step, CalculationStep):
         raise OnlyWhenFindingError("step must be a CalculationStep")
     index_by_id, evidence_by_id = _evidence_index_maps(finding.evidence)
@@ -1719,7 +1731,8 @@ def _assert_step_labels_are_allowed_templates(finding: Finding) -> None:
     for index, step in enumerate(finding.calculation.steps):
         if not isinstance(step, CalculationStep):
             raise OnlyWhenFindingError(
-                f"calculation.steps[{index}] must be a CalculationStep"
+                f"step label validation calculation.steps[{index}] must be a "
+                "CalculationStep"
             )
         if step.op == _CALC_OP_SUM:
             if sum_label is None:
@@ -1734,19 +1747,23 @@ def _assert_step_labels_are_allowed_templates(finding: Finding) -> None:
         elif step.op == _CALC_OP_ADDEND:
             if len(step.row_ids) != 1:
                 raise OnlyWhenFindingError(
-                    "addend step labels require exactly one cited row_id"
+                    "addend step label validation requires exactly one "
+                    "cited row_id"
                 )
             cite = evidence_by_id.get(step.row_ids[0])
             if cite is None:
                 raise OnlyWhenFindingError(
-                    "addend step label cites an unknown evidence row"
+                    "addend step label validation cites an unknown "
+                    "evidence row"
                 )
             row_number = index_by_id[cite.row_id]
             ok = step.label == render_addend_step_label(
                 cite, row_number=row_number
             )
         else:
-            raise OnlyWhenFindingError("unknown calculation op")
+            raise OnlyWhenFindingError(
+                "step label validation does not support this calculation op"
+            )
         if not ok:
             raise OnlyWhenFindingError(
                 f"calculation.steps[{index}].label is not an allowed "
@@ -1772,35 +1789,42 @@ def _validate_finding(
     Cost is linear in evidence rows, steps, and string lengths.
     """
     if not isinstance(finding, Finding):
-        raise OnlyWhenFindingError("finding must be a Finding")
+        raise OnlyWhenFindingError("finding validation requires a Finding")
     _require_schema_version(finding.schema_version)
     if not isinstance(finding.evidence, tuple):
         raise OnlyWhenFindingError("evidence must be a tuple of citations")
     if not finding.evidence:
         raise OnlyWhenFindingError("finding must cite at least one evidence row")
     if len(finding.evidence) > _MAX_EVIDENCE:
-        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+        raise OnlyWhenFindingError(
+            f"finding evidence exceeds max {_MAX_EVIDENCE}"
+        )
     _assert_unique_citation_row_ids(finding.evidence)
     if not isinstance(finding.labels, tuple):
         raise OnlyWhenFindingError("labels must be a tuple of strings")
     if len(finding.labels) > _MAX_LABELS:
-        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
+        raise OnlyWhenFindingError(f"finding labels exceeds max {_MAX_LABELS}")
     if not isinstance(finding.calculation, CalculationTrace):
-        raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+        raise OnlyWhenFindingError(
+            "finding validation requires a CalculationTrace"
+        )
     if len(finding.calculation.steps) > _MAX_STEPS:
-        raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+        raise OnlyWhenFindingError(
+            f"finding calculation.steps exceeds max {_MAX_STEPS}"
+        )
     for index, step in enumerate(finding.calculation.steps):
         if not isinstance(step, CalculationStep):
             raise OnlyWhenFindingError(
-                f"calculation.steps[{index}] must be a CalculationStep"
+                f"finding validation calculation.steps[{index}] must be a "
+                "CalculationStep"
             )
 
     kind_v = _require_str(finding.kind, "kind")
     if kind_v not in KNOWN_FINDING_KINDS:
-        raise OnlyWhenFindingError("unknown finding kind")
+        raise OnlyWhenFindingError("finding validation unknown finding kind")
     certainty_v = _require_str(finding.certainty, "certainty")
     if certainty_v not in KNOWN_CERTAINTIES:
-        raise OnlyWhenFindingError("unknown certainty")
+        raise OnlyWhenFindingError("finding validation unknown certainty")
     _require_currency_code(finding.currency, "currency")
     _require_str(finding.title, "title")
     _require_str(finding.summary, "summary")
@@ -1942,10 +1966,10 @@ def make_finding(
     _require_schema_version(schema_version)
     kind_v = _require_str(kind, "kind")
     if kind_v not in KNOWN_FINDING_KINDS:
-        raise OnlyWhenFindingError("unknown finding kind")
+        raise OnlyWhenFindingError("make_finding unknown finding kind")
     certainty_v = _require_str(certainty, "certainty")
     if certainty_v not in KNOWN_CERTAINTIES:
-        raise OnlyWhenFindingError("unknown certainty")
+        raise OnlyWhenFindingError("make_finding unknown certainty")
     title_v = _require_str(title, "title")
     summary_v = _require_str(summary, "summary")
     currency_v = _require_currency_code(currency, "currency")
@@ -1954,24 +1978,34 @@ def make_finding(
     if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
         raise OnlyWhenFindingError("evidence must be a sequence of citations")
     if len(evidence) > _MAX_EVIDENCE:
-        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+        raise OnlyWhenFindingError(
+            f"make_finding evidence exceeds max {_MAX_EVIDENCE}"
+        )
     if len(evidence) < 1:
         raise OnlyWhenFindingError("evidence must cite at least one row")
     cites = tuple(evidence)
     for cite in cites:
         if not isinstance(cite, EvidenceCitation):
-            raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+            raise OnlyWhenFindingError(
+                "make_finding evidence entries must be EvidenceCitation"
+            )
     _assert_unique_citation_row_ids(cites)
 
     if not isinstance(calculation, CalculationTrace):
-        raise OnlyWhenFindingError("calculation must be a CalculationTrace")
+        raise OnlyWhenFindingError(
+            "make_finding requires a CalculationTrace"
+        )
     if len(calculation.steps) > _MAX_STEPS:
-        raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
+        raise OnlyWhenFindingError(
+            f"make_finding calculation.steps exceeds max {_MAX_STEPS}"
+        )
 
     if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes)):
         raise OnlyWhenFindingError("labels must be a sequence of strings")
     if len(labels) > _MAX_LABELS:
-        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
+        raise OnlyWhenFindingError(
+            f"make_finding labels exceeds max {_MAX_LABELS}"
+        )
     label_vals = tuple(_require_str(x, "label") for x in labels)
 
     # Build with a temporary id, then replace with the digest.
@@ -1995,7 +2029,7 @@ def make_finding(
         provided = _require_finding_id_format(finding_id, "finding_id")
         if provided != digest_id:
             raise OnlyWhenFindingError(
-                "finding_id does not match typed content digest"
+                "provided finding_id does not match typed content digest"
             )
     object.__setattr__(finding, "finding_id", digest_id)
     _validate_finding(finding, evidence_index=evidence_index)
@@ -2178,8 +2212,17 @@ def build_uncertain_merchant_match_finding(
     ``candidate_alias`` is checked against the first citation's merchant alias
     but is never rendered into title, summary, or step labels.
     """
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        raise OnlyWhenFindingError(
+            "uncertain match rows must be a sequence of ChargeRow values"
+        )
     if not rows:
         raise OnlyWhenFindingError("uncertain match requires cited rows")
+    for row in rows:
+        if not isinstance(row, ChargeRow):
+            raise OnlyWhenFindingError(
+                "uncertain match rows must be ChargeRow values"
+            )
     source = _normalize_source_relpath_field(source_relpath)
     alias = _require_evidence_text(
         candidate_alias,
@@ -2306,8 +2349,8 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     raw_evidence = obj.get("evidence")
     if not isinstance(raw_evidence, list):
         raise OnlyWhenFindingError("evidence must be an array")
-    if len(raw_evidence) > _MAX_EVIDENCE:
-        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
+    # Size limits for evidence/steps/row_ids/labels are enforced by
+    # _assert_finding_mapping_bounds above (path-labeled exceeds-max errors).
     evidence: list[EvidenceCitation] = []
     for item in raw_evidence:
         if not isinstance(item, Mapping):
@@ -2337,8 +2380,6 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     raw_steps = raw_calc.get("steps")
     if not isinstance(raw_steps, list):
         raise OnlyWhenFindingError("calculation.steps must be an array")
-    if len(raw_steps) > _MAX_STEPS:
-        raise OnlyWhenFindingError(f"calculation.steps exceeds max {_MAX_STEPS}")
     steps: list[CalculationStep] = []
     for step in raw_steps:
         if not isinstance(step, Mapping):
@@ -2347,10 +2388,6 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
         raw_ids = step.get("row_ids", [])
         if not isinstance(raw_ids, list):
             raise OnlyWhenFindingError("calculation.step.row_ids must be an array")
-        if len(raw_ids) > _MAX_ROW_IDS_PER_STEP:
-            raise OnlyWhenFindingError(
-                f"calculation.step.row_ids exceeds max {_MAX_ROW_IDS_PER_STEP}"
-            )
         row_ids = tuple(_require_str(x, "calculation.step.row_id") for x in raw_ids)
         currency_raw = step.get("currency")
         currency = (
@@ -2383,8 +2420,6 @@ def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
     raw_labels = obj.get("labels", [])
     if not isinstance(raw_labels, list):
         raise OnlyWhenFindingError("labels must be an array")
-    if len(raw_labels) > _MAX_LABELS:
-        raise OnlyWhenFindingError(f"labels exceeds max {_MAX_LABELS}")
 
     return make_finding(
         schema_version=schema_version,

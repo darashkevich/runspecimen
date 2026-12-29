@@ -67,6 +67,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     TITLE_TEMPLATE_CITED_ROWS,
     TITLE_TEMPLATE_MERCHANT_OBSERVATION,
     TITLE_TEMPLATE_MONTHLY_ESTIMATED,
+    TITLE_TEMPLATE_MONTHLY_OBSERVED,
     TITLE_TEMPLATE_OBSERVED_TOTAL,
     TITLE_TEMPLATE_UNCERTAIN_MATCH,
     CalculationStep,
@@ -77,6 +78,7 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     allowed_finding_expression,
     allowed_finding_summaries,
     allowed_finding_titles,
+    allowed_step_labels_for_step,
     assert_evidence_bound,
     build_november_total_finding,
     build_uncertain_merchant_match_finding,
@@ -2176,6 +2178,1617 @@ class OnlyWhenRun31RefusalCoverageTests(unittest.TestCase):
         self.assertEqual(
             str(ctx.exception),
             "calculation addend amount must equal cited evidence amount",
+        )
+
+
+
+class OnlyWhenP3PublicRefusalExactMessageTests(unittest.TestCase):
+    """P3 closeout: exact-message negatives for public-API refusal guards.
+
+    Each case targets one refusal so disabling that guard alone admits the
+    invalid input (or changes the message). Shared messages across guards were
+    distinguished in onlywhen_findings.py so a test cannot pass on the wrong
+    raise site.
+    """
+
+    def _refuse(self, fn, exact: str, *forbidden: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        self.assertEqual(str(ctx.exception), exact)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        if forbidden:
+            _assert_exc_value_free(self, ctx.exception, *forbidden)
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    # --- P3-1 named probes -------------------------------------------------
+
+    def test_calculation_step_unknown_op_exact(self) -> None:
+        self._refuse(
+            lambda: CalculationStep(op="multiply", label="x"),
+            "calculation.step.op is unknown",
+        )
+
+    def test_calculation_step_row_ids_must_be_tuple_exact(self) -> None:
+        self._refuse(
+            lambda: CalculationStep(
+                op="addend",
+                label="x",
+                amount=Decimal("1.00"),
+                currency="CAD",
+                row_ids=["charge-1"],  # type: ignore[arg-type]
+            ),
+            "calculation.step.row_ids must be a tuple",
+        )
+
+    def test_calculation_step_row_ids_exceeds_max_exact(self) -> None:
+        row_ids = tuple(f"r{i}" for i in range(257))
+        self._refuse(
+            lambda: CalculationStep(
+                op="sum",
+                label="x",
+                amount=Decimal("1.00"),
+                currency="CAD",
+                row_ids=row_ids,
+            ),
+            "calculation.step.row_ids exceeds max 256",
+        )
+
+    def test_calculation_trace_steps_must_be_tuple_exact(self) -> None:
+        step = CalculationStep(op="note", label=render_note_step_label(1))
+        self._refuse(
+            lambda: CalculationTrace(
+                expression="x",
+                result_amount=None,
+                result_currency="EUR",
+                steps=[step],  # type: ignore[arg-type]
+            ),
+            "calculation.steps must be a tuple",
+        )
+
+    def test_monthly_title_mixed_year_month_exact(self) -> None:
+        finding = self._november()
+        november = finding.evidence[0]
+        october = dataclasses.replace(
+            november, row_id="oct-1", date="2026-10-03"
+        )
+        self._refuse(
+            lambda: render_finding_title(
+                TITLE_TEMPLATE_MONTHLY_OBSERVED, (november, october)
+            ),
+            "monthly templates require one shared evidence year-month",
+        )
+
+    def test_november_total_currency_must_be_eur_exact(self) -> None:
+        charges = _november_charges()
+        usd = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, currency="USD"),
+        )
+        self._refuse(
+            lambda: build_november_total_finding(usd, source_relpath=SOURCE),
+            "november total currency must be EUR",
+        )
+
+    # --- P3-2 wrong-typed public args --------------------------------------
+
+    def test_compute_finding_id_wrong_type_exact(self) -> None:
+        for bad in ("bad", None, 1, {}):
+            with self.subTest(bad=type(bad).__name__):
+                self._refuse(
+                    lambda b=bad: compute_finding_id(b),  # type: ignore[arg-type]
+                    "compute_finding_id requires a Finding",
+                    "bad",
+                    "NoneType",
+                    "schema_version",
+                    "'str'",
+                    "'NoneType'",
+                    "AttributeError",
+                )
+
+    def test_build_uncertain_wrong_rows_type_exact(self) -> None:
+        self._refuse(
+            lambda: build_uncertain_merchant_match_finding(
+                "bad",  # type: ignore[arg-type]
+                source_relpath=SOURCE,
+                candidate_alias="x",
+            ),
+            "uncertain match rows must be a sequence of ChargeRow values",
+            "bad",
+            "row_id",
+            "AttributeError",
+        )
+
+    def test_public_finding_helpers_wrong_type_exact(self) -> None:
+        cases = (
+            (
+                lambda: allowed_finding_summaries("bad"),  # type: ignore[arg-type]
+                "allowed_finding_summaries requires a Finding",
+            ),
+            (
+                lambda: allowed_finding_titles("bad"),  # type: ignore[arg-type]
+                "allowed_finding_titles requires a Finding",
+            ),
+            (
+                lambda: allowed_finding_expression("bad"),  # type: ignore[arg-type]
+                "allowed_finding_expression requires a Finding",
+            ),
+            (
+                lambda: serialize_finding("bad"),  # type: ignore[arg-type]
+                "serialize_finding requires a Finding",
+            ),
+            (
+                lambda: finding_to_json("bad"),  # type: ignore[arg-type]
+                "serialize_finding requires a Finding",
+            ),
+            (
+                lambda: claim_text_skeleton(None),  # type: ignore[arg-type]
+                "claim text must be a string",
+            ),
+            (
+                lambda: build_november_total_finding("bad"),  # type: ignore[arg-type]
+                "charges must be a ChargesAnalysis",
+            ),
+            (
+                lambda: finding_from_dict("bad"),  # type: ignore[arg-type]
+                "finding must be an object",
+            ),
+        )
+        for fn, exact in cases:
+            with self.subTest(exact=exact):
+                self._refuse(fn, exact, "bad", "NoneType", "AttributeError")
+
+    def test_allowed_step_labels_wrong_types_exact(self) -> None:
+        finding = self._november()
+        step = finding.calculation.steps[0]
+        self._refuse(
+            lambda: allowed_step_labels_for_step("bad", step),  # type: ignore[arg-type]
+            "allowed_step_labels_for_step requires a Finding",
+            "bad",
+        )
+        self._refuse(
+            lambda: allowed_step_labels_for_step(finding, "bad"),  # type: ignore[arg-type]
+            "step must be a CalculationStep",
+            "bad",
+        )
+
+    def test_evidence_index_and_bind_wrong_types_exact(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: evidence_index_from_charge_rows(
+                ["bad"], source_relpath=SOURCE  # type: ignore[list-item]
+            ),
+            "evidence rows must be ChargeRow values",
+            "bad",
+        )
+        self._refuse(
+            lambda: assert_evidence_bound(finding, "bad"),  # type: ignore[arg-type]
+            "evidence index is required",
+            "bad",
+        )
+
+    # --- CalculationStep / Trace constructors ------------------------------
+
+    def test_calculation_step_duplicate_row_ids_exact(self) -> None:
+        self._refuse(
+            lambda: CalculationStep(
+                op="sum",
+                label="x",
+                amount=Decimal("1.00"),
+                currency="CAD",
+                row_ids=("a", "a"),
+            ),
+            "calculation.step.row_ids must not contain duplicates",
+        )
+
+    def test_calculation_trace_steps_exceeds_max_exact(self) -> None:
+        step = CalculationStep(op="note", label=render_note_step_label(1))
+        steps = (step,) * 257
+        self._refuse(
+            lambda: CalculationTrace(
+                expression="x",
+                result_amount=None,
+                result_currency="EUR",
+                steps=steps,
+            ),
+            "calculation.steps exceeds max 256",
+        )
+
+    def test_calculation_trace_step_type_exact(self) -> None:
+        self._refuse(
+            lambda: CalculationTrace(
+                expression="x",
+                result_amount=None,
+                result_currency="EUR",
+                steps=("bad",),  # type: ignore[arg-type]
+            ),
+            "calculation.steps[0] must be a CalculationStep instance",
+            "bad",
+        )
+
+    # --- EvidenceCitation / money / dates ----------------------------------
+
+    def test_evidence_citation_guards_exact(self) -> None:
+        base = dict(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Cafe Alba",
+            date="2026-11-03",
+            source_relpath=SOURCE,
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "amount": Decimal("-1.00")}),
+            "evidence.amount must not be negative",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "amount": Decimal("1.001")}),
+            "evidence.amount must be a multiple of 0.01 (no sub-cent)",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "amount": Decimal("-0")}),
+            "evidence.amount must not be signed zero",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "currency": "ZZZ"}),
+            "unknown evidence.currency code",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "currency": "eu"}),
+            "evidence.currency must be an ISO 4217 alphabetic code "
+            "(three A-Z letters)",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "date": "2024-13-40"}),
+            "evidence.date is not a real calendar date",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "date": "11-03-2026"}),
+            "evidence.date must be a real calendar YYYY-MM-DD date",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "row_id": "x" * 129}),
+            "evidence.row_id exceeds max length 128 characters",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "row_id": "a\nb"}),
+            "evidence.row_id contains a control character",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "merchant_alias": ""}),
+            "evidence.merchant_alias must be a non-empty string",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "source_relpath": ""}),
+            "source_relpath must be a non-empty string",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "source_relpath": "a\x00b"}),
+            "source_relpath must not contain NUL bytes",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "source_relpath": "x" * 16385}),
+            "source_relpath exceeds max length 16384 characters",
+        )
+
+    # --- Template renderers ------------------------------------------------
+
+    def test_summary_renderer_guards_exact(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        self._refuse(
+            lambda: render_finding_summary("nope", (cite,)),
+            "unknown summary template kind",
+        )
+        self._refuse(
+            lambda: render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,), certainty="nope"
+            ),
+            "summary template unknown certainty",
+        )
+        self._refuse(
+            lambda: render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, None),  # type: ignore[arg-type]
+            "summary templates require a citation sequence",
+        )
+        self._refuse(
+            lambda: render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, ()),
+            "summary templates require cited evidence",
+        )
+        over = tuple(
+            dataclasses.replace(cite, row_id=str(i), amount=Decimal("1.00"))
+            for i in range(257)
+        )
+        self._refuse(
+            lambda: render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, over),
+            "summary templates evidence exceeds max 256",
+        )
+        self._refuse(
+            lambda: render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY, (cite, "bad")  # type: ignore[list-item]
+            ),
+            "template evidence entries must be EvidenceCitation",
+            "bad",
+        )
+        self._refuse(
+            lambda: render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY,
+                (cite,),
+                certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+            ),
+            "uncertain certainty cannot use amount-bearing summary templates",
+        )
+        mixed = (
+            cite,
+            dataclasses.replace(
+                finding.evidence[1], currency="USD", row_id="usd-1"
+            ),
+        )
+        self._refuse(
+            lambda: render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, mixed),
+            "claim templates require a single evidence currency",
+        )
+
+    def test_title_renderer_guards_exact(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        self._refuse(
+            lambda: render_finding_title("nope", (cite,)),
+            "unknown title template kind",
+        )
+        self._refuse(
+            lambda: render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, None),  # type: ignore[arg-type]
+            "title templates require a citation sequence",
+        )
+        self._refuse(
+            lambda: render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, ()),
+            "title templates require cited evidence",
+        )
+
+    def test_expression_and_step_label_guards_exact(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        self._refuse(
+            lambda: render_finding_expression(
+                finding.evidence, amount=Decimal("40.00")
+            ),
+            "expression total must equal the sum of cited evidence amounts",
+        )
+        self._refuse(
+            lambda: render_finding_expression(None, amount=Decimal("1.00")),  # type: ignore[arg-type]
+            "expression templates require a citation sequence",
+        )
+        self._refuse(
+            lambda: render_addend_step_label("bad", row_number=1),  # type: ignore[arg-type]
+            "addend step label requires a citation",
+            "bad",
+        )
+        self._refuse(
+            lambda: render_sum_step_label(
+                finding.evidence, certainty="nope"
+            ),
+            "sum step label unknown certainty",
+        )
+        self._refuse(
+            lambda: render_note_step_label(0),
+            "note step row number must be a positive int",
+        )
+        self._refuse(
+            lambda: render_note_step_label(257),
+            "note step row number must be a positive int",
+        )
+        self._refuse(
+            lambda: render_addend_step_label(cite, row_number=True),  # type: ignore[arg-type]
+            "evidence row number must be a positive int",
+        )
+
+    # --- make_finding / validation ----------------------------------------
+
+    def test_make_finding_structural_guards_exact(self) -> None:
+        finding = self._november()
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        self._refuse(
+            lambda: make_finding(**{**fields, "kind": "nope"}),
+            "make_finding unknown finding kind",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "certainty": "nope"}),
+            "make_finding unknown certainty",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "evidence": "bad"}),  # type: ignore[arg-type]
+            "evidence must be a sequence of citations",
+            "bad",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "evidence": ()}),
+            "evidence must cite at least one row",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "evidence": ("bad",)}),  # type: ignore[arg-type]
+            "make_finding evidence entries must be EvidenceCitation",
+            "bad",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "calculation": "bad"}),  # type: ignore[arg-type]
+            "make_finding requires a CalculationTrace",
+            "bad",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "labels": "bad"}),  # type: ignore[arg-type]
+            "labels must be a sequence of strings",
+            "bad",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "schema_version": "2"}),  # type: ignore[arg-type]
+            "schema_version must be an int",
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "schema_version": 1}),
+            "unsupported finding schema_version",
+        )
+        bad_id = "finding-" + ("a" * 64)
+        self._refuse(
+            lambda: make_finding(**{**fields, "finding_id": bad_id}),
+            "provided finding_id does not match typed content digest",
+            bad_id,
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "finding_id": "not-a-digest"}),
+            "finding_id must be a system-generated finding digest id",
+            "not-a-digest",
+        )
+
+    def test_make_finding_size_limits_exact(self) -> None:
+        finding = self._november()
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        cite = finding.evidence[0]
+        over_ev = tuple(
+            dataclasses.replace(cite, row_id=str(i), amount=Decimal("1.00"))
+            for i in range(257)
+        )
+        self._refuse(
+            lambda: make_finding(**{**fields, "evidence": over_ev}),
+            "make_finding evidence exceeds max 256",
+        )
+        over_steps = (finding.calculation.steps[0],) * 257
+        # CalculationTrace itself refuses first (constructor public API).
+        self._refuse(
+            lambda: dataclasses.replace(
+                finding.calculation, steps=over_steps
+            ),
+            "calculation.steps exceeds max 256",
+        )
+        over_labels = tuple(f"l{i}" for i in range(33))
+        self._refuse(
+            lambda: make_finding(**{**fields, "labels": over_labels}),
+            "make_finding labels exceeds max 32",
+        )
+
+    def test_arithmetic_and_policy_guards_exact(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_currency="USD"
+                ),
+            ),
+            "calculation.result_currency must match finding.currency",
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_amount=Decimal("40.00")
+                ),
+            ),
+            "finding.amount must equal calculation.result_amount",
+        )
+        steps = finding.calculation.steps
+        swapped = (
+            dataclasses.replace(steps[0], amount=steps[1].amount),
+            dataclasses.replace(steps[1], amount=steps[0].amount),
+            *steps[2:],
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=swapped
+                ),
+            ),
+            "calculation addend amount must equal cited evidence amount",
+        )
+        # Two addends cite the same evidence row while a third addend covers
+        # another row so the unknown-row_id and 1:1 multiset checks are not
+        # the first refusal — duplicate reuse is.
+        a, b = finding.evidence[0], finding.evidence[1]
+        dup_addends = (
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(a, row_number=1),
+                amount=a.amount,
+                currency="EUR",
+                row_ids=(a.row_id,),
+            ),
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(a, row_number=1),
+                amount=a.amount,
+                currency="EUR",
+                row_ids=(a.row_id,),
+            ),
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(b, row_number=2),
+                amount=b.amount,
+                currency="EUR",
+                row_ids=(b.row_id,),
+            ),
+            CalculationStep(
+                op="sum",
+                label=render_sum_step_label((a, b)),
+                amount=a.amount + b.amount,
+                currency="EUR",
+                row_ids=(a.row_id, b.row_id),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, (a, b)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a, b)
+                ),
+                currency="EUR",
+                amount=a.amount + b.amount,
+                evidence=(a, b),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (a, b), amount=a.amount + b.amount
+                    ),
+                    result_amount=a.amount + b.amount,
+                    result_currency="EUR",
+                    steps=dup_addends,
+                ),
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "calculation addends reuse a row_id more than once",
+        )
+
+    def test_template_allowlist_guards_exact(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: self._mk(finding, title="Not an allowed title"),
+            "title is not an allowed finding template",
+        )
+        self._refuse(
+            lambda: self._mk(finding, summary="Not an allowed summary"),
+            "summary is not an allowed finding template",
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, expression="1+1"
+                ),
+            ),
+            "calculation.expression is not an allowed finding template",
+        )
+        bad_steps = (
+            dataclasses.replace(finding.calculation.steps[0], label="nope"),
+        ) + finding.calculation.steps[1:]
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=bad_steps
+                ),
+            ),
+            "calculation.steps[0].label is not an allowed finding template",
+        )
+
+    def test_monthly_total_shared_year_month_exact(self) -> None:
+        finding = self._november()
+        mixed = (
+            finding.evidence[0],
+            dataclasses.replace(
+                finding.evidence[1], date="2026-10-05", row_id="oct-row"
+            ),
+            finding.evidence[2],
+        )
+        # Rebuild calc for mixed evidence would fail many ways; use replace
+        # through make_finding with adjusted steps from builder is hard.
+        # Hit the monthly_total guard by patching evidence after constructing
+        # via object.__setattr__ path is not public. Use make_finding with
+        # observed_total title (non-monthly title) but monthly_total kind —
+        # month check still runs on kind.
+        cite_a = finding.evidence[0]
+        cite_b = dataclasses.replace(
+            finding.evidence[1], date="2026-10-05", row_id="oct-row"
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(
+                (cite_a, cite_b), amount=Decimal("30.00")
+            ),
+            result_amount=Decimal("30.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="addend",
+                    label=render_addend_step_label(cite_a, row_number=1),
+                    amount=cite_a.amount,
+                    currency="EUR",
+                    row_ids=(cite_a.row_id,),
+                ),
+                CalculationStep(
+                    op="addend",
+                    label=render_addend_step_label(cite_b, row_number=2),
+                    amount=cite_b.amount,
+                    currency="EUR",
+                    row_ids=(cite_b.row_id,),
+                ),
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label((cite_a, cite_b)),
+                    amount=Decimal("30.00"),
+                    currency="EUR",
+                    row_ids=(cite_a.row_id, cite_b.row_id),
+                ),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, (cite_a, cite_b)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (cite_a, cite_b)
+                ),
+                currency="EUR",
+                amount=Decimal("30.00"),
+                evidence=(cite_a, cite_b),
+                calculation=calc,
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "monthly_total evidence must share one calendar year-month",
+        )
+
+    # --- bind / deserialize / builders -------------------------------------
+
+    def test_assert_evidence_bound_mismatch_guards_exact(self) -> None:
+        finding = self._november()
+        index = evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+        self._refuse(
+            lambda: assert_evidence_bound(finding, {}),
+            "finding cites unknown evidence row_id",
+        )
+        bad_amount = dict(index)
+        bad_amount["charge-1"] = dataclasses.replace(
+            bad_amount["charge-1"], amount=Decimal("1.00")
+        )
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad_amount),
+            "evidence amount mismatch",
+            "1.00",
+            "12.00",
+            "charge-1",
+        )
+        bad_ccy = dict(index)
+        bad_ccy["charge-1"] = dataclasses.replace(
+            bad_ccy["charge-1"], currency="USD"
+        )
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad_ccy),
+            "evidence currency mismatch",
+        )
+        bad_alias = dict(index)
+        bad_alias["charge-1"] = dataclasses.replace(
+            bad_alias["charge-1"], merchant_alias="Other"
+        )
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad_alias),
+            "evidence merchant mismatch",
+            "Other",
+        )
+        bad_date = dict(index)
+        bad_date["charge-1"] = dataclasses.replace(
+            bad_date["charge-1"], date="2026-11-04"
+        )
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad_date),
+            "evidence date mismatch",
+            "2026-11-04",
+        )
+        bad_path = dict(index)
+        bad_path["charge-1"] = dataclasses.replace(
+            bad_path["charge-1"],
+            source_relpath="docs/onlywhen/fixtures/statements/other.csv",
+        )
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad_path),
+            "evidence source_relpath mismatch",
+            "other.csv",
+        )
+
+    def test_finding_from_dict_structural_guards_exact(self) -> None:
+        finding = self._november()
+        obj = serialize_finding(finding)
+        self._refuse(
+            lambda: finding_from_dict({**obj, "schema_kind": "other"}),
+            "schema_kind must be onlywhen.finding",
+        )
+        self._refuse(
+            lambda: finding_from_dict({**obj, "extra": 1}),
+            "finding contains unknown field(s)",
+        )
+        self._refuse(
+            lambda: finding_from_dict({**obj, "evidence": "bad"}),
+            "evidence must be an array",
+            "bad",
+        )
+        self._refuse(
+            lambda: finding_from_dict({**obj, "calculation": "bad"}),
+            "calculation must be an object",
+            "bad",
+        )
+        bad_calc = dict(obj["calculation"], steps="bad")
+        self._refuse(
+            lambda: finding_from_dict({**obj, "calculation": bad_calc}),
+            "calculation.steps must be an array",
+            "bad",
+        )
+        self._refuse(
+            lambda: finding_from_dict({**obj, "labels": "bad"}),
+            "labels must be an array",
+            "bad",
+        )
+        # Over-max collections are refused by bounds with path-labeled messages.
+        cite = obj["evidence"][0]
+        over = [{**cite, "row_id": str(i), "amount": "1.00"} for i in range(257)]
+        self._refuse(
+            lambda: finding_from_dict({**obj, "evidence": over}),
+            "finding.evidence exceeds max 256",
+        )
+        over_steps = [obj["calculation"]["steps"][0]] * 257
+        self._refuse(
+            lambda: finding_from_dict(
+                {**obj, "calculation": {**obj["calculation"], "steps": over_steps}}
+            ),
+            "finding.calculation.steps exceeds max 256",
+        )
+        over_ids = [f"r{i}" for i in range(257)]
+        # Put the oversized row_ids on the first step so the bounds path is stable.
+        steps = list(obj["calculation"]["steps"])
+        steps[0] = {**steps[0], "row_ids": over_ids}
+        self._refuse(
+            lambda: finding_from_dict(
+                {
+                    **obj,
+                    "calculation": {**obj["calculation"], "steps": steps},
+                }
+            ),
+            "finding.calculation.steps[0].row_ids exceeds max 256",
+        )
+        self._refuse(
+            lambda: finding_from_dict(
+                {**obj, "labels": [f"l{i}" for i in range(33)]}
+            ),
+            "finding.labels exceeds max 32",
+        )
+        self._refuse(
+            lambda: finding_from_dict(
+                {**obj, "evidence": ["bad"]}
+            ),
+            "evidence entry must be an object",
+            "bad",
+        )
+        self._refuse(
+            lambda: finding_from_dict(
+                {
+                    **obj,
+                    "calculation": {
+                        **obj["calculation"],
+                        "steps": ["bad"],
+                    },
+                }
+            ),
+            "calculation.step must be an object",
+            "bad",
+        )
+        bad_step = {
+            **obj["calculation"]["steps"][0],
+            "row_ids": "bad",
+        }
+        self._refuse(
+            lambda: finding_from_dict(
+                {
+                    **obj,
+                    "calculation": {
+                        **obj["calculation"],
+                        "steps": [bad_step],
+                    },
+                }
+            ),
+            "calculation.step.row_ids must be an array",
+            "bad",
+        )
+
+    def test_november_builder_guards_exact(self) -> None:
+        charges = _november_charges()
+        warned = dataclasses.replace(charges, warnings=("w",))
+        self._refuse(
+            lambda: build_november_total_finding(warned, source_relpath=SOURCE),
+            "cannot build observed november total finding when CSV parse "
+            "warnings or dropped rows are present",
+        )
+        unconfident = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, confident=False),
+        )
+        self._refuse(
+            lambda: build_november_total_finding(
+                unconfident, source_relpath=SOURCE
+            ),
+            "cannot build november total finding without a confident total",
+        )
+        short = dataclasses.replace(charges, rows=charges.rows[:2])
+        self._refuse(
+            lambda: build_november_total_finding(short, source_relpath=SOURCE),
+            "november total finding requires at least three charge rows",
+        )
+        wrong_amt = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, amount=Decimal("40.00")),
+        )
+        self._refuse(
+            lambda: build_november_total_finding(
+                wrong_amt, source_relpath=SOURCE
+            ),
+            "november total does not match the handoff finding amount",
+        )
+        wrong_rows = dataclasses.replace(
+            charges,
+            rows=(
+                dataclasses.replace(charges.rows[0], amount=Decimal("10.00")),
+            )
+            + charges.rows[1:],
+        )
+        self._refuse(
+            lambda: build_november_total_finding(
+                wrong_rows, source_relpath=SOURCE
+            ),
+            "november row amounts must be 12.00, 18.00, 9.00 for the "
+            "handoff finding",
+        )
+        october_rows = tuple(
+            dataclasses.replace(row, date=row.date.replace("2026-11", "2026-10"))
+            for row in charges.rows[:3]
+        )
+        october = dataclasses.replace(
+            charges, rows=october_rows + charges.rows[3:]
+        )
+        self._refuse(
+            lambda: build_november_total_finding(october, source_relpath=SOURCE),
+            "november finding cited row date must be in the handoff month",
+        )
+        usd_row = dataclasses.replace(
+            charges,
+            rows=(
+                dataclasses.replace(charges.rows[0], currency="USD"),
+            )
+            + charges.rows[1:],
+        )
+        self._refuse(
+            lambda: build_november_total_finding(usd_row, source_relpath=SOURCE),
+            "november finding cited row currency must be EUR",
+        )
+
+    def test_uncertain_builder_guards_exact(self) -> None:
+        charges = _november_charges()
+        self._refuse(
+            lambda: build_uncertain_merchant_match_finding(
+                (),
+                source_relpath=SOURCE,
+                candidate_alias="x",
+            ),
+            "uncertain match requires cited rows",
+        )
+        self._refuse(
+            lambda: build_uncertain_merchant_match_finding(
+                (charges.rows[0],),
+                source_relpath=SOURCE,
+                candidate_alias="Different Alias",
+            ),
+            "uncertain match candidate_alias must equal the first cited "
+            "merchant_alias",
+        )
+        mixed = (
+            charges.rows[0],
+            dataclasses.replace(charges.rows[1], currency="USD"),
+        )
+        self._refuse(
+            lambda: build_uncertain_merchant_match_finding(
+                mixed,
+                source_relpath=SOURCE,
+                candidate_alias=charges.rows[0].merchant_alias,
+            ),
+            "uncertain merchant match refuses mixed-currency aggregation",
+        )
+        self._refuse(
+            lambda: build_uncertain_merchant_match_finding(
+                ("bad",),  # type: ignore[list-item]
+                source_relpath=SOURCE,
+                candidate_alias="x",
+            ),
+            "uncertain match rows must be ChargeRow values",
+            "bad",
+        )
+
+    def test_workspace_loaders_sanitized_exact(self) -> None:
+        self._refuse(
+            lambda: november_finding_from_workspace(123),  # type: ignore[arg-type]
+            "failed to load november charges CSV",
+            "123",
+        )
+        self._refuse(
+            lambda: findings_from_fixture_pack(123),  # type: ignore[arg-type]
+            "failed to analyze fixture pack",
+            "123",
+        )
+
+    def test_policy_kind_certainty_label_disagreement_exact(self) -> None:
+        finding = self._november()
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        self._refuse(
+            lambda: make_finding(
+                **{**fields, "labels": (LABEL_ESTIMATE,)}
+            ),
+            "kind, certainty, and labels disagree with the finding policy",
+        )
+        # Uncertain kind with observed certainty — make_finding kind/certainty
+        # are known, policy catches mismatch.
+        cite = finding.evidence[0]
+        calc = CalculationTrace(
+            expression=render_finding_expression((cite,), amount=cite.amount),
+            result_amount=cite.amount,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="note",
+                    label=STEP_LABEL_UNCERTAIN_MERCHANT_MATCH,
+                    amount=None,
+                    currency=None,
+                    row_ids=(cite.row_id,),
+                ),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_UNCERTAIN_MATCH, (cite,)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH,
+                    (cite,),
+                    certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                ),
+                currency="EUR",
+                amount=cite.amount,
+                evidence=(cite,),
+                calculation=calc,
+                labels=(LABEL_UNCERTAIN_MERCHANT_MATCH,),
+            ),
+            "uncertain_merchant_match findings require matching certainty",
+        )
+
+    def test_duplicate_evidence_citation_row_id_exact(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (a,)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a,)
+                ),
+                currency="EUR",
+                amount=a.amount,
+                evidence=(a, a),
+                calculation=finding.calculation,
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "duplicate evidence citation row_id",
+        )
+
+    def test_step_currency_mismatch_exact(self) -> None:
+        finding = self._november()
+        steps = finding.calculation.steps
+        bad_steps = (dataclasses.replace(steps[0], currency="USD"),) + steps[1:]
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=bad_steps
+                ),
+            ),
+            "calculation.steps[0].currency must match finding.currency",
+        )
+
+    def test_money_and_string_primitive_guards_exact(self) -> None:
+        base = dict(
+            row_id="charge-1",
+            amount=Decimal("12.00"),
+            currency="EUR",
+            merchant_alias="Cafe Alba",
+            date="2026-11-03",
+            source_relpath=SOURCE,
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "amount": 12.0}),  # type: ignore[arg-type]
+            "evidence.amount must be a Decimal",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(
+                **{**base, "amount": Decimal("Infinity")}
+            ),
+            "evidence.amount must be a finite decimal",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(
+                **{**base, "amount": Decimal("1e999999")}
+            ),
+            "amount cannot be quantized",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(**{**base, "merchant_alias": None}),  # type: ignore[arg-type]
+            "evidence.merchant_alias must be a string",
+        )
+        finding = self._november()
+        obj = serialize_finding(finding)
+        self._refuse(
+            lambda: finding_from_dict({**obj, "title": ""}),
+            "title must be a non-empty string",
+        )
+        self._refuse(
+            lambda: finding_from_dict({**obj, "title": "a\x00b"}),
+            "title must not contain NUL bytes",
+            "\x00",
+        )
+        self._refuse(
+            lambda: finding_from_dict({**obj, "title": 1}),
+            "title must be a string",
+        )
+        self._refuse(
+            lambda: finding_from_dict({**obj, "x" * 20000: "y"}),
+            "finding.key exceeds max length 16384 characters",
+        )
+
+    def test_finding_constructor_tuple_guards_exact(self) -> None:
+        finding = self._november()
+        # Public Finding(...) constructor re-enters _validate_finding.
+        self._refuse(
+            lambda: Finding(
+                schema_version=finding.schema_version,
+                finding_id=finding.finding_id,
+                kind=finding.kind,
+                certainty=finding.certainty,
+                title=finding.title,
+                summary=finding.summary,
+                currency=finding.currency,
+                amount=finding.amount,
+                evidence=list(finding.evidence),  # type: ignore[arg-type]
+                calculation=finding.calculation,
+                labels=finding.labels,
+            ),
+            "evidence must be a tuple of citations",
+        )
+        self._refuse(
+            lambda: Finding(
+                schema_version=finding.schema_version,
+                finding_id=finding.finding_id,
+                kind=finding.kind,
+                certainty=finding.certainty,
+                title=finding.title,
+                summary=finding.summary,
+                currency=finding.currency,
+                amount=finding.amount,
+                evidence=finding.evidence,
+                calculation=finding.calculation,
+                labels=list(finding.labels),  # type: ignore[arg-type]
+            ),
+            "labels must be a tuple of strings",
+        )
+
+    def test_bind_and_index_extra_guards_exact(self) -> None:
+        finding = self._november()
+        index = evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+        bad = dict(index)
+        bad["charge-1"] = 123  # type: ignore[assignment]
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad),
+            "evidence index entry has unsupported type",
+            "123",
+        )
+        charges = _november_charges()
+        self._refuse(
+            lambda: evidence_index_from_charge_rows(
+                (charges.rows[0], charges.rows[0]), source_relpath=SOURCE
+            ),
+            "duplicate evidence row_id",
+        )
+        # Bind ChargeRow values instead of citations.
+        from runspecimen.onlywhen_csv import ChargeRow as _ChargeRow
+
+        row_index = {r.row_id: r for r in charges.rows[:3]}
+        self._refuse(
+            lambda: assert_evidence_bound(finding, row_index),  # type: ignore[arg-type]
+            "evidence index values must be EvidenceCitation to bind "
+            "source_relpath",
+        )
+        del _ChargeRow
+
+    def test_november_invalid_calendar_date_exact(self) -> None:
+        charges = _november_charges()
+        bad = dataclasses.replace(
+            charges,
+            rows=(
+                dataclasses.replace(charges.rows[0], date="2026-11-31"),
+            )
+            + charges.rows[1:],
+        )
+        self._refuse(
+            lambda: build_november_total_finding(bad, source_relpath=SOURCE),
+            "november finding cited row date must be a real calendar "
+            "YYYY-MM-DD",
+        )
+
+    def test_addend_structural_arithmetic_guards_exact(self) -> None:
+        finding = self._november()
+        a, b, c = finding.evidence
+        # Addend with empty row_ids is constructible; make_finding refuses.
+        empty_addend = CalculationStep(
+            op="addend",
+            label=render_addend_step_label(a, row_number=1),
+            amount=a.amount,
+            currency="EUR",
+            row_ids=(),
+        )
+        steps = (
+            empty_addend,
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(b, row_number=2),
+                amount=b.amount,
+                currency="EUR",
+                row_ids=(b.row_id,),
+            ),
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(c, row_number=3),
+                amount=c.amount,
+                currency="EUR",
+                row_ids=(c.row_id,),
+            ),
+            finding.calculation.steps[-1],
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+            ),
+            "each calculation addend step must cite exactly one row_id",
+        )
+        # Addend missing amount.
+        no_amt = CalculationStep(
+            op="addend",
+            label=render_addend_step_label(a, row_number=1),
+            amount=None,
+            currency="EUR",
+            row_ids=(a.row_id,),
+        )
+        steps2 = (no_amt,) + finding.calculation.steps[1:]
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps2
+                ),
+            ),
+            "each calculation addend step must carry an amount",
+        )
+        # 1:1 multiset mismatch: omit one evidence row from addends.
+        partial = (
+            finding.calculation.steps[0],
+            finding.calculation.steps[1],
+            finding.calculation.steps[-1],
+        )
+        # Adjust sum amount to match only two addends so earlier checks pass.
+        two_sum = a.amount + b.amount
+        partial_calc = CalculationTrace(
+            expression=render_finding_expression((a, b), amount=two_sum),
+            result_amount=two_sum,
+            result_currency="EUR",
+            steps=(
+                finding.calculation.steps[0],
+                finding.calculation.steps[1],
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label((a, b)),
+                    amount=two_sum,
+                    currency="EUR",
+                    row_ids=(a.row_id, b.row_id),
+                ),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, (a, b, c)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a, b, c)
+                ),
+                currency="EUR",
+                amount=a.amount + b.amount + c.amount,
+                evidence=(a, b, c),
+                calculation=partial_calc,
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "calculation addend row_ids must be a 1:1 multiset match "
+            "with evidence citations",
+        )
+
+    def test_note_and_amountless_arithmetic_guards_exact(self) -> None:
+        cite, _ = _solo_cite_and_calc()
+        # Note-only finding with amount but multiple evidence rows.
+        a = cite
+        b = dataclasses.replace(cite, row_id="charge-2", amount=Decimal("18.00"))
+        note_calc = CalculationTrace(
+            expression=render_finding_expression(
+                (a, b), amount=Decimal("30.00")
+            ),
+            result_amount=Decimal("30.00"),
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="note",
+                    label=render_note_step_label(1),
+                    amount=Decimal("30.00"),
+                    currency=None,
+                    row_ids=(),
+                ),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (a, b)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a, b)
+                ),
+                currency="EUR",
+                amount=Decimal("30.00"),
+                evidence=(a, b),
+                calculation=note_calc,
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "note-only findings with an amount must cite exactly one "
+            "evidence row",
+        )
+        # finding.amount with missing result_amount.
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (a,)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a,)
+                ),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(a,),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (a,), amount=Decimal("12.00")
+                    ),
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=None,
+                            currency=None,
+                            row_ids=(a.row_id,),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "finding.amount requires calculation.result_amount",
+        )
+        # Note amount not in allowed set.
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (a,)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a,)
+                ),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(a,),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (a,), amount=Decimal("12.00")
+                    ),
+                    result_amount=Decimal("12.00"),
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("99.00"),
+                            currency=None,
+                            row_ids=(),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "calculation.steps[0] note amount must be None or equal "
+            "finding.amount, result_amount, or a cited evidence amount",
+        )
+
+    def test_allowed_step_labels_addend_guards_exact(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        empty = CalculationStep(
+            op="addend",
+            label=render_addend_step_label(a, row_number=1),
+            amount=a.amount,
+            currency="EUR",
+            row_ids=(),
+        )
+        self._refuse(
+            lambda: allowed_step_labels_for_step(finding, empty),
+            "addend step label discovery requires exactly one cited row_id",
+        )
+        unknown = CalculationStep(
+            op="addend",
+            label=render_addend_step_label(a, row_number=1),
+            amount=a.amount,
+            currency="EUR",
+            row_ids=("missing-row",),
+        )
+        self._refuse(
+            lambda: allowed_step_labels_for_step(finding, unknown),
+            "addend step label discovery cites an unknown evidence row",
+        )
+
+    def test_policy_uncertain_certainty_kind_mismatch_exact(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        calc = CalculationTrace(
+            expression=render_finding_expression((cite,), amount=cite.amount),
+            result_amount=cite.amount,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label((cite,)),
+                    amount=cite.amount,
+                    currency="EUR",
+                    row_ids=(cite.row_id,),
+                ),
+            ),
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH,
+                    (cite,),
+                    certainty=CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                ),
+                currency="EUR",
+                amount=cite.amount,
+                evidence=(cite,),
+                calculation=calc,
+                labels=(LABEL_UNCERTAIN_MERCHANT_MATCH,),
+            ),
+            "uncertain_merchant_match certainty requires matching kind",
+        )
+
+    def test_evidence_currency_and_sum_target_guards_exact(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        usd = dataclasses.replace(
+            finding.evidence[1], currency="USD", row_id="usd-1"
+        )
+        # amount=None avoids amount-bearing summary templates that require one
+        # currency, so arithmetic can refuse the mixed evidence currency.
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, (a, usd)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE, (a, usd)
+                ),
+                currency="EUR",
+                amount=None,
+                evidence=(a, usd),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (a, usd), amount=None
+                    ),
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=None,
+                            currency=None,
+                            row_ids=(a.row_id, usd.row_id),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            ),
+            "evidence[1] currency must match finding.currency",
+        )
+        # finding.amount != cited sum.
+        wrong_total = Decimal("99.00")
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (a,)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a,)
+                ),
+                currency="EUR",
+                amount=wrong_total,
+                evidence=(a,),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (a,), amount=a.amount
+                    ),
+                    result_amount=wrong_total,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label((a,)),
+                            amount=wrong_total,
+                            currency="EUR",
+                            row_ids=(a.row_id,),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "finding.amount must equal the sum of cited evidence amounts",
+        )
+
+    def test_note_cited_row_sum_mismatch_exact(self) -> None:
+        a = self._november().evidence[0]
+        b = dataclasses.replace(
+            self._november().evidence[1], row_id="charge-2"
+        )
+        self._refuse(
+            lambda: make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, (a, b)),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (a, b)
+                ),
+                currency="EUR",
+                amount=Decimal("30.00"),
+                evidence=(a, b),
+                calculation=CalculationTrace(
+                    expression=render_finding_expression(
+                        (a, b), amount=Decimal("30.00")
+                    ),
+                    result_amount=Decimal("30.00"),
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="addend",
+                            label=render_addend_step_label(a, row_number=1),
+                            amount=a.amount,
+                            currency="EUR",
+                            row_ids=(a.row_id,),
+                        ),
+                        CalculationStep(
+                            op="addend",
+                            label=render_addend_step_label(b, row_number=2),
+                            amount=b.amount,
+                            currency="EUR",
+                            row_ids=(b.row_id,),
+                        ),
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("1.00"),
+                            currency=None,
+                            row_ids=(a.row_id, b.row_id),
+                        ),
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label((a, b)),
+                            amount=Decimal("30.00"),
+                            currency="EUR",
+                            row_ids=(a.row_id, b.row_id),
+                        ),
+                    ),
+                ),
+                labels=(LABEL_OBSERVATION,),
+            ),
+            "calculation.steps[2] note amount must equal the sum of its "
+            "cited row amounts",
+        )
+
+    def test_calculation_unknown_row_id_on_bind_exact(self) -> None:
+        finding = self._november()
+        index = evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+        ghost = dataclasses.replace(
+            finding.calculation.steps[0], row_ids=("ghost-row",)
+        )
+        # Bypass make_finding arithmetic by using assert on a replaced finding
+        # built through __new__ is too heavy; instead mutate via make_finding
+        # which should refuse before bind — use calc step citing ghost.
+        steps = (ghost,) + finding.calculation.steps[1:]
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            ),
+            "calculation.steps[0] cites a row_id not present in evidence",
         )
 
 
