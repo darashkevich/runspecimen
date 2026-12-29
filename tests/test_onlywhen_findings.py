@@ -746,6 +746,63 @@ class OnlyWhenCanonicalRoundTripTests(unittest.TestCase):
         self.assertEqual(restored.finding_id, rebuilt.finding_id)
         self.assertEqual(restored.amount, Decimal("39.00"))
 
+    def test_finding_constructor_currency_normalization_round_trips(self) -> None:
+        # make_finding normalizes currency before Finding.__new__; pin the same
+        # mutation on the public Finding(...) / __post_init__ path. Without it,
+        # currency="eur" + a digest of the eur payload serializes as "eur" and
+        # finding_from_dict refuses (digest of EUR content).
+        base = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        finding = Finding(
+            schema_version=base.schema_version,
+            finding_id=base.finding_id,
+            kind=base.kind,
+            certainty=base.certainty,
+            title=base.title,
+            summary=base.summary,
+            currency="eur",
+            amount=base.amount,
+            evidence=base.evidence,
+            calculation=base.calculation,
+            labels=base.labels,
+        )
+        self.assertEqual(finding.currency, "EUR")
+        self.assertEqual(finding.finding_id, base.finding_id)
+        obj = serialize_finding(finding)
+        self.assertEqual(obj["currency"], "EUR")
+        restored = finding_from_dict(obj)
+        self.assertEqual(restored.finding_id, finding.finding_id)
+        self.assertEqual(restored.currency, "EUR")
+
+    def test_finding_constructor_amount_normalization_round_trips(self) -> None:
+        # Same coverage gap as currency: make_finding quantizes amount before
+        # setattr; Finding.__post_init__ must too or Decimal("39") serializes
+        # as "39" and reload refuses the non-canonical digest.
+        base = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        finding = Finding(
+            schema_version=base.schema_version,
+            finding_id=base.finding_id,
+            kind=base.kind,
+            certainty=base.certainty,
+            title=base.title,
+            summary=base.summary,
+            currency=base.currency,
+            amount=Decimal("39"),
+            evidence=base.evidence,
+            calculation=base.calculation,
+            labels=base.labels,
+        )
+        self.assertEqual(finding.amount, Decimal("39.00"))
+        self.assertEqual(finding.finding_id, base.finding_id)
+        obj = serialize_finding(finding)
+        self.assertEqual(obj["amount"], "39.00")
+        restored = finding_from_dict(obj)
+        self.assertEqual(restored.finding_id, finding.finding_id)
+        self.assertEqual(restored.amount, Decimal("39.00"))
+
 
 class OnlyWhenTypedNestedObjectTests(unittest.TestCase):
     def test_non_calculation_step_refuses(self) -> None:
