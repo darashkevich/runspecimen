@@ -629,29 +629,106 @@ def _assert_string_length(value: Any, label: str) -> None:
         )
 
 
+# Closed field-name sets for deserialize bounds / unknown-field rejection.
+# Path labels in bounds errors may only use these fixed names (never raw keys).
+_FINDING_ALLOWED_KEYS = frozenset(
+    {
+        "schema_kind",
+        "schema_version",
+        "finding_id",
+        "kind",
+        "certainty",
+        "title",
+        "summary",
+        "currency",
+        "amount",
+        "evidence",
+        "calculation",
+        "labels",
+    }
+)
+_EVIDENCE_ALLOWED_KEYS = frozenset(
+    {
+        "row_id",
+        "amount",
+        "currency",
+        "merchant_alias",
+        "date",
+        "source_relpath",
+    }
+)
+_CALC_ALLOWED_KEYS = frozenset(
+    {
+        "expression",
+        "result_amount",
+        "result_currency",
+        "steps",
+    }
+)
+_STEP_ALLOWED_KEYS = frozenset(
+    {
+        "op",
+        "label",
+        "amount",
+        "currency",
+        "row_ids",
+    }
+)
+_BOUNDS_UNKNOWN_FIELD = "<unknown>"
+
+
 def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
 
-    def _walk(node: Any, *, label: str, list_limit: int) -> None:
+    def _walk(
+        node: Any,
+        *,
+        label: str,
+        list_limit: int,
+        allowed_keys: Optional[frozenset[str]],
+    ) -> None:
         if isinstance(node, str):
             _assert_string_length(node, label)
             return
         if isinstance(node, Mapping):
             for key, value in node.items():
-                key_label = f"{label}.{key}" if isinstance(key, str) else label
+                known = (
+                    isinstance(key, str)
+                    and allowed_keys is not None
+                    and key in allowed_keys
+                )
                 if isinstance(key, str):
+                    # Key-length diagnostics use a fixed ".key" suffix only.
                     _assert_string_length(key, f"{label}.key")
+                    child_label = (
+                        f"{label}.{key}"
+                        if known
+                        else f"{label}.{_BOUNDS_UNKNOWN_FIELD}"
+                    )
+                else:
+                    child_label = f"{label}.{_BOUNDS_UNKNOWN_FIELD}"
                 child_limit = list_limit
-                if key == "labels":
-                    child_limit = _MAX_LABELS
-                elif key == "evidence":
-                    child_limit = _MAX_EVIDENCE
-                elif key == "steps":
-                    child_limit = _MAX_STEPS
-                elif key == "row_ids":
-                    child_limit = _MAX_ROW_IDS_PER_STEP
-                _walk(value, label=key_label, list_limit=child_limit)
+                child_allowed: Optional[frozenset[str]] = None
+                if known:
+                    if key == "labels":
+                        child_limit = _MAX_LABELS
+                    elif key == "evidence":
+                        child_limit = _MAX_EVIDENCE
+                        child_allowed = _EVIDENCE_ALLOWED_KEYS
+                    elif key == "steps":
+                        child_limit = _MAX_STEPS
+                        child_allowed = _STEP_ALLOWED_KEYS
+                    elif key == "row_ids":
+                        child_limit = _MAX_ROW_IDS_PER_STEP
+                    elif key == "calculation":
+                        child_allowed = _CALC_ALLOWED_KEYS
+                _walk(
+                    value,
+                    label=child_label,
+                    list_limit=child_limit,
+                    allowed_keys=child_allowed,
+                )
             return
         if isinstance(node, list):
             if len(node) > list_limit:
@@ -661,13 +738,21 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                     item,
                     label=f"{label}[{index}]",
                     list_limit=_MAX_GENERIC_LIST,
+                    allowed_keys=allowed_keys,
                 )
             return
 
-    _walk(obj, label="finding", list_limit=_MAX_GENERIC_LIST)
+    _walk(
+        obj,
+        label="finding",
+        list_limit=_MAX_GENERIC_LIST,
+        allowed_keys=_FINDING_ALLOWED_KEYS,
+    )
 
 
-def _reject_unknown(obj: Mapping[str, Any], allowed: set[str], label: str) -> None:
+def _reject_unknown(
+    obj: Mapping[str, Any], allowed: frozenset[str], label: str
+) -> None:
     unknown = sorted(set(obj) - allowed)
     if unknown:
         raise OnlyWhenFindingError(f"{label} contains unknown field(s)")
@@ -1418,18 +1503,23 @@ def render_note_step_label(row_number: int) -> str:
     return f"Evidence row {row_number}"
 
 
-def allowed_step_labels_for_step(
-    finding: Finding, step: CalculationStep
-) -> frozenset[str]:
-    if not isinstance(finding, Finding):
-        raise OnlyWhenFindingError("finding must be a Finding")
-    if not isinstance(step, CalculationStep):
-        raise OnlyWhenFindingError("step must be a CalculationStep")
-    # Single O(rows) map — used for all step-label checks in shared validation.
+def _evidence_index_maps(
+    evidence: Sequence[EvidenceCitation],
+) -> tuple[dict[str, int], dict[str, EvidenceCitation]]:
+    """Build O(rows) lookup maps once for step-label template checks."""
     index_by_id = {
-        cite.row_id: index for index, cite in enumerate(finding.evidence, start=1)
+        cite.row_id: index for index, cite in enumerate(evidence, start=1)
     }
-    evidence_by_id = {cite.row_id: cite for cite in finding.evidence}
+    evidence_by_id = {cite.row_id: cite for cite in evidence}
+    return index_by_id, evidence_by_id
+
+
+def _allowed_step_labels_with_index(
+    finding: Finding,
+    step: CalculationStep,
+    index_by_id: Mapping[str, int],
+    evidence_by_id: Mapping[str, EvidenceCitation],
+) -> frozenset[str]:
     if step.op == _CALC_OP_ADDEND:
         if len(step.row_ids) != 1:
             raise OnlyWhenFindingError(
@@ -1481,31 +1571,30 @@ def allowed_step_labels_for_step(
     raise OnlyWhenFindingError("unknown calculation op")
 
 
+def allowed_step_labels_for_step(
+    finding: Finding, step: CalculationStep
+) -> frozenset[str]:
+    if not isinstance(finding, Finding):
+        raise OnlyWhenFindingError("finding must be a Finding")
+    if not isinstance(step, CalculationStep):
+        raise OnlyWhenFindingError("step must be a CalculationStep")
+    index_by_id, evidence_by_id = _evidence_index_maps(finding.evidence)
+    return _allowed_step_labels_with_index(
+        finding, step, index_by_id, evidence_by_id
+    )
+
+
 def _assert_step_labels_are_allowed_templates(finding: Finding) -> None:
+    # Build evidence maps once; per-step checks reuse them (linear in steps+rows).
+    index_by_id, evidence_by_id = _evidence_index_maps(finding.evidence)
     for index, step in enumerate(finding.calculation.steps):
-        if step.label not in allowed_step_labels_for_step(finding, step):
+        if step.label not in _allowed_step_labels_with_index(
+            finding, step, index_by_id, evidence_by_id
+        ):
             raise OnlyWhenFindingError(
                 f"calculation.steps[{index}].label is not an allowed "
                 "finding template"
             )
-
-
-def _assert_no_merchant_free_text_in_prose(finding: Finding) -> None:
-    """Refuse when any evidence merchant/alias appears in rendered prose."""
-    surfaces = (
-        finding.title,
-        finding.summary,
-        finding.calculation.expression,
-    ) + tuple(step.label for step in finding.calculation.steps)
-    for cite in finding.evidence:
-        alias = cite.merchant_alias
-        if not alias:
-            continue
-        for text in surfaces:
-            if alias in text:
-                raise OnlyWhenFindingError(
-                    "rendered finding text must not contain merchant free text"
-                )
 
 
 # ---------------------------------------------------------------------------
@@ -1572,7 +1661,6 @@ def _validate_finding(
     _assert_expression_is_allowed_template(finding)
     _assert_step_labels_are_allowed_templates(finding)
     _assert_no_observation_wording_for_estimate(finding)
-    _assert_no_merchant_free_text_in_prose(finding)
 
     if not skip_id_check:
         _require_finding_id_format(finding.finding_id, "finding_id")
@@ -2034,46 +2122,6 @@ def findings_from_fixture_pack(
         source_relpath=DEFAULT_NOVEMBER_CHARGES_RELPATH,
     )
     return (november,)
-
-
-_FINDING_ALLOWED_KEYS = {
-    "schema_kind",
-    "schema_version",
-    "finding_id",
-    "kind",
-    "certainty",
-    "title",
-    "summary",
-    "currency",
-    "amount",
-    "evidence",
-    "calculation",
-    "labels",
-}
-
-_EVIDENCE_ALLOWED_KEYS = {
-    "row_id",
-    "amount",
-    "currency",
-    "merchant_alias",
-    "date",
-    "source_relpath",
-}
-
-_CALC_ALLOWED_KEYS = {
-    "expression",
-    "result_amount",
-    "result_currency",
-    "steps",
-}
-
-_STEP_ALLOWED_KEYS = {
-    "op",
-    "label",
-    "amount",
-    "currency",
-    "row_ids",
-}
 
 
 def finding_from_dict(obj: Mapping[str, Any]) -> Finding:

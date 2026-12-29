@@ -872,6 +872,73 @@ class OnlyWhenPrivacyDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("12.00", str(ctx.exception))
         self.assertNotIn("1.00", str(ctx.exception))
 
+    def test_deserialize_bounds_do_not_echo_user_mapping_keys(self) -> None:
+        # P3-1: oversized values under attacker-chosen keys must not put those
+        # keys into the exception message, __cause__, or __context__.
+        secret_key = "docs/onlywhen/fixtures/statements/secret.csv"
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(
+                {
+                    "schema_kind": "onlywhen.finding",
+                    secret_key: "x" * 20000,
+                }
+            )
+        exc = ctx.exception
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        msg = str(exc)
+        self.assertIn("finding.<unknown>", msg)
+        self.assertIn("exceeds max length", msg)
+        _assert_exc_value_free(
+            self,
+            exc,
+            secret_key,
+            "secret.csv",
+            "statements/secret",
+            "x" * 32,
+        )
+
+    def test_deserialize_bounds_known_fields_keep_fixed_names(self) -> None:
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        obj = serialize_finding(finding)
+        obj["title"] = "T" * 20000
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(obj)
+        exc = ctx.exception
+        self.assertIn("finding.title", str(exc))
+        self.assertNotIn("finding.<unknown>", str(exc))
+        _assert_exc_value_free(self, exc, "T" * 32)
+
+
+class OnlyWhenTemplateWordMerchantNamesTests(unittest.TestCase):
+    """Merchant names that collide with template tokens must still validate.
+
+    Exact-template checks already keep merchant text out of prose, so a
+    substring backstop must not refuse legitimate findings.
+    """
+
+    def test_template_token_merchant_names_are_accepted(self) -> None:
+        for alias in ("total", "November", "Evidence", "row", "1"):
+            with self.subTest(alias=alias):
+                charges = _analyze_with_alias(alias)
+                finding = build_november_total_finding(
+                    charges, source_relpath=SOURCE
+                )
+                self.assertEqual(finding.evidence[1].merchant_alias, alias)
+                # Alias may substring-match prose (e.g. "November" in the
+                # title); that must not refuse the finding.
+                surfaces = _rendered_surfaces(finding)
+                self.assertTrue(any(alias in text for text in surfaces))
+                obj = json.loads(finding_to_json(finding))
+                restored = finding_from_dict(obj)
+                self.assertEqual(restored.finding_id, finding.finding_id)
+                index = evidence_index_from_charge_rows(
+                    charges.rows, source_relpath=SOURCE
+                )
+                assert_evidence_bound(restored, index)
+
 
 class OnlyWhenEvidenceStructuralLimitsTests(unittest.TestCase):
     def test_merchant_alias_length_cap(self) -> None:
