@@ -4079,9 +4079,12 @@ _MERCHANT_EQUATION_SURFACE_RE = re.compile(
 # Brand-internal hyphen between a digit and a letter (``7-Eleven``) — not
 # arithmetic subtraction. Masked before equation-surface detection.
 _MERCHANT_BRAND_HYPHEN_RE = re.compile(r"(?<=\d)[-−](?=[A-Za-z])")
-# Always-open brand slash (``24/7`` / ``24 / 7``) — not division. Masked
-# before equation-surface detection so ``24/7 Fitness`` stays blankable.
-_MERCHANT_BRAND_SLASH_RE = re.compile(r"(?<=\d)\s*/\s*(?=\d)")
+# Always-open brand slash — only the literal whole-token ``24/7`` /
+# ``24 / 7`` (optional spaces around the slash), not other digit/digit
+# pairs. Masked before equation-surface detection so ``24/7 Fitness`` /
+# ``Cafe 24/7`` stay blankable while ``12/7 Fitness`` / ``24/3 Gym`` still
+# refuse as adjacent numerics / division.
+_MERCHANT_BRAND_SLASH_RE = re.compile(r"(?<!\d)24\s*/\s*7(?!\d)")
 # Payment / debt verbs that turn a bare integer into an unsupported amount
 # claim inside a merchant span (``You paid 999`` / ``Payment of 999`` /
 # ``You transferred 999`` / ``Balance due 999`` / ``You sent 999`` /
@@ -8724,13 +8727,27 @@ def _assert_unified_equation_stream(
     return equation_ranges, consumed_eq_roles
 
 
+# Plus product brands whose head lemma overlaps the billing / financial
+# denylist (``Budget Plus`` / ``Premium Plus``). Accepted in every casing
+# next to trailing ``plus``; other financial heads (``charges plus`` /
+# ``fees minus`` / ``total plus``) still refuse.
+_ALIAS_PLUS_BRAND_FINANCIAL_HEADS: frozenset[str] = frozenset(
+    {
+        "budget",
+        "premium",
+    }
+)
+
+
 def _digitless_fragment_has_dangling_op(fragment: str) -> bool:
     """True when a digitless fragment has a real dangling op, not a brand token.
 
     Keeps ``Disney+`` / ``Café+`` / ``Disney Plus`` / ``disney plus`` /
     ``Plus Fitness`` / ``Apple TV +`` / ``C++`` / ``The New York Times``
     intact while still refusing ``Charges less`` / leading ``+ …`` /
-    lone ``plus``.
+    lone ``plus``. Financial / billing heads next to plus/minus/less
+    refuse in every casing; ``Budget Plus`` / ``premium plus`` stay
+    intact via ``_ALIAS_PLUS_BRAND_FINANCIAL_HEADS``.
     """
     compact = " ".join(fragment.split()).casefold().strip()
     if not compact:
@@ -8823,11 +8840,12 @@ def _digitless_fragment_has_dangling_op(fragment: str) -> bool:
             return True
     # Trailing operator word: brand ``Plus`` / ``Less`` / ``Minus`` after a
     # non-financial letterful head stays intact (``Disney Plus`` /
-    # ``Ross Dress for Less`` / ``More or Less``). Brand pairs keep the same
-    # decision in every casing (``Budget Plus`` / ``BUDGET PLUS`` /
-    # ``premium plus``) even when the head lemma overlaps a billing denylist
-    # token — trailing Plus/Minus/Less after a letterful head is a brand
-    # particle, not a dangling arithmetic op. Lone operator uses without a
+    # ``Ross Dress for Less`` / ``More or Less``). A financial or billing
+    # head next to plus/minus/less refuses in every casing (``charges plus``
+    # / ``fees minus`` / ``total plus``). Known Plus product brands whose
+    # head lemma overlaps the billing denylist (``Budget Plus`` /
+    # ``BUDGET PLUS`` / ``premium plus``) stay intact via
+    # ``_ALIAS_PLUS_BRAND_FINANCIAL_HEADS``. Lone operator uses without a
     # letterful head (``plus`` / ``charges +``) still refuse below.
     if tokens:
         last = tokens[-1].rstrip(".,;:!?")
@@ -8835,9 +8853,15 @@ def _digitless_fragment_has_dangling_op(fragment: str) -> bool:
         if last_folded in {"plus", "minus", "less"} and len(tokens) >= 2:
             head = tokens[-2].rstrip(".,;:!?")
             if head and any(ch.isalpha() for ch in head):
-                # Letterful head + trailing plus/minus/less is a brand pair
-                # in any casing (not a Titlecase-only carve-out).
-                return False
+                head_folded = head.casefold()
+                # Plus product brands overlapping the financial denylist.
+                if (
+                    last_folded == "plus"
+                    and head_folded in _ALIAS_PLUS_BRAND_FINANCIAL_HEADS
+                ):
+                    return False
+                if not _alias_token_is_claim_billing_financial(head):
+                    return False
         if last_folded in {"plus", "minus", "less"}:
             return True
         if last in {"+", "=", "≈", "=>", "→", "⇒"}:
@@ -9826,12 +9850,15 @@ def _alias_is_benign_save_merchant_name(text: str) -> bool:
     ``Save Mart`` / ``Save Mart 24`` / ``Save Mart Pharmacy 24`` /
     ``Save Mart Supermarkets 24`` / ``Save-A-Lot`` / ``Save-On-Foods``
     accept; ``Save 50%`` / ``Save $20`` / ``Save now`` / bare ``Save`` /
-    fused ``YOUSTILLSAVE`` refuse. Requires at least one trailing letter
+    fused ``YOUSTILLSAVE`` / ``Save Mart Overcharge 24`` /
+    ``Save Mart Premium 24`` refuse. Requires at least one trailing letter
     token, no percent / currency markers, and no promo-claim continuation
     words after ``Save``. A trailing store number is allowed when at least
     one letter token after ``Save`` is a core brand particle; further
     descriptive retail nouns stay intact without an exhaustive particle
-    allowlist for every trailing word.
+    allowlist for every trailing word, but any remaining token in
+    ``_ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS`` (or another billing / claim
+    token) still refuses.
     """
     nfkc = unicodedata.normalize("NFKC", text)
     if any(ch in "%％$€£¥₹₩" for ch in nfkc):
@@ -9855,6 +9882,14 @@ def _alias_is_benign_save_merchant_name(text: str) -> bool:
         if folded in _ALIAS_SAVE_CLAIM_CONTINUATION_WORDS:
             return False
         if folded in _ALIAS_CLAIM_STEMS_EXACT or folded in _ALIAS_CLAIM_STEMS_SUBSTR:
+            return False
+        # Trailing billing / claim / financial tokens after a brand particle
+        # (``Save Mart Overcharge`` / ``Save Mart Premium``) are not retail
+        # descriptors — refuse even when a core particle is present.
+        if (
+            folded in _ALIAS_CLAIM_BILLING_FINANCIAL_TOKENS
+            or _alias_token_is_claim_billing_financial(token)
+        ):
             return False
     return True
 

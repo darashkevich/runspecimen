@@ -15454,6 +15454,59 @@ class OnlyWhenCodexAstraRun27FindingsTests(unittest.TestCase):
         )
 
 
+class OnlyWhenRun27P2FailOpenRegressionTests(unittest.TestCase):
+    """P2 fail-open regressions on run27 Plus / Save / 24/7 carve-outs."""
+
+    def setUp(self) -> None:
+        self.source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        self.csv_text = NOVEMBER.read_text(encoding="utf-8")
+
+    def _build(self, alias: str = "Northline Transit", mode: str = "N"):
+        text = self.csv_text.replace("Northline Transit", alias)
+        charges = analyze_charges_csv_text(text)
+        if mode == "U":
+            return build_uncertain_merchant_match_finding(
+                charges.rows[1:2],
+                source_relpath=self.source,
+                candidate_alias=alias,
+            )
+        return build_november_total_finding(charges, source_relpath=self.source)
+
+    def test_p2_a_financial_head_next_to_plus_minus_less_refuses(self) -> None:
+        """P2-A: financial/billing head next to plus/minus/less refuses."""
+        for alias in ("charges plus", "fees minus", "total plus"):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._build(alias, mode="U")
+        for alias in ("BUDGET PLUS", "premium plus"):
+            with self.subTest(accept=alias):
+                finding = self._build(alias, mode="U")
+                self.assertIn(alias, finding.title)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_p2_b_save_mart_trailing_billing_tokens_refuse(self) -> None:
+        """P2-B: Save + particle still refuses trailing billing/claim tokens."""
+        for alias in ("Save Mart Overcharge 24", "Save Mart Premium 24"):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._build(alias)
+        for alias in ("Save Mart Pharmacy 24", "Save Mart Supermarkets 24"):
+            with self.subTest(accept=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+    def test_p2_c_brand_slash_mask_only_literal_24_7(self) -> None:
+        """P2-C: only whole-token 24/7 is masked; other digit/digit pairs refuse."""
+        for alias in ("12/7 Fitness", "24/3 Gym"):
+            with self.subTest(refuse=alias):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._build(alias)
+        for alias in ("24/7 Fitness", "Cafe 24/7"):
+            with self.subTest(accept=alias):
+                finding = self._build(alias)
+                finding_from_dict(serialize_finding(finding))
+
+
 class OnlyWhenFindingCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         findings_from_fixture_pack(ROOT)
