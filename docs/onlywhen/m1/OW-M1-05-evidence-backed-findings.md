@@ -96,7 +96,25 @@ Diagnostics never echo user-supplied paths or values (including
 
 ## Evidence binding
 
-Every citation must resolve to a real ``EvidenceCitation`` evidence-index
+### Contract (draft vs source-verified)
+
+- **Internal consistency only** (unbound draft): ``Finding`` /
+  ``make_finding`` without ``evidence_index``, and plain
+  ``finding_from_dict``. Arithmetic, templates, digest ID, and currency
+  identity are checked; citation fields are **not** compared to a live
+  statement. A draft may therefore carry a date (or other citation field)
+  that disagrees with the named source row.
+- **Source binding mandatory** wherever a finding is **produced from a
+  statement** or **consumed as evidence**:
+  - producers: ``build_november_total_finding``,
+    ``build_uncertain_merchant_match_finding``,
+    ``november_finding_from_workspace``, ``findings_from_fixture_pack``,
+    and ``make_finding(..., evidence_index=...)``
+  - consumers: ``assert_evidence_bound`` and ``finding_from_dict_bound``
+    (deserialize + bind in one call)
+- An unbound draft must not be treated as source-verified evidence.
+
+Every bound citation must resolve to a real ``EvidenceCitation`` evidence-index
 entry. Matching requires equal ``row_id`` (index entry ``raw.row_id`` must
 equal the citation key), quantized amount, currency, merchant, **date**, and
 exact ``source_relpath`` (wrong-file attribution refuses). Citation
@@ -124,16 +142,23 @@ exact ``source_relpath`` (wrong-file attribution refuses). Citation
   cannot emit an inconsistent payload.
 
 Money amounts (finding / citation / calculation) must be **finite**,
-**non-negative**, **cent-aligned** (no sub-cent inputs), and must not be
-**signed zero** (``Decimal("-0.00")``); accepted zero normalizes to
-``0.00``. ``schema_version`` and calculation ``op`` are validated on every
-construction path including ``Finding`` / ``CalculationStep``
-``__post_init__``.
+**non-negative**, **cent-aligned** (no sub-cent inputs), must not be
+**signed zero** (``Decimal("-0.00")``), must not exceed the configured max
+magnitude (one trillion major units), and must not exceed bounded digit /
+exponent counts. Decimal **strings** are length- and shape-bounded before
+``Decimal()`` conversion (no scientific notation; at most two fractional
+digits). Accepted zero normalizes to ``0.00``. ``schema_version`` and
+calculation ``op`` are validated on every construction path including
+``Finding`` / ``CalculationStep`` ``__post_init__``.
+
+Boolean flags (for example November ``charges.total.confident``) must be
+exact ``True`` / ``False``; truthy non-booleans refuse.
 
 The handoff November builder validates that every **cited** row is EUR and
-dated in November, and **refuses** when the CSV analysis carries parse
-warnings or dropped rows (fail closed — no confident ``observed`` total from
-partial parses).
+dated in the handoff November year/month, **binds** against an evidence
+index built from those rows, and **refuses** when the CSV analysis carries
+parse warnings or dropped rows (fail closed — no confident ``observed``
+total from partial parses).
 
 Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 ``onlywhen_snapshots.read_workspace_relpath_bytes`` (held dir fds,
@@ -144,17 +169,22 @@ Workspace CSV loads reuse ``onlywhen_csv.load_csv_text_nofollow`` →
 ## API
 
 - ``Finding`` / ``EvidenceCitation`` / ``CalculationTrace`` / ``CalculationStep``
-- ``make_finding(...)`` — construct + digest ID + optional immediate evidence bind
+- ``make_finding(...)`` — construct + digest ID; optional ``evidence_index`` bind
 - ``compute_finding_id(finding)`` — deterministic digest
-- ``build_november_total_finding(charges, ...)`` — handoff €39 finding
-- ``build_uncertain_merchant_match_finding(rows, ...)`` — labeled uncertain match
-- ``november_finding_from_workspace`` / ``findings_from_fixture_pack``
-- ``assert_evidence_bound`` / ``serialize_finding`` / ``finding_from_dict``
+- ``build_november_total_finding(charges, ...)`` — handoff €39 finding (bound)
+- ``build_uncertain_merchant_match_finding(rows, ...)`` — labeled uncertain match (bound)
+- ``november_finding_from_workspace`` / ``findings_from_fixture_pack`` (bound)
+- ``assert_evidence_bound`` — consume a finding as source-verified evidence
+- ``serialize_finding`` / ``finding_from_dict`` — plain dump / unbound reload
+- ``finding_from_dict_bound`` — deserialize and bind in one call
 - ``finding_to_json`` / ``claim_text_skeleton`` (template audit helper only)
 - ``render_finding_{title,summary,expression}`` / ``render_{addend,sum,note}_step_label``
 - ``allowed_finding_{titles,summaries,expression}`` / ``allowed_step_labels_for_step``
 
 Unknown fields on ``finding_from_dict`` fail closed (no silent strip).
+Public entry points refuse nested wrong types with value-free
+``OnlyWhenFindingError`` (no ``TypeError`` / ``AttributeError`` /
+``OverflowError`` escape).
 
 ## Non-goals (this ticket)
 
@@ -170,6 +200,9 @@ Unknown fields on ``finding_from_dict`` fail closed (no silent strip).
 ## Tests
 
 ``tests/test_onlywhen_findings.py`` (no model calls), including evidence
-binding, arithmetic, template-only text, digest IDs, kind/certainty/label
-agreement, adversarial aliases never reaching rendered prose, privacy of
-diagnostics, structural evidence-row limits, and linear validation cost.
+binding (draft vs bound paths), arithmetic, template-only text, digest IDs,
+kind/certainty/label agreement, adversarial aliases never reaching rendered
+prose, privacy of diagnostics, structural evidence-row limits, money
+magnitude / decimal-string bounds, exact boolean confidence, nested
+wrong-type refusals, isolating validation-rule negatives, and linear
+validation cost.

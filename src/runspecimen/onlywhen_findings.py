@@ -21,11 +21,32 @@ deserialization.
 Kind, certainty, and labels are a closed, mutually agreeing policy table.
 Estimate findings never render the word "Observation".
 
+Evidence-binding contract
+-------------------------
+Construction (``Finding`` / ``make_finding`` without an index) and plain
+deserialization (``finding_from_dict``) check **internal consistency only**
+(arithmetic, templates, digest ID, currency identity). That path may hold an
+unbound draft whose citation fields disagree with a live statement.
+
+Binding to the source statement is **mandatory** wherever a finding is
+produced from a statement or consumed as evidence:
+
+- producers: ``build_november_total_finding``,
+  ``build_uncertain_merchant_match_finding``,
+  ``november_finding_from_workspace``, ``findings_from_fixture_pack``, and
+  any ``make_finding(..., evidence_index=...)`` call
+- consumers: ``assert_evidence_bound`` and ``finding_from_dict_bound``
+  (deserialize + bind in one call)
+
+An unbound draft must not be treated as source-verified evidence.
+
 One shared validation path (``_validate_finding``) covers construction,
 serialization, deserialization, and evidence binding. Validation cost is
 linear in input size. Heuristic merchant/prose scanners are intentionally
 absent; evidence-row text has only structural limits (type, length, control
-characters).
+characters). Public entry points convert unexpected ``TypeError`` /
+``AttributeError`` / ``OverflowError`` into typed, value-free
+``OnlyWhenFindingError`` (empty ``__cause__`` / ``__context__``).
 """
 
 from __future__ import annotations
@@ -37,7 +58,7 @@ from dataclasses import dataclass
 from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Mapping, NoReturn, Optional, Sequence, Union
 
 from runspecimen.errors import PathEscapeError, RunSpecimenError
 from runspecimen.hashutil import canonical_json_bytes, sha256_bytes
@@ -47,6 +68,7 @@ from runspecimen.onlywhen_csv import (
     HANDOFF_NOVEMBER_SUM_EUR,
     ChargeRow,
     ChargesAnalysis,
+    CurrencyTotal,
     analyze_charges_csv_text,
     analyze_fixture_pack,
     load_csv_text_nofollow,
@@ -229,6 +251,15 @@ _MAX_BOUNDS_DEPTH = 16
 # Row numbers are 1-based indexes into evidence (max _MAX_EVIDENCE).
 _MAX_ROW_NUMBER_DIGITS = len(str(_MAX_EVIDENCE))
 _CURRENCY_MINOR_QUANTUM = Decimal("0.01")
+# Money magnitude / decimal-string bounds (B4/B5): refuse before quadratic
+# pure-Python Decimal conversion and before hash-collision-prone amount sets.
+_MAX_MONEY_AMOUNT = Decimal("1000000000000.00")  # one trillion major units
+_MAX_MONEY_DIGITS = 15  # digits in 1000000000000.00 coefficient
+_MAX_MONEY_DECIMAL_CHARS = 32
+_MONEY_DECIMAL_STRING_RE = re.compile(
+    r"^(0|[1-9][0-9]{0,12})(\.[0-9]{1,2})?$"
+)
+_MAX_JSON_INDENT = 64
 _HANDOFF_NOVEMBER_MONTH = 11
 _HANDOFF_NOVEMBER_YEAR = 2026
 _HANDOFF_NOVEMBER_CURRENCY = "EUR"
@@ -342,13 +373,15 @@ class CalculationStep:
             raise OnlyWhenFindingError(
                 f"calculation.step.row_ids exceeds max {_MAX_ROW_IDS_PER_STEP}"
             )
-        if len(self.row_ids) != len(set(self.row_ids)):
-            raise OnlyWhenFindingError(
-                "calculation.step.row_ids must not contain duplicates"
-            )
+        # Normalize element types before set()/hash so nested wrong types
+        # become OnlyWhenFindingError instead of TypeError (B3).
         normalized_ids = tuple(
             _require_row_id(rid, "calculation.step.row_id") for rid in self.row_ids
         )
+        if len(normalized_ids) != len(set(normalized_ids)):
+            raise OnlyWhenFindingError(
+                "calculation.step.row_ids must not contain duplicates"
+            )
         if normalized_ids != self.row_ids:
             object.__setattr__(self, "row_ids", normalized_ids)
         if self.amount is not None:
@@ -466,12 +499,37 @@ def _decimal_str(value: Decimal) -> str:
     return format(value, "f")
 
 
+def _require_exact_bool(value: Any, label: str) -> bool:
+    """Require an exact ``bool`` (refuse truthy non-booleans; B2)."""
+    if not isinstance(value, bool):
+        raise OnlyWhenFindingError(f"{label} must be a bool")
+    return value
+
+
+def _raise_invalid_finding_argument() -> NoReturn:
+    """Typed public-boundary refusal; call outside ``except`` so chains stay empty."""
+    raise OnlyWhenFindingError("invalid finding argument")
+
+
 def _require_money_amount(value: Decimal, label: str) -> Decimal:
     """Require a finite, non-negative, cent-aligned Decimal money amount."""
     if not isinstance(value, Decimal):
         raise OnlyWhenFindingError(f"{label} must be a Decimal")
     if not value.is_finite():
         raise OnlyWhenFindingError(f"{label} must be a finite decimal")
+    # Bound coefficient size / positive exponent before quantize (B4/B5).
+    # Exponents below -2 still reach the sub-cent / quantize checks below.
+    digits, exponent = value.as_tuple().digits, value.as_tuple().exponent
+    if len(digits) > _MAX_MONEY_DIGITS:
+        raise OnlyWhenFindingError(f"{label} exceeds max money digit count")
+    if isinstance(exponent, str) or (
+        isinstance(exponent, int) and exponent > 12
+    ):
+        # Non-int exponents are special values; large positive exponents refuse
+        # before expensive quantize on the pure-Python decimal path.
+        raise OnlyWhenFindingError(f"{label} exceeds max money exponent range")
+    if value.copy_abs() > _MAX_MONEY_AMOUNT:
+        raise OnlyWhenFindingError(f"{label} exceeds max money magnitude")
     # Raise outside the handler so __cause__/__context__ stay empty (A3).
     quantize_failed = False
     quantized: Optional[Decimal] = None
@@ -536,6 +594,15 @@ def _require_decimal(obj: Any, label: str) -> Decimal:
     if isinstance(obj, Decimal):
         return _require_money_amount(obj, label)
     if isinstance(obj, str):
+        # Bound length and shape before Decimal() so pure-Python conversion
+        # cannot go quadratic in string length (B4).
+        if len(obj) > _MAX_MONEY_DECIMAL_CHARS:
+            raise OnlyWhenFindingError(
+                f"{label} decimal string exceeds max {_MAX_MONEY_DECIMAL_CHARS} "
+                "characters"
+            )
+        if not _MONEY_DECIMAL_STRING_RE.fullmatch(obj):
+            raise OnlyWhenFindingError(f"{label} is not a valid decimal")
         # Raise outside the handler so __cause__/__context__ stay empty (A3).
         # Pure-Python decimal embeds the rejected literal in InvalidOperation.
         parse_failed = False
@@ -1048,11 +1115,13 @@ def _assert_finding_arithmetic_invariant(
                     "in evidence"
                 )
 
-    allowed_note_amounts = set(amounts)
+    # Membership via quantized decimal strings avoids Decimal hash-collision
+    # quadratic equality work on colliding numeric hashes (B5).
+    allowed_note_amount_keys = {_decimal_str(a) for a in amounts}
     if finding.amount is not None:
-        allowed_note_amounts.add(finding.amount)
+        allowed_note_amount_keys.add(_decimal_str(finding.amount))
     if calculation.result_amount is not None:
-        allowed_note_amounts.add(calculation.result_amount)
+        allowed_note_amount_keys.add(_decimal_str(calculation.result_amount))
     for index, step in enumerate(calculation.steps):
         if step.op != _CALC_OP_NOTE:
             continue
@@ -1069,7 +1138,7 @@ def _assert_finding_arithmetic_invariant(
                     "sum of its cited row amounts"
                 )
             continue
-        if step.amount not in allowed_note_amounts:
+        if _decimal_str(step.amount) not in allowed_note_amount_keys:
             raise OnlyWhenFindingError(
                 f"calculation.steps[{index}] note amount must be None or "
                 "equal finding.amount, result_amount, or a cited evidence amount"
@@ -1851,8 +1920,8 @@ def _validate_finding(
         _assert_finding_id_matches(finding)
 
     if evidence_index is not None:
-        # Optional on make_finding; when provided it must be a mapping so
-        # _bind_evidence never AttributeErrors on .get (wrong-type public args).
+        # Optional on unbound make_finding / Finding construction. Producers
+        # and evidence consumers must supply an index (see module docs / B1).
         if not isinstance(evidence_index, Mapping):
             raise OnlyWhenFindingError("evidence index is required")
         _bind_evidence(finding, evidence_index)
@@ -1966,6 +2035,10 @@ def make_finding(
 
     If ``finding_id`` is provided it must equal the digest of the constructed
     finding. Labels must already match the kind/certainty policy (no auto-add).
+
+    Without ``evidence_index``, only internal consistency is checked (unbound
+    draft). Pass ``evidence_index`` — or use a producer / ``finding_from_dict_bound``
+    — whenever the finding is produced from a statement or consumed as evidence.
     """
     _require_schema_version(schema_version)
     kind_v = _require_str(kind, "kind")
@@ -2043,10 +2116,12 @@ def make_finding(
 def _citation_from_charge(
     row: ChargeRow, *, source_relpath: str
 ) -> EvidenceCitation:
+    if not isinstance(row, ChargeRow):
+        raise OnlyWhenFindingError("charge citation requires a ChargeRow")
     return EvidenceCitation(
         row_id=row.row_id,
         amount=_quantize_money(row.amount),
-        currency=row.currency.upper(),
+        currency=_require_currency_code(row.currency, "charge.currency"),
         merchant_alias=row.merchant_alias,
         date=row.date,
         source_relpath=source_relpath,
@@ -2070,14 +2145,8 @@ def evidence_index_from_charge_rows(
             raise OnlyWhenFindingError("evidence rows must be ChargeRow values")
         if row.row_id in index:
             raise OnlyWhenFindingError("duplicate evidence row_id")
-        index[row.row_id] = EvidenceCitation(
-            row_id=row.row_id,
-            amount=_quantize_money(row.amount),
-            currency=row.currency.upper(),
-            merchant_alias=row.merchant_alias,
-            date=row.date,
-            source_relpath=source,
-        )
+        cite = _citation_from_charge(row, source_relpath=source)
+        index[cite.row_id] = cite
     return index
 
 
@@ -2096,7 +2165,20 @@ def finding_to_json(finding: Finding, *, indent: Optional[int] = 2) -> str:
         raise OnlyWhenFindingError(
             "finding_to_json indent must be an int or None"
         )
-    return json.dumps(serialize_finding(finding), indent=indent, sort_keys=True)
+    if indent is not None and (indent < 0 or indent > _MAX_JSON_INDENT):
+        raise OnlyWhenFindingError(
+            f"finding_to_json indent must be between 0 and {_MAX_JSON_INDENT}"
+        )
+    # OverflowError on extreme ints must not escape the typed boundary (B3).
+    dumps_failed = False
+    text: Optional[str] = None
+    try:
+        text = json.dumps(serialize_finding(finding), indent=indent, sort_keys=True)
+    except (TypeError, OverflowError, ValueError):
+        dumps_failed = True
+    if dumps_failed or text is None:
+        raise OnlyWhenFindingError("finding_to_json indent must be an int or None")
+    return text
 
 
 def claim_text_skeleton(text: str) -> str:
@@ -2117,19 +2199,33 @@ def build_november_total_finding(
     *,
     source_relpath: str = DEFAULT_NOVEMBER_CHARGES_RELPATH,
 ) -> Finding:
-    """Build the handoff November €39 finding citing three rows (€12, €18, €9)."""
+    """Build the handoff November €39 finding citing three rows (€12, €18, €9).
+
+    Always binds against an evidence index built from the cited statement rows.
+    """
     if not isinstance(charges, ChargesAnalysis):
         raise OnlyWhenFindingError("charges must be a ChargesAnalysis")
+    if not isinstance(charges.total, CurrencyTotal):
+        raise OnlyWhenFindingError("charges.total must be a CurrencyTotal")
+    if not isinstance(charges.rows, tuple):
+        raise OnlyWhenFindingError("charges.rows must be a tuple of ChargeRow")
     if charges.warnings or charges.total.warnings:
         raise OnlyWhenFindingError(
             "cannot build observed november total finding when CSV parse "
             "warnings or dropped rows are present"
         )
-    if not charges.total.confident or charges.total.amount is None:
+    # Exact bool only — truthy non-booleans (e.g. "false", 1) refuse (B2).
+    confident = _require_exact_bool(
+        charges.total.confident, "charges.total.confident"
+    )
+    if confident is not True or charges.total.amount is None:
         raise OnlyWhenFindingError(
             "cannot build november total finding without a confident total"
         )
-    if charges.total.currency.upper() != _HANDOFF_NOVEMBER_CURRENCY:
+    if (
+        _require_currency_code(charges.total.currency, "charges.total.currency")
+        != _HANDOFF_NOVEMBER_CURRENCY
+    ):
         raise OnlyWhenFindingError("november total currency must be EUR")
     if len(charges.rows) < 3:
         raise OnlyWhenFindingError(
@@ -2139,7 +2235,14 @@ def build_november_total_finding(
     rows = tuple(charges.rows[:3])
     year_months: list[tuple[int, int]] = []
     for row in rows:
-        if row.currency.upper() != _HANDOFF_NOVEMBER_CURRENCY:
+        if not isinstance(row, ChargeRow):
+            raise OnlyWhenFindingError(
+                "november finding cited rows must be ChargeRow values"
+            )
+        if (
+            _require_currency_code(row.currency, "charge.currency")
+            != _HANDOFF_NOVEMBER_CURRENCY
+        ):
             raise OnlyWhenFindingError(
                 "november finding cited row currency must be EUR"
             )
@@ -2226,7 +2329,8 @@ def build_uncertain_merchant_match_finding(
     """Build a visibly labeled uncertain merchant-match finding.
 
     ``candidate_alias`` is checked against the first citation's merchant alias
-    but is never rendered into title, summary, or step labels.
+    but is never rendered into title, summary, or step labels. Always binds
+    against an evidence index built from the cited statement rows.
     """
     if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
         raise OnlyWhenFindingError(
@@ -2252,8 +2356,11 @@ def build_uncertain_merchant_match_finding(
             "merchant_alias"
         )
     amount = _quantize_money(sum((r.amount for r in rows), Decimal("0.00")))
-    currency = rows[0].currency.upper()
-    if any(r.currency.upper() != currency for r in rows):
+    currency = _require_currency_code(rows[0].currency, "charge.currency")
+    if any(
+        _require_currency_code(r.currency, "charge.currency") != currency
+        for r in rows
+    ):
         raise OnlyWhenFindingError(
             "uncertain merchant match refuses mixed-currency aggregation"
         )
@@ -2352,7 +2459,43 @@ def findings_from_fixture_pack(
 
 
 def finding_from_dict(obj: Mapping[str, Any]) -> Finding:
-    """Validate a finding mapping (unknown fields fail closed)."""
+    """Validate a finding mapping (unknown fields fail closed).
+
+    Checks internal consistency only. For source-verified reload use
+    ``finding_from_dict_bound``.
+    """
+    failed = False
+    finding: Optional[Finding] = None
+    try:
+        finding = _finding_from_dict_unguarded(obj)
+    except OnlyWhenFindingError:
+        raise
+    except (TypeError, AttributeError, OverflowError, ValueError):
+        # Nested wrong types must not escape the typed public boundary (B3).
+        failed = True
+    if failed or finding is None:
+        _raise_invalid_finding_argument()
+    return finding
+
+
+def finding_from_dict_bound(
+    obj: Mapping[str, Any],
+    evidence_index: Union[Mapping[str, EvidenceCitation], Mapping[str, ChargeRow]],
+) -> Finding:
+    """Deserialize a finding and bind it to the source evidence index.
+
+    Binding is mandatory on this path: a missing or non-mapping index refuses,
+    and every citation must match the index (row_id, amount, currency,
+    merchant, date, source_relpath).
+    """
+    if not isinstance(evidence_index, Mapping):
+        raise OnlyWhenFindingError("evidence index is required")
+    finding = finding_from_dict(obj)
+    assert_evidence_bound(finding, evidence_index)
+    return finding
+
+
+def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
     if not isinstance(obj, Mapping):
         raise OnlyWhenFindingError("finding must be an object")
     _assert_finding_mapping_bounds(obj)
