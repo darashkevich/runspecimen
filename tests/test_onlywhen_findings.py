@@ -1800,5 +1800,385 @@ class OnlyWhenRejectUnknownDirectTests(unittest.TestCase):
         )
 
 
+class OnlyWhenRun31DiagnosticPrivacyTests(unittest.TestCase):
+    """Codex run31 A1–A3: UTF-8 validation, workspace sanitization, no context."""
+
+    def test_unpaired_surrogate_source_relpath_refuses_without_payload_leak(
+        self,
+    ) -> None:
+        # A1: surrogate must refuse before digest; exception must not hold the
+        # complete financial finding payload.
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        obj = serialize_finding(finding)
+        obj["evidence"][0]["source_relpath"] = "private-data\ud800.csv"
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(obj)
+        exc = ctx.exception
+        self.assertIsInstance(exc, OnlyWhenFindingError)
+        self.assertNotIsInstance(exc, UnicodeEncodeError)
+        self.assertIn("UTF-8", str(exc))
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        _assert_exc_value_free(
+            self,
+            exc,
+            "private-data",
+            "Cafe Alba",
+            "12.00",
+            "Northline",
+            "\ud800",
+        )
+
+    def test_unpaired_surrogate_title_refuses(self) -> None:
+        cite, calc = _solo_cite_and_calc()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title="Observed\ud800 total",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                ),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(cite,),
+                calculation=calc,
+                labels=(LABEL_OBSERVATION,),
+            )
+        self.assertIn("UTF-8", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+
+    def test_workspace_tilde_user_resolution_is_sanitized(self) -> None:
+        # A2: both public loaders must convert ~user RuntimeError into a typed
+        # value-free finding error with empty cause/context.
+        secret = "unused_PrivateWord_123"
+        for loader, expected in (
+            (november_finding_from_workspace, "failed to load november charges CSV"),
+            (findings_from_fixture_pack, "failed to analyze fixture pack"),
+        ):
+            with self.subTest(loader=loader.__name__):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    loader(f"~{secret}")
+                exc = ctx.exception
+                self.assertEqual(str(exc), expected)
+                self.assertIsNone(exc.__cause__)
+                self.assertIsNone(exc.__context__)
+                _assert_exc_value_free(self, exc, secret, "PrivateWord", "getpwnam")
+
+    def test_invalid_decimal_string_has_empty_context(self) -> None:
+        # A3: raise outside the InvalidOperation handler so pure-Python decimal
+        # cannot retain the rejected literal in __context__.
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        obj = serialize_finding(finding)
+        obj["amount"] = "synthetic-amount-private"
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(obj)
+        exc = ctx.exception
+        self.assertEqual(str(exc), "amount is not a valid decimal")
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        _assert_exc_value_free(self, exc, "synthetic-amount-private")
+
+
+class OnlyWhenRun31RendererBoundsTests(unittest.TestCase):
+    """Codex run31 A4–A6: renderer evidence rules, nesting depth, digit bounds."""
+
+    def test_public_renderers_refuse_duplicate_citations(self) -> None:
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        a = finding.evidence[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            render_finding_summary(SUMMARY_TEMPLATE_TOTAL_WITH_COUNT, (a, a))
+        self.assertIn("duplicate", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenFindingError) as ctx2:
+            render_finding_expression((a, a), amount=Decimal("24.00"))
+        self.assertIn("duplicate", str(ctx2.exception).lower())
+
+    def test_public_renderers_refuse_evidence_over_max(self) -> None:
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        a = finding.evidence[0]
+        over = tuple(
+            dataclasses.replace(a, row_id=str(i), amount=Decimal("1.00"))
+            for i in range(257)
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            render_finding_summary(SUMMARY_TEMPLATE_TOTAL_WITH_COUNT, over)
+        self.assertIn("evidence exceeds max", str(ctx.exception))
+
+    def test_public_row_label_renderers_refuse_row_above_max(self) -> None:
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            render_note_step_label(257)
+        with self.assertRaises(OnlyWhenFindingError):
+            render_addend_step_label(finding.evidence[0], row_number=257)
+        with self.assertRaises(OnlyWhenFindingError):
+            render_note_step_label(0)
+
+    def test_deserialize_nested_list_depth_refuses_without_recursion_error(
+        self,
+    ) -> None:
+        # A5: fixed depth limit; no RecursionError even for deep nesting.
+        nested: object = 0
+        for _ in range(1100):
+            nested = [nested]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict({"x": nested})
+        self.assertIn("nesting exceeds max depth", str(ctx.exception))
+        self.assertNotIsInstance(ctx.exception, RecursionError)
+
+    def test_oversized_note_row_digit_token_refuses_without_huge_int(
+        self,
+    ) -> None:
+        # A6: digit tokens longer than the evidence-max width refuse before int().
+        finding = build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+        digits = "9" * 5000
+        step = CalculationStep(
+            op="note",
+            label="Evidence row " + digits,
+            amount=None,
+            currency=None,
+            row_ids=(),
+        )
+        obj = serialize_finding(finding)
+        obj["calculation"]["steps"].append(step.to_dict())
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(obj)
+        self.assertIsInstance(ctx.exception, OnlyWhenFindingError)
+        self.assertNotIsInstance(ctx.exception, ValueError)
+        _assert_exc_value_free(self, ctx.exception, digits[:32], "9" * 32)
+
+
+class OnlyWhenRun31RefusalCoverageTests(unittest.TestCase):
+    """Codex run31 A7: public-API negatives that isolate individual refusal rules.
+
+    Each case is chosen so that disabling its target condition alone admits the
+    invalid input through a public API while other checks still pass.
+    """
+
+    def _november(self):
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def test_negative_money_amount_refuses(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("-1.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=SOURCE,
+            )
+        self.assertIn("must not be negative", str(ctx.exception))
+
+    def test_row_id_length_limit_refuses(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="x" * 129,
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=SOURCE,
+            )
+        self.assertIn("exceeds max length", str(ctx.exception))
+
+    def test_source_relpath_length_limit_refuses(self) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            EvidenceCitation(
+                row_id="charge-1",
+                amount=Decimal("12.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath="x" * 16385,
+            )
+        self.assertIn("exceeds max length", str(ctx.exception))
+
+    def test_calculation_steps_limit_refuses(self) -> None:
+        finding = self._november()
+        steps = (finding.calculation.steps[0],) * 257
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            dataclasses.replace(finding.calculation, steps=steps)
+        self.assertIn("calculation.steps exceeds max", str(ctx.exception))
+
+    def test_duplicate_step_row_ids_refuse(self) -> None:
+        finding = self._november()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            dataclasses.replace(
+                finding.calculation.steps[-1],
+                row_ids=("charge-1", "charge-1"),
+            )
+        self.assertIn("must not contain duplicates", str(ctx.exception))
+
+    def test_calculation_result_currency_mismatch_refuses(self) -> None:
+        finding = self._november()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_currency="USD"
+                ),
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "calculation.result_currency must match finding.currency",
+        )
+
+    def test_step_currency_mismatch_refuses(self) -> None:
+        finding = self._november()
+        steps = finding.calculation.steps
+        bad_steps = (dataclasses.replace(steps[0], currency="USD"),) + steps[1:]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=bad_steps
+                ),
+            )
+        self.assertIn("currency must match finding.currency", str(ctx.exception))
+
+    def test_result_amount_mismatch_refuses(self) -> None:
+        finding = self._november()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_amount=Decimal("40.00")
+                ),
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "finding.amount must equal calculation.result_amount",
+        )
+
+    def test_summary_mixed_currency_refuses(self) -> None:
+        finding = self._november()
+        mixed = (
+            finding.evidence[0],
+            dataclasses.replace(finding.evidence[1], currency="USD"),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, mixed)
+        self.assertEqual(
+            str(ctx.exception),
+            "claim templates require a single evidence currency",
+        )
+
+    def test_expression_total_mismatch_refuses(self) -> None:
+        finding = self._november()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            render_finding_expression(finding.evidence, amount=Decimal("40.00"))
+        self.assertEqual(
+            str(ctx.exception),
+            "expression total must equal the sum of cited evidence amounts",
+        )
+
+    def test_factory_empty_evidence_index_refuses(self) -> None:
+        finding = self._november()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(finding, evidence_index={})
+        self.assertEqual(str(ctx.exception), "finding cites unknown evidence row_id")
+
+    def test_november_unconfident_total_refuses(self) -> None:
+        charges = _november_charges()
+        unconfident = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, confident=False),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(unconfident, source_relpath=SOURCE)
+        self.assertIn("confident total", str(ctx.exception))
+
+    def test_november_wrong_period_refuses(self) -> None:
+        charges = _november_charges()
+        october_rows = tuple(
+            dataclasses.replace(row, date=row.date.replace("2026-11", "2026-10"))
+            for row in charges.rows[:3]
+        )
+        october = dataclasses.replace(
+            charges, rows=october_rows + charges.rows[3:]
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(october, source_relpath=SOURCE)
+        self.assertIn("handoff month", str(ctx.exception))
+
+    def test_november_handoff_amount_mismatch_refuses(self) -> None:
+        charges = _november_charges()
+        wrong_total = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, amount=Decimal("40.00")),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(wrong_total, source_relpath=SOURCE)
+        self.assertIn("handoff finding amount", str(ctx.exception))
+
+    def test_uncertain_candidate_alias_mismatch_refuses(self) -> None:
+        charges = _november_charges()
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_uncertain_merchant_match_finding(
+                (charges.rows[0],),
+                source_relpath=SOURCE,
+                candidate_alias="Different Alias",
+            )
+        self.assertIn("candidate_alias must equal", str(ctx.exception))
+
+    def test_schema_kind_mismatch_refuses(self) -> None:
+        finding = self._november()
+        obj = dict(serialize_finding(finding), schema_kind="other")
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(obj)
+        self.assertEqual(str(ctx.exception), "schema_kind must be onlywhen.finding")
+
+    def test_unknown_finding_field_refuses(self) -> None:
+        finding = self._november()
+        obj = dict(serialize_finding(finding), other=1)
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict(obj)
+        self.assertEqual(str(ctx.exception), "finding contains unknown field(s)")
+
+    def test_swapped_addend_amounts_refuse_with_exact_message(self) -> None:
+        # Isolates the per-row addend amount check: aggregate remains €39.00, so
+        # disabling only ``step.amount != expected_amount`` would admit this.
+        finding = self._november()
+        steps = finding.calculation.steps
+        swapped = (
+            dataclasses.replace(steps[0], amount=steps[1].amount),
+            dataclasses.replace(steps[1], amount=steps[0].amount),
+            *steps[2:],
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=swapped
+                ),
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "calculation addend amount must equal cited evidence amount",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
+

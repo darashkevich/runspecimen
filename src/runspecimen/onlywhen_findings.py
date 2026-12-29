@@ -47,7 +47,6 @@ from runspecimen.onlywhen_csv import (
     HANDOFF_NOVEMBER_SUM_EUR,
     ChargeRow,
     ChargesAnalysis,
-    OnlyWhenCsvError,
     analyze_charges_csv_text,
     analyze_fixture_pack,
     load_csv_text_nofollow,
@@ -224,6 +223,11 @@ _MAX_LABELS = 32
 _MAX_ROW_IDS_PER_STEP = 256
 _MAX_GENERIC_LIST = 256
 _MAX_TOTAL_STEP_ROW_ID_REFS = 512
+# Schema nesting is shallow (finding → calc → steps → row_ids). Cap walk depth
+# so adversarial nesting cannot recurse unboundedly or build quadratic paths.
+_MAX_BOUNDS_DEPTH = 16
+# Row numbers are 1-based indexes into evidence (max _MAX_EVIDENCE).
+_MAX_ROW_NUMBER_DIGITS = len(str(_MAX_EVIDENCE))
 _CURRENCY_MINOR_QUANTUM = Decimal("0.01")
 _HANDOFF_NOVEMBER_MONTH = 11
 _HANDOFF_NOVEMBER_YEAR = 2026
@@ -467,10 +471,15 @@ def _require_money_amount(value: Decimal, label: str) -> Decimal:
         raise OnlyWhenFindingError(f"{label} must be a Decimal")
     if not value.is_finite():
         raise OnlyWhenFindingError(f"{label} must be a finite decimal")
+    # Raise outside the handler so __cause__/__context__ stay empty (A3).
+    quantize_failed = False
+    quantized: Optional[Decimal] = None
     try:
         quantized = value.quantize(_CURRENCY_MINOR_QUANTUM)
     except InvalidOperation:
-        raise OnlyWhenFindingError("amount cannot be quantized") from None
+        quantize_failed = True
+    if quantize_failed or quantized is None:
+        raise OnlyWhenFindingError("amount cannot be quantized")
     if quantized != value:
         raise OnlyWhenFindingError(
             f"{label} must be a multiple of {_CURRENCY_MINOR_QUANTUM} (no sub-cent)"
@@ -496,6 +505,17 @@ def _require_schema_version(schema_version: int) -> int:
     return schema_version
 
 
+def _assert_utf8_text(value: str, label: str) -> None:
+    """Refuse unpaired surrogates / non-UTF-8 text with a value-free error."""
+    encode_failed = False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        encode_failed = True
+    if encode_failed:
+        raise OnlyWhenFindingError(f"{label} must be well-formed UTF-8 text")
+
+
 def _require_str(obj: Any, label: str) -> str:
     if not isinstance(obj, str):
         raise OnlyWhenFindingError(f"{label} must be a string")
@@ -507,6 +527,7 @@ def _require_str(obj: Any, label: str) -> str:
         raise OnlyWhenFindingError(
             f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
         )
+    _assert_utf8_text(obj, label)
     return obj
 
 
@@ -514,10 +535,16 @@ def _require_decimal(obj: Any, label: str) -> Decimal:
     if isinstance(obj, Decimal):
         return _require_money_amount(obj, label)
     if isinstance(obj, str):
+        # Raise outside the handler so __cause__/__context__ stay empty (A3).
+        # Pure-Python decimal embeds the rejected literal in InvalidOperation.
+        parse_failed = False
+        value: Optional[Decimal] = None
         try:
             value = Decimal(obj)
         except InvalidOperation:
-            raise OnlyWhenFindingError(f"{label} is not a valid decimal") from None
+            parse_failed = True
+        if parse_failed or value is None:
+            raise OnlyWhenFindingError(f"{label} is not a valid decimal")
         return _require_money_amount(value, label)
     raise OnlyWhenFindingError(f"{label} must be a Decimal or decimal string")
 
@@ -575,6 +602,8 @@ def _normalize_source_relpath_field(source_relpath: Any) -> str:
         raise OnlyWhenFindingError(
             f"source_relpath exceeds max length {_MAX_STRING_CHARS} characters"
         )
+    # Reject unpaired surrogates before path/digest work (A1).
+    _assert_utf8_text(source_relpath, "source_relpath")
     failed = False
     normalized: Optional[str] = None
     try:
@@ -613,6 +642,7 @@ def _require_evidence_text(
         raise OnlyWhenFindingError(
             f"{label} exceeds max length {max_chars} characters"
         )
+    _assert_utf8_text(obj, label)
     for ch in obj:
         category = unicodedata.category(ch)
         if category in _EVIDENCE_TEXT_FORBIDDEN_CATEGORIES:
@@ -632,11 +662,21 @@ def _assert_unique_citation_row_ids(
         seen.add(cite.row_id)
 
 
-def _assert_string_length(value: Any, label: str) -> None:
-    if isinstance(value, str) and len(value) > _MAX_STRING_CHARS:
-        raise OnlyWhenFindingError(
-            f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
-        )
+def _bounds_path_label(parts: Sequence[str]) -> str:
+    """Join diagnostic path segments only when raising (keeps walk linear).
+
+    List index tokens start with ``[`` and append without a dot so labels stay
+    ``finding.evidence[0]`` rather than ``finding.evidence.[0]``.
+    """
+    if not parts:
+        return "finding"
+    label = parts[0]
+    for part in parts[1:]:
+        if part.startswith("["):
+            label = f"{label}{part}"
+        else:
+            label = f"{label}.{part}"
+    return label
 
 
 # Closed field-name sets for deserialize bounds / unknown-field rejection.
@@ -694,12 +734,21 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
     def _walk(
         node: Any,
         *,
-        label: str,
+        path: list[str],
+        depth: int,
         list_limit: int,
         allowed_keys: Optional[frozenset[str]],
     ) -> None:
+        # Fixed depth cap: refuse before RecursionError / quadratic path work.
+        if depth > _MAX_BOUNDS_DEPTH:
+            raise OnlyWhenFindingError("finding nesting exceeds max depth")
         if isinstance(node, str):
-            _assert_string_length(node, label)
+            # Build the diagnostic label only when refusing (linear walk).
+            if len(node) > _MAX_STRING_CHARS:
+                raise OnlyWhenFindingError(
+                    f"{_bounds_path_label(path)} exceeds max length "
+                    f"{_MAX_STRING_CHARS} characters"
+                )
             return
         if isinstance(node, Mapping):
             for key, value in node.items():
@@ -710,14 +759,14 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                 )
                 if isinstance(key, str):
                     # Key-length diagnostics use a fixed ".key" suffix only.
-                    _assert_string_length(key, f"{label}.key")
-                    child_label = (
-                        f"{label}.{key}"
-                        if known
-                        else f"{label}.{_BOUNDS_UNKNOWN_FIELD}"
-                    )
+                    if len(key) > _MAX_STRING_CHARS:
+                        raise OnlyWhenFindingError(
+                            f"{_bounds_path_label(path)}.key exceeds max "
+                            f"length {_MAX_STRING_CHARS} characters"
+                        )
+                    child_segment = key if known else _BOUNDS_UNKNOWN_FIELD
                 else:
-                    child_label = f"{label}.{_BOUNDS_UNKNOWN_FIELD}"
+                    child_segment = _BOUNDS_UNKNOWN_FIELD
                 child_limit = list_limit
                 child_allowed: Optional[frozenset[str]] = None
                 if known:
@@ -733,28 +782,42 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                         child_limit = _MAX_ROW_IDS_PER_STEP
                     elif key == "calculation":
                         child_allowed = _CALC_ALLOWED_KEYS
-                _walk(
-                    value,
-                    label=child_label,
-                    list_limit=child_limit,
-                    allowed_keys=child_allowed,
-                )
+                path.append(child_segment)
+                try:
+                    _walk(
+                        value,
+                        path=path,
+                        depth=depth + 1,
+                        list_limit=child_limit,
+                        allowed_keys=child_allowed,
+                    )
+                finally:
+                    path.pop()
             return
         if isinstance(node, list):
             if len(node) > list_limit:
-                raise OnlyWhenFindingError(f"{label} exceeds max {list_limit}")
-            for index, item in enumerate(node):
-                _walk(
-                    item,
-                    label=f"{label}[{index}]",
-                    list_limit=_MAX_GENERIC_LIST,
-                    allowed_keys=allowed_keys,
+                raise OnlyWhenFindingError(
+                    f"{_bounds_path_label(path)} exceeds max {list_limit}"
                 )
+            for index, item in enumerate(node):
+                # Fixed segment token keeps path length O(depth), not O(n*depth).
+                path.append(f"[{index}]")
+                try:
+                    _walk(
+                        item,
+                        path=path,
+                        depth=depth + 1,
+                        list_limit=_MAX_GENERIC_LIST,
+                        allowed_keys=allowed_keys,
+                    )
+                finally:
+                    path.pop()
             return
 
     _walk(
         obj,
-        label="finding",
+        path=["finding"],
+        depth=0,
         list_limit=_MAX_GENERIC_LIST,
         allowed_keys=_FINDING_ALLOWED_KEYS,
     )
@@ -878,7 +941,19 @@ def _finding_digest_payload(finding: Finding) -> dict[str, Any]:
 
 def compute_finding_id(finding: Finding) -> str:
     """Deterministic ``finding-<sha256>`` from the finding's typed content."""
-    digest = sha256_bytes(canonical_json_bytes(_finding_digest_payload(finding)))
+    # Defense in depth (A1): never let UnicodeEncodeError expose the payload.
+    encode_failed = False
+    digest: Optional[str] = None
+    try:
+        digest = sha256_bytes(
+            canonical_json_bytes(_finding_digest_payload(finding))
+        )
+    except UnicodeEncodeError:
+        encode_failed = True
+    if encode_failed or digest is None:
+        raise OnlyWhenFindingError(
+            "finding digest payload must be well-formed UTF-8 text"
+        )
     return f"{_FINDING_ID_PREFIX}{digest}"
 
 
@@ -1170,14 +1245,19 @@ def _summary_cited_rows_noun_phrase(count: int) -> str:
 def _require_evidence_sequence(
     evidence: Sequence[EvidenceCitation], *, label: str
 ) -> tuple[EvidenceCitation, ...]:
+    """Require a non-empty evidence sequence with finding-grade citation rules."""
     if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
         raise OnlyWhenFindingError(f"{label} require cited evidence")
     if not evidence:
         raise OnlyWhenFindingError(f"{label} require cited evidence")
+    if len(evidence) > _MAX_EVIDENCE:
+        raise OnlyWhenFindingError(f"evidence exceeds max {_MAX_EVIDENCE}")
     cites = tuple(evidence)
     for cite in cites:
         if not isinstance(cite, EvidenceCitation):
             raise OnlyWhenFindingError("evidence entries must be EvidenceCitation")
+    # Same uniqueness rule as complete findings (A4).
+    _assert_unique_citation_row_ids(cites)
     return cites
 
 
@@ -1460,7 +1540,10 @@ def _assert_expression_is_allowed_template(finding: Finding) -> None:
         )
 
 
-_NOTE_ROW_LABEL_RE = re.compile(r"^Evidence row ([1-9][0-9]*)$")
+# Cap digits before int() so conversion stays O(1) vs evidence max (A6).
+_NOTE_ROW_LABEL_RE = re.compile(
+    r"^Evidence row ([1-9][0-9]{0," + str(_MAX_ROW_NUMBER_DIGITS - 1) + r"})$"
+)
 
 
 def _require_positive_row_number(row_number: Any, *, label: str) -> int:
@@ -1468,6 +1551,9 @@ def _require_positive_row_number(row_number: Any, *, label: str) -> int:
     if isinstance(row_number, bool) or not isinstance(row_number, int):
         raise OnlyWhenFindingError(label)
     if row_number < 1:
+        raise OnlyWhenFindingError(label)
+    # Public renderers must not accept row numbers above the evidence max (A4).
+    if row_number > _MAX_EVIDENCE:
         raise OnlyWhenFindingError(label)
     return row_number
 
@@ -2170,7 +2256,10 @@ def november_finding_from_workspace(
             workspace, november_relpath, byte_limit=byte_limit
         )
         charges = analyze_charges_csv_text(text)
-    except OnlyWhenCsvError:
+    except Exception:
+        # Catch-all at the public boundary (A2): workspace expansion can raise
+        # RuntimeError with a supplied ~user name; CSV/path helpers raise other
+        # types. Convert every unexpected failure into a typed, value-free error.
         failed = True
     if failed or text is None or charges is None:
         # Raise after leaving the handler so __cause__/__context__ stay empty.
@@ -2191,7 +2280,8 @@ def findings_from_fixture_pack(
     pack = None
     try:
         pack = analyze_fixture_pack(workspace, byte_limit=byte_limit)
-    except OnlyWhenCsvError:
+    except Exception:
+        # Same public-boundary sanitization as november_finding_from_workspace.
         failed = True
     if failed or pack is None:
         raise OnlyWhenFindingError("failed to analyze fixture pack")
