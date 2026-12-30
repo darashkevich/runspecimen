@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 import inspect
+import itertools
 import json
 import sys
 import tempfile
@@ -69,6 +70,9 @@ from runspecimen.onlywhen_findings import (  # noqa: E402
     FINDING_KIND_MERCHANT_OBSERVATION,
     FINDING_KIND_MONTHLY_TOTAL,
     FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+    KNOWN_CERTAINTIES,
+    KNOWN_FINDING_KINDS,
+    KNOWN_FINDING_LABELS,
     LABEL_CITED_ROWS,
     LABEL_ESTIMATE,
     LABEL_OBSERVATION,
@@ -9143,6 +9147,682 @@ class OnlyWhenRun37P3FindingsTests(unittest.TestCase):
         with self.subTest(nest="root"):
             with self.assertRaises(OnlyWhenFindingError):
                 finding_from_dict_bound(OrderedDict(obj), index)
+
+
+class OnlyWhenKindCertaintyPublicApiMatrixTests(unittest.TestCase):
+    """Public-API matrix for every finding kind and certainty (P3 coverage).
+
+    Skipping ``_assert_kind_certainty_labels`` for ``merchant_observation``
+    previously kept the suite green while accepting
+    ``labels=("estimate",)`` on an observed merchant finding. This class
+    closes that gap for every (kind, certainty) pair and for other rules
+    that branch on kind or certainty.
+    """
+
+    _VALID_KIND_CERTAINTY = frozenset(
+        {
+            (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_OBSERVED),
+            (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_ESTIMATE),
+            (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_OBSERVED),
+            (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_ESTIMATE),
+            (
+                FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+            ),
+        }
+    )
+
+    def _november(self):
+        charges = _november_charges()
+        finding = build_november_total_finding(charges, source_relpath=SOURCE)
+        index = evidence_index_from_charge_rows(
+            charges.rows, source_relpath=SOURCE
+        )
+        return finding, index
+
+    def _uncertain(self):
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+        )
+        finding = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias="Streamlight Media",
+        )
+        index = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        return finding, index
+
+    def _expected_labels(
+        self, kind: str, certainty: str, amount
+    ) -> tuple:
+        if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+            return (LABEL_UNCERTAIN_MERCHANT_MATCH,)
+        if certainty == CERTAINTY_OBSERVED:
+            if amount is None:
+                return (LABEL_OBSERVATION, LABEL_CITED_ROWS)
+            return (LABEL_OBSERVATION,)
+        if certainty == CERTAINTY_ESTIMATE:
+            if amount is None:
+                return (LABEL_ESTIMATE, LABEL_CITED_ROWS)
+            return (LABEL_ESTIMATE,)
+        raise AssertionError(
+            "no policy labels for kind=%r certainty=%r" % (kind, certainty)
+        )
+
+    def _amount_bearing_fields(self, kind: str, certainty: str):
+        if (kind, certainty) not in self._VALID_KIND_CERTAINTY:
+            raise AssertionError(
+                "invalid kind/certainty pair: %r %r" % (kind, certainty)
+            )
+        if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+            finding, index = self._uncertain()
+            fields = {
+                k: v for k, v in vars(finding).items() if k != "finding_id"
+            }
+            return fields, index, finding.labels
+
+        finding, index = self._november()
+        evidence = finding.evidence
+        amount = finding.amount
+        if certainty == CERTAINTY_ESTIMATE:
+            summary = render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY,
+                evidence,
+                certainty=CERTAINTY_ESTIMATE,
+            )
+            calc = dataclasses.replace(
+                finding.calculation,
+                steps=finding.calculation.steps[:-1]
+                + (
+                    dataclasses.replace(
+                        finding.calculation.steps[-1],
+                        label=render_sum_step_label(
+                            evidence, certainty=CERTAINTY_ESTIMATE
+                        ),
+                    ),
+                ),
+            )
+            if kind == FINDING_KIND_MONTHLY_TOTAL:
+                title = render_finding_title(
+                    TITLE_TEMPLATE_MONTHLY_ESTIMATED, evidence
+                )
+            else:
+                title = render_finding_title(
+                    TITLE_TEMPLATE_ESTIMATED_TOTAL, evidence
+                )
+            labels = (LABEL_ESTIMATE,)
+        else:
+            summary = render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY,
+                evidence,
+                certainty=CERTAINTY_OBSERVED,
+            )
+            calc = finding.calculation
+            if kind == FINDING_KIND_MONTHLY_TOTAL:
+                title = render_finding_title(
+                    TITLE_TEMPLATE_MONTHLY_OBSERVED, evidence
+                )
+                summary = finding.summary
+            else:
+                title = render_finding_title(
+                    TITLE_TEMPLATE_MERCHANT_OBSERVATION, evidence
+                )
+            labels = (LABEL_OBSERVATION,)
+        fields = {
+            "kind": kind,
+            "certainty": certainty,
+            "title": title,
+            "summary": summary,
+            "currency": finding.currency,
+            "amount": amount,
+            "evidence": evidence,
+            "calculation": calc,
+            "labels": labels,
+            "schema_version": finding.schema_version,
+        }
+        return fields, index, labels
+
+    def _amount_less_fields(self, kind: str, certainty: str):
+        if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+            raise AssertionError(
+                "amount-less uncertain is out of scope for this matrix cell"
+            )
+        if certainty not in (CERTAINTY_OBSERVED, CERTAINTY_ESTIMATE):
+            raise AssertionError(
+                "amount-less requires observed or estimate certainty"
+            )
+        finding, index = self._november()
+        cite = finding.evidence[0]
+        evidence = (cite,)
+        labels = self._expected_labels(kind, certainty, None)
+        calc = CalculationTrace(
+            expression=render_finding_expression(evidence, amount=None),
+            result_amount=None,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="note",
+                    label=render_note_step_label(1),
+                    amount=None,
+                    currency=None,
+                    row_ids=(cite.row_id,),
+                ),
+            ),
+        )
+        fields = {
+            "kind": kind,
+            "certainty": certainty,
+            "title": render_finding_title(TITLE_TEMPLATE_CITED_ROWS, evidence),
+            "summary": render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                evidence,
+                certainty=certainty,
+            ),
+            "currency": "EUR",
+            "amount": None,
+            "evidence": evidence,
+            "calculation": calc,
+            "labels": labels,
+            "schema_version": finding.schema_version,
+        }
+        # Bound index must still contain the cited row.
+        bound_index = {cite.row_id: index[cite.row_id]}
+        return fields, bound_index, labels
+
+    @staticmethod
+    def _other_label_tuples(expected: tuple) -> list:
+        labels = tuple(sorted(KNOWN_FINDING_LABELS))
+        others = []
+        for length in range(1, len(labels) + 1):
+            for combo in itertools.permutations(labels, length):
+                if combo != expected:
+                    others.append(combo)
+        return others
+
+    def test_every_kind_certainty_label_policy_and_round_trip(self) -> None:
+        self.assertEqual(
+            set(KNOWN_FINDING_KINDS),
+            {
+                FINDING_KIND_MONTHLY_TOTAL,
+                FINDING_KIND_MERCHANT_OBSERVATION,
+                FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+            },
+        )
+        self.assertEqual(
+            set(KNOWN_CERTAINTIES),
+            {
+                CERTAINTY_OBSERVED,
+                CERTAINTY_ESTIMATE,
+                CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+            },
+        )
+
+        for kind in sorted(KNOWN_FINDING_KINDS):
+            for certainty in sorted(KNOWN_CERTAINTIES):
+                pair = (kind, certainty)
+                with self.subTest(kind=kind, certainty=certainty, shape="amount"):
+                    if pair not in self._VALID_KIND_CERTAINTY:
+                        self._assert_invalid_kind_certainty_refuses(
+                            kind, certainty
+                        )
+                        continue
+                    fields, index, expected = self._amount_bearing_fields(
+                        kind, certainty
+                    )
+                    self.assertEqual(fields["labels"], expected)
+                    self.assertEqual(
+                        expected,
+                        self._expected_labels(kind, certainty, fields["amount"]),
+                    )
+                    ok = make_finding(**fields, evidence_index=index)
+                    self.assertEqual(ok.kind, kind)
+                    self.assertEqual(ok.certainty, certainty)
+                    self.assertEqual(ok.labels, expected)
+                    restored = finding_from_dict_bound(
+                        serialize_finding(ok), index
+                    )
+                    self.assertEqual(serialize_finding(restored), serialize_finding(ok))
+                    self._assert_label_policy_refusals(fields, index, expected)
+
+                if pair in {
+                    (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_OBSERVED),
+                    (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_ESTIMATE),
+                    (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_OBSERVED),
+                    (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_ESTIMATE),
+                }:
+                    with self.subTest(
+                        kind=kind, certainty=certainty, shape="amount_less"
+                    ):
+                        fields, index, expected = self._amount_less_fields(
+                            kind, certainty
+                        )
+                        self.assertEqual(fields["labels"], expected)
+                        ok = make_finding(**fields, evidence_index=index)
+                        self.assertEqual(ok.labels, expected)
+                        restored = finding_from_dict_bound(
+                            serialize_finding(ok), index
+                        )
+                        self.assertEqual(
+                            serialize_finding(restored), serialize_finding(ok)
+                        )
+                        self._assert_label_policy_refusals(
+                            fields, index, expected
+                        )
+
+    def _assert_label_policy_refusals(self, fields, index, expected) -> None:
+        policy_msg = "kind, certainty, and labels disagree with the finding policy"
+        for bad_labels in self._other_label_tuples(expected):
+            with self.subTest(bad_labels=bad_labels, case="other_tuple"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        **{**fields, "labels": bad_labels},
+                        evidence_index=index,
+                    )
+                self.assertEqual(str(ctx.exception), policy_msg)
+
+        if len(expected) > 1:
+            reordered = tuple(reversed(expected))
+            if reordered != expected:
+                with self.subTest(bad_labels=reordered, case="reordered"):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        make_finding(
+                            **{**fields, "labels": reordered},
+                            evidence_index=index,
+                        )
+                    self.assertEqual(str(ctx.exception), policy_msg)
+
+        duplicated = expected[:1] + expected[:1]
+        with self.subTest(bad_labels=duplicated, case="duplicated"):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                make_finding(
+                    **{**fields, "labels": duplicated},
+                    evidence_index=index,
+                )
+            self.assertEqual(str(ctx.exception), policy_msg)
+
+        with self.subTest(bad_labels=(), case="empty"):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                make_finding(
+                    **{**fields, "labels": ()},
+                    evidence_index=index,
+                )
+            self.assertEqual(str(ctx.exception), policy_msg)
+
+    def _assert_invalid_kind_certainty_refuses(
+        self, kind: str, certainty: str
+    ) -> None:
+        # Prefer uncertain surfaces when either side is the uncertain enum so
+        # only the kind/certainty coupling refuses.
+        if (
+            kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH
+            or certainty == CERTAINTY_UNCERTAIN_MERCHANT_MATCH
+        ):
+            base, index = self._uncertain()
+            fields = {
+                k: v for k, v in vars(base).items() if k != "finding_id"
+            }
+            fields["kind"] = kind
+            fields["certainty"] = certainty
+            if certainty == CERTAINTY_ESTIMATE:
+                fields["labels"] = (LABEL_ESTIMATE,)
+            elif certainty == CERTAINTY_OBSERVED:
+                fields["labels"] = (LABEL_OBSERVATION,)
+        else:
+            native_certainty = (
+                CERTAINTY_ESTIMATE
+                if certainty == CERTAINTY_ESTIMATE
+                else CERTAINTY_OBSERVED
+            )
+            fields, index, _expected = self._amount_bearing_fields(
+                FINDING_KIND_MONTHLY_TOTAL, native_certainty
+            )
+            fields["kind"] = kind
+            fields["certainty"] = certainty
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(**fields, evidence_index=index)
+        message = str(ctx.exception)
+        self.assertTrue(
+            (
+                "uncertain_merchant_match findings require matching certainty"
+                in message
+            )
+            or (
+                "uncertain_merchant_match certainty requires matching kind"
+                in message
+            )
+            or (
+                "kind, certainty, and labels disagree with the finding policy"
+                in message
+            ),
+            msg=message,
+        )
+
+    def test_merchant_observation_estimate_label_refused_on_observed(
+        self,
+    ) -> None:
+        """Exact HEAD repro for the merchant_observation label-policy gap."""
+        fields, index, _expected = self._amount_bearing_fields(
+            FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_OBSERVED
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            make_finding(
+                **{
+                    **fields,
+                    "title": "Observed total",
+                    "labels": (LABEL_ESTIMATE,),
+                },
+                evidence_index=index,
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "kind, certainty, and labels disagree with the finding policy",
+        )
+
+    # --- Kind/certainty branches: skipping one kind must fail these -------
+
+    def test_per_kind_wrong_title_refuses(self) -> None:
+        cases = (
+            (
+                FINDING_KIND_MONTHLY_TOTAL,
+                CERTAINTY_OBSERVED,
+                "Possible merchant match",
+            ),
+            (
+                FINDING_KIND_MONTHLY_TOTAL,
+                CERTAINTY_ESTIMATE,
+                "Merchant observation",
+            ),
+            (
+                FINDING_KIND_MERCHANT_OBSERVATION,
+                CERTAINTY_OBSERVED,
+                "Possible merchant match",
+            ),
+            (
+                FINDING_KIND_MERCHANT_OBSERVATION,
+                CERTAINTY_ESTIMATE,
+                "Observed total",
+            ),
+            (
+                FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                "Observed total",
+            ),
+        )
+        for kind, certainty, bad_title in cases:
+            with self.subTest(kind=kind, certainty=certainty, title=bad_title):
+                fields, index, _ = self._amount_bearing_fields(kind, certainty)
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        **{**fields, "title": bad_title},
+                        evidence_index=index,
+                    )
+                self.assertIn("title", str(ctx.exception).lower())
+
+    def test_per_kind_wrong_summary_refuses(self) -> None:
+        finding, _index = self._november()
+        observed_summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY,
+            finding.evidence,
+            certainty=CERTAINTY_OBSERVED,
+        )
+        estimate_summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY,
+            finding.evidence,
+            certainty=CERTAINTY_ESTIMATE,
+        )
+        uncertain, _u_index = self._uncertain()
+        cases = (
+            (
+                FINDING_KIND_MONTHLY_TOTAL,
+                CERTAINTY_OBSERVED,
+                estimate_summary,
+            ),
+            (
+                FINDING_KIND_MONTHLY_TOTAL,
+                CERTAINTY_ESTIMATE,
+                observed_summary,
+            ),
+            (
+                FINDING_KIND_MERCHANT_OBSERVATION,
+                CERTAINTY_OBSERVED,
+                estimate_summary,
+            ),
+            (
+                FINDING_KIND_MERCHANT_OBSERVATION,
+                CERTAINTY_ESTIMATE,
+                observed_summary,
+            ),
+            (
+                FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                observed_summary,
+            ),
+        )
+        for kind, certainty, bad_summary in cases:
+            with self.subTest(kind=kind, certainty=certainty):
+                fields, index, _ = self._amount_bearing_fields(kind, certainty)
+                # Uncertain amount-bearing observed summaries cannot be
+                # rendered under uncertain certainty; use the november text.
+                if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+                    bad_summary = uncertain.summary.replace(
+                        "uncertain", "observed"
+                    )
+                    if bad_summary == uncertain.summary:
+                        bad_summary = observed_summary
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        **{**fields, "summary": bad_summary},
+                        evidence_index=index,
+                    )
+                self.assertIn("summary", str(ctx.exception).lower())
+
+    def test_per_kind_wrong_expression_refuses(self) -> None:
+        for kind, certainty in sorted(self._VALID_KIND_CERTAINTY):
+            with self.subTest(kind=kind, certainty=certainty):
+                fields, index, _ = self._amount_bearing_fields(kind, certainty)
+                bad_calc = dataclasses.replace(
+                    fields["calculation"],
+                    expression="not an allowed expression template",
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        **{**fields, "calculation": bad_calc},
+                        evidence_index=index,
+                    )
+                self.assertIn("expression", str(ctx.exception).lower())
+
+    def test_per_certainty_wrong_sum_step_label_refuses(self) -> None:
+        for kind, certainty in (
+            (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_OBSERVED),
+            (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_ESTIMATE),
+            (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_OBSERVED),
+            (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_ESTIMATE),
+        ):
+            with self.subTest(kind=kind, certainty=certainty):
+                fields, index, _ = self._amount_bearing_fields(kind, certainty)
+                wrong_certainty = (
+                    CERTAINTY_ESTIMATE
+                    if certainty == CERTAINTY_OBSERVED
+                    else CERTAINTY_OBSERVED
+                )
+                steps = fields["calculation"].steps
+                bad_sum = dataclasses.replace(
+                    steps[-1],
+                    label=render_sum_step_label(
+                        fields["evidence"], certainty=wrong_certainty
+                    ),
+                )
+                bad_calc = dataclasses.replace(
+                    fields["calculation"],
+                    steps=steps[:-1] + (bad_sum,),
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        **{**fields, "calculation": bad_calc},
+                        evidence_index=index,
+                    )
+                self.assertIn("label", str(ctx.exception).lower())
+
+    def test_per_kind_uncertain_note_label_only_on_uncertain(self) -> None:
+        for kind, certainty in (
+            (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_OBSERVED),
+            (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_OBSERVED),
+            (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_ESTIMATE),
+            (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_ESTIMATE),
+        ):
+            with self.subTest(kind=kind, certainty=certainty):
+                fields, index, _ = self._amount_bearing_fields(kind, certainty)
+                note = CalculationStep(
+                    op="note",
+                    label=STEP_LABEL_UNCERTAIN_MERCHANT_MATCH,
+                    amount=None,
+                    currency=None,
+                    row_ids=(fields["evidence"][0].row_id,),
+                )
+                bad_calc = dataclasses.replace(
+                    fields["calculation"],
+                    steps=fields["calculation"].steps + (note,),
+                )
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        **{**fields, "calculation": bad_calc},
+                        evidence_index=index,
+                    )
+                self.assertIn("label", str(ctx.exception).lower())
+
+        with self.subTest(kind=FINDING_KIND_UNCERTAIN_MERCHANT_MATCH):
+            fields, index, _ = self._amount_bearing_fields(
+                FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+            )
+            # Valid uncertain note stays accepted.
+            ok = make_finding(**fields, evidence_index=index)
+            self.assertIn(
+                STEP_LABEL_UNCERTAIN_MERCHANT_MATCH,
+                [step.label for step in ok.calculation.steps],
+            )
+            # Near-match uncertain note refuses.
+            steps = list(fields["calculation"].steps)
+            bad = dataclasses.replace(
+                steps[-1],
+                label=STEP_LABEL_UNCERTAIN_MERCHANT_MATCH + " ",
+            )
+            bad_calc = dataclasses.replace(
+                fields["calculation"], steps=tuple(steps[:-1]) + (bad,)
+            )
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                make_finding(
+                    **{**fields, "calculation": bad_calc},
+                    evidence_index=index,
+                )
+            self.assertIn("label", str(ctx.exception).lower())
+
+    def test_per_kind_arithmetic_mismatch_refuses(self) -> None:
+        for kind, certainty in sorted(self._VALID_KIND_CERTAINTY):
+            with self.subTest(kind=kind, certainty=certainty):
+                fields, index, _ = self._amount_bearing_fields(kind, certainty)
+                bad_amount = fields["amount"] + Decimal("1.00")
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(
+                        **{**fields, "amount": bad_amount},
+                        evidence_index=index,
+                    )
+                message = str(ctx.exception).lower()
+                self.assertTrue(
+                    "amount" in message or "result" in message,
+                    msg=str(ctx.exception),
+                )
+
+    def test_monthly_total_year_month_rule_is_kind_specific(self) -> None:
+        cite_a, _ = _solo_cite_and_calc()
+        cite_b = dataclasses.replace(
+            cite_a,
+            row_id="charge-2",
+            date="2026-10-03",
+            amount=Decimal("12.00"),
+        )
+        evidence = (cite_a, cite_b)
+        amount = Decimal("24.00")
+        steps = (
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite_a, row_number=1),
+                amount=cite_a.amount,
+                currency="EUR",
+                row_ids=(cite_a.row_id,),
+            ),
+            CalculationStep(
+                op="addend",
+                label=render_addend_step_label(cite_b, row_number=2),
+                amount=cite_b.amount,
+                currency="EUR",
+                row_ids=(cite_b.row_id,),
+            ),
+            CalculationStep(
+                op="sum",
+                label="Observed total",
+                amount=amount,
+                currency="EUR",
+                row_ids=(cite_a.row_id, cite_b.row_id),
+            ),
+        )
+        calc = CalculationTrace(
+            expression=render_finding_expression(evidence, amount=amount),
+            result_amount=amount,
+            result_currency="EUR",
+            steps=steps,
+        )
+        index = {
+            cite_a.row_id: cite_a,
+            cite_b.row_id: cite_b,
+        }
+        with self.subTest(kind=FINDING_KIND_MONTHLY_TOTAL):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                make_finding(
+                    kind=FINDING_KIND_MONTHLY_TOTAL,
+                    certainty=CERTAINTY_OBSERVED,
+                    title=render_finding_title(
+                        TITLE_TEMPLATE_OBSERVED_TOTAL, evidence
+                    ),
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_ONLY, evidence
+                    ),
+                    currency="EUR",
+                    amount=amount,
+                    evidence=evidence,
+                    calculation=calc,
+                    labels=(LABEL_OBSERVATION,),
+                    evidence_index=index,
+                )
+            self.assertIn("year-month", str(ctx.exception).lower())
+
+        with self.subTest(kind=FINDING_KIND_MERCHANT_OBSERVATION):
+            ok = make_finding(
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, evidence
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, evidence
+                ),
+                currency="EUR",
+                amount=amount,
+                evidence=evidence,
+                calculation=calc,
+                labels=(LABEL_OBSERVATION,),
+                evidence_index=index,
+            )
+            self.assertEqual(ok.kind, FINDING_KIND_MERCHANT_OBSERVATION)
 
 
 if __name__ == "__main__":
