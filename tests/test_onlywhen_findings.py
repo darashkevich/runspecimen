@@ -6960,6 +6960,1100 @@ class OnlyWhenRun35P3FindingsTests(unittest.TestCase):
         self._assert_empty_chain(ctx.exception)
 
 
+class OnlyWhenRun36P3FindingsTests(unittest.TestCase):
+    """Codex run36 F1–F4: index identity, self-binding, linear refs, families."""
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _assert_empty_chain(self, exc: BaseException) -> None:
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertTrue(exc.__suppress_context__)
+
+    def _amount_less_note_calc(self, finding: Finding) -> CalculationTrace:
+        return CalculationTrace(
+            expression=render_finding_expression(finding.evidence, amount=None),
+            result_amount=None,
+            result_currency="EUR",
+            steps=(
+                CalculationStep(
+                    op="note",
+                    label=render_note_step_label(1),
+                    amount=None,
+                    currency=None,
+                    row_ids=(finding.evidence[0].row_id,),
+                ),
+            ),
+        )
+
+    def _amount_less_fields(self, finding: Finding) -> dict:
+        return {
+            "amount": None,
+            "title": "Cited statement rows",
+            "summary": render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                finding.evidence,
+                certainty=CERTAINTY_OBSERVED,
+            ),
+            "labels": (LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            "calculation": self._amount_less_note_calc(finding),
+        }
+
+    def _estimate_surfaces(self, finding: Finding):
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY,
+            finding.evidence,
+            certainty=CERTAINTY_ESTIMATE,
+        )
+        calc = dataclasses.replace(
+            finding.calculation,
+            steps=finding.calculation.steps[:-1]
+            + (
+                dataclasses.replace(
+                    finding.calculation.steps[-1],
+                    label=render_sum_step_label(
+                        finding.evidence, certainty=CERTAINTY_ESTIMATE
+                    ),
+                ),
+            ),
+        )
+        return summary, calc
+
+    # --- F1: evidence-index key must equal citation.row_id ----------------
+
+    def test_conflicting_index_identity_refuses_on_all_bound_paths(self) -> None:
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+        conflict = dataclasses.replace(
+            a,
+            amount=Decimal("0.00"),
+            merchant_alias="Other",
+            date="2026-11-27",
+        )
+        bad = {**index, "charge-4": conflict}
+        with self.assertRaises(OnlyWhenFindingError) as mk_ctx:
+            self._mk(finding, evidence_index=bad)
+        self.assertEqual(
+            str(mk_ctx.exception), "evidence index row_id mismatch"
+        )
+        self._assert_empty_chain(mk_ctx.exception)
+        with self.assertRaises(OnlyWhenFindingError) as assert_ctx:
+            assert_evidence_bound(finding, bad)
+        self.assertEqual(
+            str(assert_ctx.exception), "evidence index row_id mismatch"
+        )
+        with self.assertRaises(OnlyWhenFindingError) as bound_ctx:
+            finding_from_dict_bound(finding.to_dict(), bad)
+        self.assertEqual(
+            str(bound_ctx.exception), "evidence index row_id mismatch"
+        )
+        _assert_exc_value_free(
+            self, mk_ctx.exception, "charge-4", "Other", "0.00"
+        )
+
+    def test_index_key_not_equal_row_id_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+        bad = {**index, a.row_id: dataclasses.replace(a, row_id="charge-9")}
+        # key charge-1, citation.row_id charge-9
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, bad)
+        self.assertEqual(str(ctx.exception), "evidence index row_id mismatch")
+        self._assert_empty_chain(ctx.exception)
+
+    # --- F2: supplied self keyword stays inside sanitizing boundary -------
+
+    def test_dataclass_self_keyword_inside_caller_except_sanitized(
+        self,
+    ) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        constructors = (
+            EvidenceCitation,
+            CalculationStep,
+            CalculationTrace,
+            Finding,
+        )
+        payloads = (
+            {**vars(a), "self": None},
+            {
+                "op": "note",
+                "label": "Evidence row 1",
+                "self": None,
+            },
+            {
+                "expression": "cited rows",
+                "result_amount": None,
+                "result_currency": "EUR",
+                "steps": (),
+                "self": None,
+            },
+            {**vars(finding), "self": None},
+        )
+        missing = "run36-private-november.csv"
+        for cls, payload in zip(constructors, payloads):
+            with self.subTest(cls=cls.__name__):
+                caught: list[OnlyWhenFindingError] = []
+                try:
+                    Path(missing).read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    try:
+                        cls(**payload)
+                    except OnlyWhenFindingError as exc:
+                        caught.append(exc)
+                self.assertEqual(len(caught), 1)
+                self.assertEqual(str(caught[0]), "invalid finding argument")
+                self._assert_empty_chain(caught[0])
+                _assert_exc_value_free(self, caught[0], missing)
+
+    def test_to_dict_self_keyword_inside_caller_except_sanitized(self) -> None:
+        finding = self._november()
+        targets = (
+            finding.evidence[0],
+            finding.calculation.steps[0],
+            finding.calculation,
+            finding,
+        )
+        missing = "run36-private-todict.csv"
+        for target in targets:
+            with self.subTest(target=type(target).__name__):
+                caught: list[OnlyWhenFindingError] = []
+                try:
+                    Path(missing).read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    try:
+                        target.to_dict(**{"self": None})
+                    except OnlyWhenFindingError as exc:
+                        caught.append(exc)
+                self.assertEqual(len(caught), 1)
+                self.assertEqual(str(caught[0]), "invalid finding argument")
+                self._assert_empty_chain(caught[0])
+                _assert_exc_value_free(self, caught[0], missing)
+
+    # --- F3: aggregate row-ref limit before per-item validation -----------
+
+    def test_shared_step_row_id_validation_stays_linear(self) -> None:
+        finding = self._november()
+        counts: list[tuple[int, int]] = []
+        for n in (32, 64, 128, 256):
+            obj = finding.to_dict()
+            ids = [f"r{i}" for i in range(n)]
+            obj["evidence"] = [
+                dict(obj["evidence"][0], row_id=rid) for rid in ids
+            ]
+            step = {
+                "op": "note",
+                "label": "Evidence row 1",
+                "row_ids": ids,
+            }
+            obj["calculation"]["steps"] = [step] * n
+            calls = [0]
+
+            def tally(frame, event, arg):
+                if (
+                    event == "call"
+                    and frame.f_code.co_filename
+                    == onlywhen_findings_mod.__file__
+                    and frame.f_code.co_name == "_require_row_id"
+                    and frame.f_locals.get("label")
+                    == "calculation.step.row_id"
+                ):
+                    calls[0] += 1
+
+            sys.setprofile(tally)
+            try:
+                finding_from_dict(obj)
+            except OnlyWhenFindingError as exc:
+                self.assertIn("row_id references", str(exc).lower())
+            finally:
+                sys.setprofile(None)
+            counts.append((n, calls[0]))
+            # Cap work at the aggregate limit, not n² expansions.
+            self.assertLessEqual(
+                calls[0],
+                onlywhen_findings_mod._MAX_TOTAL_STEP_ROW_ID_REFS,
+            )
+            self.assertLess(calls[0], n * n)
+        for (n1, c1), (n2, c2) in zip(counts, counts[1:]):
+            self.assertLessEqual(c2, c1 + 8)
+
+    # --- F4.1: E5.2.17 result-bearing amount-less sum subset --------------
+
+    def test_amount_less_with_result_sum_subset_mismatch_refuses(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        steps = finding.calculation.steps
+        # Keep result_amount set so validation reaches the result-bearing
+        # amount-less branch (E5.2.17), not the result-less path.
+        self.assertIsNotNone(finding.calculation.result_amount)
+        bad_calc = dataclasses.replace(
+            finding.calculation,
+            expression="cited rows",
+            steps=(dataclasses.replace(steps[-1], row_ids=(a.row_id,)),),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                amount=None,
+                title="Cited statement rows",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                    finding.evidence,
+                    certainty=CERTAINTY_OBSERVED,
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+                calculation=bad_calc,
+                evidence_index=self._index(),
+            )
+        self.assertIn("sum", str(ctx.exception).lower())
+        self._assert_empty_chain(ctx.exception)
+
+    # --- F4 family 1: exact-match template field adversaries --------------
+
+    def test_exact_match_template_fields_refuse_near_misses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        merchant = finding.evidence[0].merchant_alias
+        title = finding.title
+        summary = finding.summary
+        expression = finding.calculation.expression
+        sum_label = finding.calculation.steps[-1].label
+        addend_label = finding.calculation.steps[0].label
+        note_label = render_note_step_label(1)
+        uncertain_note = STEP_LABEL_UNCERTAIN_MERCHANT_MATCH
+
+        def near_misses(valid: str):
+            return (
+                ("prefix", merchant + " " + valid),
+                ("suffix", valid + " " + merchant),
+                ("leading_ws", " " + valid),
+                ("trailing_ws", valid + " "),
+                ("casefold", valid.swapcase() if valid.swapcase() != valid else valid.upper()),
+                (
+                    "estimate_swap",
+                    valid.replace("observed", "estimated").replace(
+                        "Observed", "Estimated"
+                    )
+                    if "observed" in valid.lower()
+                    else valid.replace("estimated", "observed").replace(
+                        "Estimated", "Observed"
+                    ),
+                ),
+            )
+
+        # Title
+        for kind, bad in near_misses(title):
+            if bad == title:
+                continue
+            with self.subTest(field="title", kind=kind, bad=bad):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, title=bad, evidence_index=index)
+
+        # Summary
+        for kind, bad in near_misses(summary):
+            if bad == summary:
+                continue
+            with self.subTest(field="summary", kind=kind, bad=bad):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, summary=bad, evidence_index=index)
+
+        # Expression (amount-bearing equation — may lack cased letters)
+        for kind, bad in near_misses(expression):
+            if bad == expression:
+                continue
+            with self.subTest(field="expression", kind=kind, bad=bad):
+                calc = dataclasses.replace(
+                    finding.calculation, expression=bad
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, calculation=calc, evidence_index=index)
+
+        # Amount-less expression "cited rows" has letters — catches casefold.
+        cited_expr = "cited rows"
+        for kind, bad in near_misses(cited_expr):
+            if bad == cited_expr:
+                continue
+            with self.subTest(field="expression_amount_less", kind=kind, bad=bad):
+                calc = CalculationTrace(
+                    expression=bad,
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=None,
+                            currency=None,
+                            row_ids=(finding.evidence[0].row_id,),
+                        ),
+                    ),
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(
+                        finding,
+                        **{
+                            **self._amount_less_fields(finding),
+                            "calculation": calc,
+                            "evidence_index": index,
+                        },
+                    )
+
+        # Sum label
+        for kind, bad in near_misses(sum_label):
+            if bad == sum_label:
+                continue
+            with self.subTest(field="sum_label", kind=kind, bad=bad):
+                steps = finding.calculation.steps
+                calc = dataclasses.replace(
+                    finding.calculation,
+                    steps=steps[:-1]
+                    + (dataclasses.replace(steps[-1], label=bad),),
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, calculation=calc, evidence_index=index)
+
+        # Addend label
+        for kind, bad in near_misses(addend_label):
+            if bad == addend_label:
+                continue
+            with self.subTest(field="addend_label", kind=kind, bad=bad):
+                steps = list(finding.calculation.steps)
+                steps[0] = dataclasses.replace(steps[0], label=bad)
+                calc = dataclasses.replace(
+                    finding.calculation, steps=tuple(steps)
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, calculation=calc, evidence_index=index)
+
+        # Note label on amount-less finding
+        for kind, bad in near_misses(note_label):
+            if bad == note_label:
+                continue
+            with self.subTest(field="note_label", kind=kind, bad=bad):
+                calc = CalculationTrace(
+                    expression="cited rows",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=bad,
+                            amount=None,
+                            currency=None,
+                            row_ids=(finding.evidence[0].row_id,),
+                        ),
+                    ),
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(
+                        finding,
+                        **{
+                            **self._amount_less_fields(finding),
+                            "calculation": calc,
+                            "evidence_index": index,
+                        },
+                    )
+
+        # Uncertain note label (the note step — not the preceding addend)
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+        )
+        uncertain = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias="Streamlight Media",
+        )
+        u_index = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        note_index = next(
+            i
+            for i, step in enumerate(uncertain.calculation.steps)
+            if step.op == "note"
+        )
+        for kind, bad in near_misses(uncertain_note):
+            if bad == uncertain_note:
+                continue
+            with self.subTest(field="uncertain_note", kind=kind, bad=bad):
+                steps = list(uncertain.calculation.steps)
+                steps[note_index] = dataclasses.replace(
+                    steps[note_index], label=bad
+                )
+                calc = dataclasses.replace(
+                    uncertain.calculation, steps=tuple(steps)
+                )
+                with self.assertRaises(OnlyWhenFindingError):
+                    make_finding(
+                        **{
+                            **{
+                                k: v
+                                for k, v in vars(uncertain).items()
+                                if k != "finding_id"
+                            },
+                            "calculation": calc,
+                            "evidence_index": u_index,
+                        }
+                    )
+
+        # Observed/estimate wording swap on sum label specifically
+        with self.subTest(field="sum_label", kind="estimate_on_observed"):
+            steps = finding.calculation.steps
+            calc = dataclasses.replace(
+                finding.calculation,
+                steps=steps[:-1]
+                + (
+                    dataclasses.replace(
+                        steps[-1], label="November estimated total"
+                    ),
+                ),
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(finding, calculation=calc, evidence_index=index)
+
+    # --- F4 family 2: binding comparison near-equals ----------------------
+
+    def test_binding_comparisons_refuse_case_and_near_equals(self) -> None:
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+
+        # Case-changed row_id on the stored citation: key != citation.row_id.
+        with self.subTest(binding="row_id"):
+            bad_f1 = {
+                k: (
+                    dataclasses.replace(v, row_id=v.row_id.swapcase())
+                    if k == a.row_id
+                    else v
+                )
+                for k, v in index.items()
+            }
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                finding_from_dict_bound(finding.to_dict(), bad_f1)
+            self.assertEqual(
+                str(ctx.exception), "evidence index row_id mismatch"
+            )
+
+        cases = (
+            (
+                "merchant",
+                dataclasses.replace(
+                    a, merchant_alias=a.merchant_alias.swapcase()
+                ),
+            ),
+            (
+                "date",
+                dataclasses.replace(a, date=a.date.replace("2026", "2025")),
+            ),
+            (
+                "currency",
+                dataclasses.replace(a, currency="USD"),
+            ),
+            (
+                "amount",
+                dataclasses.replace(a, amount=Decimal("12.01")),
+            ),
+        )
+        for name, mutated in cases:
+            with self.subTest(binding=name):
+                bad = {**index, a.row_id: mutated}
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(finding.to_dict(), bad)
+                self._assert_empty_chain(ctx.exception)
+                with self.assertRaises(OnlyWhenFindingError):
+                    assert_evidence_bound(finding, bad)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, evidence_index=bad)
+
+        # Case-changed source path on the index citation vs finding.
+        with self.subTest(binding="source_path"):
+            swapped = a.source_relpath.swapcase()
+            try:
+                mutated = dataclasses.replace(a, source_relpath=swapped)
+            except OnlyWhenFindingError:
+                # Swapcase path refused at citation construction — still closed.
+                return
+            bad = {**index, a.row_id: mutated}
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(finding.to_dict(), bad)
+            with self.assertRaises(OnlyWhenFindingError):
+                assert_evidence_bound(finding, bad)
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(finding, evidence_index=bad)
+
+    def test_uncertain_candidate_alias_must_equal_first_row(self) -> None:
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+            ChargeRow(
+                "charge-2",
+                "2026-11-23",
+                "Cafe Alba",
+                "food",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_uncertain_merchant_match_finding(
+                rows,
+                source_relpath=SOURCE,
+                candidate_alias="Cafe Alba",
+            )
+        self.assertIn("candidate_alias", str(ctx.exception).lower())
+        self._assert_empty_chain(ctx.exception)
+
+    def test_november_handoff_refuses_reversed_row_amounts(self) -> None:
+        charges = _november_charges()
+        reversed_rows = (
+            charges.rows[2],
+            charges.rows[1],
+            charges.rows[0],
+            *charges.rows[3:],
+        )
+        bad = dataclasses.replace(charges, rows=reversed_rows)
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            build_november_total_finding(bad, source_relpath=SOURCE)
+        self.assertIn("amount", str(ctx.exception).lower())
+        self._assert_empty_chain(ctx.exception)
+
+    # --- F4 family 3: arithmetic on amount-less findings ------------------
+
+    def test_arithmetic_rules_on_amount_less_findings(self) -> None:
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+        base = self._amount_less_fields(finding)
+
+        def refuse(**overrides):
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(
+                    finding,
+                    **{**base, "evidence_index": index, **overrides},
+                )
+
+        # Amount-less + result + inconsistent sum subset (E5.2.17 again)
+        with self.subTest(case="result_sum_subset"):
+            refuse(
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    steps=(
+                        dataclasses.replace(
+                            finding.calculation.steps[-1], row_ids=(a.row_id,)
+                        ),
+                    ),
+                )
+            )
+
+        # Amount-less + result €99 + €39 sum
+        with self.subTest(case="result_mismatch_with_sum"):
+            refuse(
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=Decimal("99.00"),
+                )
+            )
+
+        # Amount-less with only the first of three addends
+        with self.subTest(case="incomplete_addends"):
+            refuse(
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=(finding.calculation.steps[0],),
+                )
+            )
+
+        # Amount-less with wrong first addend amount (all three addends present)
+        with self.subTest(case="addend_amount_mismatch"):
+            steps = list(finding.calculation.steps)
+            steps[0] = dataclasses.replace(steps[0], amount=Decimal("99.00"))
+            refuse(
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=tuple(steps[:3]),
+                )
+            )
+
+        # Amount-less + result + unscoped €99 sum
+        with self.subTest(case="unscoped_sum_vs_result"):
+            refuse(
+                calculation=CalculationTrace(
+                    expression="cited rows",
+                    result_amount=Decimal("39.00"),
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label(finding.evidence),
+                            amount=Decimal("99.00"),
+                            currency="EUR",
+                            row_ids=(),
+                        ),
+                    ),
+                )
+            )
+
+        # Amount-less, result-less, unscoped €99 sum
+        with self.subTest(case="unscoped_sum_resultless"):
+            refuse(
+                calculation=CalculationTrace(
+                    expression="cited rows",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label(finding.evidence),
+                            amount=Decimal("99.00"),
+                            currency="EUR",
+                            row_ids=(),
+                        ),
+                    ),
+                )
+            )
+
+        # Scoped note with wrong subset sum (€12 note citing €12+€18)
+        with self.subTest(case="scoped_note_subset"):
+            refuse(
+                calculation=CalculationTrace(
+                    expression="cited rows",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("12.00"),
+                            currency="EUR",
+                            row_ids=(
+                                finding.evidence[0].row_id,
+                                finding.evidence[1].row_id,
+                            ),
+                        ),
+                    ),
+                )
+            )
+
+        # Scoped €30 note labeled as the €12 evidence row
+        with self.subTest(case="scoped_note_label_amount"):
+            refuse(
+                calculation=CalculationTrace(
+                    expression="cited rows",
+                    result_amount=None,
+                    result_currency="EUR",
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("30.00"),
+                            currency="EUR",
+                            row_ids=(
+                                finding.evidence[0].row_id,
+                                finding.evidence[1].row_id,
+                            ),
+                        ),
+                    ),
+                )
+            )
+
+        # Amount-less with €39 result and €12 sum citing €12 row only
+        with self.subTest(case="sum_target_without_finding_amount"):
+            refuse(
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=Decimal("39.00"),
+                    steps=(
+                        dataclasses.replace(
+                            finding.calculation.steps[-1],
+                            amount=Decimal("12.00"),
+                            row_ids=(a.row_id,),
+                        ),
+                    ),
+                )
+            )
+
+    # --- F4 family 4: decimal-string grammar ------------------------------
+
+    def test_decimal_string_grammar_refuses_near_forms(self) -> None:
+        finding = self._november()
+        index = self._index()
+        for bad in ("3.9e1", "+39.00", "039.00", " 39.00", "39.00 ", "39."):
+            with self.subTest(raw=bad):
+                obj = finding.to_dict()
+                obj["amount"] = bad
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(obj, index)
+                self.assertIn("decimal", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+                _assert_exc_value_free(self, ctx.exception, bad)
+
+    # --- F4 family 5: exact-type checks refuse subclasses -----------------
+
+    def test_exact_type_checks_refuse_str_int_decimal_subclasses(self) -> None:
+        class S(str):
+            pass
+
+        class I(int):
+            pass
+
+        class M(Decimal):
+            pass
+
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+
+        with self.subTest(field="schema_version"):
+            obj = finding.to_dict()
+            obj["schema_version"] = I(2)
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(obj, index)
+
+        with self.subTest(field="schema_kind"):
+            obj = finding.to_dict()
+            obj["schema_kind"] = S("onlywhen.finding")
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(obj, index)
+
+        with self.subTest(field="amount_str"):
+            obj = finding.to_dict()
+            obj["amount"] = S("39.00")
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(obj, index)
+
+        with self.subTest(field="money_decimal"):
+            with self.assertRaises(OnlyWhenFindingError):
+                dataclasses.replace(a, amount=M("12.00"))
+
+        with self.subTest(field="row_number"):
+            with self.assertRaises(OnlyWhenFindingError):
+                render_note_step_label(I(1))
+
+        # Charge field exact types via a uniquely identified fourth November row
+        charges = _november_charges()
+
+        def fourth(**field_changes):
+            base = dict(
+                row_id="charge-4",
+                date="2026-11-27",
+                merchant_alias="Other",
+                category="misc",
+                amount=Decimal("0.00"),
+                currency="EUR",
+                note="synthetic",
+                raw_amount="0.00",
+            )
+            base.update(field_changes)
+            return ChargeRow(**base)
+
+        type_cases = (
+            ("date", {"date": S("2026-11-27")}),
+            ("merchant_alias", {"merchant_alias": S("Other")}),
+            ("amount", {"amount": M("0.00")}),
+            ("currency", {"currency": S("EUR")}),
+            ("category", {"category": S("misc")}),
+            ("note", {"note": S("synthetic")}),
+            ("raw_amount", {"raw_amount": S("0.00")}),
+        )
+        for field, changes in type_cases:
+            with self.subTest(charge_field=field):
+                bad_rows = (*charges.rows[:3], fourth(**changes))
+                bad = dataclasses.replace(charges, rows=bad_rows)
+                # Keep amounts matching handoff so type check is the refuse.
+                # Fourth row is outside the cited prefix; builder still
+                # validates uniqueness across every supplied row and charge
+                # field types when building the index.
+                with self.assertRaises(OnlyWhenFindingError):
+                    build_november_total_finding(bad, source_relpath=SOURCE)
+                with self.assertRaises(OnlyWhenFindingError):
+                    evidence_index_from_charge_rows(
+                        bad_rows, source_relpath=SOURCE
+                    )
+
+    # --- F4 family 6: count limits exactly one past ----------------------
+
+    def test_count_limits_refuse_one_past_on_amount_and_amountless(
+        self,
+    ) -> None:
+        finding = self._november()
+        index = self._index()
+        max_refs = onlywhen_findings_mod._MAX_TOTAL_STEP_ROW_ID_REFS
+        max_labels = onlywhen_findings_mod._MAX_LABELS
+        max_steps = onlywhen_findings_mod._MAX_STEPS
+        max_row_ids = onlywhen_findings_mod._MAX_ROW_IDS_PER_STEP
+
+        # Aggregate row refs: 513 = one past 512, amount-bearing
+        with self.subTest(limit="total_refs", amount=True):
+            note = CalculationStep(
+                "note",
+                "Evidence row 1",
+                row_ids=tuple(index),
+            )
+            # 3 ids * 171 = 513
+            steps = finding.calculation.steps + (note,) * 171
+            calc = dataclasses.replace(finding.calculation, steps=steps)
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                self._mk(finding, calculation=calc, evidence_index=index)
+            self.assertIn("row_id references", str(ctx.exception).lower())
+
+        # Aggregate row refs on amount-less
+        with self.subTest(limit="total_refs", amount=False):
+            note = CalculationStep(
+                "note",
+                "Evidence row 1",
+                row_ids=tuple(index),
+            )
+            calc = CalculationTrace(
+                expression="cited rows",
+                result_amount=None,
+                result_currency="EUR",
+                steps=(note,) * 171,
+            )
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                self._mk(
+                    finding,
+                    **{
+                        **self._amount_less_fields(finding),
+                        "calculation": calc,
+                        "evidence_index": index,
+                    },
+                )
+            self.assertIn("row_id references", str(ctx.exception).lower())
+            self.assertEqual(
+                sum(len(s.row_ids) for s in calc.steps), max_refs + 1
+            )
+
+        # Labels: one past max
+        for amount_set in (True, False):
+            with self.subTest(limit="labels", amount=amount_set):
+                labels = (LABEL_OBSERVATION,) + tuple(
+                    f"extra{i}" for i in range(max_labels)
+                )
+                kwargs = {"evidence_index": index}
+                if not amount_set:
+                    kwargs.update(self._amount_less_fields(finding))
+                kwargs["labels"] = labels
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, **kwargs)
+
+        # Per-step row_ids: one past
+        for amount_set in (True, False):
+            with self.subTest(limit="row_ids_per_step", amount=amount_set):
+                with self.assertRaises(OnlyWhenFindingError):
+                    CalculationStep(
+                        "note",
+                        "Evidence row 1",
+                        row_ids=tuple(f"r{i}" for i in range(max_row_ids + 1)),
+                    )
+
+        # Steps: one past via deserialize bounds
+        for amount_set in (True, False):
+            with self.subTest(limit="steps", amount=amount_set):
+                obj = finding.to_dict()
+                if not amount_set:
+                    obj["amount"] = None
+                    obj["title"] = "Cited statement rows"
+                    obj["summary"] = render_finding_summary(
+                        SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                        finding.evidence,
+                        certainty=CERTAINTY_OBSERVED,
+                    )
+                    obj["labels"] = [LABEL_OBSERVATION, LABEL_CITED_ROWS]
+                    obj["calculation"]["expression"] = "cited rows"
+                    obj["calculation"]["result_amount"] = None
+                step = {
+                    "op": "note",
+                    "label": "Evidence row 1",
+                    "row_ids": [finding.evidence[0].row_id],
+                }
+                obj["calculation"]["steps"] = [step] * (max_steps + 1)
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict(obj)
+                self.assertIn("exceeds max", str(ctx.exception).lower())
+
+        # Unsupported index value still refused (F4.3 F:525)
+        with self.subTest(limit="unsupported_index_value"):
+            bad = {**index, "extra": "not-a-citation"}
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(finding.to_dict(), bad)
+
+    def test_amount_less_estimate_refuses_monetary_summary(self) -> None:
+        finding = self._november()
+        calc = self._amount_less_note_calc(finding)
+        monetary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY,
+            finding.evidence,
+            certainty=CERTAINTY_ESTIMATE,
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                amount=None,
+                certainty=CERTAINTY_ESTIMATE,
+                title="Cited statement rows",
+                summary=monetary,
+                calculation=calc,
+                labels=(LABEL_ESTIMATE, LABEL_CITED_ROWS),
+                evidence_index=self._index(),
+            )
+        self.assertIn("summary", str(ctx.exception).lower())
+
+    def test_amount_less_merchant_estimate_refuses_estimated_total_title(
+        self,
+    ) -> None:
+        finding = self._november()
+        calc = self._amount_less_note_calc(finding)
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                amount=None,
+                certainty=CERTAINTY_ESTIMATE,
+                title="Estimated total",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                    finding.evidence,
+                    certainty=CERTAINTY_ESTIMATE,
+                ),
+                calculation=calc,
+                labels=(LABEL_ESTIMATE, LABEL_CITED_ROWS),
+                evidence_index=self._index(),
+            )
+        self.assertIn("title", str(ctx.exception).lower())
+
+    def test_index_key_case_and_prefix_mismatches_refuse(self) -> None:
+        """Exact key==row_id: casefold/startswith relaxations must still refuse."""
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+
+        case_bad = {
+            (k.swapcase() if k == a.row_id else k): v for k, v in index.items()
+        }
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, case_bad)
+        self.assertEqual(str(ctx.exception), "evidence index row_id mismatch")
+        self._assert_empty_chain(ctx.exception)
+
+        # key starts with row_id but is not equal — second record, same source row.
+        prefix_bad = {**index, a.row_id + "X": a}
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            assert_evidence_bound(finding, prefix_bad)
+        self.assertIn(
+            str(ctx.exception),
+            {
+                "evidence index row_id mismatch",
+                "duplicate evidence row_id",
+            },
+        )
+        self._assert_empty_chain(ctx.exception)
+
+        # key equals row_id case-insensitively only on the stored citation.
+        value_case_bad = {
+            k: (
+                dataclasses.replace(v, row_id=v.row_id.swapcase())
+                if k == a.row_id
+                else v
+            )
+            for k, v in index.items()
+        }
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict_bound(finding.to_dict(), value_case_bad)
+        self.assertEqual(str(ctx.exception), "evidence index row_id mismatch")
+        self._assert_empty_chain(ctx.exception)
+
+    def test_uncertain_note_label_exact_match_family(self) -> None:
+        """Isolated uncertain-note equality — catches startswith/strip/casefold."""
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+        )
+        uncertain = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias="Streamlight Media",
+        )
+        u_index = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        note_index = next(
+            i
+            for i, step in enumerate(uncertain.calculation.steps)
+            if step.op == "note"
+        )
+        label = STEP_LABEL_UNCERTAIN_MERCHANT_MATCH
+        adversaries = (
+            label + " Streamlight Media",
+            "Streamlight Media " + label,
+            " " + label,
+            label + " ",
+            label.swapcase(),
+        )
+        for bad in adversaries:
+            with self.subTest(bad=bad):
+                steps = list(uncertain.calculation.steps)
+                steps[note_index] = dataclasses.replace(
+                    steps[note_index], label=bad
+                )
+                calc = dataclasses.replace(
+                    uncertain.calculation, steps=tuple(steps)
+                )
+                fields = {
+                    k: v for k, v in vars(uncertain).items() if k != "finding_id"
+                }
+                fields["calculation"] = calc
+                fields["evidence_index"] = u_index
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    make_finding(**fields)
+                self.assertIn("label", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+
+
 if __name__ == "__main__":
     unittest.main()
 

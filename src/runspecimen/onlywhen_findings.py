@@ -452,11 +452,15 @@ def _public_api(fn: _F) -> _F:
 
 
 def _wrap_public_dataclass(cls: type) -> type:
-    """Wrap dataclass ``__init__`` and ``to_dict`` with the shared public boundary."""
+    """Wrap dataclass ``__init__`` and ``to_dict`` with the shared public boundary.
+
+    Receivers are positional-only so a caller-supplied ``self`` keyword (or any
+    other argument-binding error) is raised inside the sanitizing boundary (F2).
+    """
     original_init = cls.__init__
 
     @functools.wraps(original_init)
-    def wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
+    def wrapped_init(self: Any, /, *args: Any, **kwargs: Any) -> None:
         def run() -> None:
             failed = False
             finding_message: Optional[str] = None
@@ -483,7 +487,7 @@ def _wrap_public_dataclass(cls: type) -> type:
     if callable(original_to_dict):
 
         @functools.wraps(original_to_dict)
-        def wrapped_to_dict(self: Any, *args: Any, **kwargs: Any) -> Any:
+        def wrapped_to_dict(self: Any, /, *args: Any, **kwargs: Any) -> Any:
             return _call_at_public_boundary(
                 lambda: original_to_dict(self, *args, **kwargs)
             )
@@ -510,10 +514,12 @@ def _require_plain_dict(value: Any, label: str) -> dict[str, Any]:
 def _require_plain_evidence_index(evidence_index: Any) -> dict[str, Any]:
     """Bound indexes must be a plain ``dict`` with exact ``str`` keys (C5/E2).
 
-    Linear scan: every key is an exact ``str`` and every value is an
-    ``EvidenceCitation``. Diagnostics stay value-free (no key/value echo).
+    Linear scan: every key is an exact ``str``, every value is an
+    ``EvidenceCitation``, each key equals that citation's ``row_id``, and no
+    source row appears twice. Diagnostics stay value-free (no key/value echo).
     """
     index = _require_plain_dict(evidence_index, "evidence index is required")
+    seen_row_ids: set[str] = set()
     for key, value in index.items():
         if type(key) is not str:
             raise OnlyWhenFindingError("evidence index key must be a string")
@@ -526,6 +532,12 @@ def _require_plain_evidence_index(evidence_index: Any) -> dict[str, Any]:
             raise OnlyWhenFindingError(
                 "evidence index entry has unsupported type"
             )
+        # Key must identify its own citation; refuse conflicting identities (F1).
+        if key != value.row_id:
+            raise OnlyWhenFindingError("evidence index row_id mismatch")
+        if value.row_id in seen_row_ids:
+            raise OnlyWhenFindingError("duplicate evidence row_id")
+        seen_row_ids.add(value.row_id)
     return index
 
 
@@ -2933,12 +2945,20 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
     if type(raw_steps) is not list:
         raise OnlyWhenFindingError("calculation.steps must be an array")
     steps: list[CalculationStep] = []
+    # Enforce the aggregate row-reference limit before per-item ID validation
+    # so a shared oversized ``row_ids`` list cannot force n² work (F3).
+    total_row_id_refs = 0
     for step in raw_steps:
         step_obj = _require_plain_dict(step, "calculation.step must be an object")
         _reject_unknown(step_obj, _STEP_ALLOWED_KEYS, "calculation.step")
         raw_ids = step_obj.get("row_ids", [])
         if type(raw_ids) is not list:
             raise OnlyWhenFindingError("calculation.step.row_ids must be an array")
+        total_row_id_refs += len(raw_ids)
+        if total_row_id_refs > _MAX_TOTAL_STEP_ROW_ID_REFS:
+            raise OnlyWhenFindingError(
+                "calculation steps exceed max total row_id references"
+            )
         row_ids = tuple(
             _require_str(x, "calculation.step.row_id") for x in raw_ids
         )
