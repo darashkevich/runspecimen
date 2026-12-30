@@ -11625,6 +11625,353 @@ class OnlyWhenNonFirstElementLoopTests(unittest.TestCase):
         self.assertIn("duplicate", str(ctx.exception).lower())
 
 
+class OnlyWhenPerCharacterLoopTests(unittest.TestCase):
+    """Middle/last bad characters for every per-character content scan.
+
+    First-character-only payloads are deliberately avoided: a break-after-first
+    mutant of ``_require_row_id`` / ``_require_evidence_text`` (or a first-byte
+    only NUL check) must still be refused by these cases. Cover make_finding
+    construction and deserialization for each field family.
+    """
+
+    # Control: first char valid, bad Cc in middle / last (QA P3 payloads).
+    _ROW_ID_MIDDLE = "A\x01B"
+    _ROW_ID_LAST = "A\x01"
+    _MERCHANT_MIDDLE = "A\x01shop"
+    _MERCHANT_LAST = "Cafe\x01"
+    # NUL: never first — middle and last only.
+    _NUL_MIDDLE = "a\x00b"
+    _NUL_LAST = "ab\x00"
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _refuse_control(self, fn) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        self.assertIn("control character", str(ctx.exception))
+        _assert_exc_value_free(self, ctx.exception, "\x01")
+
+    def _refuse_nul(self, fn, *forbidden: str) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        self.assertIn("NUL", str(ctx.exception))
+        _assert_exc_value_free(self, ctx.exception, "\x00", *forbidden)
+
+    # --- Control category loops: row_id + merchant (make_finding) ----------
+
+    def test_row_id_control_middle_and_last_refuse_on_citation(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        for position, bad in (
+            ("middle", self._ROW_ID_MIDDLE),
+            ("last", self._ROW_ID_LAST),
+        ):
+            with self.subTest(position=position):
+                self._refuse_control(
+                    lambda bad=bad: dataclasses.replace(cite, row_id=bad)
+                )
+
+    def test_row_id_control_middle_and_last_refuse_on_make_finding_step(
+        self,
+    ) -> None:
+        """CalculationStep.__post_init__ re-scans row_ids for make_finding."""
+        finding = self._november()
+        step = finding.calculation.steps[0]
+        for position, bad in (
+            ("middle", self._ROW_ID_MIDDLE),
+            ("last", self._ROW_ID_LAST),
+        ):
+            with self.subTest(position=position):
+                self._refuse_control(
+                    lambda bad=bad: dataclasses.replace(
+                        step, row_ids=(bad,)
+                    )
+                )
+
+    def test_merchant_control_middle_and_last_refuse_on_citation(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        for position, bad in (
+            ("middle", self._MERCHANT_MIDDLE),
+            ("last", self._MERCHANT_LAST),
+        ):
+            with self.subTest(position=position):
+                self._refuse_control(
+                    lambda bad=bad: dataclasses.replace(
+                        cite, merchant_alias=bad
+                    )
+                )
+
+    def test_row_id_and_merchant_control_refuse_via_make_finding_builder(
+        self,
+    ) -> None:
+        """Public make_finding path: citation construction is the gate."""
+        cite, calc = _solo_cite_and_calc()
+
+        def _finding_with(**cite_changes):
+            bad_cite = EvidenceCitation(
+                row_id=cite_changes.get("row_id", cite.row_id),
+                amount=cite.amount,
+                currency=cite.currency,
+                merchant_alias=cite_changes.get(
+                    "merchant_alias", cite.merchant_alias
+                ),
+                date=cite.date,
+                source_relpath=cite.source_relpath,
+            )
+            return make_finding(
+                kind=FINDING_KIND_MONTHLY_TOTAL,
+                certainty=CERTAINTY_OBSERVED,
+                title=render_finding_title(
+                    TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                ),
+                currency="EUR",
+                amount=Decimal("12.00"),
+                evidence=(bad_cite,),
+                calculation=calc,
+                labels=(LABEL_OBSERVATION,),
+            )
+
+        for position, bad in (
+            ("row_middle", {"row_id": self._ROW_ID_MIDDLE}),
+            ("row_last", {"row_id": self._ROW_ID_LAST}),
+            ("merchant_middle", {"merchant_alias": self._MERCHANT_MIDDLE}),
+            ("merchant_last", {"merchant_alias": self._MERCHANT_LAST}),
+        ):
+            with self.subTest(position=position):
+                self._refuse_control(lambda bad=bad: _finding_with(**bad))
+
+    # --- Control category loops: deserialization ---------------------------
+
+    def test_row_id_control_middle_and_last_refuse_on_deserialize(self) -> None:
+        finding = self._november()
+        for position, bad in (
+            ("middle", self._ROW_ID_MIDDLE),
+            ("last", self._ROW_ID_LAST),
+        ):
+            with self.subTest(position=position):
+                obj = finding.to_dict()
+                obj["evidence"][0]["row_id"] = bad
+                self._refuse_control(lambda obj=obj: finding_from_dict(obj))
+
+    def test_step_row_id_control_middle_and_last_refuse_on_deserialize(
+        self,
+    ) -> None:
+        finding = self._november()
+        for position, bad in (
+            ("middle", self._ROW_ID_MIDDLE),
+            ("last", self._ROW_ID_LAST),
+        ):
+            with self.subTest(position=position):
+                obj = finding.to_dict()
+                obj["calculation"]["steps"][0]["row_ids"] = [bad]
+                self._refuse_control(lambda obj=obj: finding_from_dict(obj))
+
+    def test_merchant_control_middle_and_last_refuse_on_deserialize(
+        self,
+    ) -> None:
+        finding = self._november()
+        for position, bad in (
+            ("middle", self._MERCHANT_MIDDLE),
+            ("last", self._MERCHANT_LAST),
+        ):
+            with self.subTest(position=position):
+                obj = finding.to_dict()
+                obj["evidence"][0]["merchant_alias"] = bad
+                self._refuse_control(lambda obj=obj: finding_from_dict(obj))
+
+    # --- NUL scans (_assert_no_nul): make_finding --------------------------
+
+    def test_nul_middle_and_last_refuse_on_row_id_and_merchant(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        for field, position, bad in (
+            ("row_id", "middle", self._NUL_MIDDLE),
+            ("row_id", "last", self._NUL_LAST),
+            ("merchant_alias", "middle", self._NUL_MIDDLE),
+            ("merchant_alias", "last", self._NUL_LAST),
+        ):
+            with self.subTest(field=field, position=position):
+                self._refuse_nul(
+                    lambda field=field, bad=bad: dataclasses.replace(
+                        cite, **{field: bad}
+                    )
+                )
+
+    def test_nul_middle_and_last_refuse_on_source_relpath(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        mid = SOURCE[:12] + "\x00" + SOURCE[12:]
+        last = SOURCE + "\x00"
+        for position, bad in (("middle", mid), ("last", last)):
+            with self.subTest(position=position):
+                self._refuse_nul(
+                    lambda bad=bad: dataclasses.replace(
+                        cite, source_relpath=bad
+                    )
+                )
+
+    def test_nul_middle_and_last_refuse_on_title_summary_label_currency(
+        self,
+    ) -> None:
+        cite, calc = _solo_cite_and_calc()
+        for field, position, bad in (
+            ("title", "middle", self._NUL_MIDDLE),
+            ("title", "last", self._NUL_LAST),
+            ("summary", "middle", self._NUL_MIDDLE),
+            ("summary", "last", self._NUL_LAST),
+            ("currency", "middle", "E\x00R"),
+            ("currency", "last", "EU\x00"),
+        ):
+            with self.subTest(field=field, position=position):
+                kwargs = dict(
+                    kind=FINDING_KIND_MONTHLY_TOTAL,
+                    certainty=CERTAINTY_OBSERVED,
+                    title=render_finding_title(
+                        TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)
+                    ),
+                    summary=render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                    ),
+                    currency="EUR",
+                    amount=Decimal("12.00"),
+                    evidence=(cite,),
+                    calculation=calc,
+                    labels=(LABEL_OBSERVATION,),
+                )
+                kwargs[field] = bad
+                self._refuse_nul(lambda kwargs=kwargs: make_finding(**kwargs))
+        for position, bad in (
+            ("middle", self._NUL_MIDDLE),
+            ("last", self._NUL_LAST),
+        ):
+            with self.subTest(field="label", position=position):
+                self._refuse_nul(
+                    lambda bad=bad: make_finding(
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title=render_finding_title(
+                            TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)
+                        ),
+                        summary=render_finding_summary(
+                            SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                        ),
+                        currency="EUR",
+                        amount=Decimal("12.00"),
+                        evidence=(cite,),
+                        calculation=calc,
+                        labels=(bad,),
+                    )
+                )
+
+    def test_nul_middle_and_last_refuse_on_step_label_and_expression(
+        self,
+    ) -> None:
+        finding = self._november()
+        index = self._index()
+        for position, bad in (
+            ("middle", self._NUL_MIDDLE),
+            ("last", self._NUL_LAST),
+        ):
+            with self.subTest(field="expression", position=position):
+                self._refuse_nul(
+                    lambda bad=bad: self._mk(
+                        finding,
+                        calculation=dataclasses.replace(
+                            finding.calculation, expression=bad
+                        ),
+                        evidence_index=index,
+                    )
+                )
+            with self.subTest(field="step.label", position=position):
+                self._refuse_nul(
+                    lambda bad=bad: self._mk(
+                        finding,
+                        calculation=dataclasses.replace(
+                            finding.calculation,
+                            steps=(
+                                dataclasses.replace(
+                                    finding.calculation.steps[0], label=bad
+                                ),
+                            )
+                            + finding.calculation.steps[1:],
+                        ),
+                        evidence_index=index,
+                    )
+                )
+
+    # --- NUL scans: deserialization ----------------------------------------
+
+    def test_nul_middle_and_last_refuse_on_deserialize_string_fields(
+        self,
+    ) -> None:
+        finding = self._november()
+        cases = (
+            ("title", self._NUL_MIDDLE),
+            ("title", self._NUL_LAST),
+            ("summary", self._NUL_MIDDLE),
+            ("summary", self._NUL_LAST),
+            ("currency", "E\x00R"),
+            ("currency", "EU\x00"),
+        )
+        for field, bad in cases:
+            with self.subTest(field=field, bad=bad.encode()):
+                obj = finding.to_dict()
+                obj[field] = bad
+                self._refuse_nul(lambda obj=obj: finding_from_dict(obj))
+        for field, bad in (
+            ("row_id", self._NUL_MIDDLE),
+            ("row_id", self._NUL_LAST),
+            ("merchant_alias", self._NUL_MIDDLE),
+            ("merchant_alias", self._NUL_LAST),
+        ):
+            with self.subTest(field=f"evidence.{field}", bad=bad.encode()):
+                obj = finding.to_dict()
+                obj["evidence"][0][field] = bad
+                self._refuse_nul(lambda obj=obj: finding_from_dict(obj))
+        mid_path = SOURCE[:12] + "\x00" + SOURCE[12:]
+        last_path = SOURCE + "\x00"
+        for position, bad in (("middle", mid_path), ("last", last_path)):
+            with self.subTest(field="source_relpath", position=position):
+                obj = finding.to_dict()
+                obj["evidence"][0]["source_relpath"] = bad
+                self._refuse_nul(lambda obj=obj: finding_from_dict(obj))
+        for position, bad in (
+            ("middle", self._NUL_MIDDLE),
+            ("last", self._NUL_LAST),
+        ):
+            with self.subTest(field="labels", position=position):
+                obj = finding.to_dict()
+                obj["labels"] = [bad]
+                self._refuse_nul(lambda obj=obj: finding_from_dict(obj))
+            with self.subTest(field="step.label", position=position):
+                obj = finding.to_dict()
+                obj["calculation"]["steps"][0]["label"] = bad
+                self._refuse_nul(lambda obj=obj: finding_from_dict(obj))
+            with self.subTest(field="expression", position=position):
+                obj = finding.to_dict()
+                obj["calculation"]["expression"] = bad
+                self._refuse_nul(lambda obj=obj: finding_from_dict(obj))
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
