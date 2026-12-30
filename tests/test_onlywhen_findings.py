@@ -7197,11 +7197,14 @@ class OnlyWhenRun36P3FindingsTests(unittest.TestCase):
             counts.append((n, calls[0]))
             # Shared step dicts are parsed once; work is O(n) in distinct
             # row IDs, not n² expansions across repeated references.
+            # Deserialize validates via ``_require_row_id`` then
+            # ``CalculationStep.__post_init__`` re-enters (identity cache
+            # hits); bound is 2n call entries, still linear (I1).
             self.assertLessEqual(
                 calls[0],
                 onlywhen_findings_mod._MAX_TOTAL_STEP_ROW_ID_REFS,
             )
-            self.assertLessEqual(calls[0], n)
+            self.assertLessEqual(calls[0], 2 * n)
             self.assertLess(calls[0], n * n)
         for (n1, c1), (n2, c2) in zip(counts, counts[1:]):
             # n doubles each sample; linear reuse allows ~2x growth, not n².
@@ -10576,6 +10579,591 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
         # Defaulting missing row_ids to [] must not silently succeed.
         with self.assertRaises(OnlyWhenFindingError):
             finding_from_dict(obj)
+
+
+class OnlyWhenRun39P3FindingsTests(unittest.TestCase):
+    """Codex run39 I1–I2: length-before-scan strings + surviving relaxations."""
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _assert_empty_chain(self, exc: BaseException) -> None:
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertTrue(exc.__suppress_context__)
+
+    # --- I1: shared oversized strings refuse before content scans --------
+
+    def test_i1_shared_oversized_row_ids_refuse_before_content_scan(self) -> None:
+        finding = self._november()
+        index = self._index()
+        measured = []
+        for n in (32, 64, 128, 256):
+            rid = "R" * (64 * n)
+            self.assertGreater(len(rid), 128)
+            obj = finding.to_dict()
+            step = {
+                "op": "note",
+                "label": "Evidence row 1",
+                "amount": None,
+                "currency": None,
+                "row_ids": [rid],
+            }
+            obj["calculation"]["steps"] = [step] * n
+            nul_hits = []
+            utf8_hits = []
+
+            def tally(frame, event, arg):
+                if event != "call":
+                    return
+                if frame.f_code.co_filename != onlywhen_findings_mod.__file__:
+                    return
+                name = frame.f_code.co_name
+                if name == "_assert_utf8_text" and frame.f_locals.get(
+                    "value"
+                ) is rid:
+                    utf8_hits.append(1)
+                # Profile membership tests indirectly via encode only; NUL
+                # scans are plain ``in`` and leave no frame. Zero UTF-8 on an
+                # oversized shared id proves length refused first (I1).
+
+            sys.setprofile(tally)
+            reason = ""
+            try:
+                finding_from_dict_bound(obj, index)
+            except OnlyWhenFindingError as exc:
+                reason = str(exc)
+            finally:
+                sys.setprofile(None)
+            self.assertIn("row_id", reason.lower())
+            self.assertIn("128", reason)
+            self.assertEqual(len(utf8_hits), 0)
+            measured.append((n, len(utf8_hits)))
+        for (_n1, c1), (_n2, c2) in zip(measured, measured[1:]):
+            self.assertEqual(c1, 0)
+            self.assertEqual(c2, 0)
+
+    def test_i1_shared_valid_row_ids_reuse_by_identity(self) -> None:
+        finding = self._november()
+        index = self._index()
+        rid = finding.evidence[0].row_id
+        obj = finding.to_dict()
+        # Distinct step dicts sharing one row-id string object.
+        obj["calculation"]["steps"] = [
+            {
+                "op": "note",
+                "label": render_note_step_label(1),
+                "amount": None,
+                "currency": None,
+                "row_ids": [rid],
+            }
+            for _ in range(16)
+        ]
+        obj["amount"] = None
+        obj["calculation"]["expression"] = "cited rows"
+        obj["calculation"]["result_amount"] = None
+        obj["labels"] = ["observation", "cited_rows"]
+        obj["title"] = "Cited statement rows"
+        obj["summary"] = render_finding_summary(
+            SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+            finding.evidence,
+            certainty=CERTAINTY_OBSERVED,
+        )
+        # Rebuild digest after structural edits.
+        draft_fields = {
+            k: v for k, v in vars(finding).items() if k != "finding_id"
+        }
+        draft_fields.update(
+            amount=None,
+            title=obj["title"],
+            summary=obj["summary"],
+            labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            calculation=CalculationTrace(
+                expression="cited rows",
+                result_amount=None,
+                result_currency="EUR",
+                steps=tuple(
+                    CalculationStep(
+                        op="note",
+                        label=render_note_step_label(1),
+                        amount=None,
+                        currency=None,
+                        row_ids=(rid,),
+                    )
+                    for _ in range(16)
+                ),
+            ),
+        )
+        built = make_finding(**draft_fields, evidence_index=index)
+        obj = built.to_dict()
+        shared = obj["calculation"]["steps"][0]["row_ids"][0]
+        obj["calculation"]["steps"] = [
+            dict(step, row_ids=[shared]) for step in obj["calculation"]["steps"]
+        ]
+        utf8_on_shared = []
+
+        def tally(frame, event, arg):
+            if (
+                event == "call"
+                and frame.f_code.co_filename == onlywhen_findings_mod.__file__
+                and frame.f_code.co_name == "_assert_utf8_text"
+                and frame.f_locals.get("value") is shared
+            ):
+                utf8_on_shared.append(1)
+
+        sys.setprofile(tally)
+        try:
+            finding_from_dict_bound(obj, index)
+        finally:
+            sys.setprofile(None)
+        # Identity reuse: shared valid row-id is UTF-8-validated a constant
+        # number of times (deserialize + step construction), not once per
+        # step reference (I1).
+        self.assertLessEqual(len(utf8_on_shared), 2)
+        self.assertLess(len(utf8_on_shared), 16)
+
+    def test_i1_length_before_scan_on_every_string_field(self) -> None:
+        finding = self._november()
+        index = self._index()
+        oversized = "Z" * (16 * 1024 + 1)
+        cases = (
+            ("title", "title"),
+            ("summary", "summary"),
+            ("kind", "kind"),
+            ("certainty", "certainty"),
+            ("label", "label"),
+            ("evidence.merchant_alias", "merchant"),
+            ("evidence.source_relpath", "source_relpath"),
+            ("evidence.row_id", "row_id"),
+            ("step.label", "label"),
+            ("step.row_id", "row_id"),
+        )
+        for name, needle in cases:
+            with self.subTest(field=name):
+                obj = finding.to_dict()
+                utf8_hits = []
+                nul_hits = []
+
+                if name == "title":
+                    obj["title"] = oversized
+                elif name == "summary":
+                    obj["summary"] = oversized
+                elif name == "kind":
+                    obj["kind"] = oversized
+                elif name == "certainty":
+                    obj["certainty"] = oversized
+                elif name == "label":
+                    obj["labels"] = [oversized]
+                elif name == "evidence.merchant_alias":
+                    obj["evidence"][0]["merchant_alias"] = oversized
+                elif name == "evidence.source_relpath":
+                    obj["evidence"][0]["source_relpath"] = oversized
+                elif name == "evidence.row_id":
+                    obj["evidence"][0]["row_id"] = oversized
+                elif name == "step.label":
+                    obj["calculation"]["steps"][0]["label"] = oversized
+                elif name == "step.row_id":
+                    obj["calculation"]["steps"][0]["row_ids"] = [oversized]
+
+                def tally(frame, event, arg, oversized=oversized):
+                    if event != "call":
+                        return
+                    if frame.f_code.co_filename != onlywhen_findings_mod.__file__:
+                        return
+                    if frame.f_locals.get("value") is not oversized:
+                        return
+                    if frame.f_code.co_name == "_assert_utf8_text":
+                        utf8_hits.append(1)
+                    elif frame.f_code.co_name == "_assert_no_nul":
+                        nul_hits.append(1)
+
+                sys.setprofile(tally)
+                try:
+                    finding_from_dict_bound(obj, index)
+                except OnlyWhenFindingError as exc:
+                    message = str(exc).lower()
+                finally:
+                    sys.setprofile(None)
+                self.assertEqual(len(utf8_hits), 0, msg=name)
+                self.assertEqual(len(nul_hits), 0, msg=name)
+                self.assertTrue(
+                    needle in message or "length" in message or "max" in message,
+                    msg="%s: %s" % (name, message),
+                )
+
+        # Dates: refuse before regex on non-10-char inputs.
+        with self.subTest(field="evidence.date"):
+            with self.assertRaises(OnlyWhenFindingError):
+                dataclasses.replace(
+                    finding.evidence[0], date="Z" * 2048
+                )
+
+        # Shared oversized path: length refuses before NUL content scan (I1).
+        with self.subTest(field="shared_oversized_path"):
+            path = "P" * (16 * 1024 + 1)
+            nul_hits = []
+
+            def tally_path(frame, event, arg, path=path):
+                if (
+                    event == "call"
+                    and frame.f_code.co_filename
+                    == onlywhen_findings_mod.__file__
+                    and frame.f_code.co_name == "_assert_no_nul"
+                    and frame.f_locals.get("value") is path
+                ):
+                    nul_hits.append(1)
+
+            sys.setprofile(tally_path)
+            try:
+                onlywhen_findings_mod._normalize_source_relpath_field(path)
+            except OnlyWhenFindingError as exc:
+                message = str(exc).lower()
+            finally:
+                sys.setprofile(None)
+            self.assertEqual(len(nul_hits), 0)
+            self.assertTrue("length" in message or "max" in message)
+
+        # Direct ``_require_str``: length before NUL even when no bounds walk
+        # pre-checked the payload (I1 / G3).
+        with self.subTest(field="require_str_direct"):
+            blob = "Q" * (16 * 1024 + 1)
+            nul_hits = []
+
+            def tally_str(frame, event, arg, blob=blob):
+                if (
+                    event == "call"
+                    and frame.f_code.co_filename
+                    == onlywhen_findings_mod.__file__
+                    and frame.f_code.co_name == "_assert_no_nul"
+                    and frame.f_locals.get("value") is blob
+                ):
+                    nul_hits.append(1)
+
+            sys.setprofile(tally_str)
+            try:
+                onlywhen_findings_mod._require_str(blob, "title")
+            except OnlyWhenFindingError as exc:
+                message = str(exc).lower()
+            finally:
+                sys.setprofile(None)
+            self.assertEqual(len(nul_hits), 0)
+            self.assertTrue("length" in message or "max" in message)
+
+    # --- I2: targeted negatives for surviving relaxations ----------------
+
+    def test_i2_missing_row_ids_on_note_and_sum_refuse(self) -> None:
+        finding = self._november()
+        index = self._index()
+        for op in ("note", "sum", "addend"):
+            with self.subTest(op=op):
+                obj = finding.to_dict()
+                target = None
+                for step in obj["calculation"]["steps"]:
+                    if step.get("op") == op:
+                        target = step
+                        break
+                if target is None:
+                    # Build a lone note/sum when the fixture has no match.
+                    target = {
+                        "op": op,
+                        "label": (
+                            "Observed total"
+                            if op == "sum"
+                            else render_note_step_label(1)
+                        ),
+                        "amount": None,
+                        "currency": None,
+                        "row_ids": [finding.evidence[0].row_id],
+                    }
+                    obj["calculation"]["steps"] = [target]
+                del target["row_ids"]
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(obj, index)
+                self.assertIn("row_ids", str(ctx.exception).lower())
+
+    def test_i2_missing_finding_amount_not_defaulted_from_result(self) -> None:
+        finding = self._november()
+        index = self._index()
+        # Explicit null amount on an otherwise amount-bearing payload must
+        # refuse rather than silently adopting result_amount.
+        obj = finding.to_dict()
+        obj["amount"] = None
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict_bound(obj, index)
+        self._assert_empty_chain(ctx.exception)
+        with self.assertRaises(OnlyWhenFindingError):
+            self._mk(finding, amount=None, evidence_index=index)
+        # Missing key must also refuse — inventing result_amount would hide
+        # an omitted required field on amount-bearing findings (I2).
+        missing = finding.to_dict()
+        del missing["amount"]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict_bound(missing, index)
+        self._assert_empty_chain(ctx.exception)
+
+    def test_i2_wrong_digest_on_direct_finding_construction_refuses(
+        self,
+    ) -> None:
+        finding = self._november()
+        wrong = finding.finding_id[:-1] + (
+            "a" if finding.finding_id[-1] != "a" else "b"
+        )
+        fields = vars(finding).copy()
+        fields["finding_id"] = wrong
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            Finding(**fields)
+        message = str(ctx.exception).lower()
+        self.assertTrue(
+            "finding_id" in message or "digest" in message,
+            msg=str(ctx.exception),
+        )
+        self._assert_empty_chain(ctx.exception)
+
+    def test_i2_cent_level_arithmetic_mismatches_refuse(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = finding.calculation.steps
+        # Addend off by one cent.
+        bad_addend = dataclasses.replace(
+            steps[0], amount=steps[0].amount + Decimal("0.01")
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=(bad_addend,) + steps[1:],
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("addend", str(ctx.exception).lower())
+        # Finding amount off by one cent from result_amount.
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                amount=finding.amount + Decimal("0.01"),
+                evidence_index=index,
+            )
+        message = str(ctx.exception).lower()
+        self.assertTrue(
+            "amount" in message or "result" in message,
+            msg=str(ctx.exception),
+        )
+        # Sum step off by one cent (row_ids retained — cited-row check).
+        bad_sum = dataclasses.replace(
+            steps[-1], amount=steps[-1].amount + Decimal("0.01")
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=steps[:-1] + (bad_sum,),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("sum", str(ctx.exception).lower())
+        # Sum step off by one cent with empty row_ids — isolates the
+        # sum-amount-vs-target equality (I2 int-rounding survivor).
+        bad_sum_no_ids = dataclasses.replace(
+            steps[-1],
+            amount=steps[-1].amount + Decimal("0.01"),
+            row_ids=(),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=steps[:-1] + (bad_sum_no_ids,),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("sum", str(ctx.exception).lower())
+        # Note amount off by one cent from cited evidence.
+        note = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=finding.evidence[0].amount + Decimal("0.01"),
+            currency="EUR",
+            row_ids=(finding.evidence[0].row_id,),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps + (note,)
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("note", str(ctx.exception).lower())
+
+    def test_i2_step_currency_and_sum_checks_every_step(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = list(finding.calculation.steps)
+        self.assertGreaterEqual(len(steps), 3)
+        # Wrong currency on a later addend (not the first).
+        bad = dataclasses.replace(steps[2], currency="USD")
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=tuple(steps[:2] + [bad] + steps[3:])
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("currency", str(ctx.exception).lower())
+        # Second sum-like mismatch: replace final sum amount only.
+        bad_sum = dataclasses.replace(
+            steps[-1], amount=Decimal("12.00")
+        )
+        with self.assertRaises(OnlyWhenFindingError):
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=tuple(steps[:-1]) + (bad_sum,)
+                ),
+                evidence_index=index,
+            )
+
+    def test_i2_binding_currency_and_path_every_citation(self) -> None:
+        finding = self._november()
+        index = self._index()
+        last = finding.evidence[-1]
+        first = finding.evidence[0]
+        with self.subTest(field="currency_last"):
+            bad = {
+                **index,
+                last.row_id: dataclasses.replace(last, currency="USD"),
+            }
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                finding_from_dict_bound(finding.to_dict(), bad)
+            self.assertIn("currency", str(ctx.exception).lower())
+        with self.subTest(field="path_last"):
+            bad_path = "other/" + last.source_relpath
+            try:
+                mutated = dataclasses.replace(last, source_relpath=bad_path)
+            except OnlyWhenFindingError:
+                return
+            bad = {**index, last.row_id: mutated}
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                finding_from_dict_bound(finding.to_dict(), bad)
+            self.assertIn("source_relpath", str(ctx.exception).lower())
+        with self.subTest(field="currency_first"):
+            bad = {
+                **index,
+                first.row_id: dataclasses.replace(first, currency="GBP"),
+            }
+            with self.assertRaises(OnlyWhenFindingError):
+                assert_evidence_bound(finding, bad)
+
+    def test_i2_amount_less_sum_target_cent_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = finding.calculation.steps
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                amount=None,
+                title="Cited statement rows",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                    finding.evidence,
+                    certainty=CERTAINTY_OBSERVED,
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=steps[:3]
+                    + (
+                        dataclasses.replace(
+                            steps[-1],
+                            amount=Decimal("39.01"),
+                            label="Observed total",
+                        ),
+                    ),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("sum", str(ctx.exception).lower())
+        # Cent-level amount-less sum with empty row_ids isolates the
+        # amountless sum-vs-cited_sum equality (I2).
+        notes = tuple(
+            CalculationStep(
+                op="note",
+                label=render_note_step_label(idx),
+                amount=cite.amount,
+                currency=cite.currency.upper(),
+                row_ids=(cite.row_id,),
+            )
+            for idx, cite in enumerate(finding.evidence, start=1)
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                amount=None,
+                title="Cited statement rows",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                    finding.evidence,
+                    certainty=CERTAINTY_OBSERVED,
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=notes
+                    + (
+                        CalculationStep(
+                            op="sum",
+                            label=render_sum_step_label(finding.evidence),
+                            amount=finding.amount + Decimal("0.01"),
+                            currency="EUR",
+                            row_ids=(),
+                        ),
+                    ),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("sum", str(ctx.exception).lower())
+
+    def test_i2_final_validate_binds_evidence_index(self) -> None:
+        finding = self._november()
+        index = self._index()
+        last = finding.evidence[-1]
+        # Mismatched index amount must be refused by the post-digest
+        # ``_validate_finding(..., evidence_index=...)`` pass (I2).
+        bad = {
+            **index,
+            last.row_id: dataclasses.replace(
+                last, amount=last.amount + Decimal("1.00")
+            ),
+        }
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(finding, evidence_index=bad)
+        message = str(ctx.exception).lower()
+        self.assertTrue(
+            "amount" in message or "mismatch" in message or "evidence" in message,
+            msg=str(ctx.exception),
+        )
+        self._assert_empty_chain(ctx.exception)
 
 
 if __name__ == "__main__":

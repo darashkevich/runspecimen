@@ -397,21 +397,31 @@ _validated_source_reuse: "contextvars.ContextVar[Optional[dict[int, str]]]" = (
 _validated_utf8_reuse: "contextvars.ContextVar[Optional[dict[int, None]]]" = (
     contextvars.ContextVar("onlywhen_validated_utf8_reuse", default=None)
 )
+# Call-local reuse of row IDs that passed ``_require_row_id``. Keyed by
+# ``id(row_id)`` so shared oversized inputs refuse on length in O(1) and
+# repeated valid IDs skip per-character control scans (I1).
+_validated_row_id_reuse: "contextvars.ContextVar[Optional[dict[int, str]]]" = (
+    contextvars.ContextVar("onlywhen_validated_row_id_reuse", default=None)
+)
 
 
 def _run_with_validated_source_reuse(thunk: Callable[[], _T]) -> _T:
-    """Install call-local path and UTF-8 reuse for one public entry."""
+    """Install call-local path, UTF-8, and row-id reuse for one public entry."""
     if _validated_source_reuse.get() is not None:
         return thunk()
     reuse: dict[int, str] = {}
     utf8_reuse: dict[int, None] = {}
+    row_id_reuse: dict[int, str] = {}
     token = _validated_source_reuse.set(reuse)
     utf8_token = _validated_utf8_reuse.set(utf8_reuse)
+    row_id_token = _validated_row_id_reuse.set(row_id_reuse)
     try:
         return thunk()
     finally:
+        _validated_row_id_reuse.reset(row_id_token)
         _validated_utf8_reuse.reset(utf8_token)
         _validated_source_reuse.reset(token)
+        row_id_reuse.clear()
         utf8_reuse.clear()
         reuse.clear()
 
@@ -882,6 +892,16 @@ def _assert_utf8_text(value: str, label: str) -> None:
         cache[value_id] = None
 
 
+def _assert_no_nul(value: str, label: str) -> None:
+    """Refuse embedded NUL bytes.
+
+    Named so work-counting tests can profile content scans separately from
+    O(1) length checks (I1). Call only after length limits.
+    """
+    if "\x00" in value:
+        raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
+
+
 def _require_str(
     obj: Any, label: str, *, max_chars: int = _MAX_STRING_CHARS
 ) -> str:
@@ -895,8 +915,7 @@ def _require_str(
         raise OnlyWhenFindingError(
             f"{label} exceeds max length {max_chars} characters"
         )
-    if "\x00" in obj:
-        raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
+    _assert_no_nul(obj, label)
     _assert_utf8_text(obj, label)
     return obj
 
@@ -955,7 +974,16 @@ def _parse_iso_calendar_date(value: str) -> Optional[calendar_date]:
 
 
 def _require_citation_date(value: str, label: str) -> str:
-    if type(value) is not str or not _ISO_CALENDAR_DATE_RE.fullmatch(value):
+    if type(value) is not str:
+        raise OnlyWhenFindingError(
+            f"{label} must be a real calendar YYYY-MM-DD date"
+        )
+    # Fixed wire length before regex / calendar work (I1).
+    if len(value) != 10:
+        raise OnlyWhenFindingError(
+            f"{label} must be a real calendar YYYY-MM-DD date"
+        )
+    if not _ISO_CALENDAR_DATE_RE.fullmatch(value):
         raise OnlyWhenFindingError(
             f"{label} must be a real calendar YYYY-MM-DD date"
         )
@@ -990,12 +1018,12 @@ def _normalize_source_relpath_field(source_relpath: Any) -> str:
         cached = reuse.get(id(source_relpath))
         if cached is not None:
             return cached
-    if "\x00" in source_relpath:
-        raise OnlyWhenFindingError("source_relpath must not contain NUL bytes")
+    # Length before NUL / UTF-8 so oversized shared paths refuse in O(1) (I1).
     if len(source_relpath) > _MAX_STRING_CHARS:
         raise OnlyWhenFindingError(
             f"source_relpath exceeds max length {_MAX_STRING_CHARS} characters"
         )
+    _assert_no_nul(source_relpath, "source_relpath")
     # Reject unpaired surrogates before path/digest work (A1).
     _assert_utf8_text(source_relpath, "source_relpath")
     failed = False
@@ -1019,16 +1047,35 @@ def _normalize_source_relpath_field(source_relpath: Any) -> str:
 
 
 def _require_row_id(obj: Any, label: str) -> str:
-    value = _require_str(obj, label)
-    if len(value) > _MAX_ROW_ID_CHARS:
+    """Validate a row ID with length-before-scan and call-local identity reuse.
+
+    The row-ID limit (``_MAX_ROW_ID_CHARS``) is enforced before NUL / UTF-8 /
+    control-category walks so shared oversized inputs cannot force quadratic
+    character work across many step references (I1).
+    """
+    if type(obj) is not str:
+        raise OnlyWhenFindingError(f"{label} must be a string")
+    if not obj:
+        raise OnlyWhenFindingError(f"{label} must be a non-empty string")
+    # O(1) length before any content scan (I1).
+    if len(obj) > _MAX_ROW_ID_CHARS:
         raise OnlyWhenFindingError(
             f"{label} exceeds max length {_MAX_ROW_ID_CHARS} characters"
         )
-    for ch in value:
+    reuse = _validated_row_id_reuse.get()
+    if reuse is not None:
+        cached = reuse.get(id(obj))
+        if cached is not None:
+            return cached
+    _assert_no_nul(obj, label)
+    _assert_utf8_text(obj, label)
+    for ch in obj:
         category = unicodedata.category(ch)
         if category in _EVIDENCE_TEXT_FORBIDDEN_CATEGORIES:
             raise OnlyWhenFindingError(f"{label} contains a control character")
-    return value
+    if reuse is not None:
+        reuse[id(obj)] = obj
+    return obj
 
 
 def _require_evidence_text(
@@ -1039,10 +1086,12 @@ def _require_evidence_text(
         raise OnlyWhenFindingError(f"{label} must be a string")
     if not obj:
         raise OnlyWhenFindingError(f"{label} must be a non-empty string")
+    # Length before NUL / UTF-8 / category walks (I1).
     if len(obj) > max_chars:
         raise OnlyWhenFindingError(
             f"{label} exceeds max length {max_chars} characters"
         )
+    _assert_no_nul(obj, label)
     _assert_utf8_text(obj, label)
     for ch in obj:
         category = unicodedata.category(ch)
@@ -3031,6 +3080,14 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
             raise OnlyWhenFindingError(
                 "calculation steps exceed max total row_id references"
             )
+        # O(1) per-id length before any content scan so shared oversized
+        # row_ids cannot force quadratic NUL/UTF-8 work (I1).
+        for rid in raw_ids:
+            if type(rid) is str and len(rid) > _MAX_ROW_ID_CHARS:
+                raise OnlyWhenFindingError(
+                    f"calculation.step.row_id exceeds max length "
+                    f"{_MAX_ROW_ID_CHARS} characters"
+                )
         label_raw = step_obj.get("label")
         if type(label_raw) is str:
             # O(1) length only — refuse before UTF-8 / NUL scans (G3).
@@ -3049,7 +3106,7 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
             continue
         _reject_unknown(step_obj, _STEP_ALLOWED_KEYS, "calculation.step")
         row_ids = tuple(
-            _require_str(x, "calculation.step.row_id") for x in raw_ids
+            _require_row_id(x, "calculation.step.row_id") for x in raw_ids
         )
         currency_raw = step_obj.get("currency")
         currency = (
