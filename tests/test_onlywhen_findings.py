@@ -13181,6 +13181,123 @@ class OnlyWhenRun41K1FindingsTests(unittest.TestCase):
         )
 
 
+class OnlyWhenHonestMutationSurvivorTests(unittest.TestCase):
+    """Isolating negatives for admitting survivors from the honest whole-file run.
+
+    Codex QA reported 321 suite-green comparison/bool/loop/get/obb survivors.
+    Public-API probing of every survivor found three that admit refused input;
+    each test below kills one by assertion. Remaining survivors are equivalent
+    under public entry points (reasons live in the mutation report, not here).
+    """
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _refuse(self, fn, *needles: str) -> OnlyWhenFindingError:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        message = str(ctx.exception).lower()
+        for needle in needles:
+            self.assertIn(needle.lower(), message, msg=str(ctx.exception))
+        return ctx.exception
+
+    def test_subcent_round_up_amount_refuses(self) -> None:
+        """Kills ``quantized != value`` → ``quantized < value`` (F:877).
+
+        Round-up sub-cents (1.006 → 1.01) make ``quantized > value``, so a
+        one-sided ``<`` skips the refusal and would silently store 1.01.
+        """
+        cite = self._november().evidence[0]
+        self._refuse(
+            lambda: EvidenceCitation(
+                row_id=cite.row_id,
+                amount=Decimal("1.006"),
+                currency=cite.currency,
+                merchant_alias=cite.merchant_alias,
+                date=cite.date,
+                source_relpath=SOURCE,
+            ),
+            "sub-cent",
+        )
+        self._refuse(
+            lambda: EvidenceCitation(
+                row_id=cite.row_id,
+                amount=Decimal("1.009"),
+                currency=cite.currency,
+                merchant_alias=cite.merchant_alias,
+                date=cite.date,
+                source_relpath=SOURCE,
+            ),
+            "sub-cent",
+        )
+
+    def test_result_currency_before_finding_currency_refuses(self) -> None:
+        """Kills ``result_currency != finding.currency`` → ``>`` (F:1531).
+
+        ISO codes that sort before the finding currency (AED/AUD/CHF vs EUR)
+        make ``>`` false while ``!=`` is true, admitting a mismatched result.
+        """
+        finding = self._november()
+        index = self._index()
+        for ccy in ("AED", "AUD", "CHF"):
+            with self.subTest(result_currency=ccy):
+                self._refuse(
+                    lambda ccy=ccy: make_finding(
+                        **{
+                            **{
+                                k: v
+                                for k, v in vars(finding).items()
+                                if k != "finding_id"
+                            },
+                            "calculation": dataclasses.replace(
+                                finding.calculation, result_currency=ccy
+                            ),
+                            "evidence_index": index,
+                        }
+                    ),
+                    "result_currency",
+                    "currency",
+                )
+
+    def test_step_currency_before_finding_currency_refuses(self) -> None:
+        """Kills step ``currency != finding.currency`` → ``>`` (F:1541).
+
+        Same string-order gap as the result-currency check, on calculation
+        steps that carry an explicit currency.
+        """
+        finding = self._november()
+        index = self._index()
+        ok = finding.calculation.steps[-1]
+        for ccy in ("AED", "AUD", "CHF"):
+            with self.subTest(step_currency=ccy):
+                self._refuse(
+                    lambda ccy=ccy: make_finding(
+                        **{
+                            **{
+                                k: v
+                                for k, v in vars(finding).items()
+                                if k != "finding_id"
+                            },
+                            "calculation": dataclasses.replace(
+                                finding.calculation,
+                                steps=(
+                                    dataclasses.replace(ok, currency=ccy),
+                                ),
+                            ),
+                            "evidence_index": index,
+                        }
+                    ),
+                    "currency",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
 
