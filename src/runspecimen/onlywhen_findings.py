@@ -340,9 +340,29 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 _T = TypeVar("_T")
 
 
+def _raise_sanitized_finding_error(
+    message: str, *, tb: Optional[Any] = None
+) -> NoReturn:
+    """Raise ``OnlyWhenFindingError`` with empty cause/context (E3).
+
+    When the caller is inside an active ``except`` block, a bare ``raise``
+    would attach that exception as ``__context__``. Clear the chain in a
+    ``finally`` so the public contract stays value-free even then.
+    """
+    exc = OnlyWhenFindingError(message)
+    if tb is not None:
+        exc = exc.with_traceback(tb)
+    try:
+        raise exc
+    finally:
+        exc.__cause__ = None
+        exc.__context__ = None
+        exc.__suppress_context__ = True
+
+
 def _raise_invalid_finding_argument() -> NoReturn:
     """Typed public-boundary refusal; call outside ``except`` so chains stay empty."""
-    raise OnlyWhenFindingError("invalid finding argument")
+    _raise_sanitized_finding_error("invalid finding argument")
 
 
 # Fixed private Decimal context for every public entry point (D1). All fields
@@ -397,13 +417,21 @@ def _call_at_public_boundary(thunk: Callable[[], _T]) -> _T:
 
     def bounded() -> _T:
         failed = False
+        finding_message: Optional[str] = None
+        finding_tb: Optional[Any] = None
         result: Optional[_T] = None
         try:
             result = thunk()
-        except OnlyWhenFindingError:
-            raise
+        except OnlyWhenFindingError as exc:
+            # Capture message + traceback; re-raise sanitized outside this
+            # handler so an active caller exception cannot stick as
+            # __context__ (E3).
+            finding_message = str(exc)
+            finding_tb = exc.__traceback__
         except _PUBLIC_BOUNDARY_EXCEPTIONS:
             failed = True
+        if finding_message is not None:
+            _raise_sanitized_finding_error(finding_message, tb=finding_tb)
         if failed:
             _raise_invalid_finding_argument()
         return result  # type: ignore[return-value]
@@ -431,12 +459,17 @@ def _wrap_public_dataclass(cls: type) -> type:
     def wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
         def run() -> None:
             failed = False
+            finding_message: Optional[str] = None
+            finding_tb: Optional[Any] = None
             try:
                 original_init(self, *args, **kwargs)
-            except OnlyWhenFindingError:
-                raise
+            except OnlyWhenFindingError as exc:
+                finding_message = str(exc)
+                finding_tb = exc.__traceback__
             except _PUBLIC_BOUNDARY_EXCEPTIONS:
                 failed = True
+            if finding_message is not None:
+                _raise_sanitized_finding_error(finding_message, tb=finding_tb)
             if failed:
                 _raise_invalid_finding_argument()
 
@@ -475,8 +508,25 @@ def _require_plain_dict(value: Any, label: str) -> dict[str, Any]:
 
 
 def _require_plain_evidence_index(evidence_index: Any) -> dict[str, Any]:
-    """Bound indexes must be a plain ``dict`` for O(1) lookup (C5)."""
-    return _require_plain_dict(evidence_index, "evidence index is required")
+    """Bound indexes must be a plain ``dict`` with exact ``str`` keys (C5/E2).
+
+    Linear scan: every key is an exact ``str`` and every value is an
+    ``EvidenceCitation``. Diagnostics stay value-free (no key/value echo).
+    """
+    index = _require_plain_dict(evidence_index, "evidence index is required")
+    for key, value in index.items():
+        if type(key) is not str:
+            raise OnlyWhenFindingError("evidence index key must be a string")
+        if isinstance(value, ChargeRow):
+            raise OnlyWhenFindingError(
+                "evidence index values must be EvidenceCitation to bind "
+                "source_relpath"
+            )
+        if not isinstance(value, EvidenceCitation):
+            raise OnlyWhenFindingError(
+                "evidence index entry has unsupported type"
+            )
+    return index
 
 
 # ---------------------------------------------------------------------------
@@ -1021,6 +1071,9 @@ _BOUNDS_UNKNOWN_FIELD = "<unknown>"
 def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
     if type(obj) is not dict:
         raise OnlyWhenFindingError("finding bounds check requires an object")
+    # Shared containers are walked once so cost stays linear in distinct
+    # objects (E4). Field-specific limits still apply on the first visit.
+    visited: set[int] = set()
 
     def _walk(
         node: Any,
@@ -1042,6 +1095,10 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                 )
             return
         if type(node) is dict:
+            node_id = id(node)
+            if node_id in visited:
+                return
+            visited.add(node_id)
             for key, value in node.items():
                 known = (
                     type(key) is str
@@ -1086,6 +1143,10 @@ def _assert_finding_mapping_bounds(obj: Mapping[str, Any]) -> None:
                     path.pop()
             return
         if type(node) is list:
+            node_id = id(node)
+            if node_id in visited:
+                return
+            visited.add(node_id)
             if len(node) > list_limit:
                 raise OnlyWhenFindingError(
                     f"{_bounds_path_label(path)} exceeds max {list_limit}"
@@ -2449,6 +2510,16 @@ def _citation_from_charge(
     )
 
 
+def _assert_unique_charge_row_ids(rows: Sequence[ChargeRow]) -> None:
+    """Refuse duplicate row_ids — shared by index builders and producers (E1)."""
+    seen: set[str] = set()
+    for row in rows:
+        row_id = _require_row_id(row.row_id, "charge.row_id")
+        if row_id in seen:
+            raise OnlyWhenFindingError("duplicate evidence row_id")
+        seen.add(row_id)
+
+
 @_public_api
 def evidence_index_from_charge_rows(
     rows: Sequence[ChargeRow],
@@ -2462,14 +2533,13 @@ def evidence_index_from_charge_rows(
     # Validate the shared source path once; citations reuse the call-local
     # map (C4).
     source = _normalize_source_relpath_field(source_relpath)
-    index: dict[str, EvidenceCitation] = {}
     for row in rows:
         _require_charge_row_fields(
             row, label="evidence rows must be ChargeRow values"
         )
-        row_id = _require_row_id(row.row_id, "charge.row_id")
-        if row_id in index:
-            raise OnlyWhenFindingError("duplicate evidence row_id")
+    _assert_unique_charge_row_ids(rows)
+    index: dict[str, EvidenceCitation] = {}
+    for row in rows:
         cite = _citation_from_charge(row, source_relpath=source)
         index[cite.row_id] = cite
     return index
@@ -2561,6 +2631,12 @@ def build_november_total_finding(
         raise OnlyWhenFindingError(
             "november total finding requires at least three charge rows"
         )
+
+    # Source-identity uniqueness across every supplied row before selecting
+    # handoff citations (E1). Same duplicate-ID refusal as
+    # evidence_index_from_charge_rows — a conflicting residual row cannot
+    # share a cited row_id even when the aggregate total still matches.
+    _assert_unique_charge_row_ids(charges.rows)
 
     rows = tuple(charges.rows[:3])
     year_months: list[tuple[int, int]] = []
