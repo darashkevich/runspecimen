@@ -1024,6 +1024,10 @@ def _require_citation_date(value: str, label: str) -> str:
         cached = reuse.get(value_id)
         if cached is not None:
             return cached
+    # UTF-8 before regex so unpaired surrogates refuse with the shared
+    # encode diagnostic (not a date-format message) and middle-skip encode
+    # mutants cannot hide behind the calendar grammar.
+    _assert_utf8_text(value, label)
     if not _ISO_CALENDAR_DATE_RE.fullmatch(value):
         raise OnlyWhenFindingError(
             f"{label} must be a real calendar YYYY-MM-DD date"

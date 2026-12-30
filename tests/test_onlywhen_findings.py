@@ -12553,6 +12553,245 @@ class OnlyWhenRun40J1J2FindingsTests(unittest.TestCase):
         )
 
 
+class OnlyWhenUtf8PositionFindingsTests(unittest.TestCase):
+    """Lone surrogates at first, middle, and last for every UTF-8-checked field.
+
+    Endpoints-only / first-only / middle-skip mutants of ``value.encode`` must
+    fail these cases: each asserts the UTF-8 diagnostic (not a layered
+    template / regex / category message), and middle-position payloads on
+    path / expression / step label admit under an endpoints-only encode.
+    """
+
+    _SUR = "\ud800"
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _refuse_utf8(self, fn) -> None:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        self.assertIn("UTF-8", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        _assert_exc_value_free(self, ctx.exception, self._SUR)
+
+    def _positions(self, left: str, right: str) -> tuple[tuple[str, str], ...]:
+        """Build first / middle / last lone-surrogate payloads.
+
+        ``left`` and ``right`` are non-empty ASCII so the surrogate is never
+        the sole character (first-only and endpoints-only mutants still see
+        valid endpoints when the bad char is in the middle).
+        """
+        return (
+            ("first", self._SUR + left + right),
+            ("middle", left + self._SUR + right),
+            ("last", left + right + self._SUR),
+        )
+
+    # --- make_finding / citation construction ------------------------------
+
+    def test_utf8_surrogate_positions_on_source_relpath(self) -> None:
+        cite = self._november().evidence[0]
+        for position, bad in self._positions("ok", "path"):
+            with self.subTest(position=position):
+                self._refuse_utf8(
+                    lambda bad=bad: dataclasses.replace(
+                        cite, source_relpath=bad
+                    )
+                )
+
+    def test_utf8_surrogate_positions_on_row_id(self) -> None:
+        cite = self._november().evidence[0]
+        for position, bad in self._positions("id", "x"):
+            with self.subTest(position=position):
+                self._refuse_utf8(
+                    lambda bad=bad: dataclasses.replace(cite, row_id=bad)
+                )
+
+    def test_utf8_surrogate_positions_on_merchant(self) -> None:
+        cite = self._november().evidence[0]
+        for position, bad in self._positions("Ca", "fe"):
+            with self.subTest(position=position):
+                self._refuse_utf8(
+                    lambda bad=bad: dataclasses.replace(
+                        cite, merchant_alias=bad
+                    )
+                )
+
+    def test_utf8_surrogate_positions_on_date(self) -> None:
+        cite = self._november().evidence[0]
+        # Fixed 10-character wire form so length passes before UTF-8.
+        samples = (
+            ("first", self._SUR + "026-11-03"),
+            ("middle", "2026-" + self._SUR + "1-03"),
+            ("last", "2026-11-0" + self._SUR),
+        )
+        for position, bad in samples:
+            with self.subTest(position=position):
+                self.assertEqual(len(bad), 10)
+                self._refuse_utf8(
+                    lambda bad=bad: dataclasses.replace(cite, date=bad)
+                )
+
+    def test_utf8_surrogate_positions_on_title_summary_label_currency(
+        self,
+    ) -> None:
+        cite, calc = _solo_cite_and_calc()
+        for field, left, right in (
+            ("title", "Ti", "tle"),
+            ("summary", "Su", "m"),
+            ("currency", "E", "R"),
+        ):
+            for position, bad in self._positions(left, right):
+                with self.subTest(field=field, position=position):
+                    kwargs = dict(
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title=render_finding_title(
+                            TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)
+                        ),
+                        summary=render_finding_summary(
+                            SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                        ),
+                        currency="EUR",
+                        amount=Decimal("12.00"),
+                        evidence=(cite,),
+                        calculation=calc,
+                        labels=(LABEL_OBSERVATION,),
+                    )
+                    kwargs[field] = bad
+                    self._refuse_utf8(
+                        lambda kwargs=kwargs: make_finding(**kwargs)
+                    )
+        for position, bad in self._positions("la", "b"):
+            with self.subTest(field="label", position=position):
+                self._refuse_utf8(
+                    lambda bad=bad: make_finding(
+                        kind=FINDING_KIND_MONTHLY_TOTAL,
+                        certainty=CERTAINTY_OBSERVED,
+                        title=render_finding_title(
+                            TITLE_TEMPLATE_OBSERVED_TOTAL, (cite,)
+                        ),
+                        summary=render_finding_summary(
+                            SUMMARY_TEMPLATE_TOTAL_ONLY, (cite,)
+                        ),
+                        currency="EUR",
+                        amount=Decimal("12.00"),
+                        evidence=(cite,),
+                        calculation=calc,
+                        labels=(bad,),
+                    )
+                )
+
+    def test_utf8_surrogate_positions_on_expression_and_step_label(
+        self,
+    ) -> None:
+        finding = self._november()
+        calc = finding.calculation
+        for position, bad in self._positions("ex", "pr"):
+            with self.subTest(field="expression", position=position):
+                self._refuse_utf8(
+                    lambda bad=bad: dataclasses.replace(
+                        calc, expression=bad
+                    )
+                )
+        step = calc.steps[0]
+        for position, bad in self._positions("Ev", "id"):
+            with self.subTest(field="step.label", position=position):
+                self._refuse_utf8(
+                    lambda bad=bad: dataclasses.replace(step, label=bad)
+                )
+
+    def test_utf8_surrogate_positions_on_finding_id_via_make_finding(
+        self,
+    ) -> None:
+        finding = self._november()
+        for position, bad in self._positions("finding-", "deadbeef"):
+            with self.subTest(position=position):
+                self._refuse_utf8(
+                    lambda bad=bad: self._mk(
+                        finding,
+                        finding_id=bad,
+                        evidence_index=self._index(),
+                    )
+                )
+
+    # --- deserialization ---------------------------------------------------
+
+    def test_utf8_surrogate_positions_on_deserialize_string_fields(
+        self,
+    ) -> None:
+        finding = self._november()
+        field_payloads = (
+            ("title", self._positions("Ti", "tle")),
+            ("summary", self._positions("Su", "m")),
+            ("currency", self._positions("E", "R")),
+        )
+        for field, samples in field_payloads:
+            for position, bad in samples:
+                with self.subTest(field=field, position=position):
+                    obj = finding.to_dict()
+                    obj[field] = bad
+                    self._refuse_utf8(
+                        lambda obj=obj: finding_from_dict(obj)
+                    )
+        for field, samples in (
+            ("row_id", self._positions("id", "x")),
+            ("merchant_alias", self._positions("Ca", "fe")),
+            ("source_relpath", self._positions("ok", "path")),
+        ):
+            for position, bad in samples:
+                with self.subTest(field=f"evidence.{field}", position=position):
+                    obj = finding.to_dict()
+                    obj["evidence"][0][field] = bad
+                    self._refuse_utf8(
+                        lambda obj=obj: finding_from_dict(obj)
+                    )
+        date_samples = (
+            ("first", self._SUR + "026-11-03"),
+            ("middle", "2026-" + self._SUR + "1-03"),
+            ("last", "2026-11-0" + self._SUR),
+        )
+        for position, bad in date_samples:
+            with self.subTest(field="evidence.date", position=position):
+                obj = finding.to_dict()
+                obj["evidence"][0]["date"] = bad
+                self._refuse_utf8(lambda obj=obj: finding_from_dict(obj))
+        for position, bad in self._positions("la", "b"):
+            with self.subTest(field="labels", position=position):
+                obj = finding.to_dict()
+                obj["labels"] = [bad]
+                self._refuse_utf8(lambda obj=obj: finding_from_dict(obj))
+        for position, bad in self._positions("ex", "pr"):
+            with self.subTest(field="expression", position=position):
+                obj = finding.to_dict()
+                obj["calculation"]["expression"] = bad
+                self._refuse_utf8(lambda obj=obj: finding_from_dict(obj))
+        for position, bad in self._positions("Ev", "id"):
+            with self.subTest(field="step.label", position=position):
+                obj = finding.to_dict()
+                obj["calculation"]["steps"][0]["label"] = bad
+                self._refuse_utf8(lambda obj=obj: finding_from_dict(obj))
+        for position, bad in self._positions("finding-", "aabb"):
+            with self.subTest(field="finding_id", position=position):
+                obj = finding.to_dict()
+                obj["finding_id"] = bad
+                self._refuse_utf8(lambda obj=obj: finding_from_dict(obj))
+
+
 if __name__ == "__main__":
     unittest.main()
 
