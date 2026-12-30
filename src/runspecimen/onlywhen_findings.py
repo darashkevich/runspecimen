@@ -403,24 +403,52 @@ _validated_utf8_reuse: "contextvars.ContextVar[Optional[dict[int, None]]]" = (
 _validated_row_id_reuse: "contextvars.ContextVar[Optional[dict[int, str]]]" = (
     contextvars.ContextVar("onlywhen_validated_row_id_reuse", default=None)
 )
+# Call-local reuse of merchant aliases / citation dates / NUL-clean strings
+# so distinct evidence dicts sharing one immutable string skip repeated
+# category and calendar work before duplicate-row refusal (J1).
+_validated_evidence_text_reuse: (
+    "contextvars.ContextVar[Optional[dict[int, str]]]"
+) = contextvars.ContextVar(
+    "onlywhen_validated_evidence_text_reuse", default=None
+)
+_validated_citation_date_reuse: (
+    "contextvars.ContextVar[Optional[dict[int, str]]]"
+) = contextvars.ContextVar(
+    "onlywhen_validated_citation_date_reuse", default=None
+)
+_validated_nul_reuse: "contextvars.ContextVar[Optional[dict[int, None]]]" = (
+    contextvars.ContextVar("onlywhen_validated_nul_reuse", default=None)
+)
 
 
 def _run_with_validated_source_reuse(thunk: Callable[[], _T]) -> _T:
-    """Install call-local path, UTF-8, and row-id reuse for one public entry."""
+    """Install call-local path / UTF-8 / row-id / merchant / date / NUL reuse."""
     if _validated_source_reuse.get() is not None:
         return thunk()
     reuse: dict[int, str] = {}
     utf8_reuse: dict[int, None] = {}
     row_id_reuse: dict[int, str] = {}
+    evidence_text_reuse: dict[int, str] = {}
+    citation_date_reuse: dict[int, str] = {}
+    nul_reuse: dict[int, None] = {}
     token = _validated_source_reuse.set(reuse)
     utf8_token = _validated_utf8_reuse.set(utf8_reuse)
     row_id_token = _validated_row_id_reuse.set(row_id_reuse)
+    evidence_text_token = _validated_evidence_text_reuse.set(evidence_text_reuse)
+    citation_date_token = _validated_citation_date_reuse.set(citation_date_reuse)
+    nul_token = _validated_nul_reuse.set(nul_reuse)
     try:
         return thunk()
     finally:
+        _validated_nul_reuse.reset(nul_token)
+        _validated_citation_date_reuse.reset(citation_date_token)
+        _validated_evidence_text_reuse.reset(evidence_text_token)
         _validated_row_id_reuse.reset(row_id_token)
         _validated_utf8_reuse.reset(utf8_token)
         _validated_source_reuse.reset(token)
+        nul_reuse.clear()
+        citation_date_reuse.clear()
+        evidence_text_reuse.clear()
         row_id_reuse.clear()
         utf8_reuse.clear()
         reuse.clear()
@@ -896,10 +924,17 @@ def _assert_no_nul(value: str, label: str) -> None:
     """Refuse embedded NUL bytes.
 
     Named so work-counting tests can profile content scans separately from
-    O(1) length checks (I1). Call only after length limits.
+    O(1) length checks (I1). Call only after length limits. Within one public
+    call, identical immutable string objects are scanned once (J1).
     """
+    cache = _validated_nul_reuse.get()
+    value_id = id(value)
+    if cache is not None and value_id in cache:
+        return
     if "\x00" in value:
         raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
+    if cache is not None:
+        cache[value_id] = None
 
 
 def _require_str(
@@ -983,12 +1018,20 @@ def _require_citation_date(value: str, label: str) -> str:
         raise OnlyWhenFindingError(
             f"{label} must be a real calendar YYYY-MM-DD date"
         )
+    reuse = _validated_citation_date_reuse.get()
+    value_id = id(value)
+    if reuse is not None:
+        cached = reuse.get(value_id)
+        if cached is not None:
+            return cached
     if not _ISO_CALENDAR_DATE_RE.fullmatch(value):
         raise OnlyWhenFindingError(
             f"{label} must be a real calendar YYYY-MM-DD date"
         )
     if _parse_iso_calendar_date(value) is None:
         raise OnlyWhenFindingError(f"{label} is not a real calendar date")
+    if reuse is not None:
+        reuse[value_id] = value
     return value
 
 
@@ -1091,12 +1134,20 @@ def _require_evidence_text(
         raise OnlyWhenFindingError(
             f"{label} exceeds max length {max_chars} characters"
         )
+    reuse = _validated_evidence_text_reuse.get()
+    obj_id = id(obj)
+    if reuse is not None:
+        cached = reuse.get(obj_id)
+        if cached is not None:
+            return cached
     _assert_no_nul(obj, label)
     _assert_utf8_text(obj, label)
     for ch in obj:
         category = unicodedata.category(ch)
         if category in _EVIDENCE_TEXT_FORBIDDEN_CATEGORIES:
             raise OnlyWhenFindingError(f"{label} contains a control character")
+    if reuse is not None:
+        reuse[obj_id] = obj
     return obj
 
 
@@ -3027,9 +3078,14 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
     # _assert_finding_mapping_bounds above (path-labeled exceeds-max errors).
     # Reuse already-parsed citation objects by identity so a shared evidence
     # dict (or shared path string) cannot force repeated path normalization
-    # before duplicate-row refusal (H1).
+    # before duplicate-row refusal (H1). Field-specific validators (not a
+    # generic ``_require_str`` pre-scan) run inside ``EvidenceCitation`` so
+    # row-ID / merchant / date length limits precede content walks (J1).
+    # Duplicate row_ids refuse after type+length and before merchant category
+    # work so distinct dicts sharing one alias cannot force quadratic scans.
     evidence: list[EvidenceCitation] = []
     parsed_evidence_by_id: dict[int, EvidenceCitation] = {}
+    seen_evidence_row_ids: set[str] = set()
     for item in raw_evidence:
         item_obj = _require_plain_dict(item, "evidence entry must be an object")
         item_id = id(item_obj)
@@ -3037,16 +3093,33 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
             evidence.append(parsed_evidence_by_id[item_id])
             continue
         _reject_unknown(item_obj, _EVIDENCE_ALLOWED_KEYS, "evidence")
+        row_id_raw = item_obj.get("row_id")
+        if type(row_id_raw) is not str:
+            raise OnlyWhenFindingError("evidence.row_id must be a string")
+        if not row_id_raw:
+            raise OnlyWhenFindingError(
+                "evidence.row_id must be a non-empty string"
+            )
+        if len(row_id_raw) > _MAX_ROW_ID_CHARS:
+            raise OnlyWhenFindingError(
+                f"evidence.row_id exceeds max length {_MAX_ROW_ID_CHARS} "
+                "characters"
+            )
+        if row_id_raw in seen_evidence_row_ids:
+            raise OnlyWhenFindingError("duplicate evidence citation row_id")
+        seen_evidence_row_ids.add(row_id_raw)
+        # Pass raw strings into EvidenceCitation: field-specific length /
+        # content validators and call-local identity reuse (J1) live there.
+        # Amount still goes through ``_require_decimal`` so JSON strings
+        # become Decimal before the citation constructor.
         parsed = EvidenceCitation(
-            row_id=_require_str(item_obj.get("row_id"), "evidence.row_id"),
+            row_id=row_id_raw,
             amount=_require_decimal(item_obj.get("amount"), "evidence.amount"),
             currency=_require_currency_code(
                 item_obj.get("currency"), "evidence.currency"
             ),
-            merchant_alias=_require_str(
-                item_obj.get("merchant_alias"), "evidence.merchant_alias"
-            ),
-            date=_require_str(item_obj.get("date"), "evidence.date"),
+            merchant_alias=item_obj.get("merchant_alias"),
+            date=item_obj.get("date"),
             source_relpath=_normalize_source_relpath_field(
                 item_obj.get("source_relpath")
             ),

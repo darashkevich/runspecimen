@@ -11971,6 +11971,588 @@ class OnlyWhenPerCharacterLoopTests(unittest.TestCase):
                 self._refuse_nul(lambda obj=obj: finding_from_dict(obj))
 
 
+class OnlyWhenRun40J1J2FindingsTests(unittest.TestCase):
+    """Codex run40 J1 shared-string work + J2 isolating validation negatives.
+
+    Each J2 case keeps every other rule satisfied so an ``int()`` / first-and-
+    last-only / kind-restricted / terminal-UTF-8 mutant of the named site is
+    the sole admission path (Codex run40 §J2).
+    """
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _cited_rows(self, finding: Finding) -> Finding:
+        return self._mk(
+            finding,
+            amount=None,
+            title="Cited statement rows",
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE, finding.evidence
+            ),
+            labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            calculation=dataclasses.replace(
+                finding.calculation,
+                expression="cited rows",
+                result_amount=None,
+                steps=(),
+            ),
+            evidence_index=self._index(),
+        )
+
+    def _refuse(self, fn, *needles: str) -> OnlyWhenFindingError:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        message = str(ctx.exception).lower()
+        for needle in needles:
+            self.assertIn(needle.lower(), message, msg=str(ctx.exception))
+        return ctx.exception
+
+    # --- J1: shared evidence strings before duplicate refusal --------------
+
+    def test_j1_shared_evidence_strings_refuse_before_quadratic_scans(
+        self,
+    ) -> None:
+        """Distinct evidence dicts sharing one row-id/alias must not n² scan."""
+        import unicodedata
+        from collections import Counter
+
+        finding = self._november()
+        index = self._index()
+        for n in (32, 64, 128, 256):
+            with self.subTest(n=n):
+                rid = "R" * (n // 2)
+                alias = "M" * (n // 4)
+                obj = finding.to_dict()
+                row = dict(
+                    obj["evidence"][0],
+                    row_id=rid,
+                    merchant_alias=alias,
+                )
+                obj["evidence"] = [row.copy() for _ in range(n)]
+                hits: Counter = Counter()
+
+                def count(frame, event, arg):
+                    if (
+                        event == "call"
+                        and frame.f_code.co_name == "_assert_no_nul"
+                    ):
+                        value = frame.f_locals["value"]
+                        if value is rid:
+                            hits["row"] += 1
+                        if value is alias:
+                            hits["alias"] += 1
+                    if event == "c_call" and arg is unicodedata.category:
+                        if frame.f_locals.get("obj") is alias:
+                            hits["chars"] += 1
+
+                sys.setprofile(count)
+                reason = ""
+                try:
+                    finding_from_dict_bound(obj, index)
+                except OnlyWhenFindingError as exc:
+                    reason = str(exc)
+                finally:
+                    sys.setprofile(None)
+                self.assertIn("duplicate", reason.lower())
+                # One content pass for the shared strings, then early duplicate.
+                self.assertLessEqual(hits["row"], 2)
+                self.assertLessEqual(hits["alias"], 2)
+                self.assertLessEqual(hits["chars"], len(alias))
+
+    # --- J2.1: seven surviving I2 cases ------------------------------------
+
+    def test_j2_i2_8_result_amount_cent_mismatch_on_amountless(self) -> None:
+        """I2.8: only calculation.result_amount is off by one cent."""
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation, result_amount=Decimal("39.01")
+                ),
+                evidence_index=self._index(),
+            ),
+            "result_amount",
+            "sum",
+        )
+
+    def test_j2_i2_9_result_amount_cent_mismatch_keeps_finding_amount(
+        self,
+    ) -> None:
+        """I2.9: finding.amount stays 39.00; only result_amount is 39.01."""
+        finding = self._november()
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_amount=Decimal("39.01")
+                ),
+                evidence_index=self._index(),
+            ),
+            "finding.amount",
+            "result_amount",
+        )
+
+    def test_j2_i2_11_note_label_amount_cent_mismatch(self) -> None:
+        """I2.11: note sum equals cited rows; named-row amount is off by 1¢."""
+        charges = _november_charges()
+        rows = (
+            charges.rows[0],
+            dataclasses.replace(
+                charges.rows[1], amount=Decimal("0.01"), raw_amount="0.01"
+            ),
+        )
+        uncertain = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias=charges.rows[0].merchant_alias,
+        )
+        index = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        bad_note = dataclasses.replace(
+            uncertain.calculation.steps[-1],
+            amount=Decimal("12.01"),
+            label="Evidence row 1",
+        )
+        self._refuse(
+            lambda: self._mk(
+                uncertain,
+                calculation=dataclasses.replace(
+                    uncertain.calculation,
+                    steps=uncertain.calculation.steps[:2] + (bad_note,),
+                ),
+                evidence_index=index,
+            ),
+            "label",
+        )
+
+    def test_j2_i2_13_second_addend_mismatch_on_amountless(self) -> None:
+        """I2.13: amount-less finding; only the second addend amount is wrong."""
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        steps = finding.calculation.steps
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation,
+                    steps=(
+                        steps[0],
+                        dataclasses.replace(steps[1], amount=Decimal("99")),
+                        steps[2],
+                    ),
+                ),
+                evidence_index=self._index(),
+            ),
+            "addend",
+        )
+
+    def test_j2_i2_14_amountless_step_currency_mismatch(self) -> None:
+        """I2.14: amount-less step still requires matching currency."""
+        finding = self._november()
+        bad = dataclasses.replace(
+            finding.calculation.steps[-1], amount=None, currency="USD"
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=(bad,)
+                ),
+                evidence_index=self._index(),
+            ),
+            "currency",
+        )
+
+    def test_j2_i2_15_amountless_empty_index_still_binds(self) -> None:
+        """I2.15: amount-less findings must still forward evidence_index."""
+        amountless = self._cited_rows(self._november())
+        self._refuse(
+            lambda: self._mk(amountless, evidence_index={}),
+            "evidence",
+        )
+
+    def test_j2_i2_16_index_path_suffix_not_equal_refuses(self) -> None:
+        """I2.16: basename-only index path must not bind via endswith."""
+        finding = self._november()
+        cite = finding.evidence[0]
+        bad_index = {
+            **self._index(),
+            cite.row_id: dataclasses.replace(
+                cite, source_relpath="november-charges.csv"
+            ),
+        }
+        self._refuse(
+            lambda: finding_from_dict_bound(finding.to_dict(), bad_index),
+            "source_relpath",
+        )
+
+    # --- J2.2: middle sum (first and last correct) -------------------------
+
+    def test_j2_middle_sum_mismatch_amount_bearing(self) -> None:
+        finding = self._november()
+        sum_ok = finding.calculation.steps[-1]
+        mid = dataclasses.replace(
+            sum_ok, amount=Decimal("39.01"), row_ids=()
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=(sum_ok, mid, sum_ok)
+                ),
+                evidence_index=self._index(),
+            ),
+            "sum",
+        )
+
+    def test_j2_middle_sum_mismatch_amountless(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        sum_ok = finding.calculation.steps[-1]
+        mid = dataclasses.replace(
+            sum_ok, amount=Decimal("39.01"), row_ids=()
+        )
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation, steps=(sum_ok, mid, sum_ok)
+                ),
+                evidence_index=self._index(),
+            ),
+            "sum",
+        )
+
+    # --- J2.3: additional arithmetic / step validation ---------------------
+
+    def test_j2_subset_sum_cent_mismatch_amount_bearing(self) -> None:
+        charges = _november_charges()
+        rows = (
+            charges.rows[0],
+            dataclasses.replace(
+                charges.rows[1], amount=Decimal("0.01"), raw_amount="0.01"
+            ),
+        )
+        uncertain = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias=charges.rows[0].merchant_alias,
+        )
+        index = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        subset = CalculationStep(
+            op="sum",
+            label=render_sum_step_label(
+                uncertain.evidence, certainty=uncertain.certainty
+            ),
+            amount=Decimal("12.01"),
+            currency="EUR",
+            row_ids=(uncertain.evidence[0].row_id,),
+        )
+        self._refuse(
+            lambda: self._mk(
+                uncertain,
+                calculation=dataclasses.replace(
+                    uncertain.calculation, steps=(subset,)
+                ),
+                evidence_index=index,
+            ),
+            "sum",
+            "cited",
+        )
+
+    def test_j2_subset_sum_cent_mismatch_amountless(self) -> None:
+        charges = _november_charges()
+        rows = (
+            charges.rows[0],
+            dataclasses.replace(
+                charges.rows[1], amount=Decimal("0.01"), raw_amount="0.01"
+            ),
+        )
+        uncertain = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias=charges.rows[0].merchant_alias,
+        )
+        index = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        subset = CalculationStep(
+            op="sum",
+            label=render_sum_step_label(
+                uncertain.evidence, certainty=uncertain.certainty
+            ),
+            amount=Decimal("12.01"),
+            currency="EUR",
+            row_ids=(uncertain.evidence[0].row_id,),
+        )
+        self._refuse(
+            lambda: self._mk(
+                uncertain,
+                amount=None,
+                calculation=dataclasses.replace(
+                    uncertain.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=(subset,),
+                ),
+                evidence_index=index,
+            ),
+            "sum",
+            "cited",
+        )
+
+    def test_j2_second_sum_label_mismatch(self) -> None:
+        finding = self._november()
+        sum_ok = finding.calculation.steps[-1]
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=(
+                        sum_ok,
+                        dataclasses.replace(
+                            sum_ok, label="Private merchant"
+                        ),
+                    ),
+                ),
+                evidence_index=self._index(),
+            ),
+            "label",
+        )
+
+    def test_j2_second_sum_short_cited_subset_amount_bearing(self) -> None:
+        finding = self._november()
+        sum_ok = finding.calculation.steps[-1]
+        short = dataclasses.replace(
+            sum_ok, row_ids=(finding.evidence[0].row_id,)
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=(sum_ok, short)
+                ),
+                evidence_index=self._index(),
+            ),
+            "sum",
+            "cited",
+        )
+
+    def test_j2_second_sum_short_cited_subset_amountless(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        sum_ok = finding.calculation.steps[-1]
+        short = dataclasses.replace(
+            sum_ok, row_ids=(finding.evidence[0].row_id,)
+        )
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation, steps=(sum_ok, short)
+                ),
+                evidence_index=self._index(),
+            ),
+            "sum",
+            "cited",
+        )
+
+    def test_j2_second_note_named_row_amount_mismatch(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation,
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=None,
+                            currency=None,
+                            row_ids=(),
+                        ),
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(1),
+                            amount=Decimal("18.00"),
+                            currency=None,
+                            row_ids=(),
+                        ),
+                    ),
+                ),
+                evidence_index=self._index(),
+            ),
+            "label",
+        )
+
+    def test_j2_november_handoff_total_cent_mismatch(self) -> None:
+        charges = _november_charges()
+        bad = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(
+                charges.total, amount=Decimal("39.01")
+            ),
+        )
+        self._refuse(
+            lambda: build_november_total_finding(bad, source_relpath=SOURCE),
+            "november total",
+        )
+
+    def test_j2_expression_total_cent_mismatch(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: render_finding_expression(
+                finding.evidence, amount=Decimal("39.01")
+            ),
+            "expression total",
+        )
+
+    def test_j2_top_evidence_row_ranking_cent_sensitive(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        b = dataclasses.replace(finding.evidence[1], amount=Decimal("12.01"))
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                title="Observed total",
+                summary=(
+                    "Observed total €24.01 across 2 charges; "
+                    "top evidence row 1. "
+                    "Observation only - not a savings claim."
+                ),
+                amount=Decimal("24.01"),
+                evidence=(a, b),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="€12.00 + €12.01 = €24.01",
+                    result_amount=Decimal("24.01"),
+                    steps=(
+                        dataclasses.replace(
+                            finding.calculation.steps[-1],
+                            amount=Decimal("24.01"),
+                            row_ids=(),
+                        ),
+                    ),
+                ),
+                evidence_index={a.row_id: a, b.row_id: b},
+            ),
+            "summary",
+        )
+
+    # --- J2.4: binding survivors -------------------------------------------
+
+    def test_j2_bind_path_prefix_not_equal_refuses(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        bad = {
+            **self._index(),
+            cite.row_id: dataclasses.replace(
+                cite, source_relpath="docs/onlywhen"
+            ),
+        }
+        self._refuse(
+            lambda: finding_from_dict_bound(finding.to_dict(), bad),
+            "source_relpath",
+        )
+
+    def test_j2_bind_merchant_prefix_not_equal_refuses(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        bad = {
+            **self._index(),
+            cite.row_id: dataclasses.replace(
+                cite, merchant_alias="Cafe"
+            ),
+        }
+        self._refuse(
+            lambda: finding_from_dict_bound(finding.to_dict(), bad),
+            "merchant",
+        )
+
+    def test_j2_bind_merchant_suffix_not_equal_refuses(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        bad = {
+            **self._index(),
+            cite.row_id: dataclasses.replace(
+                cite, merchant_alias="Alba"
+            ),
+        }
+        self._refuse(
+            lambda: finding_from_dict_bound(finding.to_dict(), bad),
+            "merchant",
+        )
+
+    def test_j2_uncertain_empty_index_still_binds(self) -> None:
+        charges = _november_charges()
+        uncertain = build_uncertain_merchant_match_finding(
+            charges.rows,
+            source_relpath=SOURCE,
+            candidate_alias=charges.rows[0].merchant_alias,
+        )
+        self._refuse(
+            lambda: self._mk(uncertain, evidence_index={}),
+            "evidence",
+        )
+
+    def test_j2_merchant_observation_empty_index_still_binds(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                kind=FINDING_KIND_MERCHANT_OBSERVATION,
+                title="Observed total",
+                evidence_index={},
+            ),
+            "evidence",
+        )
+
+    def test_j2_estimate_empty_index_still_binds(self) -> None:
+        amountless = self._cited_rows(self._november())
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                certainty=CERTAINTY_ESTIMATE,
+                labels=(LABEL_ESTIMATE, LABEL_CITED_ROWS),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                    amountless.evidence,
+                    certainty=CERTAINTY_ESTIMATE,
+                ),
+                evidence_index={},
+            ),
+            "evidence",
+        )
+
+    # --- J2.5: terminal UTF-8 ----------------------------------------------
+
+    def test_j2_terminal_unpaired_surrogate_refuses(self) -> None:
+        finding = self._november()
+        cite = finding.evidence[0]
+        self._refuse(
+            lambda: dataclasses.replace(
+                cite, source_relpath="private.csv\ud800"
+            ),
+            "utf-8",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 
