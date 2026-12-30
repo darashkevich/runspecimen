@@ -11166,6 +11166,465 @@ class OnlyWhenRun39P3FindingsTests(unittest.TestCase):
         self._assert_empty_chain(ctx.exception)
 
 
+class OnlyWhenNonFirstElementLoopTests(unittest.TestCase):
+    """Refuse invalid SECOND and LAST elements in every validation loop (I2.16).
+
+    Each case keeps the first matching element valid so a ``break``-after-first
+    mutant would admit the payload.
+    """
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _two_sums(
+        self,
+        finding: Finding,
+        *,
+        second_amount: Decimal,
+        second_row_ids: tuple[str, ...] = (),
+    ) -> tuple[CalculationStep, ...]:
+        steps = finding.calculation.steps
+        sum_ok = steps[-1]
+        second = dataclasses.replace(
+            sum_ok, amount=second_amount, row_ids=second_row_ids
+        )
+        return steps[:-1] + (sum_ok, second)
+
+    def test_i2_16_second_and_last_sum_amount_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        # Second (=last of two) sum wrong — first sum stays correct (I2.16).
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=self._two_sums(
+                        finding, second_amount=Decimal("12.00")
+                    ),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("sum", str(ctx.exception).lower())
+        # Three sums: first two correct, last wrong.
+        steps = finding.calculation.steps
+        sum_ok = steps[-1]
+        three = steps[:-1] + (
+            sum_ok,
+            dataclasses.replace(sum_ok),
+            dataclasses.replace(
+                sum_ok, amount=Decimal("12.00"), row_ids=()
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=three
+                ),
+                evidence_index=index,
+            )
+        message = str(ctx.exception).lower()
+        self.assertIn("sum", message)
+        self.assertIn("steps[5]", message)
+
+    def test_amountless_second_and_last_sum_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        notes = tuple(
+            CalculationStep(
+                op="note",
+                label=render_note_step_label(idx),
+                amount=None,
+                currency=None,
+                row_ids=(cite.row_id,),
+            )
+            for idx, cite in enumerate(finding.evidence, start=1)
+        )
+        sum_ok = dataclasses.replace(
+            finding.calculation.steps[-1], label="Observed total"
+        )
+        for position, steps in (
+            (
+                "second",
+                notes
+                + (
+                    sum_ok,
+                    dataclasses.replace(
+                        sum_ok, amount=Decimal("12.00"), row_ids=()
+                    ),
+                ),
+            ),
+            (
+                "last_of_three",
+                notes
+                + (
+                    sum_ok,
+                    dataclasses.replace(sum_ok),
+                    dataclasses.replace(
+                        sum_ok, amount=Decimal("12.00"), row_ids=()
+                    ),
+                ),
+            ),
+        ):
+            with self.subTest(position=position):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding,
+                        amount=None,
+                        title="Cited statement rows",
+                        summary=render_finding_summary(
+                            SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                            finding.evidence,
+                            certainty=CERTAINTY_OBSERVED,
+                        ),
+                        labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+                        calculation=dataclasses.replace(
+                            finding.calculation,
+                            expression="cited rows",
+                            result_amount=None,
+                            steps=steps,
+                        ),
+                        evidence_index=index,
+                    )
+                self.assertIn("sum", str(ctx.exception).lower())
+
+    def test_second_and_last_addend_amount_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = finding.calculation.steps
+        self.assertEqual(steps[0].op, "addend")
+        self.assertEqual(steps[1].op, "addend")
+        self.assertEqual(steps[2].op, "addend")
+        for position, idx in (("second", 1), ("last", 2)):
+            with self.subTest(position=position):
+                bad = dataclasses.replace(
+                    steps[idx], amount=steps[idx].amount + Decimal("0.01")
+                )
+                mutated = list(steps)
+                mutated[idx] = bad
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding,
+                        calculation=dataclasses.replace(
+                            finding.calculation, steps=tuple(mutated)
+                        ),
+                        evidence_index=index,
+                    )
+                self.assertIn("addend", str(ctx.exception).lower())
+
+    def test_second_and_last_note_amount_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = finding.calculation.steps
+        notes_ok = tuple(
+            CalculationStep(
+                op="note",
+                label=render_note_step_label(idx),
+                amount=cite.amount,
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            for idx, cite in enumerate(finding.evidence, start=1)
+        )
+        # First note OK; second note wrong.
+        bad_second = dataclasses.replace(
+            notes_ok[1], amount=notes_ok[1].amount + Decimal("0.01")
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=steps + (notes_ok[0], bad_second),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("note", str(ctx.exception).lower())
+        # First two OK; last note wrong.
+        bad_last = dataclasses.replace(
+            notes_ok[2], amount=notes_ok[2].amount + Decimal("0.01")
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=steps + notes_ok[:2] + (bad_last,),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("note", str(ctx.exception).lower())
+
+    def test_second_and_last_step_currency_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = list(finding.calculation.steps)
+        # Second addend currency wrong.
+        bad_second = dataclasses.replace(steps[1], currency="USD")
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=tuple(steps[:1] + [bad_second] + steps[2:]),
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("currency", str(ctx.exception).lower())
+        # Last of two sums: second sum currency wrong.
+        sum_ok = steps[-1]
+        two = tuple(steps[:-1]) + (
+            sum_ok,
+            dataclasses.replace(sum_ok, currency="USD"),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=two
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("currency", str(ctx.exception).lower())
+
+    def test_second_and_last_evidence_currency_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        self.assertEqual(len(finding.evidence), 3)
+        for position, idx in (("second", 1), ("last", 2)):
+            with self.subTest(position=position):
+                cites = list(finding.evidence)
+                cites[idx] = dataclasses.replace(cites[idx], currency="USD")
+                # Keep index in sync so bind is not the refuse site — the
+                # arithmetic evidence-currency loop must catch it.
+                bad_index = {
+                    **index,
+                    cites[idx].row_id: dataclasses.replace(
+                        index[cites[idx].row_id], currency="USD"
+                    ),
+                }
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding,
+                        evidence=tuple(cites),
+                        evidence_index=bad_index,
+                    )
+                self.assertIn("currency", str(ctx.exception).lower())
+
+    def test_second_and_last_step_unknown_row_id_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = finding.calculation.steps
+        ghost = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=None,
+            currency=None,
+            row_ids=("ghost-row",),
+        )
+        # Appended as sole extra note (= last step).
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps + (ghost,)
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("row_id", str(ctx.exception).lower())
+        # First note cites valid id; second note cites ghost.
+        ok_note = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=None,
+            currency=None,
+            row_ids=(finding.evidence[0].row_id,),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps + (ok_note, ghost)
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("row_id", str(ctx.exception).lower())
+        # Single step with (valid, ghost) as second rid.
+        mixed = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=None,
+            currency=None,
+            row_ids=(finding.evidence[0].row_id, "ghost-row"),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps + (mixed,)
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("row_id", str(ctx.exception).lower())
+
+    def test_second_and_last_bind_citation_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        self.assertEqual(len(finding.evidence), 3)
+        for position, idx in (("second", 1), ("last", 2)):
+            with self.subTest(position=position, field="amount"):
+                cite = finding.evidence[idx]
+                bad = {
+                    **index,
+                    cite.row_id: dataclasses.replace(
+                        cite, amount=cite.amount + Decimal("1.00")
+                    ),
+                }
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    assert_evidence_bound(finding, bad)
+                self.assertIn("amount", str(ctx.exception).lower())
+            with self.subTest(position=position, field="currency"):
+                cite = finding.evidence[idx]
+                bad = {
+                    **index,
+                    cite.row_id: dataclasses.replace(cite, currency="USD"),
+                }
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    assert_evidence_bound(finding, bad)
+                self.assertIn("currency", str(ctx.exception).lower())
+
+    def test_second_and_last_deserialize_evidence_and_step_refuse(self) -> None:
+        finding = self._november()
+        index = self._index()
+        obj = finding.to_dict()
+        # Second evidence entry has a non-object value.
+        for position, idx in (("second", 1), ("last", -1)):
+            with self.subTest(position=position, field="evidence"):
+                payload = finding.to_dict()
+                payload["evidence"] = list(payload["evidence"])
+                payload["evidence"][idx] = "not-an-object"
+                with self.assertRaises(OnlyWhenFindingError):
+                    finding_from_dict_bound(payload, index)
+        # Second / last step missing required row_ids.
+        for position, idx in (("second", 1), ("last", -1)):
+            with self.subTest(position=position, field="step"):
+                payload = finding.to_dict()
+                steps = [dict(s) for s in payload["calculation"]["steps"]]
+                del steps[idx]["row_ids"]
+                payload["calculation"]["steps"] = steps
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(payload, index)
+                self.assertIn("row_ids", str(ctx.exception).lower())
+
+    def test_second_and_last_step_label_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        steps = list(finding.calculation.steps)
+        for position, idx in (("second", 1), ("last_addend", 2)):
+            with self.subTest(position=position):
+                bad = dataclasses.replace(steps[idx], label="not a template")
+                mutated = list(steps)
+                mutated[idx] = bad
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding,
+                        calculation=dataclasses.replace(
+                            finding.calculation, steps=tuple(mutated)
+                        ),
+                        evidence_index=index,
+                    )
+                self.assertIn("label", str(ctx.exception).lower())
+
+    def test_last_of_three_monthly_year_month_mismatch_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        cites = list(finding.evidence)
+        # First two share November; last drifts to December.
+        cites[-1] = dataclasses.replace(cites[-1], date="2026-12-01")
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                evidence=tuple(cites),
+                evidence_index={
+                    **index,
+                    cites[-1].row_id: dataclasses.replace(
+                        index[cites[-1].row_id], date="2026-12-01"
+                    ),
+                },
+            )
+        message = str(ctx.exception).lower()
+        self.assertTrue(
+            "year-month" in message or "month" in message or "date" in message,
+            msg=str(ctx.exception),
+        )
+
+    def test_duplicate_citation_as_last_of_three_refuses(self) -> None:
+        finding = self._november()
+        a, b = finding.evidence[0], finding.evidence[1]
+        # Amount-less cited-rows shape so the unique-citation loop is the
+        # refuse site (not addend 1:1 / cited-sum arithmetic). Last of three
+        # duplicates the first row_id (I2.16 break-after-first).
+        evidence = (a, b, a)
+        # index_by_id last-wins: a→3, b→2
+        notes = (
+            CalculationStep(
+                op="note",
+                label=render_note_step_label(3),
+                amount=None,
+                currency=None,
+                row_ids=(a.row_id,),
+            ),
+            CalculationStep(
+                op="note",
+                label=render_note_step_label(2),
+                amount=None,
+                currency=None,
+                row_ids=(b.row_id,),
+            ),
+            CalculationStep(
+                op="note",
+                label=render_note_step_label(3),
+                amount=None,
+                currency=None,
+                row_ids=(a.row_id,),
+            ),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                amount=None,
+                evidence=evidence,
+                title="Cited statement rows",
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                    (a, b, finding.evidence[2]),
+                    certainty=CERTAINTY_OBSERVED,
+                ),
+                labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=notes,
+                ),
+            )
+        self.assertIn("duplicate", str(ctx.exception).lower())
+
+
 if __name__ == "__main__":
     unittest.main()
 
