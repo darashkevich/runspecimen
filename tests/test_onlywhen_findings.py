@@ -12792,6 +12792,395 @@ class OnlyWhenUtf8PositionFindingsTests(unittest.TestCase):
                 self._refuse_utf8(lambda obj=obj: finding_from_dict(obj))
 
 
+class OnlyWhenRun41K1FindingsTests(unittest.TestCase):
+    """Codex run41 K1: 28 isolating negatives for surviving relaxations.
+
+    Each case keeps every other rule satisfied so a middle-skip, one-sided
+    comparison, ``.get`` default, interior-slice or digest-suffix mutant of
+    the named site is the sole admission path.
+    """
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _cited_rows(self, finding: Finding) -> Finding:
+        return self._mk(
+            finding,
+            amount=None,
+            title="Cited statement rows",
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE, finding.evidence
+            ),
+            labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            calculation=dataclasses.replace(
+                finding.calculation,
+                expression="cited rows",
+                result_amount=None,
+                steps=(),
+            ),
+            evidence_index=self._index(),
+        )
+
+    def _refuse(self, fn, *needles: str) -> OnlyWhenFindingError:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        message = str(ctx.exception).lower()
+        for needle in needles:
+            self.assertIn(needle.lower(), message, msg=str(ctx.exception))
+        return ctx.exception
+
+    def _traced(self, base: Finding, *steps: CalculationStep) -> Finding:
+        return self._mk(
+            base,
+            calculation=dataclasses.replace(base.calculation, steps=steps),
+            evidence_index=self._index(),
+        )
+
+    # --- K1.1 positional ---------------------------------------------------
+
+    def test_k1_01_final_addend_mismatch_on_amountless(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        steps = finding.calculation.steps
+        self._refuse(
+            lambda: self._traced(
+                amountless,
+                steps[0],
+                steps[1],
+                dataclasses.replace(steps[2], amount=Decimal("99")),
+            ),
+            "addend",
+        )
+
+    def test_k1_02_middle_subset_sum_mismatch_amount_bearing(self) -> None:
+        finding = self._november()
+        ok = finding.calculation.steps[-1]
+        short = dataclasses.replace(
+            ok, row_ids=(finding.evidence[0].row_id,)
+        )
+        self._refuse(
+            lambda: self._traced(finding, ok, short, ok),
+            "sum",
+            "cited",
+        )
+
+    def test_k1_03_middle_subset_sum_mismatch_amountless(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        ok = finding.calculation.steps[-1]
+        short = dataclasses.replace(
+            ok, row_ids=(finding.evidence[0].row_id,)
+        )
+        self._refuse(
+            lambda: self._traced(amountless, ok, short, ok),
+            "sum",
+            "cited",
+        )
+
+    def test_k1_04_middle_sum_label_mismatch(self) -> None:
+        finding = self._november()
+        ok = finding.calculation.steps[-1]
+        self._refuse(
+            lambda: self._traced(
+                finding,
+                ok,
+                dataclasses.replace(ok, label="Private merchant"),
+                ok,
+            ),
+            "label",
+        )
+
+    def test_k1_05_middle_note_named_row_amount_mismatch(self) -> None:
+        amountless = self._cited_rows(self._november())
+        note = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=None,
+            currency=None,
+            row_ids=(),
+        )
+        mid = dataclasses.replace(note, amount=Decimal("18.00"))
+        self._refuse(
+            lambda: self._traced(amountless, note, mid, note),
+            "label",
+        )
+
+    def test_k1_06_middle_scoped_note_amount_mismatch(self) -> None:
+        charges = _november_charges()
+        uncertain = build_uncertain_merchant_match_finding(
+            charges.rows,
+            source_relpath=SOURCE,
+            candidate_alias=charges.rows[0].merchant_alias,
+        )
+        index = evidence_index_from_charge_rows(
+            charges.rows, source_relpath=SOURCE
+        )
+        steps = uncertain.calculation.steps
+        un = steps[-1]
+        self._refuse(
+            lambda: self._mk(
+                uncertain,
+                calculation=dataclasses.replace(
+                    uncertain.calculation,
+                    steps=steps[:3]
+                    + (un, dataclasses.replace(un, amount=Decimal("12")), un),
+                ),
+                evidence_index=index,
+            ),
+            "note",
+        )
+
+    def test_k1_07_to_10_middle_bind_field_mismatches(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        index = self._index()
+        mid = finding.evidence[1]
+        cases = (
+            ("source_relpath", {"source_relpath": "other.csv"}, "source_relpath"),
+            ("amount", {"amount": Decimal("18.01")}, "amount"),
+            ("merchant", {"merchant_alias": "Other"}, "merchant"),
+            ("date", {"date": "2026-11-15"}, "date"),
+        )
+        for name, changes, needle in cases:
+            with self.subTest(field=name):
+                bad = {
+                    **index,
+                    mid.row_id: dataclasses.replace(mid, **changes),
+                }
+                self._refuse(
+                    lambda bad=bad: finding_from_dict_bound(
+                        amountless.to_dict(), bad
+                    ),
+                    needle,
+                )
+
+    # --- K1.2 renderer / ranking -------------------------------------------
+
+    def test_k1_11_top_row_tie_prefers_earliest(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        eq = dataclasses.replace(finding.evidence[1], amount=Decimal("12.00"))
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                title="Observed total",
+                summary=(
+                    "Observed total €24.00 across 2 charges; "
+                    "top evidence row 2. "
+                    "Observation only - not a savings claim."
+                ),
+                amount=Decimal("24.00"),
+                evidence=(a, eq),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="€12.00 + €12.00 = €24.00",
+                    result_amount=Decimal("24.00"),
+                    steps=(
+                        dataclasses.replace(
+                            finding.calculation.steps[-1],
+                            amount=Decimal("24.00"),
+                            row_ids=(),
+                        ),
+                    ),
+                ),
+                evidence_index={a.row_id: a, eq.row_id: eq},
+            ),
+            "summary",
+        )
+
+    def test_k1_12_summary_middle_currency_mismatch(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        mid = dataclasses.replace(finding.evidence[1], currency="USD")
+        last = finding.evidence[2]
+        self._refuse(
+            lambda: render_finding_summary(
+                SUMMARY_TEMPLATE_TOTAL_ONLY, (a, mid, last)
+            ),
+            "currency",
+        )
+
+    # --- K1.3 missing nested fields ----------------------------------------
+
+    def test_k1_13_to_19_omitted_nested_fields_refuse(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        index = self._index()
+        note = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=None,
+            currency=None,
+            row_ids=(),
+        )
+        noted = self._traced(amountless, note)
+
+        def omit(base: Finding, region: str, key: str):
+            obj = base.to_dict()
+            if region == "calc":
+                target = obj["calculation"]
+            elif region == "step":
+                target = obj["calculation"]["steps"][0]
+            else:
+                target = obj["evidence"][0]
+            del target[key]
+            return finding_from_dict_bound(obj, index)
+
+        cases = (
+            ("result_currency", finding, "calc", "result_currency", "currency"),
+            ("result_amount", finding, "calc", "result_amount", "result_amount"),
+            ("expression", amountless, "calc", "expression", "expression"),
+            ("steps", amountless, "calc", "steps", "steps"),
+            ("op", noted, "step", "op", "op"),
+            ("currency", finding, "row", "currency", "currency"),
+            ("source_relpath", finding, "row", "source_relpath", "source_relpath"),
+        )
+        for name, base, region, key, needle in cases:
+            with self.subTest(field=name):
+                self._refuse(
+                    lambda base=base, region=region, key=key: omit(
+                        base, region, key
+                    ),
+                    needle,
+                )
+
+    # --- K1.4 interior calculation reference -------------------------------
+
+    def test_k1_20_interior_unknown_row_id_refuses(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        a = finding.evidence[0]
+        mid = finding.evidence[1]
+        bad = dataclasses.replace(
+            finding.calculation.steps[-1],
+            amount=None,
+            row_ids=(a.row_id, "ghost", mid.row_id),
+        )
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation, steps=(bad,)
+                ),
+                evidence_index=None,
+            ),
+            "row_id",
+        )
+
+    # --- K1.5 directional arithmetic (understatement) ----------------------
+
+    def test_k1_21_expression_understated_total_refuses(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: render_finding_expression(
+                finding.evidence, amount=Decimal("38.00")
+            ),
+            "expression total",
+        )
+
+    def test_k1_22_result_amount_understated_on_amountless(self) -> None:
+        amountless = self._cited_rows(self._november())
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation, result_amount=Decimal("38.00")
+                ),
+                evidence_index=self._index(),
+            ),
+            "result_amount",
+            "sum",
+        )
+
+    def test_k1_23_result_understated_keeps_finding_amount(self) -> None:
+        finding = self._november()
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_amount=Decimal("38.00")
+                ),
+                evidence_index=self._index(),
+            ),
+            "finding.amount",
+            "result_amount",
+        )
+
+    def test_k1_24_understated_middle_addend_on_amountless(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        steps = finding.calculation.steps
+        self._refuse(
+            lambda: self._traced(
+                amountless,
+                steps[0],
+                dataclasses.replace(steps[1], amount=Decimal("17.00")),
+                steps[2],
+            ),
+            "addend",
+        )
+
+    def test_k1_25_note_understated_named_row_amount(self) -> None:
+        amountless = self._cited_rows(self._november())
+        self._refuse(
+            lambda: self._traced(
+                amountless,
+                CalculationStep(
+                    op="note",
+                    label=render_note_step_label(2),
+                    amount=Decimal("12.00"),
+                    currency=None,
+                    row_ids=(),
+                ),
+            ),
+            "label",
+        )
+
+    def test_k1_26_november_handoff_understated_total(self) -> None:
+        charges = _november_charges()
+        bad = dataclasses.replace(
+            charges,
+            total=dataclasses.replace(charges.total, amount=Decimal("38.00")),
+        )
+        self._refuse(
+            lambda: build_november_total_finding(bad, source_relpath=SOURCE),
+            "november total",
+        )
+
+    # --- K1.6 digest suffix-only -------------------------------------------
+
+    def test_k1_27_digest_suffix_only_direct_constructor(self) -> None:
+        finding = self._november()
+        wrong = "finding-" + ("0" * 48) + finding.finding_id[-16:]
+        self._refuse(
+            lambda: dataclasses.replace(finding, finding_id=wrong),
+            "finding_id",
+        )
+
+    def test_k1_28_digest_suffix_only_make_finding(self) -> None:
+        finding = self._november()
+        wrong = "finding-" + ("0" * 48) + finding.finding_id[-16:]
+        self._refuse(
+            lambda: self._mk(
+                finding, finding_id=wrong, evidence_index=self._index()
+            ),
+            "finding_id",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 
