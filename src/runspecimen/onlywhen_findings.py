@@ -386,9 +386,10 @@ _FINDING_DECIMAL_CONTEXT = Context(
 # Call-local reuse of paths that passed ``validate_onlywhen_relpath``. The
 # ContextVar holds a plain dict only for the duration of one outermost public
 # call; nested public entry points share that map. Entries are inserted only
-# after real validation, keyed by the exact path string. Public callers cannot
-# inject a skip marker or retain the map after the call returns (C4).
-_validated_source_reuse: "contextvars.ContextVar[Optional[dict[str, str]]]" = (
+# after real validation, keyed by ``id(path)`` so repeated shared inputs hit in
+# O(1) without equal-string compares of a distinct normalized object (H1/C4).
+# Public callers cannot inject a skip marker or retain the map after return.
+_validated_source_reuse: "contextvars.ContextVar[Optional[dict[int, str]]]" = (
     contextvars.ContextVar("onlywhen_validated_source_reuse", default=None)
 )
 # Call-local cache of immutable strings already UTF-8-validated. Shared string
@@ -402,7 +403,7 @@ def _run_with_validated_source_reuse(thunk: Callable[[], _T]) -> _T:
     """Install call-local path and UTF-8 reuse for one public entry."""
     if _validated_source_reuse.get() is not None:
         return thunk()
-    reuse: dict[str, str] = {}
+    reuse: dict[int, str] = {}
     utf8_reuse: dict[int, None] = {}
     token = _validated_source_reuse.set(reuse)
     utf8_token = _validated_utf8_reuse.set(utf8_reuse)
@@ -973,17 +974,20 @@ def _date_year_month(date: str) -> Optional[tuple[int, int]]:
 def _normalize_source_relpath_field(source_relpath: Any) -> str:
     """Validate a source path without retaining exception context.
 
-    When a public call is active, a call-local reuse map (keyed by the exact
-    path string, filled only after real ``validate_onlywhen_relpath`` success)
-    lets batch citation construction validate a shared path once (C4). The map
-    is discarded when that public call returns. There is no caller-supplied
-    marker that can skip validation, and no module-level mutable path state.
+    When a public call is active, a call-local reuse map keyed by object
+    identity (filled only after real ``validate_onlywhen_relpath`` success)
+    lets batch citation construction validate a shared path once (C4/H1).
+    On success the caller's own string is returned and cached: the schema
+    helper may allocate an equal-but-distinct normalized object, and caching
+    that distinct object under content equality made repeated shared inputs
+    pay full equal-string compares (H1). The map is discarded when the public
+    call returns. No caller-supplied marker can skip validation.
     """
     if type(source_relpath) is not str or not source_relpath:
         raise OnlyWhenFindingError("source_relpath must be a non-empty string")
     reuse = _validated_source_reuse.get()
     if reuse is not None:
-        cached = reuse.get(source_relpath)
+        cached = reuse.get(id(source_relpath))
         if cached is not None:
             return cached
     if "\x00" in source_relpath:
@@ -1004,9 +1008,14 @@ def _normalize_source_relpath_field(source_relpath: Any) -> str:
         failed = True
     if failed or normalized is None:
         raise OnlyWhenFindingError("invalid source_relpath")
+    # ``validate_onlywhen_relpath`` only succeeds when the normalized form
+    # equals the input, but may still return a distinct string object. Prefer
+    # the caller's immutable input so identity-keyed reuse stays O(1) (H1).
+    if normalized != source_relpath:
+        raise OnlyWhenFindingError("invalid source_relpath")
     if reuse is not None:
-        reuse[normalized] = normalized
-    return normalized
+        reuse[id(source_relpath)] = source_relpath
+    return source_relpath
 
 
 def _require_row_id(obj: Any, label: str) -> str:
@@ -2967,26 +2976,34 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
         raise OnlyWhenFindingError("evidence must be an array")
     # Size limits for evidence/steps/row_ids/labels are enforced by
     # _assert_finding_mapping_bounds above (path-labeled exceeds-max errors).
+    # Reuse already-parsed citation objects by identity so a shared evidence
+    # dict (or shared path string) cannot force repeated path normalization
+    # before duplicate-row refusal (H1).
     evidence: list[EvidenceCitation] = []
+    parsed_evidence_by_id: dict[int, EvidenceCitation] = {}
     for item in raw_evidence:
         item_obj = _require_plain_dict(item, "evidence entry must be an object")
+        item_id = id(item_obj)
+        if item_id in parsed_evidence_by_id:
+            evidence.append(parsed_evidence_by_id[item_id])
+            continue
         _reject_unknown(item_obj, _EVIDENCE_ALLOWED_KEYS, "evidence")
-        evidence.append(
-            EvidenceCitation(
-                row_id=_require_str(item_obj.get("row_id"), "evidence.row_id"),
-                amount=_require_decimal(item_obj.get("amount"), "evidence.amount"),
-                currency=_require_currency_code(
-                    item_obj.get("currency"), "evidence.currency"
-                ),
-                merchant_alias=_require_str(
-                    item_obj.get("merchant_alias"), "evidence.merchant_alias"
-                ),
-                date=_require_str(item_obj.get("date"), "evidence.date"),
-                source_relpath=_normalize_source_relpath_field(
-                    item_obj.get("source_relpath")
-                ),
-            )
+        parsed = EvidenceCitation(
+            row_id=_require_str(item_obj.get("row_id"), "evidence.row_id"),
+            amount=_require_decimal(item_obj.get("amount"), "evidence.amount"),
+            currency=_require_currency_code(
+                item_obj.get("currency"), "evidence.currency"
+            ),
+            merchant_alias=_require_str(
+                item_obj.get("merchant_alias"), "evidence.merchant_alias"
+            ),
+            date=_require_str(item_obj.get("date"), "evidence.date"),
+            source_relpath=_normalize_source_relpath_field(
+                item_obj.get("source_relpath")
+            ),
         )
+        parsed_evidence_by_id[item_id] = parsed
+        evidence.append(parsed)
 
     raw_calc = obj.get("calculation")
     raw_calc_obj = _require_plain_dict(raw_calc, "calculation must be an object")
@@ -3072,7 +3089,9 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
         steps=tuple(steps),
     )
 
-    raw_labels = obj.get("labels", [])
+    # No default for missing labels — inventing ``[]`` or a policy tuple would
+    # hide omitted required keys (H2).
+    raw_labels = obj.get("labels")
     if type(raw_labels) is not list:
         raise OnlyWhenFindingError("labels must be an array")
 

@@ -9293,9 +9293,25 @@ class OnlyWhenKindCertaintyPublicApiMatrixTests(unittest.TestCase):
 
     def _amount_less_fields(self, kind: str, certainty: str):
         if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
-            raise AssertionError(
-                "amount-less uncertain is out of scope for this matrix cell"
+            if certainty != CERTAINTY_UNCERTAIN_MERCHANT_MATCH:
+                raise AssertionError(
+                    "amount-less uncertain requires matching certainty"
+                )
+            finding, index = self._uncertain()
+            fields = {
+                k: v for k, v in vars(finding).items() if k != "finding_id"
+            }
+            fields["amount"] = None
+            fields["calculation"] = dataclasses.replace(
+                finding.calculation,
+                expression=render_finding_expression(
+                    finding.evidence, amount=None
+                ),
+                result_amount=None,
             )
+            labels = self._expected_labels(kind, certainty, None)
+            fields["labels"] = labels
+            return fields, index, labels
         if certainty not in (CERTAINTY_OBSERVED, CERTAINTY_ESTIMATE):
             raise AssertionError(
                 "amount-less requires observed or estimate certainty"
@@ -9398,6 +9414,10 @@ class OnlyWhenKindCertaintyPublicApiMatrixTests(unittest.TestCase):
                     (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_ESTIMATE),
                     (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_OBSERVED),
                     (FINDING_KIND_MERCHANT_OBSERVATION, CERTAINTY_ESTIMATE),
+                    (
+                        FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                        CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                    ),
                 }:
                     with self.subTest(
                         kind=kind, certainty=certainty, shape="amount_less"
@@ -9823,6 +9843,517 @@ class OnlyWhenKindCertaintyPublicApiMatrixTests(unittest.TestCase):
                 evidence_index=index,
             )
             self.assertEqual(ok.kind, FINDING_KIND_MERCHANT_OBSERVATION)
+
+
+class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
+    """Codex run38 H1–H2: linear path reuse + shape-matrix coverage gaps."""
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _assert_empty_chain(self, exc: BaseException) -> None:
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertTrue(exc.__suppress_context__)
+
+    def _loose(self, certainty: str = CERTAINTY_OBSERVED) -> Finding:
+        finding = self._november()
+        index = self._index()
+        return self._mk(
+            finding,
+            amount=None,
+            certainty=certainty,
+            title="Cited statement rows",
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                finding.evidence,
+                certainty=certainty,
+            ),
+            labels=(
+                (LABEL_ESTIMATE, LABEL_CITED_ROWS)
+                if certainty == CERTAINTY_ESTIMATE
+                else (LABEL_OBSERVATION, LABEL_CITED_ROWS)
+            ),
+            calculation=dataclasses.replace(
+                finding.calculation,
+                expression="cited rows",
+                result_amount=None,
+                steps=finding.calculation.steps[:3],
+            ),
+            evidence_index=index,
+        )
+
+    def _shape_matrix(self):
+        """Every valid finding shape used by the H2 structural suite."""
+        f = self._november()
+        ix = self._index()
+        L = self._loose()
+        L0 = self._mk(
+            L,
+            calculation=dataclasses.replace(L.calculation, steps=()),
+            evidence_index=ix,
+        )
+        E = self._loose(CERTAINTY_ESTIMATE)
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+            ChargeRow(
+                "charge-2",
+                "2026-11-23",
+                "Cafe Alba",
+                "food",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            ),
+            ChargeRow(
+                "charge-3",
+                "2026-11-24",
+                "Metro Grocer",
+                "groceries",
+                Decimal("18.00"),
+                "EUR",
+                "synthetic",
+                "18.00",
+            ),
+        )
+        U = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias="Streamlight Media",
+        )
+        u_ix = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        U0 = self._mk(
+            U,
+            amount=None,
+            calculation=dataclasses.replace(
+                U.calculation,
+                expression="cited rows",
+                result_amount=None,
+            ),
+            evidence_index=u_ix,
+        )
+        M = self._mk(
+            f,
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            title="Merchant observation",
+            evidence_index=ix,
+        )
+        return (
+            ("monthly_observed_amount", f, ix),
+            ("amount_less_with_steps", L, ix),
+            ("amount_less_without_steps", L0, ix),
+            ("estimate", E, ix),
+            ("uncertain_with_amount", U, u_ix),
+            ("uncertain_amount_less", U0, u_ix),
+            ("merchant_observation", M, ix),
+        )
+
+    # --- H1: shared source-path work stays linear ------------------------
+
+    def test_h1_shared_source_path_reuse_returns_caller_string(self) -> None:
+        finding = self._november()
+        index = self._index()
+        measured = []
+        for n in (32, 64, 128, 256):
+            path = "dir/" + "x" * (64 * n - 4)
+            obj = finding.to_dict()
+            obj["evidence"] = [
+                dict(obj["evidence"][0], source_relpath=path)
+            ] * n
+            hits = []
+
+            def audit(frame, event, result):
+                if (
+                    event == "return"
+                    and frame.f_code.co_filename
+                    == onlywhen_findings_mod.__file__
+                    and frame.f_code.co_name
+                    == "_normalize_source_relpath_field"
+                    and frame.f_locals.get("source_relpath") is path
+                ):
+                    hits.append(result)
+
+            sys.setprofile(audit)
+            reason = ""
+            try:
+                finding_from_dict_bound(obj, index)
+            except OnlyWhenFindingError as exc:
+                reason = str(exc)
+            finally:
+                sys.setprofile(None)
+            self.assertIn("duplicate", reason.lower())
+            # Shared evidence dict is parsed once. Normalize runs at most twice
+            # (deserialize arg + EvidenceCitation.__post_init__), both returning
+            # the caller's own string — never a distinct equal object (H1).
+            self.assertLessEqual(len(hits), 2)
+            self.assertGreaterEqual(len(hits), 1)
+            self.assertTrue(all(x is path for x in hits))
+            measured.append((n, len(hits), len(path)))
+        for (_n1, c1, _l1), (_n2, c2, _l2) in zip(measured, measured[1:]):
+            self.assertEqual(c1, c2)
+            self.assertLessEqual(c2, 2)
+
+    def test_h1_shared_path_string_across_distinct_evidence_dicts(self) -> None:
+        path = "dir/" + "y" * 2048
+        cites = tuple(
+            EvidenceCitation(
+                row_id=f"row-{i:03d}",
+                amount=Decimal("1.00"),
+                currency="EUR",
+                merchant_alias="Cafe Alba",
+                date="2026-11-03",
+                source_relpath=path,
+            )
+            for i in range(32)
+        )
+        calc = CalculationTrace(
+            expression="cited rows",
+            result_amount=None,
+            result_currency="EUR",
+            steps=tuple(
+                CalculationStep(
+                    op="note",
+                    label=render_note_step_label(i),
+                    amount=None,
+                    currency=None,
+                    row_ids=(cite.row_id,),
+                )
+                for i, cite in enumerate(cites, start=1)
+            ),
+        )
+        built = make_finding(
+            kind=FINDING_KIND_MERCHANT_OBSERVATION,
+            certainty=CERTAINTY_OBSERVED,
+            title="Cited statement rows",
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                cites,
+                certainty=CERTAINTY_OBSERVED,
+            ),
+            currency="EUR",
+            amount=None,
+            evidence=cites,
+            calculation=calc,
+            labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+        )
+        obj = built.to_dict()
+        # Force distinct evidence dict objects that still share one path string.
+        shared_path = obj["evidence"][0]["source_relpath"]
+        obj["evidence"] = [
+            dict(entry, source_relpath=shared_path) for entry in obj["evidence"]
+        ]
+        returns = []
+
+        def tally(frame, event, result):
+            if (
+                event == "return"
+                and frame.f_code.co_filename
+                == onlywhen_findings_mod.__file__
+                and frame.f_code.co_name
+                == "_normalize_source_relpath_field"
+                and frame.f_locals.get("source_relpath") is shared_path
+            ):
+                returns.append(result)
+
+        with patch.object(
+            onlywhen_findings_mod,
+            "validate_onlywhen_relpath",
+            wraps=onlywhen_findings_mod.validate_onlywhen_relpath,
+        ) as validated:
+            sys.setprofile(tally)
+            try:
+                restored = finding_from_dict(obj)
+            finally:
+                sys.setprofile(None)
+        # One real schema validation; deserialize + __post_init__ both return
+        # the caller's shared path object for every citation (H1).
+        self.assertEqual(validated.call_count, 1)
+        self.assertEqual(len(returns), 64)
+        self.assertTrue(all(x is shared_path for x in returns))
+        self.assertEqual(
+            len({id(c.source_relpath) for c in restored.evidence}), 1
+        )
+        self.assertIs(restored.evidence[0].source_relpath, shared_path)
+
+    # --- H2 shape matrix: binding / labels / templates / arithmetic ------
+
+    def test_h2_bound_empty_index_refuses_every_shape(self) -> None:
+        for name, finding, _index in self._shape_matrix():
+            with self.subTest(shape=name):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(finding.to_dict(), {})
+                self.assertIn("row_id", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+
+    def test_h2_binding_field_mismatches_every_shape(self) -> None:
+        for name, finding, index in self._shape_matrix():
+            if len(finding.evidence) < 1:
+                continue
+            last = finding.evidence[-1]
+            first = finding.evidence[0]
+            cases = (
+                (
+                    "path",
+                    dataclasses.replace(
+                        last, source_relpath="other/" + last.source_relpath
+                    ),
+                ),
+                (
+                    "merchant",
+                    dataclasses.replace(last, merchant_alias="Other Merchant"),
+                ),
+                (
+                    "date",
+                    dataclasses.replace(last, date="2026-11-28"),
+                ),
+                (
+                    "amount_fraction",
+                    dataclasses.replace(
+                        first, amount=first.amount + Decimal("0.01")
+                    ),
+                ),
+            )
+            for field, mutated in cases:
+                with self.subTest(shape=name, field=field):
+                    try:
+                        bad = {**index, mutated.row_id: mutated}
+                    except OnlyWhenFindingError:
+                        # Path mutation may refuse at citation construction.
+                        continue
+                    with self.assertRaises(OnlyWhenFindingError):
+                        finding_from_dict_bound(finding.to_dict(), bad)
+                    with self.assertRaises(OnlyWhenFindingError):
+                        assert_evidence_bound(finding, bad)
+
+    def test_h2_reverse_suffix_index_identity_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+        bad = {**index, "extra": dataclasses.replace(a, row_id="Xextra")}
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict_bound(finding.to_dict(), bad)
+        self.assertIn("row_id", str(ctx.exception).lower())
+        self._assert_empty_chain(ctx.exception)
+
+    def test_h2_amount_less_empty_trace_fractional_amount_bind_refuses(
+        self,
+    ) -> None:
+        """L0 exposes amount binding without arithmetic recheck cover."""
+        L = self._loose()
+        ix = self._index()
+        L0 = self._mk(
+            L,
+            calculation=dataclasses.replace(L.calculation, steps=()),
+            evidence_index=ix,
+        )
+        a = L0.evidence[0]
+        b = L0.evidence[-1]
+        cases = (
+            ("last_amount", b, Decimal("8.99")),
+            ("first_amount", a, Decimal("99.00")),
+            ("fraction", a, Decimal("12.01")),
+        )
+        for name, cite, amount in cases:
+            with self.subTest(case=name):
+                bad = {
+                    **ix,
+                    cite.row_id: dataclasses.replace(cite, amount=amount),
+                }
+                with self.assertRaises(OnlyWhenFindingError):
+                    finding_from_dict_bound(L0.to_dict(), bad)
+
+    def test_h2_amount_less_uncertain_policy_title_summary_refuses(
+        self,
+    ) -> None:
+        shapes = {name: (g, ix) for name, g, ix in self._shape_matrix()}
+        U0, u_ix = shapes["uncertain_amount_less"]
+        with self.subTest(rule="labels"):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                self._mk(
+                    U0,
+                    labels=(LABEL_OBSERVATION,),
+                    evidence_index=u_ix,
+                )
+            self.assertIn("policy", str(ctx.exception).lower())
+        with self.subTest(rule="summary"):
+            ordinary = render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                U0.evidence,
+                certainty=CERTAINTY_OBSERVED,
+            )
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                self._mk(U0, summary=ordinary, evidence_index=u_ix)
+            self.assertIn("summary", str(ctx.exception).lower())
+        with self.subTest(rule="title"):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                self._mk(
+                    U0,
+                    title="Cited statement rows",
+                    evidence_index=u_ix,
+                )
+            self.assertIn("title", str(ctx.exception).lower())
+
+    def test_h2_label_title_summary_expression_on_every_shape(self) -> None:
+        for name, finding, index in self._shape_matrix():
+            with self.subTest(shape=name, rule="empty_labels"):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, labels=(), evidence_index=index)
+            with self.subTest(shape=name, rule="wrong_title"):
+                wrong = (
+                    "Cited statement rows"
+                    if finding.title != "Cited statement rows"
+                    else "Possible merchant match"
+                )
+                if wrong == finding.title:
+                    wrong = "Observed total"
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, title=wrong, evidence_index=index)
+            with self.subTest(shape=name, rule="wrong_expression"):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(
+                        finding,
+                        calculation=dataclasses.replace(
+                            finding.calculation,
+                            expression="not an allowed expression",
+                        ),
+                        evidence_index=index,
+                    )
+            if finding.amount is not None:
+                with self.subTest(shape=name, rule="amount_mismatch"):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._mk(
+                            finding,
+                            amount=finding.amount + Decimal("1.00"),
+                            evidence_index=index,
+                        )
+
+    def test_h2_fractional_addend_amount_refuses(self) -> None:
+        shapes = {name: (g, ix) for name, g, ix in self._shape_matrix()}
+        for name in (
+            "amount_less_with_steps",
+            "estimate",
+            "monthly_observed_amount",
+            "uncertain_with_amount",
+            "uncertain_amount_less",
+        ):
+            finding, index = shapes[name]
+            steps = finding.calculation.steps
+            if not steps or steps[0].op != "addend":
+                continue
+            bad_steps = (
+                dataclasses.replace(steps[0], amount=Decimal("12.01")),
+            ) + steps[1:]
+            with self.subTest(shape=name):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding,
+                        calculation=dataclasses.replace(
+                            finding.calculation, steps=bad_steps
+                        ),
+                        evidence_index=index,
+                    )
+                self.assertIn("addend", str(ctx.exception).lower())
+
+    def test_h2_near_miss_finding_ids_refuse(self) -> None:
+        finding = self._november()
+        index = self._index()
+        digest = finding.finding_id
+        last = digest[-1]
+        flipped = "a" if last != "a" else "b"
+        cases = (
+            ("last_char", digest[:-1] + flipped),
+            ("prefix16", digest[:16] + ("0" * 56)),
+            ("prefix8", digest[:8] + ("f" * 56)),
+            ("suffix_only", "finding-" + ("0" * 63) + digest[-1]),
+            ("whole_unit_neighbor", digest[:-2] + flipped + digest[-1]),
+        )
+        for name, wrong in cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(wrong, digest)
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(finding, finding_id=wrong, evidence_index=index)
+                message = str(ctx.exception).lower()
+                self.assertTrue(
+                    "finding_id" in message or "digest" in message,
+                    msg=str(ctx.exception),
+                )
+                self._assert_empty_chain(ctx.exception)
+
+    def test_h2_missing_required_keys_and_wrong_schema_types_refuse(
+        self,
+    ) -> None:
+        finding = self._november()
+        index = self._index()
+        required = (
+            "schema_kind",
+            "schema_version",
+            "finding_id",
+            "kind",
+            "certainty",
+            "title",
+            "summary",
+            "currency",
+            "evidence",
+            "calculation",
+            "labels",
+        )
+        for key in required:
+            with self.subTest(missing=key):
+                obj = finding.to_dict()
+                del obj[key]
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(obj, index)
+                self._assert_empty_chain(ctx.exception)
+        for bad_version in (2.0, "2", True, 2.5, Decimal("2")):
+            with self.subTest(schema_version=repr(bad_version)):
+                obj = finding.to_dict()
+                obj["schema_version"] = bad_version
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(obj, index)
+                self.assertIn("schema_version", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+
+    def test_h2_step_label_limit_literal_64_accept_65_refuse(self) -> None:
+        # Literal thresholds — do not derive the refused length from the
+        # production constant (raising the constant must fail this test).
+        self.assertEqual(onlywhen_findings_mod._MAX_STEP_LABEL_CHARS, 64)
+        ok = CalculationStep(op="note", label="A" * 64)
+        self.assertEqual(len(ok.label), 64)
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            CalculationStep(op="note", label="A" * 65)
+        self.assertEqual(
+            str(ctx.exception),
+            "calculation.step.label exceeds max length 64 characters",
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx512:
+            CalculationStep(op="note", label="A" * 512)
+        self.assertEqual(
+            str(ctx512.exception),
+            "calculation.step.label exceeds max length 64 characters",
+        )
 
 
 if __name__ == "__main__":
