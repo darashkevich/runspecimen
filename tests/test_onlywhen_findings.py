@@ -8438,7 +8438,7 @@ class OnlyWhenRun37P3FindingsTests(unittest.TestCase):
             label = "x" * (64 * n)
             obj = finding.to_dict()
             obj["calculation"]["steps"] = [
-                {"op": "sum", "label": label}
+                {"op": "sum", "label": label, "row_ids": []}
             ] * n
             counts: list[int] = []
 
@@ -9869,45 +9869,26 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
         self.assertIsNone(exc.__context__)
         self.assertTrue(exc.__suppress_context__)
 
-    def _loose(self, certainty: str = CERTAINTY_OBSERVED) -> Finding:
-        finding = self._november()
-        index = self._index()
-        return self._mk(
-            finding,
-            amount=None,
-            certainty=certainty,
-            title="Cited statement rows",
-            summary=render_finding_summary(
-                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
-                finding.evidence,
-                certainty=certainty,
-            ),
-            labels=(
-                (LABEL_ESTIMATE, LABEL_CITED_ROWS)
-                if certainty == CERTAINTY_ESTIMATE
-                else (LABEL_OBSERVATION, LABEL_CITED_ROWS)
-            ),
-            calculation=dataclasses.replace(
-                finding.calculation,
-                expression="cited rows",
-                result_amount=None,
-                steps=finding.calculation.steps[:3],
-            ),
-            evidence_index=index,
-        )
+    @staticmethod
+    def _accepted_policy_cells():
+        """Every (kind, certainty, has_amount) the production policy accepts."""
+        cells = set()
+        sentinel = Decimal("1.00")
+        for kind in sorted(KNOWN_FINDING_KINDS):
+            for certainty in sorted(KNOWN_CERTAINTIES):
+                for has_amount in (True, False):
+                    amount = sentinel if has_amount else None
+                    try:
+                        onlywhen_findings_mod._policy_required_labels(
+                            kind=kind, certainty=certainty, amount=amount
+                        )
+                    except OnlyWhenFindingError:
+                        continue
+                    cells.add((kind, certainty, has_amount))
+        return frozenset(cells)
 
-    def _shape_matrix(self):
-        """Every valid finding shape used by the H2 structural suite."""
-        f = self._november()
-        ix = self._index()
-        L = self._loose()
-        L0 = self._mk(
-            L,
-            calculation=dataclasses.replace(L.calculation, steps=()),
-            evidence_index=ix,
-        )
-        E = self._loose(CERTAINTY_ESTIMATE)
-        rows = (
+    def _uncertain_rows(self):
+        return (
             ChargeRow(
                 "charge-1",
                 "2026-11-22",
@@ -9939,37 +9920,155 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
                 "18.00",
             ),
         )
-        U = build_uncertain_merchant_match_finding(
-            rows,
-            source_relpath=SOURCE,
-            candidate_alias="Streamlight Media",
+
+    def _build_policy_cell(
+        self, kind: str, certainty: str, has_amount: bool, *, empty_steps: bool
+    ):
+        """Construct one bound finding for a policy-accepted cell."""
+        labels = onlywhen_findings_mod._policy_required_labels(
+            kind=kind,
+            certainty=certainty,
+            amount=Decimal("1.00") if has_amount else None,
         )
-        u_ix = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
-        U0 = self._mk(
-            U,
+        if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+            rows = self._uncertain_rows()
+            base = build_uncertain_merchant_match_finding(
+                rows,
+                source_relpath=SOURCE,
+                candidate_alias="Streamlight Media",
+            )
+            index = evidence_index_from_charge_rows(
+                rows, source_relpath=SOURCE
+            )
+            if has_amount:
+                finding = base
+            else:
+                calc = dataclasses.replace(
+                    base.calculation,
+                    expression=render_finding_expression(
+                        base.evidence, amount=None
+                    ),
+                    result_amount=None,
+                    steps=() if empty_steps else base.calculation.steps,
+                )
+                finding = self._mk(
+                    base,
+                    amount=None,
+                    calculation=calc,
+                    labels=labels,
+                    evidence_index=index,
+                )
+            return finding, index
+
+        base = self._november()
+        index = self._index()
+        evidence = base.evidence
+        if has_amount:
+            if certainty == CERTAINTY_ESTIMATE:
+                summary = render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY,
+                    evidence,
+                    certainty=CERTAINTY_ESTIMATE,
+                )
+                calc = dataclasses.replace(
+                    base.calculation,
+                    steps=base.calculation.steps[:-1]
+                    + (
+                        dataclasses.replace(
+                            base.calculation.steps[-1],
+                            label=render_sum_step_label(
+                                evidence, certainty=CERTAINTY_ESTIMATE
+                            ),
+                        ),
+                    ),
+                )
+                if kind == FINDING_KIND_MONTHLY_TOTAL:
+                    title = render_finding_title(
+                        TITLE_TEMPLATE_MONTHLY_ESTIMATED, evidence
+                    )
+                else:
+                    title = render_finding_title(
+                        TITLE_TEMPLATE_ESTIMATED_TOTAL, evidence
+                    )
+            else:
+                calc = base.calculation
+                if kind == FINDING_KIND_MONTHLY_TOTAL:
+                    title = base.title
+                    summary = base.summary
+                else:
+                    title = render_finding_title(
+                        TITLE_TEMPLATE_MERCHANT_OBSERVATION, evidence
+                    )
+                    summary = render_finding_summary(
+                        SUMMARY_TEMPLATE_TOTAL_ONLY,
+                        evidence,
+                        certainty=CERTAINTY_OBSERVED,
+                    )
+            finding = self._mk(
+                base,
+                kind=kind,
+                certainty=certainty,
+                title=title,
+                summary=summary,
+                calculation=calc,
+                labels=labels,
+                evidence_index=index,
+            )
+            return finding, index
+
+        # Amount-less observed/estimate for monthly or merchant.
+        if empty_steps:
+            steps = ()
+        else:
+            steps = base.calculation.steps[:3]
+        calc = dataclasses.replace(
+            base.calculation,
+            expression=render_finding_expression(evidence, amount=None),
+            result_amount=None,
+            steps=steps,
+        )
+        finding = self._mk(
+            base,
+            kind=kind,
+            certainty=certainty,
             amount=None,
-            calculation=dataclasses.replace(
-                U.calculation,
-                expression="cited rows",
-                result_amount=None,
+            title=render_finding_title(TITLE_TEMPLATE_CITED_ROWS, evidence),
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                evidence,
+                certainty=certainty,
             ),
-            evidence_index=u_ix,
+            calculation=calc,
+            labels=labels,
+            evidence_index=index,
         )
-        M = self._mk(
-            f,
-            kind=FINDING_KIND_MERCHANT_OBSERVATION,
-            title="Merchant observation",
-            evidence_index=ix,
-        )
-        return (
-            ("monthly_observed_amount", f, ix),
-            ("amount_less_with_steps", L, ix),
-            ("amount_less_without_steps", L0, ix),
-            ("estimate", E, ix),
-            ("uncertain_with_amount", U, u_ix),
-            ("uncertain_amount_less", U0, u_ix),
-            ("merchant_observation", M, ix),
-        )
+        return finding, index
+
+    def _shape_matrix(self):
+        """Every policy-accepted cell, plus empty-steps variants where relevant.
+
+        Each entry is ``(name, cell, finding, index)`` where ``cell`` is
+        ``(kind, certainty, has_amount)``.
+        """
+        shapes = []
+        for kind, certainty, has_amount in sorted(self._accepted_policy_cells()):
+            cell = (kind, certainty, has_amount)
+            if has_amount:
+                finding, index = self._build_policy_cell(
+                    kind, certainty, True, empty_steps=False
+                )
+                name = "%s|%s|amount" % (kind, certainty)
+                shapes.append((name, cell, finding, index))
+                continue
+            # Amount-less: exercise both with-steps and empty-steps forms so
+            # binding cannot hide behind arithmetic rechecks (R1 / H2.1 L0).
+            for empty_steps, suffix in ((False, "steps"), (True, "no_steps")):
+                finding, index = self._build_policy_cell(
+                    kind, certainty, False, empty_steps=empty_steps
+                )
+                name = "%s|%s|amount_less|%s" % (kind, certainty, suffix)
+                shapes.append((name, cell, finding, index))
+        return tuple(shapes)
 
     # --- H1: shared source-path work stays linear ------------------------
 
@@ -10100,8 +10199,65 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
 
     # --- H2 shape matrix: binding / labels / templates / arithmetic ------
 
+    def test_r1_shape_matrix_covers_every_accepted_policy_cell(self) -> None:
+        accepted = self._accepted_policy_cells()
+        # Pin the known 10-cell policy surface so a silent shrink fails too.
+        self.assertEqual(
+            accepted,
+            frozenset(
+                {
+                    (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_OBSERVED, True),
+                    (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_OBSERVED, False),
+                    (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_ESTIMATE, True),
+                    (FINDING_KIND_MONTHLY_TOTAL, CERTAINTY_ESTIMATE, False),
+                    (
+                        FINDING_KIND_MERCHANT_OBSERVATION,
+                        CERTAINTY_OBSERVED,
+                        True,
+                    ),
+                    (
+                        FINDING_KIND_MERCHANT_OBSERVATION,
+                        CERTAINTY_OBSERVED,
+                        False,
+                    ),
+                    (
+                        FINDING_KIND_MERCHANT_OBSERVATION,
+                        CERTAINTY_ESTIMATE,
+                        True,
+                    ),
+                    (
+                        FINDING_KIND_MERCHANT_OBSERVATION,
+                        CERTAINTY_ESTIMATE,
+                        False,
+                    ),
+                    (
+                        FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                        CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                        True,
+                    ),
+                    (
+                        FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+                        CERTAINTY_UNCERTAIN_MERCHANT_MATCH,
+                        False,
+                    ),
+                }
+            ),
+        )
+        covered = {cell for _name, cell, _finding, _index in self._shape_matrix()}
+        self.assertEqual(covered, accepted)
+        # Every amount-less cell must appear with both steps and no_steps.
+        amount_less = {
+            cell for cell in accepted if cell[2] is False
+        }
+        for cell in amount_less:
+            kind, certainty, _has = cell
+            with_steps = "%s|%s|amount_less|steps" % (kind, certainty)
+            without = "%s|%s|amount_less|no_steps" % (kind, certainty)
+            names = {name for name, c, _f, _i in self._shape_matrix() if c == cell}
+            self.assertEqual(names, {with_steps, without})
+
     def test_h2_bound_empty_index_refuses_every_shape(self) -> None:
-        for name, finding, _index in self._shape_matrix():
+        for name, _cell, finding, _index in self._shape_matrix():
             with self.subTest(shape=name):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     finding_from_dict_bound(finding.to_dict(), {})
@@ -10109,7 +10265,7 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
                 self._assert_empty_chain(ctx.exception)
 
     def test_h2_binding_field_mismatches_every_shape(self) -> None:
-        for name, finding, index in self._shape_matrix():
+        for name, _cell, finding, index in self._shape_matrix():
             if len(finding.evidence) < 1:
                 continue
             last = finding.evidence[-1]
@@ -10161,66 +10317,69 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
     def test_h2_amount_less_empty_trace_fractional_amount_bind_refuses(
         self,
     ) -> None:
-        """L0 exposes amount binding without arithmetic recheck cover."""
-        L = self._loose()
-        ix = self._index()
-        L0 = self._mk(
-            L,
-            calculation=dataclasses.replace(L.calculation, steps=()),
-            evidence_index=ix,
-        )
-        a = L0.evidence[0]
-        b = L0.evidence[-1]
-        cases = (
-            ("last_amount", b, Decimal("8.99")),
-            ("first_amount", a, Decimal("99.00")),
-            ("fraction", a, Decimal("12.01")),
-        )
-        for name, cite, amount in cases:
-            with self.subTest(case=name):
-                bad = {
-                    **ix,
-                    cite.row_id: dataclasses.replace(cite, amount=amount),
-                }
-                with self.assertRaises(OnlyWhenFindingError):
-                    finding_from_dict_bound(L0.to_dict(), bad)
-
-    def test_h2_amount_less_uncertain_policy_title_summary_refuses(
-        self,
-    ) -> None:
-        shapes = {name: (g, ix) for name, g, ix in self._shape_matrix()}
-        U0, u_ix = shapes["uncertain_amount_less"]
-        with self.subTest(rule="labels"):
-            with self.assertRaises(OnlyWhenFindingError) as ctx:
-                self._mk(
-                    U0,
-                    labels=(LABEL_OBSERVATION,),
-                    evidence_index=u_ix,
-                )
-            self.assertIn("policy", str(ctx.exception).lower())
-        with self.subTest(rule="summary"):
-            ordinary = render_finding_summary(
-                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
-                U0.evidence,
-                certainty=CERTAINTY_OBSERVED,
+        """Empty-trace amount-less shapes expose amount binding directly."""
+        for name, cell, finding, index in self._shape_matrix():
+            if cell[2] is not False or not name.endswith("|no_steps"):
+                continue
+            a = finding.evidence[0]
+            b = finding.evidence[-1]
+            cases = (
+                ("last_amount", b, Decimal("8.99")),
+                ("first_amount", a, Decimal("99.00")),
+                ("fraction", a, a.amount + Decimal("0.01")),
             )
-            with self.assertRaises(OnlyWhenFindingError) as ctx:
-                self._mk(U0, summary=ordinary, evidence_index=u_ix)
-            self.assertIn("summary", str(ctx.exception).lower())
-        with self.subTest(rule="title"):
-            with self.assertRaises(OnlyWhenFindingError) as ctx:
-                self._mk(
-                    U0,
-                    title="Cited statement rows",
-                    evidence_index=u_ix,
+            for case, cite, amount in cases:
+                with self.subTest(shape=name, case=case):
+                    bad = {
+                        **index,
+                        cite.row_id: dataclasses.replace(cite, amount=amount),
+                    }
+                    with self.assertRaises(OnlyWhenFindingError):
+                        finding_from_dict_bound(finding.to_dict(), bad)
+
+    def test_h2_policy_title_summary_refuses_on_every_cell(self) -> None:
+        for name, cell, finding, index in self._shape_matrix():
+            kind, certainty, has_amount = cell
+            with self.subTest(shape=name, rule="empty_labels"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(finding, labels=(), evidence_index=index)
+                self.assertIn("policy", str(ctx.exception).lower())
+            # Wrong label family for the cell.
+            if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+                bad_labels = (LABEL_OBSERVATION,)
+            elif certainty == CERTAINTY_ESTIMATE:
+                bad_labels = (LABEL_OBSERVATION,)
+            else:
+                bad_labels = (LABEL_ESTIMATE,)
+            with self.subTest(shape=name, rule="wrong_labels"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding, labels=bad_labels, evidence_index=index
+                    )
+                self.assertIn("policy", str(ctx.exception).lower())
+            if kind == FINDING_KIND_UNCERTAIN_MERCHANT_MATCH:
+                ordinary = render_finding_summary(
+                    SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                    finding.evidence,
+                    certainty=CERTAINTY_OBSERVED,
                 )
-            self.assertIn("title", str(ctx.exception).lower())
+                with self.subTest(shape=name, rule="ordinary_summary"):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._mk(
+                            finding, summary=ordinary, evidence_index=index
+                        )
+                    self.assertIn("summary", str(ctx.exception).lower())
+                with self.subTest(shape=name, rule="cited_rows_title"):
+                    with self.assertRaises(OnlyWhenFindingError) as ctx:
+                        self._mk(
+                            finding,
+                            title="Cited statement rows",
+                            evidence_index=index,
+                        )
+                    self.assertIn("title", str(ctx.exception).lower())
 
     def test_h2_label_title_summary_expression_on_every_shape(self) -> None:
-        for name, finding, index in self._shape_matrix():
-            with self.subTest(shape=name, rule="empty_labels"):
-                with self.assertRaises(OnlyWhenFindingError):
-                    self._mk(finding, labels=(), evidence_index=index)
+        for name, _cell, finding, index in self._shape_matrix():
             with self.subTest(shape=name, rule="wrong_title"):
                 wrong = (
                     "Cited statement rows"
@@ -10242,40 +10401,85 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
                         evidence_index=index,
                     )
             if finding.amount is not None:
-                with self.subTest(shape=name, rule="amount_mismatch"):
+                bad_amount = finding.amount + Decimal("1.00")
+                with self.subTest(shape=name, rule="amount_mismatch_bound"):
                     with self.assertRaises(OnlyWhenFindingError):
                         self._mk(
                             finding,
-                            amount=finding.amount + Decimal("1.00"),
+                            amount=bad_amount,
                             evidence_index=index,
                         )
+                # Also refuse unbound so an arithmetic skip that still binds
+                # cannot survive (R1 selective arith mutants).
+                with self.subTest(shape=name, rule="amount_mismatch_unbound"):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        self._mk(finding, amount=bad_amount)
 
     def test_h2_fractional_addend_amount_refuses(self) -> None:
-        shapes = {name: (g, ix) for name, g, ix in self._shape_matrix()}
-        for name in (
-            "amount_less_with_steps",
-            "estimate",
-            "monthly_observed_amount",
-            "uncertain_with_amount",
-            "uncertain_amount_less",
-        ):
-            finding, index = shapes[name]
+        for name, _cell, finding, index in self._shape_matrix():
             steps = finding.calculation.steps
             if not steps or steps[0].op != "addend":
                 continue
+            bad_amount = steps[0].amount + Decimal("0.01")
             bad_steps = (
-                dataclasses.replace(steps[0], amount=Decimal("12.01")),
+                dataclasses.replace(steps[0], amount=bad_amount),
             ) + steps[1:]
-            with self.subTest(shape=name):
+            bad_calc = dataclasses.replace(
+                finding.calculation, steps=bad_steps
+            )
+            with self.subTest(shape=name, path="bound"):
                 with self.assertRaises(OnlyWhenFindingError) as ctx:
                     self._mk(
                         finding,
-                        calculation=dataclasses.replace(
-                            finding.calculation, steps=bad_steps
-                        ),
+                        calculation=bad_calc,
                         evidence_index=index,
                     )
                 self.assertIn("addend", str(ctx.exception).lower())
+            # Unbound path so a selective arithmetic skip cannot hide behind
+            # evidence binding (R1).
+            with self.subTest(shape=name, path="unbound"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(finding, calculation=bad_calc)
+                self.assertIn("addend", str(ctx.exception).lower())
+
+    def test_r1_arithmetic_note_amount_refuses_every_empty_trace_cell(
+        self,
+    ) -> None:
+        """Amount-less empty-trace cells still refuse impossible note amounts."""
+        for name, cell, finding, index in self._shape_matrix():
+            if cell[2] is not False or not name.endswith("|no_steps"):
+                continue
+            cite = finding.evidence[0]
+            bad_note = CalculationStep(
+                op="note",
+                label=render_note_step_label(1),
+                amount=Decimal("99.00"),
+                currency="EUR",
+                row_ids=(cite.row_id,),
+            )
+            bad_calc = dataclasses.replace(
+                finding.calculation, steps=(bad_note,)
+            )
+            with self.subTest(shape=name, path="bound"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(
+                        finding,
+                        calculation=bad_calc,
+                        evidence_index=index,
+                    )
+                message = str(ctx.exception).lower()
+                self.assertTrue(
+                    "note" in message or "amount" in message,
+                    msg=str(ctx.exception),
+                )
+            with self.subTest(shape=name, path="unbound"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    self._mk(finding, calculation=bad_calc)
+                message = str(ctx.exception).lower()
+                self.assertTrue(
+                    "note" in message or "amount" in message,
+                    msg=str(ctx.exception),
+                )
 
     def test_h2_near_miss_finding_ids_refuse(self) -> None:
         finding = self._november()
@@ -10354,6 +10558,24 @@ class OnlyWhenRun38P3FindingsTests(unittest.TestCase):
             str(ctx512.exception),
             "calculation.step.label exceeds max length 64 characters",
         )
+
+    def test_r1_missing_step_row_ids_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        obj = finding.to_dict()
+        for step in obj["calculation"]["steps"]:
+            if "row_ids" in step:
+                del step["row_ids"]
+                break
+        else:
+            self.fail("fixture calculation has no step with row_ids")
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            finding_from_dict_bound(obj, index)
+        self.assertIn("row_ids", str(ctx.exception).lower())
+        self._assert_empty_chain(ctx.exception)
+        # Defaulting missing row_ids to [] must not silently succeed.
+        with self.assertRaises(OnlyWhenFindingError):
+            finding_from_dict(obj)
 
 
 if __name__ == "__main__":

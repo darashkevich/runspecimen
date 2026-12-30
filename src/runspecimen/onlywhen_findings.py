@@ -3021,7 +3021,9 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
     for step in raw_steps:
         step_obj = _require_plain_dict(step, "calculation.step must be an object")
         step_id = id(step_obj)
-        raw_ids = step_obj.get("row_ids", [])
+        # No default for missing row_ids — inventing ``[]`` would hide an
+        # omitted required key (R1).
+        raw_ids = step_obj.get("row_ids")
         if type(raw_ids) is not list:
             raise OnlyWhenFindingError("calculation.step.row_ids must be an array")
         total_row_id_refs += len(raw_ids)
