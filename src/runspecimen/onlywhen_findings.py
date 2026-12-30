@@ -45,13 +45,14 @@ serialization, deserialization, and evidence binding. Validation cost is
 linear in input size. Heuristic merchant/prose scanners are intentionally
 absent; evidence-row text has only structural limits (type, length, control
 characters). Every public function and dataclass constructor shares one boundary that
-converts unexpected ``TypeError`` / ``AttributeError`` / ``OverflowError`` /
-``ValueError`` / ``ArithmeticError`` / ``DecimalException`` into typed,
-value-free ``OnlyWhenFindingError`` (empty ``__cause__`` / ``__context__``).
-Every public entry point (functions, dataclass constructors, and public
-methods such as ``to_dict``) runs under one fixed, private Decimal context
-so money arithmetic, canonicalization, finding IDs, and CSV parsing invoked
-by workspace loaders are identical regardless of the caller's context.
+converts every unexpected ``Exception`` subclass other than
+``OnlyWhenFindingError`` into a typed, value-free ``OnlyWhenFindingError``
+(empty ``__cause__`` / ``__context__``). ``BaseException``-only types such as
+``KeyboardInterrupt`` and ``SystemExit`` are not caught. Every public entry
+point (functions, dataclass constructors, and public methods such as
+``to_dict``) runs under one fixed, private Decimal context so money
+arithmetic, canonicalization, finding IDs, and CSV parsing invoked by
+workspace loaders are identical regardless of the caller's context.
 Public containers accept only exact built-in ``tuple`` / ``list`` / ``dict``;
 evidence indexes must be a plain ``dict``.
 """
@@ -60,6 +61,7 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import inspect
 import json
 import re
 import unicodedata
@@ -68,7 +70,6 @@ from datetime import date as calendar_date
 from decimal import (
     Context,
     Decimal,
-    DecimalException,
     DivisionByZero,
     FloatOperation,
     InvalidOperation,
@@ -266,6 +267,18 @@ _MAX_LABELS = 32
 _MAX_ROW_IDS_PER_STEP = 256
 _MAX_GENERIC_LIST = 256
 _MAX_TOTAL_STEP_ROW_ID_REFS = 512
+# Step labels are short closed templates ("Evidence row N on DATE", month
+# totals, uncertain-match note). Bound before per-character UTF-8 / NUL work
+# so a shared oversized label cannot force n² encoding (G3).
+_MAX_STEP_LABEL_CHARS = 64
+_MAX_TITLE_CHARS = 64
+_MAX_POLICY_LABEL_CHARS = 32
+_MAX_KIND_CHARS = 64
+_MAX_CERTAINTY_CHARS = 64
+_MAX_CALC_OP_CHARS = 32
+# Tighter than steps×per-label so shared/repeated labels cannot accumulate
+# quadratic character work before refusal (G3); still admits 256 short templates.
+_MAX_TOTAL_STEP_LABEL_CHARS = 8192
 # Schema nesting is shallow (finding → calc → steps → row_ids). Cap walk depth
 # so adversarial nesting cannot recurse unboundedly or build quadratic paths.
 _MAX_BOUNDS_DEPTH = 16
@@ -325,17 +338,6 @@ class OnlyWhenFindingError(RunSpecimenError):
 # Public boundary: typed refusals, empty exception chains (C1)
 # ---------------------------------------------------------------------------
 
-# OverflowError is ArithmeticError; listed explicitly for clarity with prior
-# boundary wording. DecimalException is also ArithmeticError.
-_PUBLIC_BOUNDARY_EXCEPTIONS = (
-    TypeError,
-    AttributeError,
-    OverflowError,
-    ValueError,
-    ArithmeticError,
-    DecimalException,
-)
-
 _F = TypeVar("_F", bound=Callable[..., Any])
 _T = TypeVar("_T")
 
@@ -389,18 +391,27 @@ _FINDING_DECIMAL_CONTEXT = Context(
 _validated_source_reuse: "contextvars.ContextVar[Optional[dict[str, str]]]" = (
     contextvars.ContextVar("onlywhen_validated_source_reuse", default=None)
 )
+# Call-local cache of immutable strings already UTF-8-validated. Shared string
+# objects across many steps/fields are encoded once per public call (G3).
+_validated_utf8_reuse: "contextvars.ContextVar[Optional[dict[int, None]]]" = (
+    contextvars.ContextVar("onlywhen_validated_utf8_reuse", default=None)
+)
 
 
 def _run_with_validated_source_reuse(thunk: Callable[[], _T]) -> _T:
-    """Install call-local path reuse for one public entry; discard afterward."""
+    """Install call-local path and UTF-8 reuse for one public entry."""
     if _validated_source_reuse.get() is not None:
         return thunk()
     reuse: dict[str, str] = {}
+    utf8_reuse: dict[int, None] = {}
     token = _validated_source_reuse.set(reuse)
+    utf8_token = _validated_utf8_reuse.set(utf8_reuse)
     try:
         return thunk()
     finally:
+        _validated_utf8_reuse.reset(utf8_token)
         _validated_source_reuse.reset(token)
+        utf8_reuse.clear()
         reuse.clear()
 
 
@@ -413,7 +424,12 @@ def _run_with_finding_decimal_context(thunk: Callable[[], _T]) -> _T:
 
 
 def _call_at_public_boundary(thunk: Callable[[], _T]) -> _T:
-    """Run ``thunk`` under fixed Decimal context; convert unexpected failures."""
+    """Run ``thunk`` under fixed Decimal context; convert unexpected failures.
+
+    Every ``Exception`` subclass other than ``OnlyWhenFindingError`` becomes a
+    value-free ``OnlyWhenFindingError``. ``BaseException``-only types
+    (``KeyboardInterrupt``, ``SystemExit``, …) propagate unchanged (G2).
+    """
 
     def bounded() -> _T:
         failed = False
@@ -428,7 +444,7 @@ def _call_at_public_boundary(thunk: Callable[[], _T]) -> _T:
             # __context__ (E3).
             finding_message = str(exc)
             finding_tb = exc.__traceback__
-        except _PUBLIC_BOUNDARY_EXCEPTIONS:
+        except Exception:
             failed = True
         if finding_message is not None:
             _raise_sanitized_finding_error(finding_message, tb=finding_tb)
@@ -441,12 +457,27 @@ def _call_at_public_boundary(thunk: Callable[[], _T]) -> _T:
     )
 
 
+def _invoke_with_bound_signature(
+    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Any:
+    """Bind ``args``/``kwargs`` against ``fn`` then call it.
+
+    Binding errors raise ``TypeError`` inside the sanitizing boundary so they
+    become value-free ``OnlyWhenFindingError`` (G1).
+    """
+    bound = inspect.signature(fn).bind(*args, **kwargs)
+    bound.apply_defaults()
+    return fn(*bound.args, **bound.kwargs)
+
+
 def _public_api(fn: _F) -> _F:
     """Decorator: one shared boundary on every public function."""
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return _call_at_public_boundary(lambda: fn(*args, **kwargs))
+        return _call_at_public_boundary(
+            lambda: _invoke_with_bound_signature(fn, args, kwargs)
+        )
 
     return wrapper  # type: ignore[return-value]
 
@@ -454,31 +485,18 @@ def _public_api(fn: _F) -> _F:
 def _wrap_public_dataclass(cls: type) -> type:
     """Wrap dataclass ``__init__`` and ``to_dict`` with the shared public boundary.
 
-    Receivers are positional-only so a caller-supplied ``self`` keyword (or any
-    other argument-binding error) is raised inside the sanitizing boundary (F2).
+    Wrappers accept ``*args, **kwargs`` and bind against the original signature
+    inside the sanitizing boundary so every call the original accepts still
+    works (including class-qualified ``Type.to_dict(self=instance)``) while
+    binding errors become value-free ``OnlyWhenFindingError`` (G1/F2).
+    ``inspect.signature`` stays accurate via ``functools.wraps``.
     """
     original_init = cls.__init__
 
     @functools.wraps(original_init)
-    def wrapped_init(self: Any, /, *args: Any, **kwargs: Any) -> None:
-        def run() -> None:
-            failed = False
-            finding_message: Optional[str] = None
-            finding_tb: Optional[Any] = None
-            try:
-                original_init(self, *args, **kwargs)
-            except OnlyWhenFindingError as exc:
-                finding_message = str(exc)
-                finding_tb = exc.__traceback__
-            except _PUBLIC_BOUNDARY_EXCEPTIONS:
-                failed = True
-            if finding_message is not None:
-                _raise_sanitized_finding_error(finding_message, tb=finding_tb)
-            if failed:
-                _raise_invalid_finding_argument()
-
-        _run_with_finding_decimal_context(
-            lambda: _run_with_validated_source_reuse(run)
+    def wrapped_init(*args: Any, **kwargs: Any) -> None:
+        _call_at_public_boundary(
+            lambda: _invoke_with_bound_signature(original_init, args, kwargs)
         )
 
     cls.__init__ = wrapped_init  # type: ignore[method-assign]
@@ -487,9 +505,11 @@ def _wrap_public_dataclass(cls: type) -> type:
     if callable(original_to_dict):
 
         @functools.wraps(original_to_dict)
-        def wrapped_to_dict(self: Any, /, *args: Any, **kwargs: Any) -> Any:
+        def wrapped_to_dict(*args: Any, **kwargs: Any) -> Any:
             return _call_at_public_boundary(
-                lambda: original_to_dict(self, *args, **kwargs)
+                lambda: _invoke_with_bound_signature(
+                    original_to_dict, args, kwargs
+                )
             )
 
         cls.to_dict = wrapped_to_dict  # type: ignore[method-assign]
@@ -612,7 +632,9 @@ class CalculationStep:
     row_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        op_v = _require_str(self.op, "calculation.step.op")
+        op_v = _require_str(
+            self.op, "calculation.step.op", max_chars=_MAX_CALC_OP_CHARS
+        )
         if op_v not in _KNOWN_CALC_OPS:
             raise OnlyWhenFindingError("calculation.step.op is unknown")
         if type(self.row_ids) is not tuple:
@@ -638,7 +660,12 @@ class CalculationStep:
                 "amount",
                 _require_money_amount(self.amount, "calculation.step.amount"),
             )
-        _require_str(self.label, "calculation.step.label")
+        # Template-sized bound before per-character work (G3).
+        _require_str(
+            self.label,
+            "calculation.step.label",
+            max_chars=_MAX_STEP_LABEL_CHARS,
+        )
         if self.currency is not None:
             currency_v = _require_currency_code(
                 self.currency, "calculation.step.currency"
@@ -834,7 +861,15 @@ def _require_schema_version(schema_version: int) -> int:
 
 
 def _assert_utf8_text(value: str, label: str) -> None:
-    """Refuse unpaired surrogates / non-UTF-8 text with a value-free error."""
+    """Refuse unpaired surrogates / non-UTF-8 text with a value-free error.
+
+    Within one public call, identical immutable string objects are encoded
+    once; later visits reuse the call-local cache (G3).
+    """
+    cache = _validated_utf8_reuse.get()
+    value_id = id(value)
+    if cache is not None and value_id in cache:
+        return
     encode_failed = False
     try:
         value.encode("utf-8")
@@ -842,19 +877,25 @@ def _assert_utf8_text(value: str, label: str) -> None:
         encode_failed = True
     if encode_failed:
         raise OnlyWhenFindingError(f"{label} must be well-formed UTF-8 text")
+    if cache is not None:
+        cache[value_id] = None
 
 
-def _require_str(obj: Any, label: str) -> str:
+def _require_str(
+    obj: Any, label: str, *, max_chars: int = _MAX_STRING_CHARS
+) -> str:
     if type(obj) is not str:
         raise OnlyWhenFindingError(f"{label} must be a string")
     if not obj:
         raise OnlyWhenFindingError(f"{label} must be a non-empty string")
+    # Length before NUL scan / UTF-8 so oversized shared strings refuse in
+    # O(1) and cannot force quadratic per-character work (G3).
+    if len(obj) > max_chars:
+        raise OnlyWhenFindingError(
+            f"{label} exceeds max length {max_chars} characters"
+        )
     if "\x00" in obj:
         raise OnlyWhenFindingError(f"{label} must not contain NUL bytes")
-    if len(obj) > _MAX_STRING_CHARS:
-        raise OnlyWhenFindingError(
-            f"{label} exceeds max length {_MAX_STRING_CHARS} characters"
-        )
     _assert_utf8_text(obj, label)
     return obj
 
@@ -2197,17 +2238,21 @@ def _validate_finding(
                 "CalculationStep"
             )
 
-    kind_v = _require_str(finding.kind, "kind")
+    kind_v = _require_str(finding.kind, "kind", max_chars=_MAX_KIND_CHARS)
     if kind_v not in KNOWN_FINDING_KINDS:
         raise OnlyWhenFindingError("finding validation unknown finding kind")
-    certainty_v = _require_str(finding.certainty, "certainty")
+    certainty_v = _require_str(
+        finding.certainty, "certainty", max_chars=_MAX_CERTAINTY_CHARS
+    )
     if certainty_v not in KNOWN_CERTAINTIES:
         raise OnlyWhenFindingError("finding validation unknown certainty")
     _require_currency_code(finding.currency, "currency")
-    _require_str(finding.title, "title")
+    _require_str(finding.title, "title", max_chars=_MAX_TITLE_CHARS)
     _require_str(finding.summary, "summary")
     for index, lab in enumerate(finding.labels):
-        _require_str(lab, f"labels[{index}]")
+        _require_str(
+            lab, f"labels[{index}]", max_chars=_MAX_POLICY_LABEL_CHARS
+        )
     if finding.amount is not None:
         _require_money_amount(finding.amount, "amount")
 
@@ -2350,13 +2395,15 @@ def make_finding(
     — whenever the finding is produced from a statement or consumed as evidence.
     """
     _require_schema_version(schema_version)
-    kind_v = _require_str(kind, "kind")
+    kind_v = _require_str(kind, "kind", max_chars=_MAX_KIND_CHARS)
     if kind_v not in KNOWN_FINDING_KINDS:
         raise OnlyWhenFindingError("make_finding unknown finding kind")
-    certainty_v = _require_str(certainty, "certainty")
+    certainty_v = _require_str(
+        certainty, "certainty", max_chars=_MAX_CERTAINTY_CHARS
+    )
     if certainty_v not in KNOWN_CERTAINTIES:
         raise OnlyWhenFindingError("make_finding unknown certainty")
-    title_v = _require_str(title, "title")
+    title_v = _require_str(title, "title", max_chars=_MAX_TITLE_CHARS)
     summary_v = _require_str(summary, "summary")
     currency_v = _require_currency_code(currency, "currency")
     amount_v = None if amount is None else _require_money_amount(amount, "amount")
@@ -2394,7 +2441,10 @@ def make_finding(
         raise OnlyWhenFindingError(
             f"make_finding labels exceeds max {_MAX_LABELS}"
         )
-    label_vals = tuple(_require_str(x, "label") for x in labels)
+    label_vals = tuple(
+        _require_str(x, "label", max_chars=_MAX_POLICY_LABEL_CHARS)
+        for x in labels
+    )
     index = (
         None
         if evidence_index is None
@@ -2945,12 +2995,15 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
     if type(raw_steps) is not list:
         raise OnlyWhenFindingError("calculation.steps must be an array")
     steps: list[CalculationStep] = []
-    # Enforce the aggregate row-reference limit before per-item ID validation
-    # so a shared oversized ``row_ids`` list cannot force n² work (F3).
+    # Enforce aggregate row-reference and label-character limits before
+    # per-item validation so shared oversized lists/strings cannot force
+    # n² work (F3/G3). Reuse already-parsed step objects by identity.
     total_row_id_refs = 0
+    total_label_chars = 0
+    parsed_steps_by_id: dict[int, CalculationStep] = {}
     for step in raw_steps:
         step_obj = _require_plain_dict(step, "calculation.step must be an object")
-        _reject_unknown(step_obj, _STEP_ALLOWED_KEYS, "calculation.step")
+        step_id = id(step_obj)
         raw_ids = step_obj.get("row_ids", [])
         if type(raw_ids) is not list:
             raise OnlyWhenFindingError("calculation.step.row_ids must be an array")
@@ -2959,6 +3012,23 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
             raise OnlyWhenFindingError(
                 "calculation steps exceed max total row_id references"
             )
+        label_raw = step_obj.get("label")
+        if type(label_raw) is str:
+            # O(1) length only — refuse before UTF-8 / NUL scans (G3).
+            total_label_chars += len(label_raw)
+            if total_label_chars > _MAX_TOTAL_STEP_LABEL_CHARS:
+                raise OnlyWhenFindingError(
+                    "calculation steps exceed max total label characters"
+                )
+            if len(label_raw) > _MAX_STEP_LABEL_CHARS:
+                raise OnlyWhenFindingError(
+                    f"calculation.step.label exceeds max length "
+                    f"{_MAX_STEP_LABEL_CHARS} characters"
+                )
+        if step_id in parsed_steps_by_id:
+            steps.append(parsed_steps_by_id[step_id])
+            continue
+        _reject_unknown(step_obj, _STEP_ALLOWED_KEYS, "calculation.step")
         row_ids = tuple(
             _require_str(x, "calculation.step.row_id") for x in raw_ids
         )
@@ -2970,17 +3040,25 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
                 currency_raw, "calculation.step.currency"
             )
         )
-        steps.append(
-            CalculationStep(
-                op=_require_str(step_obj.get("op"), "calculation.step.op"),
-                label=_require_str(step_obj.get("label"), "calculation.step.label"),
-                amount=_require_optional_decimal(
-                    step_obj.get("amount"), "calculation.step.amount"
-                ),
-                currency=currency,
-                row_ids=row_ids,
-            )
+        parsed = CalculationStep(
+            op=_require_str(
+                step_obj.get("op"),
+                "calculation.step.op",
+                max_chars=_MAX_CALC_OP_CHARS,
+            ),
+            label=_require_str(
+                step_obj.get("label"),
+                "calculation.step.label",
+                max_chars=_MAX_STEP_LABEL_CHARS,
+            ),
+            amount=_require_optional_decimal(
+                step_obj.get("amount"), "calculation.step.amount"
+            ),
+            currency=currency,
+            row_ids=row_ids,
         )
+        parsed_steps_by_id[step_id] = parsed
+        steps.append(parsed)
     calc = CalculationTrace(
         expression=_require_str(
             raw_calc_obj.get("expression"), "calculation.expression"
@@ -3001,13 +3079,18 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
     return make_finding(
         schema_version=schema_version,
         finding_id=_require_finding_id_format(obj.get("finding_id"), "finding_id"),
-        kind=_require_str(obj.get("kind"), "kind"),
-        certainty=_require_str(obj.get("certainty"), "certainty"),
-        title=_require_str(obj.get("title"), "title"),
+        kind=_require_str(obj.get("kind"), "kind", max_chars=_MAX_KIND_CHARS),
+        certainty=_require_str(
+            obj.get("certainty"), "certainty", max_chars=_MAX_CERTAINTY_CHARS
+        ),
+        title=_require_str(obj.get("title"), "title", max_chars=_MAX_TITLE_CHARS),
         summary=_require_str(obj.get("summary"), "summary"),
         currency=_require_currency_code(obj.get("currency"), "currency"),
         amount=_require_optional_decimal(obj.get("amount"), "amount"),
         evidence=evidence,
         calculation=calc,
-        labels=tuple(_require_str(x, "label") for x in raw_labels),
+        labels=tuple(
+            _require_str(x, "label", max_chars=_MAX_POLICY_LABEL_CHARS)
+            for x in raw_labels
+        ),
     )

@@ -11,12 +11,15 @@ rendered finding prose.
 from __future__ import annotations
 
 import dataclasses
+import gc
+import inspect
 import json
 import sys
 import tempfile
 import traceback
 import typing
 import unittest
+import weakref
 from collections import OrderedDict, UserString
 from decimal import (
     Clamped,
@@ -2023,24 +2026,27 @@ class OnlyWhenRun31RendererBoundsTests(unittest.TestCase):
     def test_oversized_note_row_digit_token_refuses_without_huge_int(
         self,
     ) -> None:
-        # A6: digit tokens longer than the evidence-max width refuse before int().
+        # A6/G3: oversized note labels refuse on the step-label bound before
+        # any digit-token int() conversion or UTF-8 scan of the huge token.
         finding = build_november_total_finding(
             _november_charges(), source_relpath=SOURCE
         )
         digits = "9" * 5000
-        step = CalculationStep(
-            op="note",
-            label="Evidence row " + digits,
-            amount=None,
-            currency=None,
-            row_ids=(),
-        )
         obj = serialize_finding(finding)
-        obj["calculation"]["steps"].append(step.to_dict())
+        obj["calculation"]["steps"].append(
+            {
+                "op": "note",
+                "label": "Evidence row " + digits,
+                "amount": None,
+                "currency": None,
+                "row_ids": [],
+            }
+        )
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             finding_from_dict(obj)
         self.assertIsInstance(ctx.exception, OnlyWhenFindingError)
         self.assertNotIsInstance(ctx.exception, ValueError)
+        self.assertIn("label", str(ctx.exception).lower())
         _assert_exc_value_free(self, ctx.exception, digits[:32], "9" * 32)
 
 
@@ -3905,9 +3911,10 @@ class OnlyWhenP3PublicRefusalExactMessageTests(unittest.TestCase):
 
     def test_calculation_step_label_max_length_exact(self) -> None:
         # F:_require_str max-length via CalculationStep.label (was unhit).
+        max_chars = onlywhen_findings_mod._MAX_STEP_LABEL_CHARS
         self._refuse(
-            lambda: CalculationStep(op="note", label="A" * 16385),
-            "calculation.step.label exceeds max length 16384 characters",
+            lambda: CalculationStep(op="note", label="A" * (max_chars + 1)),
+            f"calculation.step.label exceeds max length {max_chars} characters",
         )
 
     def test_finding_from_dict_evidence_amount_int_exact(self) -> None:
@@ -7184,14 +7191,17 @@ class OnlyWhenRun36P3FindingsTests(unittest.TestCase):
             finally:
                 sys.setprofile(None)
             counts.append((n, calls[0]))
-            # Cap work at the aggregate limit, not n² expansions.
+            # Shared step dicts are parsed once; work is O(n) in distinct
+            # row IDs, not n² expansions across repeated references.
             self.assertLessEqual(
                 calls[0],
                 onlywhen_findings_mod._MAX_TOTAL_STEP_ROW_ID_REFS,
             )
+            self.assertLessEqual(calls[0], n)
             self.assertLess(calls[0], n * n)
         for (n1, c1), (n2, c2) in zip(counts, counts[1:]):
-            self.assertLessEqual(c2, c1 + 8)
+            # n doubles each sample; linear reuse allows ~2x growth, not n².
+            self.assertLessEqual(c2, c1 * 2 + 8)
 
     # --- F4.1: E5.2.17 result-bearing amount-less sum subset --------------
 
@@ -8052,6 +8062,1087 @@ class OnlyWhenRun36P3FindingsTests(unittest.TestCase):
                     make_finding(**fields)
                 self.assertIn("label", str(ctx.exception).lower())
                 self._assert_empty_chain(ctx.exception)
+
+
+class OnlyWhenRun37P3FindingsTests(unittest.TestCase):
+    """Codex run37 G1–G4: binding wrappers, Exception boundary, linear labels, families."""
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _assert_empty_chain(self, exc: BaseException) -> None:
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertTrue(exc.__suppress_context__)
+
+    def _catch_inside_caller_except(self, call):
+        missing = "run37-private.csv"
+        caught: list[BaseException] = []
+        try:
+            raise FileNotFoundError(missing)
+        except FileNotFoundError:
+            try:
+                call()
+            except BaseException as exc:
+                caught.append(exc)
+        self.assertEqual(len(caught), 1)
+        return caught[0], missing
+
+    def _amount_less_fields(self, finding: Finding) -> dict:
+        return {
+            "amount": None,
+            "title": "Cited statement rows",
+            "summary": render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                finding.evidence,
+                certainty=CERTAINTY_OBSERVED,
+            ),
+            "labels": (LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            "calculation": CalculationTrace(
+                expression=render_finding_expression(
+                    finding.evidence, amount=None
+                ),
+                result_amount=None,
+                result_currency="EUR",
+                steps=(
+                    CalculationStep(
+                        op="note",
+                        label=render_note_step_label(1),
+                        amount=None,
+                        currency=None,
+                        row_ids=(finding.evidence[0].row_id,),
+                    ),
+                ),
+            ),
+        }
+
+    def _estimate_fields(self, finding: Finding) -> dict:
+        summary = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY,
+            finding.evidence,
+            certainty=CERTAINTY_ESTIMATE,
+        )
+        steps = finding.calculation.steps
+        calc = dataclasses.replace(
+            finding.calculation,
+            steps=steps[:-1]
+            + (
+                dataclasses.replace(
+                    steps[-1],
+                    label=render_sum_step_label(
+                        finding.evidence, certainty=CERTAINTY_ESTIMATE
+                    ),
+                ),
+            ),
+        )
+        return {
+            "certainty": CERTAINTY_ESTIMATE,
+            "title": "Estimated total",
+            "summary": summary,
+            "labels": (LABEL_ESTIMATE,),
+            "calculation": calc,
+        }
+
+    def _uncertain(self):
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+            ChargeRow(
+                "charge-2",
+                "2026-11-23",
+                "Cafe Alba",
+                "food",
+                Decimal("12.00"),
+                "EUR",
+                "synthetic",
+                "12.00",
+            ),
+            ChargeRow(
+                "charge-3",
+                "2026-11-24",
+                "Metro Grocer",
+                "groceries",
+                Decimal("18.00"),
+                "EUR",
+                "synthetic",
+                "18.00",
+            ),
+        )
+        finding = build_uncertain_merchant_match_finding(
+            rows,
+            source_relpath=SOURCE,
+            candidate_alias="Streamlight Media",
+        )
+        index = evidence_index_from_charge_rows(rows, source_relpath=SOURCE)
+        return finding, index, rows
+
+    def _near_identity_variants(self, valid: str):
+        return (
+            ("prefix", valid + "X"),
+            ("suffix", "X" + valid),
+            ("reverse_prefix", valid[:-1] if len(valid) > 1 else valid + "Y"),
+            ("stripped_trailing", valid + " "),
+            ("stripped_leading", " " + valid),
+            ("case", valid.swapcase() if valid.swapcase() != valid else valid.upper()),
+            ("basename_only", Path(valid).name if "/" in valid else valid + "/x"),
+            ("endswith_near", "other/" + valid if "/" not in valid else "zz" + valid),
+        )
+
+    # --- G1: signature-accurate wrappers ---------------------------------
+
+    def test_class_qualified_to_dict_keyword_receiver(self) -> None:
+        finding = self._november()
+        targets = (
+            finding.evidence[0],
+            finding.calculation.steps[0],
+            finding.calculation,
+            finding,
+        )
+        for target in targets:
+            with self.subTest(type=type(target).__name__):
+                fn = type(target).to_dict
+                self.assertEqual(
+                    str(inspect.signature(fn)),
+                    str(inspect.signature(fn.__wrapped__)),
+                )
+                inspect.signature(fn).bind(self=target)
+                # Success path still works inside an active caller except.
+                missing = "run37-private.csv"
+                result_holder: list[dict] = []
+                try:
+                    raise FileNotFoundError(missing)
+                except FileNotFoundError:
+                    result_holder.append(fn(self=target))
+                self.assertEqual(len(result_holder), 1)
+                self.assertEqual(result_holder[0], target.to_dict())
+                # Binding failures sanitize and clear the caller context.
+                bad, _ = self._catch_inside_caller_except(
+                    lambda fn=fn, target=target: fn(self=target, extra=1)
+                )
+                self.assertIsInstance(bad, OnlyWhenFindingError)
+                self.assertEqual(str(bad), "invalid finding argument")
+                self._assert_empty_chain(bad)
+                _assert_exc_value_free(self, bad, missing)
+
+    def test_dataclass_and_public_binding_errors_sanitized(self) -> None:
+        finding = self._november()
+        a = finding.evidence[0]
+        constructors = (
+            (
+                EvidenceCitation,
+                {"row_id": a.row_id},
+                {"unexpected": 1},
+            ),
+            (
+                CalculationStep,
+                {"op": "note"},
+                {"unexpected": 1},
+            ),
+            (
+                CalculationTrace,
+                {"expression": "cited rows"},
+                {"unexpected": 1},
+            ),
+            (
+                Finding,
+                {"schema_version": 2},
+                {"unexpected": 1},
+            ),
+        )
+        for cls, missing_kwargs, unexpected in constructors:
+            with self.subTest(cls=cls.__name__, kind="missing"):
+                exc, missing = self._catch_inside_caller_except(
+                    lambda cls=cls, missing_kwargs=missing_kwargs: cls(
+                        **missing_kwargs
+                    )
+                )
+                self.assertIsInstance(exc, OnlyWhenFindingError)
+                self.assertEqual(str(exc), "invalid finding argument")
+                self._assert_empty_chain(exc)
+                _assert_exc_value_free(self, exc, missing)
+            with self.subTest(cls=cls.__name__, kind="unexpected"):
+                payload = {**vars(a)} if cls is EvidenceCitation else {}
+                if cls is CalculationStep:
+                    payload = {
+                        "op": "note",
+                        "label": "Evidence row 1",
+                        **unexpected,
+                    }
+                elif cls is CalculationTrace:
+                    payload = {
+                        "expression": "cited rows",
+                        "result_amount": None,
+                        "result_currency": "EUR",
+                        "steps": (),
+                        **unexpected,
+                    }
+                elif cls is Finding:
+                    payload = {**vars(finding), **unexpected}
+                elif cls is EvidenceCitation:
+                    payload = {**vars(a), **unexpected}
+                exc, _ = self._catch_inside_caller_except(
+                    lambda cls=cls, payload=payload: cls(**payload)
+                )
+                self.assertIsInstance(exc, OnlyWhenFindingError)
+                self._assert_empty_chain(exc)
+
+        # Duplicate self on bound to_dict and constructors.
+        for target in (
+            finding.evidence[0],
+            finding.calculation.steps[0],
+            finding.calculation,
+            finding,
+        ):
+            with self.subTest(dup_self=type(target).__name__):
+                exc, _ = self._catch_inside_caller_except(
+                    lambda target=target: target.to_dict(**{"self": None})
+                )
+                self.assertIsInstance(exc, OnlyWhenFindingError)
+                self._assert_empty_chain(exc)
+
+        # Public function missing / unexpected / positional-vs-keyword.
+        public_cases = (
+            (
+                "missing",
+                lambda: compute_finding_id(),
+            ),
+            (
+                "unexpected",
+                lambda: compute_finding_id(finding, unexpected=1),
+            ),
+            (
+                "keyword_ok",
+                lambda: compute_finding_id(finding=finding),
+            ),
+            (
+                "positional_ok",
+                lambda: serialize_finding(finding),
+            ),
+            (
+                "assert_missing",
+                lambda: assert_evidence_bound(finding),
+            ),
+            (
+                "render_unexpected",
+                lambda: render_note_step_label(1, unexpected=1),
+            ),
+        )
+        for name, call in public_cases:
+            with self.subTest(public=name):
+                if name.endswith("_ok"):
+                    result = call()
+                    self.assertTrue(isinstance(result, (str, dict)))
+                    continue
+                exc, missing = self._catch_inside_caller_except(call)
+                self.assertIsInstance(exc, OnlyWhenFindingError)
+                self.assertEqual(str(exc), "invalid finding argument")
+                self._assert_empty_chain(exc)
+                _assert_exc_value_free(self, exc, missing)
+
+        # Positional and keyword receivers for make_finding-style kwargs API.
+        index = self._index()
+        fields = {k: v for k, v in vars(finding).items() if k != "finding_id"}
+        fields["evidence_index"] = index
+        self.assertEqual(
+            make_finding(**fields).finding_id, finding.finding_id
+        )
+        exc, _ = self._catch_inside_caller_except(
+            lambda: make_finding(finding)  # type: ignore[misc]
+        )
+        self.assertIsInstance(exc, OnlyWhenFindingError)
+        self._assert_empty_chain(exc)
+
+    # --- G2: Exception boundary including expired weakref ----------------
+
+    def test_expired_weakref_proxy_sanitized_on_five_paths(self) -> None:
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+        other = dataclasses.replace(a, row_id="extra")
+        expired = weakref.proxy(other)
+        del other
+        gc.collect()
+        bad = {**index, "extra": expired}
+
+        def mk(**changes):
+            return self._mk(finding, **changes)
+
+        calls = (
+            ("make_finding", lambda: mk(evidence_index=bad)),
+            ("assert_evidence_bound", lambda: assert_evidence_bound(finding, bad)),
+            (
+                "finding_from_dict_bound",
+                lambda: finding_from_dict_bound(finding.to_dict(), bad),
+            ),
+            (
+                "render_addend_step_label",
+                lambda: render_addend_step_label(expired, row_number=1),
+            ),
+            ("serialize_finding", lambda: serialize_finding(expired)),
+        )
+        for name, call in calls:
+            with self.subTest(path=name):
+                exc, missing = self._catch_inside_caller_except(call)
+                self.assertIsInstance(exc, OnlyWhenFindingError)
+                self.assertEqual(str(exc), "invalid finding argument")
+                self._assert_empty_chain(exc)
+                _assert_exc_value_free(self, exc, missing)
+                self.assertNotIsInstance(exc, ReferenceError)
+
+    def test_boundary_does_not_catch_keyboardinterrupt(self) -> None:
+        finding = self._november()
+
+        def boom(*_a, **_k):
+            raise KeyboardInterrupt()
+
+        with patch.object(
+            onlywhen_findings_mod,
+            "_validate_finding",
+            side_effect=boom,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                serialize_finding(finding)
+
+    # --- G3: shared step-label work stays linear -------------------------
+
+    def test_shared_step_label_validation_stays_linear(self) -> None:
+        finding = self._november()
+        index = self._index()
+        measured = []
+        for n in (32, 64, 128, 256):
+            label = "x" * (64 * n)
+            obj = finding.to_dict()
+            obj["calculation"]["steps"] = [
+                {"op": "sum", "label": label}
+            ] * n
+            counts: list[int] = []
+
+            def tally(frame, event, arg):
+                if (
+                    event == "call"
+                    and frame.f_code.co_filename
+                    == onlywhen_findings_mod.__file__
+                    and frame.f_code.co_name == "_assert_utf8_text"
+                    and frame.f_locals.get("value") is label
+                ):
+                    counts.append(len(label))
+
+            sys.setprofile(tally)
+            try:
+                finding_from_dict_bound(obj, index)
+            except OnlyWhenFindingError as exc:
+                self.assertIn("label", str(exc).lower())
+            finally:
+                sys.setprofile(None)
+            measured.append((n, len(counts), sum(counts)))
+            # Oversized labels refuse on length before any UTF-8 encode.
+            self.assertEqual(len(counts), 0)
+            self.assertEqual(sum(counts), 0)
+            self.assertLess(sum(counts), n * len(label))
+        for (_n1, c1, s1), (_n2, c2, s2) in zip(measured, measured[1:]):
+            self.assertEqual(c1, 0)
+            self.assertEqual(c2, 0)
+            self.assertEqual(s1, 0)
+            self.assertEqual(s2, 0)
+
+    def test_aggregate_step_label_chars_refuse_before_utf8(self) -> None:
+        finding = self._november()
+        # Shared max-length label repeated enough to blow the aggregate budget
+        # while staying under the per-step count and per-label caps.
+        max_each = onlywhen_findings_mod._MAX_STEP_LABEL_CHARS
+        budget = onlywhen_findings_mod._MAX_TOTAL_STEP_LABEL_CHARS
+        label = "L" * max_each
+        n = (budget // max_each) + 1
+        self.assertLessEqual(n, onlywhen_findings_mod._MAX_STEPS)
+        obj = finding.to_dict()
+        step = {"op": "note", "label": label, "row_ids": []}
+        obj["calculation"]["steps"] = [step] * n
+        utf8_on_label = [0]
+
+        def tally(frame, event, arg):
+            if (
+                event == "call"
+                and frame.f_code.co_filename == onlywhen_findings_mod.__file__
+                and frame.f_code.co_name == "_assert_utf8_text"
+                and frame.f_locals.get("value") is label
+            ):
+                utf8_on_label[0] += 1
+
+        sys.setprofile(tally)
+        try:
+            finding_from_dict(obj)
+        except OnlyWhenFindingError as exc:
+            self.assertIn("label", str(exc).lower())
+        finally:
+            sys.setprofile(None)
+        # Shared step parsed at most once (deserialize + __post_init__);
+        # overflowing refs refuse on aggregate length before further visits.
+        self.assertLessEqual(utf8_on_label[0], 2)
+        self.assertLess(utf8_on_label[0] * max_each, n * max_each)
+
+    # --- G4.1 representative + identity family ---------------------------
+
+    def test_g4_index_key_prefix_suffix_reverse_strip_refuse(self) -> None:
+        finding = self._november()
+        index = self._index()
+        a = finding.evidence[0]
+        cases = (
+            ("prefix", {**index, "extraX": dataclasses.replace(a, row_id="extra")}),
+            ("suffix", {**index, "Xextra": dataclasses.replace(a, row_id="extra")}),
+            (
+                "reverse_prefix",
+                {
+                    **index,
+                    "extra": dataclasses.replace(a, row_id="extraX"),
+                },
+            ),
+            (
+                "strip",
+                {
+                    **index,
+                    "extra ": dataclasses.replace(a, row_id="extra"),
+                },
+            ),
+            (
+                "case",
+                {
+                    (k.swapcase() if k == a.row_id else k): v
+                    for k, v in index.items()
+                },
+            ),
+        )
+        for name, bad in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(finding.to_dict(), bad)
+                self.assertIn("row_id", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+                with self.assertRaises(OnlyWhenFindingError):
+                    assert_evidence_bound(finding, bad)
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, evidence_index=bad)
+
+    def test_g4_binding_path_merchant_date_every_citation(self) -> None:
+        finding = self._november()
+        index = self._index()
+        self.assertGreaterEqual(len(finding.evidence), 3)
+        third = finding.evidence[2]
+
+        path_variants = (
+            ("basename", "other/" + third.source_relpath),
+            ("endswith", "zz" + third.source_relpath),
+            ("prefix", third.source_relpath + "/extra"),
+            ("strip", third.source_relpath + " "),
+            ("case", third.source_relpath.swapcase()),
+        )
+        for name, bad_path in path_variants:
+            with self.subTest(field="source", kind=name):
+                try:
+                    mutated = dataclasses.replace(
+                        third, source_relpath=bad_path
+                    )
+                except OnlyWhenFindingError:
+                    continue
+                bad = {**index, third.row_id: mutated}
+                with self.assertRaises(OnlyWhenFindingError):
+                    finding_from_dict_bound(finding.to_dict(), bad)
+
+        merchant_variants = (
+            ("strip", third.merchant_alias + " "),
+            ("prefix", third.merchant_alias + " Other"),
+            ("suffix", "X" + third.merchant_alias),
+            ("case", third.merchant_alias.swapcase()),
+            ("endswith", "zz" + third.merchant_alias),
+        )
+        for name, bad_merchant in merchant_variants:
+            with self.subTest(field="merchant", kind=name):
+                mutated = dataclasses.replace(
+                    third, merchant_alias=bad_merchant
+                )
+                bad = {**index, third.row_id: mutated}
+                with self.assertRaises(OnlyWhenFindingError):
+                    finding_from_dict_bound(finding.to_dict(), bad)
+                with self.assertRaises(OnlyWhenFindingError):
+                    assert_evidence_bound(finding, bad)
+
+        with self.subTest(field="date", kind="later_citation"):
+            mutated = dataclasses.replace(third, date="2026-11-28")
+            bad = {**index, third.row_id: mutated}
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(finding.to_dict(), bad)
+
+        # First-citation-only relaxations must still refuse when only the
+        # third citation is wrong (path / merchant / date).
+        for field, mutated in (
+            (
+                "path_first_only",
+                dataclasses.replace(
+                    third, source_relpath="other/" + third.source_relpath
+                ),
+            ),
+            (
+                "merchant_first_only",
+                dataclasses.replace(third, merchant_alias="Other"),
+            ),
+            (
+                "date_first_only",
+                dataclasses.replace(third, date="2026-11-28"),
+            ),
+        ):
+            with self.subTest(guard=field):
+                try:
+                    bad = {**index, third.row_id: mutated}
+                except OnlyWhenFindingError:
+                    continue
+                with self.assertRaises(OnlyWhenFindingError):
+                    finding_from_dict_bound(finding.to_dict(), bad)
+
+    def test_g4_uncertain_candidate_near_matches_refuse(self) -> None:
+        rows = (
+            ChargeRow(
+                "charge-1",
+                "2026-11-22",
+                "Streamlight Media",
+                "subscriptions",
+                Decimal("9.00"),
+                "EUR",
+                "synthetic",
+                "9.00",
+            ),
+        )
+        valid = "Streamlight Media"
+        for kind, bad in (
+            ("case", valid.swapcase()),
+            ("strip", valid + " "),
+            ("prefix", "Stream"),
+            ("suffix", "X" + valid),
+            ("endswith", "Media"),
+        ):
+            with self.subTest(kind=kind):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    build_uncertain_merchant_match_finding(
+                        rows,
+                        source_relpath=SOURCE,
+                        candidate_alias=bad,
+                    )
+                self.assertIn("candidate_alias", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+
+    # --- G4.2 arithmetic / labels across finding shapes ------------------
+
+    def test_g4_unscoped_sum_amount_bearing_refuses(self) -> None:
+        finding = self._november()
+        index = self._index()
+        bad_sum = dataclasses.replace(
+            finding.calculation.steps[-1],
+            amount=Decimal("99.00"),
+            row_ids=(),
+        )
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=(bad_sum,)
+                ),
+                evidence_index=index,
+            )
+        self.assertIn("sum amount", str(ctx.exception).lower())
+        self._assert_empty_chain(ctx.exception)
+
+    def test_g4_arithmetic_and_labels_on_all_shapes(self) -> None:
+        finding = self._november()
+        index = self._index()
+        uncertain, u_index, _rows = self._uncertain()
+
+        shapes = (
+            ("observed", finding, index, {}),
+            ("estimate", finding, index, self._estimate_fields(finding)),
+            ("amount_less", finding, index, self._amount_less_fields(finding)),
+            ("uncertain", uncertain, u_index, {}),
+        )
+
+        for shape, base, ix, overrides in shapes:
+            with self.subTest(shape=shape, rule="empty_labels"):
+                fields = {
+                    **{k: v for k, v in vars(base).items() if k != "finding_id"},
+                    **overrides,
+                    "labels": (),
+                    "evidence_index": ix,
+                }
+                with self.assertRaises(OnlyWhenFindingError):
+                    make_finding(**fields)
+
+            with self.subTest(shape=shape, rule="case_labels"):
+                labels = tuple(
+                    lab.swapcase() if lab.swapcase() != lab else lab.upper()
+                    for lab in (
+                        overrides.get("labels")
+                        or base.labels
+                    )
+                )
+                if labels == (overrides.get("labels") or base.labels):
+                    labels = tuple(lab + " " for lab in labels)
+                fields = {
+                    **{k: v for k, v in vars(base).items() if k != "finding_id"},
+                    **overrides,
+                    "labels": labels,
+                    "evidence_index": ix,
+                }
+                with self.subTest(labels=labels):
+                    with self.assertRaises(OnlyWhenFindingError):
+                        make_finding(**fields)
+
+            with self.subTest(shape=shape, rule="strip_labels"):
+                src_labels = overrides.get("labels") or base.labels
+                fields = {
+                    **{k: v for k, v in vars(base).items() if k != "finding_id"},
+                    **overrides,
+                    "labels": tuple(lab + " " for lab in src_labels),
+                    "evidence_index": ix,
+                }
+                with self.assertRaises(OnlyWhenFindingError):
+                    make_finding(**fields)
+
+        # Amount-less duplicate addends
+        with self.subTest(rule="duplicate_addends_amount_less"):
+            steps = finding.calculation.steps
+            dup = (
+                steps[0],
+                steps[1],
+                steps[2],
+                dataclasses.replace(steps[0], label=steps[0].label),
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(
+                    finding,
+                    **{
+                        **self._amount_less_fields(finding),
+                        "calculation": CalculationTrace(
+                            expression="cited rows",
+                            result_amount=None,
+                            result_currency="EUR",
+                            steps=dup,
+                        ),
+                        "evidence_index": index,
+                    },
+                )
+
+        # Uncertain note citing all evidence amounts as subset
+        with self.subTest(rule="uncertain_note_subset"):
+            note = CalculationStep(
+                op="note",
+                label=STEP_LABEL_UNCERTAIN_MERCHANT_MATCH,
+                amount=Decimal("12.00"),
+                currency="EUR",
+                row_ids=tuple(c.row_id for c in uncertain.evidence),
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                make_finding(
+                    **{
+                        **{
+                            k: v
+                            for k, v in vars(uncertain).items()
+                            if k != "finding_id"
+                        },
+                        "calculation": dataclasses.replace(
+                            uncertain.calculation,
+                            steps=uncertain.calculation.steps[:-1] + (note,),
+                        ),
+                        "evidence_index": u_index,
+                    }
+                )
+
+        # Uncertain unscoped €99 sum
+        with self.subTest(rule="uncertain_unscoped_sum"):
+            bad_sum = CalculationStep(
+                op="sum",
+                label=render_sum_step_label(
+                    uncertain.evidence, certainty=CERTAINTY_OBSERVED
+                ),
+                amount=Decimal("99.00"),
+                currency="EUR",
+                row_ids=(),
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                make_finding(
+                    **{
+                        **{
+                            k: v
+                            for k, v in vars(uncertain).items()
+                            if k != "finding_id"
+                        },
+                        "calculation": dataclasses.replace(
+                            uncertain.calculation, steps=(bad_sum,)
+                        ),
+                        "evidence_index": u_index,
+                    }
+                )
+
+        # Wrong policy labels for observed / uncertain / amount-less estimate
+        with self.subTest(rule="observed_with_estimate_label"):
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(
+                    finding,
+                    labels=(LABEL_ESTIMATE,),
+                    evidence_index=index,
+                )
+        with self.subTest(rule="uncertain_with_observation_label"):
+            with self.assertRaises(OnlyWhenFindingError):
+                make_finding(
+                    **{
+                        **{
+                            k: v
+                            for k, v in vars(uncertain).items()
+                            if k != "finding_id"
+                        },
+                        "labels": (LABEL_OBSERVATION,),
+                        "evidence_index": u_index,
+                    }
+                )
+        with self.subTest(rule="amount_less_estimate_missing_cited_rows"):
+            fields = self._amount_less_fields(finding)
+            fields.update(
+                {
+                    "certainty": CERTAINTY_ESTIMATE,
+                    "labels": (LABEL_ESTIMATE,),
+                    "summary": render_finding_summary(
+                        SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                        finding.evidence,
+                        certainty=CERTAINTY_ESTIMATE,
+                    ),
+                    "evidence_index": index,
+                }
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(finding, **fields)
+
+        # Ordinary observation wording on uncertain
+        with self.subTest(rule="uncertain_ordinary_summary"):
+            ordinary = render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                uncertain.evidence,
+                certainty=CERTAINTY_OBSERVED,
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                make_finding(
+                    **{
+                        **{
+                            k: v
+                            for k, v in vars(uncertain).items()
+                            if k != "finding_id"
+                        },
+                        "summary": ordinary,
+                        "evidence_index": u_index,
+                    }
+                )
+
+        # Estimate free-text expression / addend label
+        with self.subTest(rule="estimate_expression_free_text"):
+            est = self._amount_less_fields(finding)
+            est.update(
+                {
+                    "certainty": CERTAINTY_ESTIMATE,
+                    "labels": (LABEL_ESTIMATE, LABEL_CITED_ROWS),
+                    "summary": render_finding_summary(
+                        SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                        finding.evidence,
+                        certainty=CERTAINTY_ESTIMATE,
+                    ),
+                    "calculation": CalculationTrace(
+                        expression="Cafe Alba",
+                        result_amount=None,
+                        result_currency="EUR",
+                        steps=finding.calculation.steps[:3],
+                    ),
+                    "evidence_index": index,
+                }
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(finding, **est)
+
+        with self.subTest(rule="estimate_addend_label_free_text"):
+            est = self._amount_less_fields(finding)
+            steps = list(finding.calculation.steps[:3])
+            steps[0] = dataclasses.replace(steps[0], label="Cafe Alba")
+            est.update(
+                {
+                    "certainty": CERTAINTY_ESTIMATE,
+                    "labels": (LABEL_ESTIMATE, LABEL_CITED_ROWS),
+                    "summary": render_finding_summary(
+                        SUMMARY_TEMPLATE_CITED_ROWS_NOTE,
+                        finding.evidence,
+                        certainty=CERTAINTY_ESTIMATE,
+                    ),
+                    "calculation": CalculationTrace(
+                        expression="cited rows",
+                        result_amount=None,
+                        result_currency="EUR",
+                        steps=tuple(steps),
+                    ),
+                    "evidence_index": index,
+                }
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(finding, **est)
+
+        with self.subTest(rule="addend_wrong_row_number"):
+            steps = list(finding.calculation.steps)
+            steps[0] = dataclasses.replace(
+                steps[0], label="Evidence row 2 on 2026-11-03"
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(
+                    finding,
+                    calculation=dataclasses.replace(
+                        finding.calculation, steps=tuple(steps)
+                    ),
+                    evidence_index=index,
+                )
+
+        with self.subTest(rule="uncertain_note_on_sum"):
+            steps = list(finding.calculation.steps)
+            steps[-1] = dataclasses.replace(
+                steps[-1], label=STEP_LABEL_UNCERTAIN_MERCHANT_MATCH
+            )
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(
+                    finding,
+                    calculation=dataclasses.replace(
+                        finding.calculation, steps=tuple(steps)
+                    ),
+                    evidence_index=index,
+                )
+
+    # --- G4.3 digest / schema / typed input ------------------------------
+
+    def test_g4_finding_id_none_empty_missing_wrong_type(self) -> None:
+        finding = self._november()
+        index = self._index()
+
+        with self.subTest(path="construct_empty"):
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(finding, finding_id="", evidence_index=index)
+        with self.subTest(path="construct_wrong_type"):
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(finding, finding_id=123, evidence_index=index)
+        with self.subTest(path="construct_none_generates"):
+            # None means omit / generate — must still succeed and match digest.
+            built = self._mk(finding, finding_id=None, evidence_index=index)
+            self.assertEqual(built.finding_id, finding.finding_id)
+
+        with self.subTest(path="reload_none"):
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                finding_from_dict_bound(
+                    {**finding.to_dict(), "finding_id": None}, index
+                )
+            self.assertIn("finding_id", str(ctx.exception).lower())
+            self._assert_empty_chain(ctx.exception)
+        with self.subTest(path="reload_empty"):
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(
+                    {**finding.to_dict(), "finding_id": ""}, index
+                )
+        with self.subTest(path="reload_missing"):
+            obj = finding.to_dict()
+            del obj["finding_id"]
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(obj, index)
+        with self.subTest(path="reload_wrong_type"):
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(
+                    {**finding.to_dict(), "finding_id": 123}, index
+                )
+
+        # Amount-less wrong digest still refused
+        with self.subTest(path="amount_less_bad_digest"):
+            fields = self._amount_less_fields(finding)
+            with self.assertRaises(OnlyWhenFindingError):
+                self._mk(
+                    finding,
+                    **fields,
+                    finding_id="finding-" + ("a" * 64),
+                    evidence_index=index,
+                )
+
+        # Amount-less missing id on reload
+        with self.subTest(path="amount_less_reload_missing_id"):
+            al = self._mk(
+                finding, **self._amount_less_fields(finding), evidence_index=index
+            )
+            obj = al.to_dict()
+            del obj["finding_id"]
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(obj, index)
+
+    def test_g4_schema_and_enum_fields_refuse_near_forms(self) -> None:
+        finding = self._november()
+        index = self._index()
+        obj = finding.to_dict()
+
+        schema_cases = (
+            ("missing_kind", "schema_kind", None, True),
+            ("missing_version", "schema_version", None, True),
+            ("case_kind", "schema_kind", "OnlyWhen.Finding", False),
+            ("strip_kind", "schema_kind", "onlywhen.finding ", False),
+            ("string_version", "schema_version", "2", False),
+            ("empty_kind", "schema_kind", "", False),
+        )
+        for name, key, value, delete in schema_cases:
+            with self.subTest(schema=name):
+                payload = dict(obj)
+                if delete:
+                    payload.pop(key, None)
+                else:
+                    payload[key] = value
+                with self.assertRaises(OnlyWhenFindingError):
+                    finding_from_dict_bound(payload, index)
+
+        enum_cases = (
+            ("op_case", lambda: dataclasses.replace(
+                finding.calculation.steps[0], op="ADDEND"
+            )),
+            ("op_strip", lambda: dataclasses.replace(
+                finding.calculation.steps[0], op="addend "
+            )),
+            ("op_empty", lambda: dataclasses.replace(
+                finding.calculation.steps[0], op=""
+            )),
+        )
+        for name, make_step in enum_cases:
+            with self.subTest(enum=name):
+                with self.assertRaises(OnlyWhenFindingError):
+                    make_step()
+
+        for name, kwargs in (
+            ("kind_case", {"kind": "MONTHLY_TOTAL"}),
+            ("kind_strip", {"kind": "monthly_total "}),
+            ("kind_empty", {"kind": ""}),
+            ("certainty_case", {"certainty": "OBSERVED"}),
+            ("certainty_strip", {"certainty": "observed "}),
+            ("certainty_empty", {"certainty": ""}),
+        ):
+            with self.subTest(enum=name):
+                with self.assertRaises(OnlyWhenFindingError):
+                    self._mk(finding, evidence_index=index, **kwargs)
+
+    def test_g4_decimal_underscores_and_non_ascii_digits_refuse(self) -> None:
+        finding = self._november()
+        index = self._index()
+        for bad in ("3_9.00", "3９.00", "３9.00", "39٫00"):
+            with self.subTest(raw=bad):
+                obj = finding.to_dict()
+                obj["amount"] = bad
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    finding_from_dict_bound(obj, index)
+                self.assertIn("decimal", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+                _assert_exc_value_free(self, ctx.exception, bad)
+
+    def test_new_field_max_char_guards_refuse(self) -> None:
+        """Each new template/enum length bound has its own negative case."""
+        finding = self._november()
+        index = self._index()
+        cases = (
+            (
+                "step_label",
+                onlywhen_findings_mod._MAX_STEP_LABEL_CHARS,
+                lambda n: CalculationStep(op="note", label="A" * n),
+            ),
+            (
+                "calc_op",
+                onlywhen_findings_mod._MAX_CALC_OP_CHARS,
+                lambda n: CalculationStep(op="A" * n, label="Evidence row 1"),
+            ),
+            (
+                "kind",
+                onlywhen_findings_mod._MAX_KIND_CHARS,
+                lambda n: self._mk(
+                    finding, kind="K" * n, evidence_index=index
+                ),
+            ),
+            (
+                "certainty",
+                onlywhen_findings_mod._MAX_CERTAINTY_CHARS,
+                lambda n: self._mk(
+                    finding, certainty="C" * n, evidence_index=index
+                ),
+            ),
+            (
+                "title",
+                onlywhen_findings_mod._MAX_TITLE_CHARS,
+                lambda n: self._mk(
+                    finding, title="T" * n, evidence_index=index
+                ),
+            ),
+            (
+                "policy_label",
+                onlywhen_findings_mod._MAX_POLICY_LABEL_CHARS,
+                lambda n: self._mk(
+                    finding,
+                    labels=("L" * n,),
+                    evidence_index=index,
+                ),
+            ),
+        )
+        for name, max_chars, call in cases:
+            with self.subTest(guard=name):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    call(max_chars + 1)
+                self.assertIn("max length", str(ctx.exception).lower())
+                self._assert_empty_chain(ctx.exception)
+
+    def test_g4_nested_dict_subclasses_refuse(self) -> None:
+        finding = self._november()
+        index = self._index()
+        obj = finding.to_dict()
+        with self.subTest(nest="evidence"):
+            payload = dict(obj)
+            payload["evidence"] = list(payload["evidence"])
+            payload["evidence"][0] = OrderedDict(payload["evidence"][0])
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                finding_from_dict_bound(payload, index)
+            self._assert_empty_chain(ctx.exception)
+        with self.subTest(nest="steps"):
+            payload = dict(obj)
+            payload["calculation"] = dict(payload["calculation"])
+            payload["calculation"]["steps"] = list(
+                payload["calculation"]["steps"]
+            )
+            payload["calculation"]["steps"][0] = OrderedDict(
+                payload["calculation"]["steps"][0]
+            )
+            with self.assertRaises(OnlyWhenFindingError) as ctx:
+                finding_from_dict_bound(payload, index)
+            self._assert_empty_chain(ctx.exception)
+        with self.subTest(nest="calculation"):
+            payload = dict(obj)
+            payload["calculation"] = OrderedDict(payload["calculation"])
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(payload, index)
+        with self.subTest(nest="root"):
+            with self.assertRaises(OnlyWhenFindingError):
+                finding_from_dict_bound(OrderedDict(obj), index)
 
 
 if __name__ == "__main__":
