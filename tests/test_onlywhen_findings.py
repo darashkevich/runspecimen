@@ -6864,6 +6864,52 @@ class OnlyWhenRun35P3FindingsTests(unittest.TestCase):
             dataclasses.replace(a, row_id="A\u2028B")
         self.assertIn("control", str(ctx.exception).lower())
 
+    def test_row_id_paragraph_separator_control_refuses(self) -> None:
+        # Zp (U+2029) is a distinct member of _EVIDENCE_TEXT_FORBIDDEN_CATEGORIES
+        # from Zl (U+2028); both must refuse through the public citation API.
+        finding = self._november()
+        a = finding.evidence[0]
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            dataclasses.replace(a, row_id="A\u2029B")
+        self.assertIn("control", str(ctx.exception).lower())
+        _assert_exc_value_free(self, ctx.exception, "\u2029")
+
+    def test_evidence_text_forbidden_categories_refuse_on_row_id_and_alias(
+        self,
+    ) -> None:
+        """Pin every reachable _EVIDENCE_TEXT_FORBIDDEN_CATEGORIES member.
+
+        One representative character per category, refused on both public
+        fields that consult the set (evidence.row_id and
+        evidence.merchant_alias). Cs is omitted: unpaired surrogates are
+        refused earlier as non-UTF-8, so the category membership is not
+        reachable through these APIs.
+        """
+        finding = self._november()
+        cite = finding.evidence[0]
+        # Cc/Cf/Co/Cn/Zl/Zp — representatives that reach the category check.
+        samples = (
+            ("Cc", "\x01"),
+            ("Cf", "\u200b"),  # ZERO WIDTH SPACE
+            ("Co", "\ue000"),  # private-use
+            ("Cn", "\u0378"),  # unassigned
+            ("Zl", "\u2028"),  # LINE SEPARATOR
+            ("Zp", "\u2029"),  # PARAGRAPH SEPARATOR
+        )
+        for category, ch in samples:
+            with self.subTest(category=category, field="row_id"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    dataclasses.replace(cite, row_id="A" + ch + "B")
+                self.assertIn("control", str(ctx.exception).lower())
+                _assert_exc_value_free(self, ctx.exception, ch)
+            with self.subTest(category=category, field="merchant_alias"):
+                with self.assertRaises(OnlyWhenFindingError) as ctx:
+                    dataclasses.replace(
+                        cite, merchant_alias="Cafe" + ch + "Alba"
+                    )
+                self.assertIn("control", str(ctx.exception).lower())
+                _assert_exc_value_free(self, ctx.exception, ch)
+
     def test_merchant_alias_str_subclass_refuses_on_citation(self) -> None:
         class S(str):
             pass
