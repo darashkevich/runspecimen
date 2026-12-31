@@ -16,16 +16,20 @@ protected-mode coverage refusals. Agents never type ``APPROVE`` or pass
 Attached findings stay process-local: the preview JSON carries only a
 local ``finding_id`` reference (never evidence / merchants / dates). The
 id string round-trips on the preview; the in-memory ``Finding`` body is
-attached only in-process and validated via ``serialize_finding``. Display
-lines are always derived with ``finding_prose_display_lines`` in T13 order
-— never deserialized from the preview document. Finding summaries and
-other claim surfaces never include raw merchant names or other user free
-text (those stay on evidence rows only). Finding IDs use the OW-M1-05
-digest shape only (``finding-`` + 64 lowercase hex). Period and
-completeness checks use the finding's kind and evidence dates — never
-the finding ID. Every preview construction / reload path goes through
-``_validate_preview``. Finding × cloud stays refused. Refusal messages
-never echo rejected free-text values (merchant / email / path).
+attached only in-process. Display lines are always derived with
+``finding_prose_display_lines`` in T13 order — never deserialized from
+the preview document. Finding summaries and other claim surfaces never
+include raw merchant names or other user free text (those stay on
+evidence rows only). Finding IDs use the OW-M1-05 digest shape only
+(``finding-`` + 64 lowercase hex). Period and completeness checks use
+the finding's kind and evidence dates — never the finding ID. Every
+preview construction / reload / serialize path goes through
+``_validate_preview``. A Finding body is refused unless process-local
+``source_rows`` are supplied and the Finding passes OW-M1-05
+``assert_evidence_bound`` plus period/completeness against those rows.
+Wire reload may carry an opaque digest ``finding_id`` with no Finding
+body. Finding × cloud stays refused. Refusal messages never echo
+rejected free-text values (merchant / email / path).
 """
 
 from __future__ import annotations
@@ -1568,6 +1572,9 @@ class PrivateAnswerPreview:
     # Wire-persisted local ref (no Finding body). Kept when ``finding`` is None
     # after ``preview_from_dict`` so round-trip does not drop the id.
     finding_id: Optional[str] = None
+    # Process-local charge rows required whenever ``finding`` is attached.
+    # Never serialized; wire reload keeps finding=None and source_rows=None.
+    source_rows: Optional[tuple[ChargeRow, ...]] = None
 
     def __post_init__(self) -> None:
         _validate_preview(self)
@@ -1613,6 +1620,28 @@ class PrivateAnswerPreview:
         # never evidence / merchants / dates — so it is included in the walk.
         assert_no_account_identifiers(payload, label="private_answer_preview")
         return payload
+
+
+def _require_preview_source_rows(
+    source_rows: Any, *, label: str
+) -> tuple[ChargeRow, ...]:
+    """Process-local charge rows required to bind an attached Finding."""
+    if not isinstance(source_rows, (list, tuple)):
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached finding requires source_rows; value refused"
+        )
+    if len(source_rows) < 1:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached finding requires source_rows; value refused"
+        )
+    rows: list[ChargeRow] = []
+    for row in source_rows:
+        if not isinstance(row, ChargeRow):
+            raise OnlyWhenPrivateAnswersError(
+                f"{label}: source_rows must be ChargeRow values; value refused"
+            )
+        rows.append(row)
+    return tuple(rows)
 
 
 def _validate_preview(preview: PrivateAnswerPreview) -> None:
@@ -1664,6 +1693,7 @@ def _validate_preview(preview: PrivateAnswerPreview) -> None:
             "model_destination must be ModelDestination or None"
         )
     resolved_finding_id: Optional[str] = preview.finding_id
+    resolved_source_rows: Optional[tuple[ChargeRow, ...]] = None
     if preview.finding is not None:
         if not isinstance(preview.finding, Finding):
             raise OnlyWhenPrivateAnswersError(
@@ -1690,15 +1720,32 @@ def _validate_preview(preview: PrivateAnswerPreview) -> None:
                 "value refused"
             )
         resolved_finding_id = attached_id
+        # Finding body requires process-local source rows; bind + completeness
+        # run on every public path (construct / factory / serialize).
+        resolved_source_rows = _require_preview_source_rows(
+            preview.source_rows, label="private_answer_preview"
+        )
+        _assert_attached_finding_evidence_bound(
+            preview.finding,
+            resolved_source_rows,
+            label="private_answer_preview",
+        )
         _assert_attached_finding_period_and_kind(
             preview.finding,
             period,
             label="private_answer_preview",
+            source_rows=resolved_source_rows,
         )
-    elif resolved_finding_id is not None:
-        resolved_finding_id = _require_private_answers_finding_id(
-            resolved_finding_id, "finding_id"
-        )
+    else:
+        if preview.source_rows is not None:
+            raise OnlyWhenPrivateAnswersError(
+                "source_rows is only valid with an attached Finding; "
+                "value refused"
+            )
+        if resolved_finding_id is not None:
+            resolved_finding_id = _require_private_answers_finding_id(
+                resolved_finding_id, "finding_id"
+            )
     if resolved_finding_id is not None:
         assert_no_account_identifiers(resolved_finding_id, label="finding_id")
     _assert_finding_not_cloud_bound(
@@ -1739,6 +1786,7 @@ def _validate_preview(preview: PrivateAnswerPreview) -> None:
     object.__setattr__(preview, "disclosed_fields", disclosed)
     object.__setattr__(preview, "kept_local", kept)
     object.__setattr__(preview, "finding_id", resolved_finding_id)
+    object.__setattr__(preview, "source_rows", resolved_source_rows)
 
 
 def _require_cloud_disclosed_fields_exact(
@@ -2357,19 +2405,10 @@ def build_local_preview(
     )
     merchant_token_set = frozenset(merchant_tokens)
     if finding is not None:
+        # Early digest-shape check; binding + completeness run in shared
+        # ``_validate_preview`` once ``source_rows`` are attached.
         _require_private_answers_finding_id(
             finding.finding_id, "finding.finding_id"
-        )
-        _assert_attached_finding_evidence_bound(
-            finding,
-            source_rows,
-            label="build_local_preview",
-        )
-        _assert_attached_finding_period_and_kind(
-            finding,
-            period,
-            label="build_local_preview",
-            source_rows=source_rows,
         )
     _assert_finding_not_cloud_bound(
         finding=finding,
@@ -2397,6 +2436,9 @@ def build_local_preview(
             label="preview_id",
         )
 
+    bound_rows: Optional[tuple[ChargeRow, ...]] = None
+    if finding is not None:
+        bound_rows = tuple(source_rows)
     preview = PrivateAnswerPreview(
         schema_version=CURRENT_PRIVATE_ANSWER_SCHEMA_VERSION,
         preview_id=preview_id,
@@ -2410,8 +2452,8 @@ def build_local_preview(
         model_destination=dest,
         finding=finding,
         finding_id=None if finding is None else finding.finding_id,
+        source_rows=bound_rows,
     )
-    _validate_preview(preview)
     assert_preview_not_transmitted(preview)
     # Full envelope including local finding_id ref (no evidence on the wire).
     assert_no_account_identifiers(preview.to_dict(), label="private_answer_preview")

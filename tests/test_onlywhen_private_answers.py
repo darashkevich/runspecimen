@@ -601,6 +601,7 @@ class PrivateAnswersTypedFieldTests(unittest.TestCase):
                         kind="local", label="On this Mac"
                     ),
                     finding=finding,
+                    source_rows=tuple(charges.rows),
                 )
         assert ctx_att.exception is not None
         _assert_clean(
@@ -924,6 +925,145 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         )
         self.assertEqual(ok.finding_id, observation.finding_id)
 
+    def test_incomplete_monthly_total_refused_on_every_public_path(self) -> None:
+        """P1: incomplete Finding cannot ride construct / factory / serialize."""
+        charges = _november_charges()
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        incomplete = _subset_monthly_total_finding(charges.rows[:1], source)
+        self.assertIn("€12.00", incomplete.summary)
+        rows = tuple(charges.rows)
+        items = minimize_charge_rows(rows)
+        dest = ModelDestination(kind="local", label="On this Mac")
+
+        # Direct construction without source_rows refuses closed.
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_missing:
+            PrivateAnswerPreview(
+                schema_version=1,
+                preview_id="pa-incomplete-direct",
+                query=DEFAULT_RECURRING_QUERY,
+                period_label="2026-11",
+                transmission_state=TRANSMISSION_STATE_PREVIEW,
+                transmitted=False,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                kept_local=DEFAULT_KEPT_LOCAL,
+                items=items,
+                model_destination=dest,
+                finding=incomplete,
+            )
+        self.assertIn("source_rows", str(ctx_missing.exception).casefold())
+
+        # Direct construction with source_rows still refuses incompleteness.
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_direct:
+            PrivateAnswerPreview(
+                schema_version=1,
+                preview_id="pa-incomplete-direct",
+                query=DEFAULT_RECURRING_QUERY,
+                period_label="2026-11",
+                transmission_state=TRANSMISSION_STATE_PREVIEW,
+                transmitted=False,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                kept_local=DEFAULT_KEPT_LOCAL,
+                items=items,
+                model_destination=dest,
+                finding=incomplete,
+                source_rows=rows,
+            )
+        self.assertIn("incomplete", str(ctx_direct.exception).casefold())
+
+        # Factory path refuses the same incomplete Finding.
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_build:
+            build_local_preview(
+                charges,
+                preview_id="pa-incomplete-factory",
+                period_label="2026-11",
+                finding=incomplete,
+            )
+        self.assertIn("incomplete", str(ctx_build.exception).casefold())
+
+        # Serialize / replace path: start from a bound complete Finding, then
+        # attempt to swap in the incomplete body (runs shared validation).
+        complete = build_november_total_finding(charges, source_relpath=source)
+        ok = build_november_recurring_preview(charges, finding=complete)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_replace:
+            dataclasses.replace(
+                ok,
+                finding=incomplete,
+                finding_id=incomplete.finding_id,
+            )
+        self.assertIn("incomplete", str(ctx_replace.exception).casefold())
+        # to_dict on the bound preview still succeeds and re-validates.
+        payload = ok.to_dict()
+        self.assertEqual(payload["finding"], {"finding_id": complete.finding_id})
+
+    def test_stale_finding_refused_on_every_public_path(self) -> None:
+        """P1: stale Finding after corrected rows refuses construct/factory/serialize."""
+        charges = _november_charges()
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        finding = build_november_total_finding(charges, source_relpath=source)
+        csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+            "2026-11-03", "2026-11-04", 1
+        )
+        corrected = analyze_charges_csv_text(csv_text)
+        corrected_rows = tuple(corrected.rows)
+        items = minimize_charge_rows(corrected_rows)
+        dest = ModelDestination(kind="local", label="On this Mac")
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_missing:
+            PrivateAnswerPreview(
+                schema_version=1,
+                preview_id="pa-stale-direct",
+                query=DEFAULT_RECURRING_QUERY,
+                period_label="2026-11",
+                transmission_state=TRANSMISSION_STATE_PREVIEW,
+                transmitted=False,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                kept_local=DEFAULT_KEPT_LOCAL,
+                items=items,
+                model_destination=dest,
+                finding=finding,
+            )
+        self.assertIn("source_rows", str(ctx_missing.exception).casefold())
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_direct:
+            PrivateAnswerPreview(
+                schema_version=1,
+                preview_id="pa-stale-direct",
+                query=DEFAULT_RECURRING_QUERY,
+                period_label="2026-11",
+                transmission_state=TRANSMISSION_STATE_PREVIEW,
+                transmitted=False,
+                disclosed_fields=tuple(sorted(DISCLOSABLE_ITEM_FIELDS)),
+                kept_local=DEFAULT_KEPT_LOCAL,
+                items=items,
+                model_destination=dest,
+                finding=finding,
+                source_rows=corrected_rows,
+            )
+        direct_msg = str(ctx_direct.exception).casefold()
+        self.assertTrue(
+            "bound" in direct_msg or "period_label" in direct_msg,
+            msg=direct_msg,
+        )
+        self.assertNotIn("Cafe Alba", str(ctx_direct.exception))
+
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_build:
+            build_november_recurring_preview(corrected, finding=finding)
+        build_msg = str(ctx_build.exception).casefold()
+        self.assertTrue(
+            "bound" in build_msg or "period_label" in build_msg,
+            msg=build_msg,
+        )
+
+        ok = build_november_recurring_preview(charges, finding=finding)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_replace:
+            dataclasses.replace(ok, source_rows=corrected_rows)
+        replace_msg = str(ctx_replace.exception).casefold()
+        self.assertTrue(
+            "bound" in replace_msg or "period_label" in replace_msg,
+            msg=replace_msg,
+        )
+        self.assertEqual(ok.to_dict()["finding"], {"finding_id": finding.finding_id})
+
     def test_finding_id_round_trips_without_finding_body(self) -> None:
         """P3-1: wire finding_id persists; Finding body and display stay empty."""
         charges = _november_charges()
@@ -1027,6 +1167,7 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
                         kind="local", label="On this Mac"
                     ),
                     finding=finding,
+                    source_rows=tuple(charges.rows),
                 )
         assert ctx.exception is not None
         tb = ctx.production_traceback_text
@@ -1944,6 +2085,34 @@ class PrivateAnswersAstraQa8FindingsTests(unittest.TestCase):
         for blob in (json.dumps(ok.to_dict()), json.dumps(disclosure.to_dict())):
             self.assertIn(opaque_ok, blob)
             self.assertNotIn("Cafe Alba", blob)
+
+    def test_p2_cloud_preview_id_refuses_hex_charset_merchant_token(
+        self,
+    ) -> None:
+        """Opaque ``pa-…`` ids must not embed hex-charset merchant tokens.
+
+        Regression for ``_assert_preview_id_not_merchant_derived``: ``Face Cord``
+        yields token ``face``, which is a valid opaque-hex run and is not caught
+        by the static cafe/alba risk-root gate alone.
+        """
+        csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
+            "Cafe Alba", "Face Cord"
+        )
+        charges = analyze_charges_csv_text(csv_text)
+        dest = ModelDestination(kind="cloud", label="Example Cloud Model")
+        bad_id = "pa-face0001ab"
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id=bad_id,
+                period_label="2026-11",
+                query=DEFAULT_RECURRING_QUERY,
+                model_destination=dest,
+            )
+        msg = str(ctx.exception).casefold()
+        self.assertIn("merchant", msg)
+        self.assertNotIn("face", msg)
+        self.assertNotIn("cord", msg)
 
     def test_p2_3_standalone_iban_in_ordinary_prose_refused(self) -> None:
         prose = "Show RO77AAAAAB12CD34EF56GH78"
