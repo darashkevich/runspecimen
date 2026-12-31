@@ -10,7 +10,9 @@ schema validators (OW-M1-01) live in `src/runspecimen/onlywhen_schemas.py`;
 the deterministic policy engine (OW-M1-02) lives in
 `src/runspecimen/onlywhen_policy.py`; immutable snapshot ingestion (OW-M1-03)
 lives in `src/runspecimen/onlywhen_snapshots.py`; financial CSV fixture pack
-automation (OW-M1-04) lives in `src/runspecimen/onlywhen_csv.py`.
+automation (OW-M1-04) lives in `src/runspecimen/onlywhen_csv.py`;
+evidence-backed findings (OW-M1-05) live in
+`src/runspecimen/onlywhen_findings.py`.
 This pass still authorizes **no** approvals, merges, releases, deployments,
 signing, provisioning, purchases, or outreach.
 
@@ -44,6 +46,7 @@ Tagline: **AI proposes. You decide.**
 | [`m1/OW-M1-02-deterministic-policy-engine.md`](m1/OW-M1-02-deterministic-policy-engine.md) | Deterministic allow / propose-only / deny policy pack (`onlywhen_policy.py`; no model authority) |
 | [`m1/OW-M1-03-immutable-snapshot-ingestion.md`](m1/OW-M1-03-immutable-snapshot-ingestion.md) | Immutable snapshot ingestion (`onlywhen_snapshots.py`; hash, size bounds, escape/symlink fail-closed) |
 | [`m1/OW-M1-04-financial-csv-fixture-pack.md`](m1/OW-M1-04-financial-csv-fixture-pack.md) | Financial CSV fixture pack automation (`onlywhen_csv.py`; €39 / history vector / warning hooks) |
+| [`m1/OW-M1-05-evidence-backed-findings.md`](m1/OW-M1-05-evidence-backed-findings.md) | Evidence-backed finding objects (`onlywhen_findings.py`; cited rows + calculation trace; no “verified savings”) |
 | [`windows-port-status.md`](windows-port-status.md) | Live W0 status from #120 (`filelock.py`, `windows-engine` CI); complements OW-002 |
 | [`adrs/`](adrs/) | Architecture Decision Records OW-001 … OW-004 |
 | [`fixtures/`](fixtures/) | Synthetic statement / budget sample files for the first flow |
