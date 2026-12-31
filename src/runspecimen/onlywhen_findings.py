@@ -3185,7 +3185,18 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
         row_ids = tuple(
             _require_row_id(x, "calculation.step.row_id") for x in raw_ids
         )
-        currency_raw = step_obj.get("currency")
+        # Require the currency/amount keys to be present (null allowed). A
+        # missing key must refuse — never silently fill from the parent
+        # finding (Codex run42 L1.6/L1.7).
+        if "currency" not in step_obj:
+            raise OnlyWhenFindingError(
+                "calculation.step.currency is required"
+            )
+        if "amount" not in step_obj:
+            raise OnlyWhenFindingError(
+                "calculation.step.amount is required"
+            )
+        currency_raw = step_obj["currency"]
         currency = (
             None
             if currency_raw is None
@@ -3205,7 +3216,7 @@ def _finding_from_dict_unguarded(obj: Mapping[str, Any]) -> Finding:
                 max_chars=_MAX_STEP_LABEL_CHARS,
             ),
             amount=_require_optional_decimal(
-                step_obj.get("amount"), "calculation.step.amount"
+                step_obj["amount"], "calculation.step.amount"
             ),
             currency=currency,
             row_ids=row_ids,

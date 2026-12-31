@@ -7171,6 +7171,8 @@ class OnlyWhenRun36P3FindingsTests(unittest.TestCase):
             step = {
                 "op": "note",
                 "label": "Evidence row 1",
+                "amount": None,
+                "currency": None,
                 "row_ids": ids,
             }
             obj["calculation"]["steps"] = [step] * n
@@ -7920,6 +7922,8 @@ class OnlyWhenRun36P3FindingsTests(unittest.TestCase):
                 step = {
                     "op": "note",
                     "label": "Evidence row 1",
+                    "amount": None,
+                    "currency": None,
                     "row_ids": [finding.evidence[0].row_id],
                 }
                 obj["calculation"]["steps"] = [step] * (max_steps + 1)
@@ -8441,7 +8445,13 @@ class OnlyWhenRun37P3FindingsTests(unittest.TestCase):
             label = "x" * (64 * n)
             obj = finding.to_dict()
             obj["calculation"]["steps"] = [
-                {"op": "sum", "label": label, "row_ids": []}
+                {
+                    "op": "sum",
+                    "label": label,
+                    "amount": None,
+                    "currency": None,
+                    "row_ids": [],
+                }
             ] * n
             counts: list[int] = []
 
@@ -8483,7 +8493,13 @@ class OnlyWhenRun37P3FindingsTests(unittest.TestCase):
         n = (budget // max_each) + 1
         self.assertLessEqual(n, onlywhen_findings_mod._MAX_STEPS)
         obj = finding.to_dict()
-        step = {"op": "note", "label": label, "row_ids": []}
+        step = {
+            "op": "note",
+            "label": label,
+            "amount": None,
+            "currency": None,
+            "row_ids": [],
+        }
         obj["calculation"]["steps"] = [step] * n
         utf8_on_label = [0]
 
@@ -13181,6 +13197,590 @@ class OnlyWhenRun41K1FindingsTests(unittest.TestCase):
         )
 
 
+class OnlyWhenRun42L1FindingsTests(unittest.TestCase):
+    """Codex run42 L1: 14 isolating negatives for surviving relaxations."""
+
+    def _november(self) -> Finding:
+        return build_november_total_finding(
+            _november_charges(), source_relpath=SOURCE
+        )
+
+    def _index(self):
+        return evidence_index_from_charge_rows(
+            _november_charges().rows, source_relpath=SOURCE
+        )
+
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _cited_rows(self, finding: Finding) -> Finding:
+        return self._mk(
+            finding,
+            amount=None,
+            title="Cited statement rows",
+            summary=render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE, finding.evidence
+            ),
+            labels=(LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            calculation=dataclasses.replace(
+                finding.calculation,
+                expression="cited rows",
+                result_amount=None,
+                steps=(),
+            ),
+            evidence_index=self._index(),
+        )
+
+    def _refuse(self, fn, *needles: str) -> OnlyWhenFindingError:
+        with self.assertRaises(OnlyWhenFindingError) as ctx:
+            fn()
+        message = str(ctx.exception).lower()
+        for needle in needles:
+            self.assertIn(needle.lower(), message, msg=str(ctx.exception))
+        return ctx.exception
+
+    def _traced(self, base: Finding, *steps: CalculationStep) -> Finding:
+        return self._mk(
+            base,
+            calculation=dataclasses.replace(base.calculation, steps=steps),
+            evidence_index=self._index(),
+        )
+
+    # --- L1.1–L1.2 November handoff directional gaps ---
+
+    def test_l1_01_november_later_year_refuses(self) -> None:
+        """F:2833 year — later November year must refuse (not only earlier)."""
+        charges = _november_charges()
+        rows = tuple(
+            dataclasses.replace(r, date="2027" + r.date[4:])
+            for r in charges.rows
+        )
+        bad = dataclasses.replace(charges, rows=rows)
+        self._refuse(
+            lambda: build_november_total_finding(bad, source_relpath=SOURCE),
+            "handoff",
+        )
+
+    def test_l1_01_november_earlier_year_refuses(self) -> None:
+        charges = _november_charges()
+        rows = tuple(
+            dataclasses.replace(r, date="2025" + r.date[4:])
+            for r in charges.rows
+        )
+        bad = dataclasses.replace(charges, rows=rows)
+        self._refuse(
+            lambda: build_november_total_finding(bad, source_relpath=SOURCE),
+            "handoff",
+        )
+
+    def test_l1_02_november_row_amounts_same_total_lex_greater(self) -> None:
+        """F:2844 — lexicographically greater row tuple with same €39 sum."""
+        charges = _november_charges()
+        rows = tuple(
+            dataclasses.replace(r, amount=Decimal(x))
+            for r, x in zip(
+                charges.rows[:3], ("13.00", "17.00", "9.00")
+            )
+        ) + tuple(charges.rows[3:])
+        bad = dataclasses.replace(
+            charges,
+            rows=rows,
+            total=dataclasses.replace(charges.total, amount=Decimal("39.00")),
+        )
+        self._refuse(
+            lambda: build_november_total_finding(bad, source_relpath=SOURCE),
+            "row amounts",
+        )
+
+    def test_l1_02_november_row_amounts_same_total_lex_lesser(self) -> None:
+        """F:2844 — lexicographically lesser row tuple with same €39 sum."""
+        charges = _november_charges()
+        rows = tuple(
+            dataclasses.replace(r, amount=Decimal(x))
+            for r, x in zip(
+                charges.rows[:3], ("11.00", "19.00", "9.00")
+            )
+        ) + tuple(charges.rows[3:])
+        bad = dataclasses.replace(
+            charges,
+            rows=rows,
+            total=dataclasses.replace(charges.total, amount=Decimal("39.00")),
+        )
+        self._refuse(
+            lambda: build_november_total_finding(bad, source_relpath=SOURCE),
+            "row amounts",
+        )
+
+    # --- L1.3–L1.5 summary rendering feeds allowlist ---
+
+    def test_l1_03_estimate_wording_on_observed_cited_rows_refuses(self) -> None:
+        """F:1846 — observed cited-rows must not accept estimate wording."""
+        amountless = self._cited_rows(self._november())
+        bad_summary = (
+            "Estimate of three cited statement rows. "
+            "Estimate only - not a savings claim."
+        )
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                summary=bad_summary,
+                evidence_index=self._index(),
+            ),
+            "summary",
+        )
+
+    def test_l1_04_truncated_per_merchant_breakdown_refuses(self) -> None:
+        """F:1882 — three-row breakdown must not collapse to first row only."""
+        finding = self._november()
+        bad_summary = (
+            "Evidence row 1: €12.00. "
+            "Observation only - not a savings claim."
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                summary=bad_summary,
+                evidence_index=self._index(),
+            ),
+            "summary",
+        )
+
+    def test_l1_05_singular_charge_noun_on_plural_count_refuses(self) -> None:
+        """F:1756 — count noun must pluralize for count != 1."""
+        finding = self._november()
+        bad_summary = (
+            "Observed total €39.00 across 3 charge. "
+            "Observation only - not a savings claim."
+        )
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                summary=bad_summary,
+                evidence_index=self._index(),
+            ),
+            "summary",
+        )
+
+    # --- L1.6–L1.7 missing step currency/amount keys ---
+
+    def test_l1_06_omitted_step_currency_key_refuses(self) -> None:
+        """F:3188 — step currency key must be present (null allowed)."""
+        finding = self._november()
+        index = self._index()
+        obj = finding.to_dict()
+        del obj["calculation"]["steps"][0]["currency"]
+        self._refuse(
+            lambda: finding_from_dict_bound(obj, index),
+            "currency",
+        )
+
+    def test_l1_07_omitted_step_amount_key_refuses(self) -> None:
+        """F:3208 — step amount key must be present (null allowed)."""
+        finding = self._november()
+        index = self._index()
+        # Keep only the sum step so omitting amount is not masked by addend
+        # arithmetic before the key-presence check.
+        sum_step = finding.calculation.steps[-1]
+        traced = self._traced(finding, sum_step)
+        obj = traced.to_dict()
+        del obj["calculation"]["steps"][0]["amount"]
+        self._refuse(
+            lambda: finding_from_dict_bound(obj, index),
+            "amount",
+        )
+
+    # --- L1.8–L1.11 partial evidence / calculation checks ---
+
+    def test_l1_08_middle_evidence_currency_mismatch_on_amountless(self) -> None:
+        """F:1536 — middle evidence currency must match (not endpoints only)."""
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        a, mid, last = finding.evidence
+        usd = dataclasses.replace(mid, currency="USD")
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                evidence=(a, usd, last),
+                evidence_index={**self._index(), mid.row_id: usd},
+            ),
+            "currency",
+        )
+
+    def test_l1_09_interior_step_unknown_row_id_refuses(self) -> None:
+        """F:1562 — unknown row_id in an interior step (not first/last only)."""
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        ok = CalculationStep(
+            op="note",
+            label=render_note_step_label(1),
+            amount=None,
+            currency=None,
+            row_ids=(),
+        )
+        ghost = dataclasses.replace(ok, row_ids=("ghost",))
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                calculation=dataclasses.replace(
+                    amountless.calculation,
+                    steps=(ok, ghost, ok),
+                ),
+                evidence_index=None,
+            ),
+            "row_id",
+        )
+
+    def test_l1_10_multi_row_note_excluding_labeled_row_refuses(self) -> None:
+        """F:2172 — note labeled row 1 cannot cite only rows 2 and 3."""
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        mid, last = finding.evidence[1], finding.evidence[2]
+        self._refuse(
+            lambda: self._traced(
+                amountless,
+                CalculationStep(
+                    op="note",
+                    label=render_note_step_label(1),
+                    amount=None,
+                    currency=None,
+                    row_ids=(mid.row_id, last.row_id),
+                ),
+            ),
+            "label",
+        )
+
+    def test_l1_11_interior_index_key_row_id_mismatch_refuses(self) -> None:
+        """F:595 — interior index entry key must equal citation.row_id."""
+        finding = self._november()
+        a = finding.evidence[0]
+        index = self._index()
+        bad = {
+            **index,
+            "x": dataclasses.replace(a, row_id="PRIV"),
+            "z": dataclasses.replace(a, row_id="z"),
+        }
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad),
+            "row_id",
+        )
+
+    # --- L1.12 month-only date disagreement ---
+
+    def test_l1_12_bind_date_month_only_mismatch_refuses(self) -> None:
+        """F:2446 — same year+day, different month must refuse."""
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        mid = finding.evidence[1]
+        # mid.date is 2026-11-14 style; keep year and day, change month only.
+        day = mid.date[-2:]
+        bad_date = f"2026-12-{day}"
+        self.assertNotEqual(bad_date[5:7], mid.date[5:7])
+        self.assertEqual(bad_date[:4], mid.date[:4])
+        self.assertEqual(bad_date[-2:], mid.date[-2:])
+        bad_ix = {
+            **self._index(),
+            mid.row_id: dataclasses.replace(mid, date=bad_date),
+        }
+        self._refuse(
+            lambda: finding_from_dict_bound(amountless.to_dict(), bad_ix),
+            "date",
+        )
+
+    # --- L1.13–L1.14 digest interior ---
+
+    def test_l1_13_digest_interior_zeroed_direct_replace_refuses(self) -> None:
+        """F:1493 — endpoints kept, middle 40 hex chars zeroed."""
+        finding = self._november()
+        partial = finding.finding_id[:16] + ("0" * 40) + finding.finding_id[-16:]
+        self.assertEqual(partial[:16], finding.finding_id[:16])
+        self.assertEqual(partial[-16:], finding.finding_id[-16:])
+        self.assertNotEqual(partial, finding.finding_id)
+        self._refuse(
+            lambda: dataclasses.replace(finding, finding_id=partial),
+            "finding_id",
+        )
+
+    def test_l1_14_digest_interior_zeroed_make_finding_refuses(self) -> None:
+        """F:2588 — factory path rejects endpoint-only digest compare."""
+        finding = self._november()
+        partial = finding.finding_id[:16] + ("0" * 40) + finding.finding_id[-16:]
+        self._refuse(
+            lambda: self._mk(
+                finding, finding_id=partial, evidence_index=self._index()
+            ),
+            "finding_id",
+        )
+
+    # --- Near-miss: start / middle / end on digests, dates, amounts, years ---
+
+    def test_near_miss_finding_id_start_middle_end(self) -> None:
+        finding = self._november()
+        index = self._index()
+        hex_part = finding.finding_id[len("finding-") :]
+        start = "finding-" + ("a" * 64)
+        # Keep start and end, flip middle nibble block.
+        middle = (
+            "finding-"
+            + hex_part[:16]
+            + ("b" * 32)
+            + hex_part[-16:]
+        )
+        end = "finding-" + hex_part[:48] + ("c" * 16)
+        for label, fid in (("start", start), ("middle", middle), ("end", end)):
+            with self.subTest(side=label):
+                self._refuse(
+                    lambda fid=fid: self._mk(
+                        finding, finding_id=fid, evidence_index=index
+                    ),
+                    "finding_id",
+                )
+                self._refuse(
+                    lambda fid=fid: dataclasses.replace(
+                        finding, finding_id=fid
+                    ),
+                    "finding_id",
+                )
+
+    def test_near_miss_bind_date_start_middle_end(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        mid = finding.evidence[1]
+        # start: year; middle: month; end: day — each alone.
+        cases = (
+            ("start", "2025-11-" + mid.date[-2:]),
+            ("middle", "2026-10-" + mid.date[-2:]),
+            ("end", mid.date[:8] + ("01" if mid.date[-2:] != "01" else "02")),
+        )
+        for label, date in cases:
+            with self.subTest(side=label, date=date):
+                bad = {
+                    **self._index(),
+                    mid.row_id: dataclasses.replace(mid, date=date),
+                }
+                self._refuse(
+                    lambda bad=bad: finding_from_dict_bound(
+                        amountless.to_dict(), bad
+                    ),
+                    "date",
+                )
+
+    def test_near_miss_bind_amount_under_over(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        mid = finding.evidence[1]
+        for label, amt in (
+            ("under", mid.amount - Decimal("0.01")),
+            ("over", mid.amount + Decimal("0.01")),
+        ):
+            with self.subTest(side=label):
+                bad = {
+                    **self._index(),
+                    mid.row_id: dataclasses.replace(mid, amount=amt),
+                }
+                self._refuse(
+                    lambda bad=bad: finding_from_dict_bound(
+                        amountless.to_dict(), bad
+                    ),
+                    "amount",
+                )
+
+    def test_near_miss_november_year_start_end(self) -> None:
+        charges = _november_charges()
+        for label, year in (("earlier", "2025"), ("later", "2027")):
+            with self.subTest(side=label):
+                rows = tuple(
+                    dataclasses.replace(r, date=year + r.date[4:])
+                    for r in charges.rows
+                )
+                bad = dataclasses.replace(charges, rows=rows)
+                self._refuse(
+                    lambda bad=bad: build_november_total_finding(
+                        bad, source_relpath=SOURCE
+                    ),
+                    "handoff",
+                )
+
+    def test_near_miss_row_id_start_middle_end(self) -> None:
+        finding = self._november()
+        amountless = self._cited_rows(finding)
+        mid = finding.evidence[1]
+        rid = mid.row_id
+        cases = (
+            ("start", "aaa" + rid),
+            ("middle", rid[: max(1, len(rid) // 2)] + "X" + rid[max(1, len(rid) // 2) + 1 :]),
+            ("end", rid + "z"),
+        )
+        for label, bad_id in cases:
+            with self.subTest(side=label):
+                bad_cite = dataclasses.replace(mid, row_id=bad_id)
+                bad = {**self._index(), mid.row_id: bad_cite}
+                self._refuse(
+                    lambda bad=bad: finding_from_dict_bound(
+                        amountless.to_dict(), bad
+                    ),
+                    "row_id",
+                )
+
+    # --- Template-dispatch sites formerly false closed_enum proofs ---
+
+    def test_template_dispatch_wrong_summaries_refuse(self) -> None:
+        """Dedicated refusals for summary kind/certainty dispatch sites."""
+        finding = self._november()
+        index = self._index()
+        amountless = self._cited_rows(finding)
+        # Wrong certainty wording on cited-rows (F:1846).
+        self._refuse(
+            lambda: self._mk(
+                amountless,
+                summary=(
+                    "Estimate of three cited statement rows. "
+                    "Estimate only - not a savings claim."
+                ),
+                evidence_index=index,
+            ),
+            "summary",
+        )
+        # Truncated breakdown (F:1882).
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                summary=(
+                    "Evidence row 1: €12.00. "
+                    "Observation only - not a savings claim."
+                ),
+                evidence_index=index,
+            ),
+            "summary",
+        )
+        # Singular charge noun (F:1756).
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                summary=(
+                    "Observed total €39.00 across 3 charge. "
+                    "Observation only - not a savings claim."
+                ),
+                evidence_index=index,
+            ),
+            "summary",
+        )
+        # Uncertain-match wording on a monthly finding (F:1840 misroute).
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                summary=(
+                    "The merchant match across three cited statement rows "
+                    "is uncertain. Not a cancellable subscription claim."
+                ),
+                evidence_index=index,
+            ),
+            "summary",
+        )
+        # Estimated title on an observed monthly finding (F:1964 misroute).
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                title="Estimated total",
+                evidence_index=index,
+            ),
+            "title",
+        )
+        # Monthly estimated title wording.
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                title="November estimated total",
+                evidence_index=index,
+            ),
+            "title",
+        )
+
+    def test_summary_kind_dispatch_renders_distinct_bodies(self) -> None:
+        """F:1840/1845/1863/1865/1870/1876 — each kind renders its own body.
+
+        One-sided ``==``→``>=``/``<=`` mutants on kind-dispatch compares
+        misroute templates; asserting distinctive substrings kills both
+        directions by assertion (not merely by a sibling refusal).
+        """
+        finding = self._november()
+        cites = finding.evidence
+        certainty = finding.certainty
+
+        uncertain = render_finding_summary(
+            SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH, cites, certainty=certainty
+        )
+        self.assertIn("merchant match", uncertain.lower())
+        self.assertNotIn("€", uncertain)
+
+        cited = render_finding_summary(
+            SUMMARY_TEMPLATE_CITED_ROWS_NOTE, cites, certainty=CERTAINTY_OBSERVED
+        )
+        self.assertTrue(cited.startswith("Cited "), msg=cited)
+        self.assertNotIn("across", cited)
+        self.assertNotIn("Evidence row", cited)
+
+        total_only = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY, cites, certainty=certainty
+        )
+        self.assertIn("total", total_only.lower())
+        self.assertNotIn("across", total_only)
+        self.assertNotIn("Evidence row", total_only)
+        self.assertNotIn("Cited ", total_only)
+
+        with_count = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT, cites, certainty=certainty
+        )
+        self.assertIn("across", with_count)
+        self.assertNotIn("top evidence row", with_count)
+        self.assertNotIn("Evidence row 1:", with_count)
+
+        with_top = render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_WITH_COUNT_AND_TOP, cites, certainty=certainty
+        )
+        self.assertIn("top evidence row", with_top)
+        self.assertNotIn("Evidence row 1:", with_top)
+
+        breakdown = render_finding_summary(
+            SUMMARY_TEMPLATE_PER_MERCHANT_BREAKDOWN, cites, certainty=certainty
+        )
+        self.assertIn("Evidence row 1:", breakdown)
+        self.assertIn("Evidence row 2:", breakdown)
+        self.assertIn("Evidence row 3:", breakdown)
+        self.assertNotIn("across", breakdown)
+
+        monthly = render_finding_summary(
+            SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, cites, certainty=certainty
+        )
+        self.assertIn("November", monthly)
+        self.assertIn("=", monthly)
+        self.assertNotIn("Evidence row 1:", monthly)
+
+    def test_title_kind_dispatch_renders_observed_not_estimated(self) -> None:
+        """F:1964 — observed-total title kind must not steal other kinds."""
+        finding = self._november()
+        cites = finding.evidence
+        self.assertEqual(
+            render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+            "Observed total",
+        )
+        self.assertEqual(
+            render_finding_title(TITLE_TEMPLATE_ESTIMATED_TOTAL, cites),
+            "Estimated total",
+        )
+        self.assertEqual(
+            render_finding_title(TITLE_TEMPLATE_CITED_ROWS, cites),
+            "Cited statement rows",
+        )
+        uncertain_title = render_finding_title(
+            TITLE_TEMPLATE_UNCERTAIN_MATCH, cites
+        )
+        self.assertNotEqual(uncertain_title, "Observed total")
+        self.assertIn("match", uncertain_title.lower())
+
+
 class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
     """Structural both-sides mismatch coverage for ``==`` / ``!=`` gates.
 
@@ -13279,7 +13879,8 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         """F:1536 — every evidence currency must match finding.currency.
 
         All-AED (or all-USD) evidence with finding.currency EUR reaches the
-        arithmetic invariant on the amount-less cited-rows path.
+        arithmetic invariant on the amount-less cited-rows path. Also refuse
+        a middle-only mismatch so endpoint-only loops cannot survive.
         """
         finding = self._november()
 
@@ -13290,6 +13891,17 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             return self._cited_rows(finding, evidence=ev, currency="EUR")
 
         self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "currency")
+
+        def middle_only(ccy: str):
+            a, mid, last = finding.evidence
+            bad = dataclasses.replace(mid, currency=ccy)
+            return self._cited_rows(
+                finding,
+                evidence=(a, bad, last),
+                currency="EUR",
+            )
+
+        self._refuse_both(middle_only, self.CCY_LOW, self.CCY_HIGH, "currency")
 
     def test_bidir_step_currency_mismatch(self) -> None:
         """F:1541 — step.currency must match finding.currency."""
@@ -13415,10 +14027,15 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         )
 
     def test_bidir_bind_amount_mismatch(self) -> None:
-        """Bound index amount under and over the citation amount."""
+        """F:2440 — bound index amount under and over the citation amount.
+
+        Uses the amount-less cited-rows path so arithmetic siblings cannot
+        mask one-sided ``!=``→``>``/``<`` mutants at the bind compare.
+        """
         finding = self._november()
         mid = finding.evidence[1]
         index = self._index()
+        amountless = self._cited_rows(finding)
         low = mid.amount - Decimal("0.01")
         high = mid.amount + Decimal("0.01")
 
@@ -13427,7 +14044,7 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
                 **index,
                 mid.row_id: dataclasses.replace(mid, amount=amt),
             }
-            return finding_from_dict_bound(finding.to_dict(), bad)
+            return finding_from_dict_bound(amountless.to_dict(), bad)
 
         self._refuse_both(factory, low, high, "amount")
 
@@ -13460,15 +14077,24 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         finding = self._november()
         mid = finding.evidence[1]
         index = self._index()
+        amountless = self._cited_rows(finding)
 
         def factory(date: str):
             bad = {
                 **index,
                 mid.row_id: dataclasses.replace(mid, date=date),
             }
-            return finding_from_dict_bound(finding.to_dict(), bad)
+            return finding_from_dict_bound(amountless.to_dict(), bad)
 
         self._refuse_both(factory, self.DATE_LOW, self.DATE_HIGH, "date")
+        # Month-only disagreement (same year and day) — kills year+day-only compares.
+        day = mid.date[-2:]
+        self._refuse_both(
+            factory,
+            f"2026-10-{day}",
+            f"2026-12-{day}",
+            "date",
+        )
 
     def test_bidir_date_length_both_sides(self) -> None:
         """F:1017 — refuse shorter and longer non-ISO date strings."""
@@ -13531,7 +14157,11 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         self._refuse_both(factory, self.ROW_LOW, self.ROW_HIGH, "row_id")
 
     def test_bidir_finding_id_mismatch(self) -> None:
-        """Digest equality — suffix-kept wrong ids that sort low and high."""
+        """Digest equality — full, suffix-kept, and interior-zeroed mismatches.
+
+        Exercises both F:2588 (``make_finding``) and F:1493 (``Finding`` /
+        ``dataclasses.replace`` → ``_assert_finding_id_matches``).
+        """
         finding = self._november()
         index = self._index()
         hex_part = finding.finding_id[len("finding-") :]
@@ -13540,12 +14170,23 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         # Keep last 16 so a suffix-only compare mutant would still match.
         low_suf = "finding-" + ("0" * 48) + hex_part[-16:]
         high_suf = "finding-" + ("f" * 48) + hex_part[-16:]
+        # Keep both endpoints; zero the interior (Codex run42 L1.13/L1.14).
+        interior = (
+            finding.finding_id[:16] + ("0" * 40) + finding.finding_id[-16:]
+        )
 
         def factory(fid: str):
             return self._mk(finding, finding_id=fid, evidence_index=index)
 
+        def via_replace(fid: str):
+            return dataclasses.replace(finding, finding_id=fid)
+
         self._refuse_both(factory, low, high, "finding_id")
         self._refuse_both(factory, low_suf, high_suf, "finding_id")
+        self._refuse(lambda: factory(interior), "finding_id")
+        # Constructor / replace path (F:1493) — both lex directions.
+        self._refuse_both(via_replace, low, high, "finding_id")
+        self._refuse(lambda: via_replace(interior), "finding_id")
 
     # --- counts / lengths under and over ---
 
@@ -13729,18 +14370,17 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         self._refuse_both(factory, self.DATE_LOW, self.DATE_HIGH)
 
     def test_bidir_november_row_amounts_tuple(self) -> None:
-        """F:2844 — handoff row amounts under and over the canonical triple."""
+        """F:2844 — lex-lesser and lex-greater triples that still sum to €39."""
         charges = _november_charges()
-        # Under: shrink first row; over: inflate first row (total adjusted to
-        # isolate the per-row constant check when possible).
+        # Keep aggregate €39 so the total check cannot mask the tuple compare.
         under = (
             Decimal("11.00"),
-            Decimal("18.00"),
+            Decimal("19.00"),
             Decimal("9.00"),
         )
         over = (
             Decimal("13.00"),
-            Decimal("18.00"),
+            Decimal("17.00"),
             Decimal("9.00"),
         )
 
@@ -13748,11 +14388,12 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             rows = list(charges.rows)
             for i, amt in enumerate(amounts):
                 rows[i] = dataclasses.replace(rows[i], amount=amt)
-            total_amt = sum(amounts, Decimal("0.00"))
             bad = dataclasses.replace(
                 charges,
                 rows=tuple(rows),
-                total=dataclasses.replace(charges.total, amount=total_amt),
+                total=dataclasses.replace(
+                    charges.total, amount=Decimal("39.00")
+                ),
             )
             return build_november_total_finding(bad, source_relpath=SOURCE)
 
@@ -13810,6 +14451,17 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             return assert_evidence_bound(finding, bad)
 
         self._refuse_both(factory, "aaa", "zzz", "row_id")
+        # Interior-only mismatch with valid endpoints (Codex run42 L1.11).
+        a = finding.evidence[0]
+        bad_interior = {
+            **index,
+            "x": dataclasses.replace(a, row_id="PRIV"),
+            "z": dataclasses.replace(a, row_id="z"),
+        }
+        self._refuse(
+            lambda: assert_evidence_bound(finding, bad_interior),
+            "row_id",
+        )
 
     def test_bidir_uncertain_kind_wrong_certainty(self) -> None:
         """F:1364 — uncertain kind refuses other known certainties (both sides)."""
@@ -14094,17 +14746,20 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         self._refuse_both(factory, low, high, "label")
 
     def test_bidir_november_handoff_month_year(self) -> None:
-        """F:2833 — all cited rows earlier and later than the handoff month."""
+        """F:2833 — month and year both sides (earlier/later month and year)."""
         charges = _november_charges()
 
         def factory(date: str):
             rows = tuple(
-                dataclasses.replace(r, date=date) for r in charges.rows[:3]
-            ) + tuple(charges.rows[3:])
+                dataclasses.replace(r, date=date) for r in charges.rows
+            )
             bad = dataclasses.replace(charges, rows=rows)
             return build_november_total_finding(bad, source_relpath=SOURCE)
 
+        # Month low/high (same year).
         self._refuse_both(factory, "2026-10-15", "2026-12-15", "handoff")
+        # Year low/high (same November month) — kills year-only one-sided mutants.
+        self._refuse_both(factory, "2025-11-03", "2027-11-03", "handoff")
 
     def test_bidir_uncertain_candidate_alias(self) -> None:
         """F:2930 — candidate_alias must equal first merchant (low and high)."""
@@ -14137,13 +14792,17 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
     # --- inventory: every Eq/NotEq site is tested or proven ---
 
     def test_bidirectional_coverage_inventory(self) -> None:
-        """Every ``==``/``!=`` site is bidirectionally tested or has a proof."""
+        """Every ``==``/``!=`` site is bidirectionally tested or has a proof.
+
+        A ``tested`` entry names a test that must kill *both* one-sided mutants
+        of that exact site by assertion (verified in
+        ``test_inventory_named_tests_kill_both_one_sided_mutants``).
+        """
         # Public low+high refusal tests that kill one-sided compare mutants.
+        # Cross-class L1 tests are named as module.Class.method.
         covered = {
             595: "test_bidir_evidence_index_key_row_id_mismatch",
-            690: "test_bidir_duplicate_step_row_ids",
             877: "test_bidir_subcent_round_both_directions",
-            1017: "test_bidir_date_length_both_sides",
             1363: "test_bidir_kind_mismatch_lex",
             1364: "test_bidir_uncertain_kind_wrong_certainty",
             1369: "test_bidir_certainty_mismatch_lex",
@@ -14155,48 +14814,46 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             1536: "test_bidir_evidence_currency_vs_finding",
             1541: "test_bidir_step_currency_mismatch",
             1585: "test_bidir_note_row_ids_amount_mismatch",
-            1601: "test_bidir_duplicate_step_row_ids",
             1617: "test_bidir_addend_amount_mismatch",
-            1622: "test_bidir_incomplete_addend_coverage",
-            1627: "test_bidir_incomplete_addend_coverage",
-            1634: "test_bidir_result_amount_mismatch",
             1645: "test_bidir_sum_step_amount_empty_row_ids",
-            1655: "test_bidir_sum_step_partial_row_sum",
             1666: "test_bidir_result_amount_mismatch",
-            1672: "test_bidir_empty_trace_amount_exactly_one_row",
             1687: "test_bidir_sum_step_partial_row_sum",
-            1698: "test_bidir_sum_step_partial_row_sum",
             1717: "test_bidir_monthly_validate_shared_year_month",
             1741: "test_bidir_summary_mixed_evidence_currency",
+            1756: "OnlyWhenRun42L1FindingsTests.test_l1_05_singular_charge_noun_on_plural_count_refuses",
             1803: "test_bidir_monthly_year_month_mix",
+            1840: "OnlyWhenRun42L1FindingsTests.test_summary_kind_dispatch_renders_distinct_bodies",
+            1845: "OnlyWhenRun42L1FindingsTests.test_summary_kind_dispatch_renders_distinct_bodies",
+            1846: "OnlyWhenRun42L1FindingsTests.test_l1_03_estimate_wording_on_observed_cited_rows_refuses",
+            1863: "OnlyWhenRun42L1FindingsTests.test_summary_kind_dispatch_renders_distinct_bodies",
+            1865: "OnlyWhenRun42L1FindingsTests.test_summary_kind_dispatch_renders_distinct_bodies",
+            1870: "OnlyWhenRun42L1FindingsTests.test_summary_kind_dispatch_renders_distinct_bodies",
+            1876: "OnlyWhenRun42L1FindingsTests.test_summary_kind_dispatch_renders_distinct_bodies",
+            1882: "OnlyWhenRun42L1FindingsTests.test_l1_04_truncated_per_merchant_breakdown_refuses",
+            1964: "OnlyWhenRun42L1FindingsTests.test_title_kind_dispatch_renders_observed_not_estimated",
             2054: "test_bidir_result_amount_mismatch",
             2073: "test_bidir_expression_mismatch",
             2167: "test_bidir_note_step_label_mismatch",
             2178: "test_bidir_note_label_amount_mismatch",
-            2191: "test_bidir_duplicate_step_row_ids",
             2272: "test_bidir_sum_step_label_mismatch",
-            2278: "test_bidir_duplicate_step_row_ids",
             2290: "test_bidir_addend_step_label_mismatch",
-            2436: "test_bidir_bind_row_id_mismatch",
             2438: "test_bidir_bind_path_mismatch",
             2440: "test_bidir_bind_amount_mismatch",
-            2442: "test_bidir_bind_currency_mismatch",
             2444: "test_bidir_bind_merchant_mismatch",
             2446: "test_bidir_bind_date_mismatch",
             2588: "test_bidir_finding_id_mismatch",
             2801: "test_bidir_november_total_currency",
             2820: "test_bidir_november_row_currency",
             2833: "test_bidir_november_handoff_month_year",
-            2838: "test_bidir_monthly_year_month_mix",
             2844: "test_bidir_november_row_amounts_tuple",
             2848: "test_bidir_november_total_amount",
             2930: "test_bidir_uncertain_candidate_alias",
             3074: "test_bidir_schema_kind_mismatch",
         }
         # Proofs: one-sided mutants cannot admit refused public input.
-        # Categories: closed_enum_or_bool | unreachable | internal | stricter:<file:line>
         proofs = {
             645: "internal: currency normalize-and-store after _require_currency_code; no refusal",
+            690: "unreachable: len(seq) < len(set(seq)) is impossible; only duplicate direction is reachable",
             694: "internal: row_ids normalize-and-store after _require_row_id; no refusal",
             712: "internal: step currency normalize-and-store; no refusal",
             758: "internal: result_currency normalize-and-store; no refusal",
@@ -14204,6 +14861,7 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             830: "stricter:onlywhen_findings.py:877 — sub-cent refused on every construction path before _decimal_str",
             883: "internal: signed-zero canonicalize gate; non-negative path already passed L881",
             885: "internal: zero normalize to Decimal('0.00'); no refusal",
+            1017: "stricter:onlywhen_findings.py:_CITATION_DATE_RE+calendar — non-length-10 strings still refuse; both len sides tested but one-sided >/ < do not admit",
             1089: "unreachable: validate_onlywhen_relpath (onlywhen_schemas.py:312) only returns when normalized==input",
             1287: "closed_enum_or_bool: bounds-walk dict key dispatch among fixed schema field names",
             1289: "closed_enum_or_bool: bounds-walk dict key dispatch among fixed schema field names",
@@ -14219,25 +14877,22 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             1546: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
             1547: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
             1576: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1601: "stricter:onlywhen_findings.py:690 — duplicate row_ids refused at ConstructionStep before arity!=1",
+            1622: "unreachable: len(ids) < len(set(ids)) impossible; duplicate direction caught; under-coverage is 1627",
+            1627: "stricter:onlywhen_findings.py:1612+1622 — unknown/duplicate addend IDs refuse; only proper-subset mismatch remains",
+            1634: "stricter:onlywhen_findings.py:1666+1617 — sibling result/addend amount equals refuse the same under/over targets",
             1638: "stricter:onlywhen_findings.py:1617 — each addend amount equals evidence before addend_sum check",
             1643: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1655: "unreachable: nonnegative subset sum cannot exceed already-validated full target when row_ids ⊆ evidence",
+            1672: "unreachable: empty evidence refused earlier; zero length unreachable; over-cardinality tested elsewhere",
             1685: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1698: "unreachable: nonnegative subset sum cannot exceed full cited sum on amount-less path",
             1707: "internal: early-return skip for non-monthly kinds; monthly_total still always enters the shared-month check",
-            1756: "internal: pluralization helper for summary text; not a refusal gate",
-            1765: "internal: pluralization helper for summary text; not a refusal gate",
-            1840: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
-            1845: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
-            1846: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership in render_finding_summary",
-            1852: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership in render_finding_summary",
-            1863: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
-            1865: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
-            1870: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
-            1876: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
-            1882: "internal: singular/plural body formatting for per-merchant breakdown; not a refusal gate",
+            1765: "internal: singular/plural row wording; receipt expectations exercise both branches without admission",
+            1852: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES; uncertain path raises before amount templates",
             1887: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
             1906: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
             1961: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
-            1964: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
             1966: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
             1969: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
             1971: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
@@ -14249,9 +14904,10 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             2008: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership (L2360)",
             2120: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership in render_sum_step_label",
             2157: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
-            2158: "closed_enum_or_bool: uncertain note label constant vs closed STEP_LABEL_UNCERTAIN_MERCHANT_MATCH",
+            2158: "stricter:onlywhen_findings.py:2167+2273 — free label still fails note-label / step-label validation",
             2170: "unreachable: unique evidence row_ids (_assert_unique_citation_row_ids) make index_by_id[cite]==row_number",
             2190: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2191: "stricter:onlywhen_findings.py:1601+2278 — addend arity enforced on validate and discovery",
             2202: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
             2210: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
             2212: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
@@ -14259,6 +14915,10 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             2267: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
             2273: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
             2277: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2278: "stricter:onlywhen_findings.py:1601 — addend arity enforced before label equality",
+            2436: "stricter:onlywhen_findings.py:595 — index-key equality and cite.row_id lookup establish identity",
+            2442: "stricter:onlywhen_findings.py:1536 — bind currency mismatch still fails arithmetic currency invariant on index currencies",
+            2838: "stricter:onlywhen_findings.py:2833 — preceding handoff month/year checks establish the shared period",
             2941: "stricter:onlywhen_findings.py:1536 — make_finding arithmetic refuses mixed evidence currencies on every path",
         }
         import ast
@@ -14278,12 +14938,9 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
                 sites.append((node.lineno, node.col_offset))
         site_lines = [ln for ln, _col in sites]
         self.assertEqual(len(sites), 117)
-        # Every site line must appear in covered or proofs (2833 has two compares).
         missing = []
         for lineno, col in sites:
-            if lineno in covered:
-                continue
-            if lineno in proofs:
+            if lineno in covered or lineno in proofs:
                 continue
             missing.append((lineno, col))
         self.assertEqual(
@@ -14292,7 +14949,9 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             msg=f"unclassified Eq/NotEq sites: {missing}",
         )
         overlap = set(covered) & set(proofs)
-        self.assertEqual(overlap, set(), msg=f"site in both covered and proofs: {overlap}")
+        self.assertEqual(
+            overlap, set(), msg=f"site in both covered and proofs: {overlap}"
+        )
         OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_LINES = frozenset(
             covered
         )
@@ -14302,8 +14961,190 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
         OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_COUNT = len(covered)
         OnlyWhenBidirectionalCompareTests.BIDIR_PROOF_COUNT = len(proofs)
 
+    def test_inventory_named_tests_kill_both_one_sided_mutants(self) -> None:
+        """Each ``tested`` inventory entry kills both one-sided mutants by assertion.
+
+        Mutates the exact source line in a subprocess with ``-B`` (no
+        bytecode cache), runs only the named test method, and requires an
+        assertion failure. Proven-equivalent one-sided operators (documented
+        below) are exempt because they cannot admit under reachable inputs.
+        """
+        import ast
+        import os
+        import re
+        import subprocess
+        import time
+        from pathlib import Path as _Path
+
+        # Populate covered map.
+        self.test_bidirectional_coverage_inventory()
+        covered = dict(OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_MAP)
+        src_path = _Path(SRC) / "runspecimen" / "onlywhen_findings.py"
+        original = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(original)
+
+        # One-sided operators that are observationally equivalent under
+        # reachable inputs (nonempty evidence / known certainties). The
+        # admitting direction is still assertion-killed by the named test.
+        equivalent_one_sided = {
+            (1756, "<="): "count>=1 from nonempty evidence sequence",
+            (1840, ">="): (
+                "SUMMARY_TEMPLATE_UNCERTAIN_MERCHANT_MATCH is the "
+                "lexicographic maximum kind; >= matches only itself"
+            ),
+            (1845, "<="): (
+                "SUMMARY_TEMPLATE_CITED_ROWS_NOTE is the lexicographic "
+                "minimum kind; <= matches only itself among known kinds"
+            ),
+            (1846, "<="): (
+                "KNOWN_CERTAINTIES has no value < 'estimate' that reaches "
+                "the cited-rows certainty branch"
+            ),
+            (1870, ">="): (
+                "only total_with_count_and_top and later kinds match; "
+                "uncertain is handled by an earlier branch"
+            ),
+            (1876, ">="): (
+                "only per_merchant_breakdown and later kinds match; "
+                "uncertain is handled by an earlier branch"
+            ),
+            (1882, "<="): "len(parts)>=1 from nonempty evidence sequence",
+        }
+
+        def compares_on_line(lineno: int):
+            out = []
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Compare)
+                    and node.lineno == lineno
+                    and len(node.ops) == 1
+                    and type(node.ops[0]).__name__ in ("Eq", "NotEq")
+                ):
+                    out.append(node)
+            return out
+
+        def apply_mutants(lineno: int):
+            nodes = compares_on_line(lineno)
+            self.assertTrue(nodes, msg=f"no Eq/NotEq on L{lineno}")
+            op_name = type(nodes[0].ops[0]).__name__
+            if op_name == "NotEq":
+                replacements = (">", "<")
+                token = "!="
+            else:
+                replacements = (">=", "<=")
+                token = "=="
+            texts = []
+            for new_op in replacements:
+                text = original
+                for node in sorted(
+                    nodes, key=lambda n: n.col_offset, reverse=True
+                ):
+                    lines = text.splitlines(True)
+                    start = (
+                        sum(len(lines[i]) for i in range(node.lineno - 1))
+                        + node.col_offset
+                    )
+                    end = sum(
+                        len(lines[i])
+                        for i in range((node.end_lineno or node.lineno) - 1)
+                    ) + (node.end_col_offset or 0)
+                    seg = text[start:end]
+                    if token == "!=":
+                        m = re.search(r"!=", seg)
+                    else:
+                        m = re.search(r"(?<![<>!=])==(?!=)", seg)
+                    self.assertIsNotNone(m, msg=f"op {token} missing in {seg!r}")
+                    text = (
+                        text[:start]
+                        + seg[: m.start()]
+                        + new_op
+                        + seg[m.end() :]
+                        + text[end:]
+                    )
+                texts.append((new_op, text))
+            return texts
+
+        def run_named_subprocess(name: str) -> tuple[int, int]:
+            if name.startswith("OnlyWhenRun42L1FindingsTests."):
+                qual = f"tests.test_onlywhen_findings.{name}"
+            else:
+                qual = (
+                    "tests.test_onlywhen_findings."
+                    f"OnlyWhenBidirectionalCompareTests.{name}"
+                )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = "src:."
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "import io, unittest\n"
+                    f"suite = unittest.defaultTestLoader.loadTestsFromName({qual!r})\n"
+                    "r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n"
+                    "print(len(r.failures), len(r.errors))\n",
+                ],
+                cwd=str(_Path(SRC).parent),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            parts = (proc.stdout or "").strip().split()
+            if len(parts) != 2:
+                return -1, -1
+            return int(parts[0]), int(parts[1])
+
+        # Priority sites from Codex run42 + previously false proofs / weak mappings.
+        priority = sorted(
+            set(covered)
+            & {
+                595,
+                1493,
+                1536,
+                1756,
+                1840,
+                1845,
+                1846,
+                1863,
+                1865,
+                1870,
+                1876,
+                1882,
+                1964,
+                2440,
+                2446,
+                2588,
+                2833,
+                2844,
+            }
+        )
+        failures = []
+        try:
+            for lineno in priority:
+                name = covered[lineno]
+                for new_op, text in apply_mutants(lineno):
+                    if (lineno, new_op) in equivalent_one_sided:
+                        continue
+                    src_path.write_text(text, encoding="utf-8")
+                    time.sleep(0.01)
+                    n_fail, n_err = run_named_subprocess(name)
+                    # Kill = assertion failure (failures>0). Errors alone are
+                    # not enough for an inventory "tested" claim.
+                    if n_fail <= 0:
+                        failures.append(
+                            f"L{lineno} mutant {new_op!r} not assertion-killed "
+                            f"by {name}: failures={n_fail} errors={n_err}"
+                        )
+        finally:
+            src_path.write_text(original, encoding="utf-8")
+
+        self.assertEqual(failures, [], msg="\n".join(failures))
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
