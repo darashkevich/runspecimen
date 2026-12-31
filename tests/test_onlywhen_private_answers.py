@@ -1071,20 +1071,57 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             )
         self.assertIn("items", str(ctx_sub.exception).casefold())
 
-        # Same count, different amounts (swap first amount).
-        mutated_amount = dataclasses.replace(
-            full_items[0], amount=Decimal("99.00")
-        )
-        amount_mismatch = (mutated_amount,) + full_items[1:]
+        # Same length, one to_dict field changed — every disclosable field.
+        # Weakening equality to drop any of these fields must turn this red.
         complete = build_november_total_finding(charges, source_relpath=source)
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_amt:
-            _direct(
-                items=amount_mismatch,
-                source_rows=full_rows,
-                finding=complete,
-                preview_id="pa-items-amount",
-            )
-        self.assertIn("items", str(ctx_amt.exception).casefold())
+        first = full_items[0]
+        self.assertEqual(set(first.to_dict()), set(DISCLOSABLE_ITEM_FIELDS))
+        self.assertEqual(first.disclosure_alias, "Merchant A")
+        self.assertEqual(full_items[2].disclosure_alias, "Merchant C")
+
+        def _force_period_kind(item, period_kind: str):
+            """Bypass closed period_kind enum so equality can see a mismatch."""
+            clone = dataclasses.replace(item)
+            object.__setattr__(clone, "period_kind", period_kind)
+            return clone
+
+        field_mutators = {
+            "disclosure_alias": lambda item: dataclasses.replace(
+                item, disclosure_alias="Merchant C"
+            ),
+            "amount": lambda item: dataclasses.replace(
+                item, amount=Decimal("99.00")
+            ),
+            "currency": lambda item: dataclasses.replace(
+                item, currency="USD"
+            ),
+            "period_kind": lambda item: _force_period_kind(item, "Weekly"),
+        }
+        self.assertEqual(
+            set(field_mutators),
+            set(DISCLOSABLE_ITEM_FIELDS),
+            "every MinimizedDisclosureItem.to_dict field needs a mutator",
+        )
+        for field, mutator in sorted(field_mutators.items()):
+            mismatched = (mutator(first),) + full_items[1:]
+            self.assertEqual(len(mismatched), len(full_items))
+            mutated_dict = mismatched[0].to_dict()
+            original_dict = first.to_dict()
+            self.assertNotEqual(mutated_dict[field], original_dict[field])
+            for other in DISCLOSABLE_ITEM_FIELDS - {field}:
+                self.assertEqual(
+                    mutated_dict[other],
+                    original_dict[other],
+                    f"{field} mutator must not change {other}",
+                )
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_field:
+                _direct(
+                    items=mismatched,
+                    source_rows=full_rows,
+                    finding=complete,
+                    preview_id=f"pa-items-field-{field}",
+                )
+            self.assertIn("items", str(ctx_field.exception).casefold())
 
         # Same rows, different order (alias/order is part of the contract).
         reordered = tuple(reversed(full_items))

@@ -1194,25 +1194,11 @@ def _in_period_source_row_ids(
     return frozenset(kept)
 
 
-def _period_kind_from_items(
-    items: Sequence[MinimizedDisclosureItem], *, label: str
-) -> str:
-    """Single period_kind for item↔source_rows binding; empty → default."""
-    if not items:
-        return DEFAULT_PERIOD_KIND
-    kinds = {item.period_kind for item in items}
-    if len(kinds) != 1:
-        raise OnlyWhenPrivateAnswersError(
-            f"{label}: items period_kind must be uniform; value refused"
-        )
-    return next(iter(kinds))
-
-
 def _expected_items_from_source_rows(
     source_rows: Sequence[ChargeRow],
     period_label: str,
     *,
-    period_kind: str,
+    period_kind: str = DEFAULT_PERIOD_KIND,
 ) -> tuple[MinimizedDisclosureItem, ...]:
     """Shared minimization of in-period rows — the only legal ``items`` world."""
     in_period = _filter_rows_for_period_label(source_rows, period_label)
@@ -1230,13 +1216,15 @@ def _assert_items_match_source_rows(
 
     Attached Finding previews disclose exactly one row world: the in-period
     charge rows in ``source_rows``, run through the same filters and
-    ``minimize_charge_rows`` path as ``build_local_preview``. Superset,
-    subset, reordered, or amount-mismatched ``items`` are refused so a
+    ``minimize_charge_rows`` path as ``build_local_preview``. Expected items
+    always use ``DEFAULT_PERIOD_KIND`` so every ``to_dict`` field
+    (alias / amount / currency / period_kind) is independently checked —
+    ``period_kind`` is not taken from the caller's items. Superset, subset,
+    reordered, or single-field-mismatched ``items`` are refused so a
     truncated ``source_rows`` cannot pair with a full-period disclosure.
     """
-    period_kind = _period_kind_from_items(items, label=label)
     expected = _expected_items_from_source_rows(
-        source_rows, period_label, period_kind=period_kind
+        source_rows, period_label, period_kind=DEFAULT_PERIOD_KIND
     )
     actual_payload = tuple(item.to_dict() for item in items)
     expected_payload = tuple(item.to_dict() for item in expected)
