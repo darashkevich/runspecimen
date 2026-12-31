@@ -22,7 +22,7 @@ ignored for authority — it never upgrades ``deny`` or ``propose_only``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional, Union
 
 from runspecimen.errors import RunSpecimenError
 from runspecimen.onlywhen_schemas import FIRST_PACK_OPERATIONS
@@ -147,7 +147,7 @@ def _require_nonempty_str(value: Any, label: str) -> str:
     return value
 
 
-def parse_policy_resource(raw: PolicyResource | Mapping[str, Any] | str) -> PolicyResource:
+def parse_policy_resource(raw: Union[PolicyResource, Mapping[str, Any], str]) -> PolicyResource:
     """Normalize a resource argument; invalid input fails closed."""
     if isinstance(raw, PolicyResource):
         resource_id = _require_nonempty_str(raw.resource_id, "resource_id")
@@ -181,7 +181,7 @@ def parse_policy_resource(raw: PolicyResource | Mapping[str, Any] | str) -> Poli
     )
 
 
-def _deny_reason_for_named_dangerous(operation: str) -> str | None:
+def _deny_reason_for_named_dangerous(operation: str) -> Optional[str]:
     """Return a deny reason for first-pack payment / shell / network ops."""
     if operation.startswith("payment_"):
         return REASON_DENY_PAYMENT
@@ -238,9 +238,9 @@ def assert_first_pack_covers_schema_operations() -> None:
 
 def evaluate_operation(
     operation: Any,
-    resource: PolicyResource | Mapping[str, Any] | str,
+    resource: Union[PolicyResource, Mapping[str, Any], str],
     *,
-    model_suggestion: str | None = None,
+    model_suggestion: Optional[str] = None,
     schema_version: int = CURRENT_POLICY_SCHEMA_VERSION,
 ) -> PolicyDecisionResult:
     """Map ``operation + resource`` to allow / propose_only / deny.
@@ -263,7 +263,7 @@ def evaluate_operation(
     parsed_resource = parse_policy_resource(resource)
 
     suggestion_ignored = False
-    normalized_suggestion: str | None = None
+    normalized_suggestion: Optional[str] = None
     if model_suggestion is not None:
         suggestion_ignored = True
         if not isinstance(model_suggestion, str) or not model_suggestion:
