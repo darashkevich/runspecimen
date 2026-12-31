@@ -56,8 +56,8 @@ payloads on the preview wire are refused. Attached Findings must already
 satisfy OW-M1-05 template-only claim fields (`render_finding_summary` /
 title / expression / step-label renderers); Private Answers does not invent
 free-text finding prose. The in-memory Finding is validated via
-`serialize_finding` (template bind, allowlist, skeleton, joint / T13
-windows). Display lines are always derived afterward with
+`serialize_finding` (template-only claims, digest ID, arithmetic).
+Display lines are always derived afterward with
 `finding_prose_display_lines` in canonical order:
 
 `finding_id` → `title` → `summary` → `labels` → `expression` → step labels
@@ -67,10 +67,13 @@ surfaces must not echo evidence merchant aliases; merchants stay on evidence
 rows only. Wire `finding_id` values use the OW-M1-05 digest shape only
 (`finding-` + 64 lowercase hex). Attached findings must use an allowed
 `kind` and, when `period_label` is `YYYY-MM`, every evidence citation date
-must fall in that month (typed dates, never finding-id parsing). All preview
-construction / reload paths share `_validate_preview`. Private Answers does
-not deserialize display order from the preview document. Finding × cloud
-destination / cloud disclosure stays refused.
+must fall in that month (typed dates, never finding-id parsing). A
+`monthly_total` finding must cite every in-period recurring source row
+(completeness by type and evidence dates; unrelated purchases stay local).
+Observation and uncertain-match findings may cite a subset. All preview construction / reload / serialize paths share
+`_validate_preview`. Private Answers does not deserialize display order
+from the preview document. Finding × cloud destination / cloud disclosure
+stays refused.
 
 ## Typed minimization (structural)
 

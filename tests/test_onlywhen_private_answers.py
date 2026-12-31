@@ -113,9 +113,26 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     analyze_charges_csv_text,
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
+    CERTAINTY_OBSERVED,
+    FINDING_KIND_MERCHANT_OBSERVATION,
+    FINDING_KIND_MONTHLY_TOTAL,
+    LABEL_OBSERVATION,
+    SUMMARY_TEMPLATE_TOTAL_ONLY,
+    TITLE_TEMPLATE_MERCHANT_OBSERVATION,
+    TITLE_TEMPLATE_OBSERVED_TOTAL,
+    CalculationStep,
+    CalculationTrace,
+    EvidenceCitation,
     OnlyWhenFindingError,
     build_november_total_finding,
     compute_finding_id,
+    evidence_index_from_charge_rows,
+    make_finding,
+    render_addend_step_label,
+    render_finding_expression,
+    render_finding_summary,
+    render_finding_title,
+    render_sum_step_label,
 )
 from runspecimen.onlywhen_private_answers import (  # noqa: E402
     FINDING_PROSE_DISPLAY_ORDER,
@@ -166,6 +183,93 @@ FINDING_FIXTURE = FIXTURES / "findings" / "november-total.v2.json"
 
 def _november_charges():
     return analyze_charges_csv_text(NOVEMBER.read_text(encoding="utf-8"))
+
+
+def _subset_finding_trace(cites, amount):
+    steps = tuple(
+        CalculationStep(
+            op="addend",
+            label=render_addend_step_label(cite, row_number=index),
+            amount=cite.amount,
+            currency=cite.currency,
+            row_ids=(cite.row_id,),
+        )
+        for index, cite in enumerate(cites, start=1)
+    ) + (
+        CalculationStep(
+            op="sum",
+            label=render_sum_step_label(cites),
+            amount=amount,
+            currency=cites[0].currency,
+            row_ids=tuple(cite.row_id for cite in cites),
+        ),
+    )
+    return CalculationTrace(
+        expression=render_finding_expression(cites, amount=amount),
+        result_amount=amount,
+        result_currency=cites[0].currency,
+        steps=steps,
+    )
+
+
+def _citations_for_rows(rows, source_relpath):
+    return tuple(
+        EvidenceCitation(
+            row_id=row.row_id,
+            amount=row.amount,
+            currency=row.currency,
+            merchant_alias=row.merchant_alias,
+            date=row.date,
+            source_relpath=source_relpath,
+        )
+        for row in rows
+    )
+
+
+def _subset_monthly_total_finding(rows, source_relpath):
+    cites = _citations_for_rows(rows, source_relpath)
+    amount = sum((cite.amount for cite in cites), Decimal("0.00"))
+    index = evidence_index_from_charge_rows(
+        _november_charges().rows, source_relpath=source_relpath
+    )
+    return make_finding(
+        kind=FINDING_KIND_MONTHLY_TOTAL,
+        certainty=CERTAINTY_OBSERVED,
+        title=render_finding_title(TITLE_TEMPLATE_OBSERVED_TOTAL, cites),
+        summary=render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY, cites, certainty=CERTAINTY_OBSERVED
+        ),
+        currency=cites[0].currency,
+        amount=amount,
+        evidence=cites,
+        calculation=_subset_finding_trace(cites, amount),
+        labels=(LABEL_OBSERVATION,),
+        evidence_index=index,
+    )
+
+
+def _subset_merchant_observation_finding(rows, source_relpath):
+    cites = _citations_for_rows(rows, source_relpath)
+    amount = sum((cite.amount for cite in cites), Decimal("0.00"))
+    index = evidence_index_from_charge_rows(
+        _november_charges().rows, source_relpath=source_relpath
+    )
+    return make_finding(
+        kind=FINDING_KIND_MERCHANT_OBSERVATION,
+        certainty=CERTAINTY_OBSERVED,
+        title=render_finding_title(
+            TITLE_TEMPLATE_MERCHANT_OBSERVATION, cites
+        ),
+        summary=render_finding_summary(
+            SUMMARY_TEMPLATE_TOTAL_ONLY, cites, certainty=CERTAINTY_OBSERVED
+        ),
+        currency=cites[0].currency,
+        amount=amount,
+        evidence=cites,
+        calculation=_subset_finding_trace(cites, amount),
+        labels=(LABEL_OBSERVATION,),
+        evidence_index=index,
+    )
 
 
 def _base_preview_dict() -> dict:
@@ -791,6 +895,34 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             )
         self.assertIn("period_label", str(ctx.exception).casefold())
         self.assertNotIn("Cafe Alba", str(ctx.exception))
+
+    def test_monthly_total_finding_incomplete_for_period_refused(self) -> None:
+        """Completeness uses finding kind + cited row ids, never the finding id."""
+        charges = _november_charges()
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        incomplete = _subset_monthly_total_finding(charges.rows[:1], source)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-incomplete-total",
+                period_label="2026-11",
+                finding=incomplete,
+            )
+        msg = str(ctx.exception).casefold()
+        self.assertIn("incomplete", msg)
+        self.assertNotIn("Cafe Alba", str(ctx.exception))
+        self.assertNotIn(incomplete.finding_id, str(ctx.exception))
+        # Same subset is allowed for a merchant_observation (type-based).
+        observation = _subset_merchant_observation_finding(
+            charges.rows[:1], source
+        )
+        ok = build_local_preview(
+            charges,
+            preview_id="pa-observation-subset",
+            period_label="2026-11",
+            finding=observation,
+        )
+        self.assertEqual(ok.finding_id, observation.finding_id)
 
     def test_finding_id_round_trips_without_finding_body(self) -> None:
         """P3-1: wire finding_id persists; Finding body and display stay empty."""

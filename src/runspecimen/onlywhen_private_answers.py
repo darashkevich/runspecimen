@@ -16,11 +16,16 @@ protected-mode coverage refusals. Agents never type ``APPROVE`` or pass
 Attached findings stay process-local: the preview JSON carries only a
 local ``finding_id`` reference (never evidence / merchants / dates). The
 id string round-trips on the preview; the in-memory ``Finding`` body is
-attached only in-process and validated via ``serialize_finding`` (full
-prose / joint gates). Display lines are always derived with
-``finding_prose_display_lines`` in T13 order — never deserialized from the
-preview document. Finding × cloud stays refused. Refusal messages never
-echo rejected free-text values (merchant / email / path).
+attached only in-process and validated via ``serialize_finding``. Display
+lines are always derived with ``finding_prose_display_lines`` in T13 order
+— never deserialized from the preview document. Finding summaries and
+other claim surfaces never include raw merchant names or other user free
+text (those stay on evidence rows only). Finding IDs use the OW-M1-05
+digest shape only (``finding-`` + 64 lowercase hex). Period and
+completeness checks use the finding's kind and evidence dates — never
+the finding ID. Every preview construction / reload path goes through
+``_validate_preview``. Finding × cloud stays refused. Refusal messages
+never echo rejected free-text values (merchant / email / path).
 """
 
 from __future__ import annotations
@@ -55,6 +60,11 @@ from runspecimen.onlywhen_findings import (
     evidence_index_from_charge_rows,
     serialize_finding,
 )
+from runspecimen.onlywhen_schemas import (
+    MODEL_DESTINATION_KINDS,
+    ModelDestination,
+)
+from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT
 
 # Canonical Private Answers display order (T13); derived from serialize_finding.
 FINDING_PROSE_DISPLAY_ORDER: tuple[str, ...] = (
@@ -73,11 +83,6 @@ _PRIVATE_ANSWERS_ALLOWED_FINDING_KINDS = frozenset(
         FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
     }
 )
-from runspecimen.onlywhen_schemas import (
-    MODEL_DESTINATION_KINDS,
-    ModelDestination,
-)
-from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT
 
 CURRENT_PRIVATE_ANSWER_SCHEMA_VERSION = 1
 SUPPORTED_PRIVATE_ANSWER_SCHEMA_VERSIONS = frozenset({1})
@@ -273,12 +278,6 @@ DEFAULT_CLOUD_DESTINATION_LABEL = "Example Cloud Model"
 # Wire finding ids use the OW-M1-05 digest shape only (``finding-`` + 64 hex).
 # Merchant tokens include short names (``bp``); length-1 noise stays out.
 _MERCHANT_TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
-# Wire finding_id whose suffix is a single alphabetic merchant name, optionally
-# with trailing digits (``finding-alba`` / ``finding-bp`` / ``finding-bp0``) —
-# refuse without needing charge-row merchant context.
-_FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE = re.compile(
-    r"^[a-z]+[0-9]*$", re.IGNORECASE
-)
 # Opaque hex segment body (same charset/digit rule as cloud ``pa-<hex>``): short
 # merchant tokens must not false-positive inside these (``ab`` in ``ab12cd…``).
 _OPAQUE_HEX_SEGMENT_RE = re.compile(
@@ -286,12 +285,8 @@ _OPAQUE_HEX_SEGMENT_RE = re.compile(
 )
 # Contiguous alphabetic runs inside a segment (for short merchant glue checks).
 _ALPHA_RUN_RE = re.compile(r"[a-z]+", re.IGNORECASE)
-# Built-in uncertain-merchant-match finding id: exemption is exact-id only so
-# caller-selected ``finding-max-…`` / ``finding-match-…`` cannot inherit it.
-_BUILTIN_UNCERTAIN_MATCH_FINDING_ID = "finding-uncertain-merchant-match"
-# Structural id prefixes / period words / month numbers are not merchant
-# content (``pa-…`` / ``finding-…`` / ``november`` / ``total`` / ``11``).
-# ``max`` / ``match`` are intentionally absent — they are not global exemptions.
+# Structural preview-id prefixes / period words / month numbers are not
+# merchant content (``pa-…`` / ``november`` / ``recurring`` / ``11``).
 _FIXED_ID_COMPONENT_SEGMENTS = frozenset(
     {
         "pa",
@@ -300,19 +295,7 @@ _FIXED_ID_COMPONENT_SEGMENTS = frozenset(
         "total",
         "recurring",
         "monthly",
-        # Tokens that appear inside the built-in uncertain-match id only; the
-        # exemption itself is gated on the exact full finding_id string.
-        "uncertain",
-        "merchant",
-        # Descriptive / aggregate finding-id words (non-merchant vocabulary).
-        "sum",
-        "top",
-        "row",
-        "agg",
-        "min",
-        "avg",
-        "count",
-        # Month abbreviations (``finding-nov-total-2026-11``).
+        # Month abbreviations that can appear in allowlisted preview ids.
         "jan",
         "feb",
         "mar",
@@ -327,25 +310,6 @@ _FIXED_ID_COMPONENT_SEGMENTS = frozenset(
         "dec",
         *(f"{month:02d}" for month in range(1, 13)),
         *(str(month) for month in range(1, 13)),
-    }
-)
-# Known non-merchant descriptive vocabulary for reconstructed multi-segment
-# finding ids. Unknown alphabetic segments fail closed as merchant-shaped.
-_DESCRIPTIVE_FINDING_ID_SEGMENTS = frozenset(
-    _FIXED_ID_COMPONENT_SEGMENTS
-    | {
-        "astra",
-        "note",
-        "ok",
-        "codex",
-        "qa",
-        "base",
-        "net",
-        # November aggregate / observation vocabulary (non-merchant).
-        "charges",
-        "observation",
-        "average",
-        "subscriptions",
     }
 )
 # High-risk merchant roots that must not survive inside opaque hex ids on any
@@ -372,12 +336,6 @@ _SAFE_OPAQUE_HEXSPEAK_RUNS = frozenset(
 # spending prose (``My10subscriptionsinQ1`` / ``…over12monthsin``) cannot
 # false-positive after year stripping. Real IBAN fixtures carry ≥6 digits.
 _IBAN_MIN_BODY_DIGITS = 6
-# Long alphabetic merchant slug glued to trailing digits (``alba2026``).
-_FINDING_ID_ALPHA_DIGIT_GLUE_RE = re.compile(r"^[a-z]{4,}[0-9]+$", re.IGNORECASE)
-# Structural word glued to a calendar year (``november2026`` / ``total2026``).
-_FINDING_ID_STRUCTURAL_YEAR_GLUE_RE = re.compile(
-    r"^([a-z]+)((?:19|20)\d{2})$", re.IGNORECASE
-)
 # Closed destination labels for cloud intent (no merchant/email free text).
 CLOUD_ALLOWED_DESTINATION_LABELS = frozenset(
     {
@@ -830,13 +788,14 @@ def _compact_grouped_iban_hyphens(normalized: str) -> str:
 
 
 def _opaque_hex_finding_id(text: str) -> bool:
-    """True when text is ``finding-<opaque-hex>`` (digit-bearing, length ≥ 8)."""
+    """True when text is a digest finding id (``finding-`` + 64 hex)."""
     if not isinstance(text, str) or not text:
         return False
     folded = text.casefold()
     if not folded.startswith("finding-"):
         return False
-    return _segment_looks_opaque_hex(folded[len("finding-") :])
+    body = folded[len("finding-") :]
+    return len(body) == 64 and all(ch in "0123456789abcdef" for ch in body)
 
 
 def text_looks_like_account_identifier(
@@ -1000,25 +959,18 @@ def _merchant_alias_tokens(alias: str) -> frozenset[str]:
 
 
 def _id_segments_for_merchant_compare(value: str) -> frozenset[str]:
-    """Atomic id segments for merchant-token comparison.
+    """Atomic preview-id segments for merchant-token comparison.
 
-    Strips structural ``finding-`` / ``pa-`` prefixes and omits fixed components
+    Strips the structural ``pa-`` prefix and omits fixed components
     (prefix tokens, period words, month numbers, calendar years) so merchants
-    like ``Finding Co`` / ``Studio 11`` do not collide with default finding ids.
-    Only delimited atomic parts are compared — not the joined compound suffix —
-    so fixed words inside ``november-total-2026-11`` cannot false-positive via
-    substring embeds. The built-in uncertain-match finding id is exempt as an
-    exact string only (``max`` / ``match`` are not global exemptions).
+    like ``Studio 11`` do not collide with the allowlisted November preview
+    id. Finding IDs are digest-only and are not scanned here.
     """
     if not isinstance(value, str) or not value:
         return frozenset()
-    if value.casefold() == _BUILTIN_UNCERTAIN_MATCH_FINDING_ID:
-        return frozenset()
     text = value.casefold()
-    for prefix in ("finding-", "pa-"):
-        if text.startswith(prefix):
-            text = text[len(prefix) :]
-            break
+    if text.startswith("pa-"):
+        text = text[len("pa-") :]
     parts = [part for part in re.split(r"[._-]+", text) if part]
     segments = {
         part
@@ -1062,35 +1014,13 @@ def _short_alpha_glued_to_digits(segment: str, token: str) -> bool:
     return False
 
 
-def _segment_has_short_digit_glued_alpha_run(segment: str) -> bool:
-    """True when a 2–3 letter run is glued to digits (``bp0a`` / ``0bp`` / ``bp0x``).
-
-    Used by the wire merchant-shape gate without charge-row merchant tokens.
-    Opaque hex segments are exempt.
-    """
-    if not isinstance(segment, str) or not segment:
-        return False
-    if _segment_looks_opaque_hex(segment):
-        return False
-    for match in _ALPHA_RUN_RE.finditer(segment):
-        run = match.group(0)
-        if len(run) < 2 or len(run) > 3:
-            continue
-        start, end = match.span()
-        left_digit = start > 0 and segment[start - 1].isdigit()
-        right_digit = end < len(segment) and segment[end].isdigit()
-        if left_digit or right_digit:
-            return True
-    return False
-
-
 def _id_embeds_merchant_token(
     value: str, merchant_tokens: frozenset[str]
 ) -> bool:
-    """True when an id equals, segments to, or embeds a raw merchant token.
+    """True when a preview id equals, segments to, or embeds a merchant token.
 
-    Exact segment equality catches ``finding-alba`` / ``pa-decafcafe`` /
-    ``finding-bp`` / ``finding-bp-0``. Alphabetic tokens of length >= 4 also
+    Exact segment equality catches ``pa-alba`` / ``pa-decafcafe`` /
+    ``pa-bp`` / ``pa-bp-0``. Alphabetic tokens of length >= 4 also
     match as prefix, suffix, or substring inside a segment (``alba`` in
     ``alba2026``, ``cafe`` in ``deadcafe``). Short (2–3) alphabetic tokens
     match when digit-glued as a prefix or suffix (``bp`` in ``bp0`` /
@@ -1123,127 +1053,6 @@ def _id_embeds_merchant_token(
                 # Longer alphanumeric tokens keep prefix-of-segment.
                 return True
     return False
-
-
-def _finding_id_embeds_merchant_token(
-    finding_id: str, merchant_tokens: frozenset[str]
-) -> bool:
-    """True when finding_id embeds a raw merchant token (see privacy wire rule)."""
-    return _id_embeds_merchant_token(finding_id, merchant_tokens)
-
-
-def _finding_id_part_is_structural(part: str) -> bool:
-    """True for fixed finding-id components / calendar year segments.
-
-    Also accepts structural vocabulary glued to a calendar year
-    (``november2026`` / ``total2026``) so descriptive ids stay reconstructible.
-    """
-    if not isinstance(part, str) or not part:
-        return False
-    folded = part.casefold()
-    if (
-        folded in _FIXED_ID_COMPONENT_SEGMENTS
-        or _FIXED_YEAR_SEGMENT_RE.fullmatch(folded) is not None
-    ):
-        return True
-    glued = _FINDING_ID_STRUCTURAL_YEAR_GLUE_RE.fullmatch(folded)
-    if glued is not None and glued.group(1) in _FIXED_ID_COMPONENT_SEGMENTS:
-        return True
-    return False
-
-
-def _finding_id_part_is_descriptive(part: str) -> bool:
-    """True when a segment is known non-merchant descriptive vocabulary."""
-    if not isinstance(part, str) or not part:
-        return False
-    return part.casefold() in _DESCRIPTIVE_FINDING_ID_SEGMENTS
-
-
-def _finding_id_alpha_digit_glue_is_merchant(part: str) -> bool:
-    """True for merchant-like ``alba2026``; structural ``november2026`` is OK."""
-    if _FINDING_ID_ALPHA_DIGIT_GLUE_RE.fullmatch(part) is None:
-        return False
-    if _finding_id_part_is_structural(part):
-        return False
-    return True
-
-
-def _finding_id_suffix_looks_merchant_shaped(finding_id: str) -> bool:
-    """True when suffix after ``finding-`` looks like a merchant-derived slug.
-
-    Refuses without charge-row context:
-    - single alphabetic (+ trailing digits): ``alba`` / ``bp`` / ``bp0``
-    - short alpha glued to digits/letters: ``bp0a`` / ``bp0x`` / ``0bp``
-    - long alpha glued to digits: ``alba2026``
-    - hyphenated short-alpha + digit segments: ``bp-0`` / ``0-bp``
-    - multi-segment stubs: ``bp2026-11`` / ``bp-november`` / ``alba-2026-11``
-    - multi-segment unknown alphabetic vocabulary: ``cafe-alba`` / ``decaf…``
-    - opaque hex embedding merchant roots / non-hexspeak runs: ``decaf2026``
-
-    Descriptive multi-word ids (``november-total-2026-11`` /
-    ``nov-total-2026-11`` / ``astra-note-ok`` / ``codex-qa-base``) and classic
-    opaque hex (``abcdef12``, ``deadbeef01``) stay accepted. The built-in
-    ``finding-uncertain-merchant-match`` id is exempt as an exact string only.
-    """
-    if not isinstance(finding_id, str) or not finding_id:
-        return False
-    fid = finding_id.casefold()
-    if fid == _BUILTIN_UNCERTAIN_MATCH_FINDING_ID:
-        return False
-    if not fid.startswith("finding-"):
-        return False
-    suffix = fid[len("finding-") :]
-    if not suffix:
-        return False
-    parts = [part for part in re.split(r"[._-]+", suffix) if part]
-    # Opaque hex: allow classic hexspeak; refuse merchant-derived hex bodies so
-    # ``finding-deadcafe01`` / ``finding-decaf2026`` cannot survive reconstruction.
-    if len(parts) == 1 and _segment_looks_opaque_hex(parts[0]):
-        return _hex_body_looks_merchant_derived(parts[0])
-    if _FINDING_ID_MERCHANT_SHAPED_SUFFIX_RE.fullmatch(suffix) is not None:
-        return True
-    if len(parts) == 1:
-        if _segment_has_short_digit_glued_alpha_run(parts[0]):
-            return True
-        return _finding_id_alpha_digit_glue_is_merchant(parts[0])
-    # Multi-segment reconstruction: only known descriptive vocabulary, opaque
-    # hex, numeric/date tokens, and structural year-glues are accepted.
-    # Unknown alphabetic segments (``alba``, ``cafe``, ``max``, ``match``) fail
-    # closed even when other segments look descriptive.
-    for part in parts:
-        if _finding_id_part_is_structural(part):
-            continue
-        if _segment_looks_opaque_hex(part):
-            if _hex_body_looks_merchant_derived(part):
-                return True
-            continue
-        if part.isdigit():
-            continue
-        if _finding_id_part_is_descriptive(part):
-            continue
-        if _segment_has_short_digit_glued_alpha_run(part):
-            return True
-        if _finding_id_alpha_digit_glue_is_merchant(part):
-            return True
-        # Any remaining alphabetic / mixed segment is merchant-shaped.
-        return True
-    return False
-
-
-def _assert_finding_id_not_merchant_derived(
-    finding_id: str,
-    merchant_tokens: frozenset[str],
-    *,
-    label: str = "finding_id",
-) -> None:
-    # Exact built-in uncertain-match id only — never a global ``max``/``match``
-    # segment exemption that would let merchant Max/Match through.
-    if finding_id.casefold() == _BUILTIN_UNCERTAIN_MATCH_FINDING_ID:
-        return
-    if _finding_id_embeds_merchant_token(finding_id, merchant_tokens):
-        raise OnlyWhenPrivateAnswersError(
-            f"{label} must not embed merchant tokens; value refused"
-        )
 
 
 def _assert_preview_id_not_merchant_derived(
@@ -1362,13 +1171,33 @@ def _citation_date_in_year_month(
     return parsed.year == year and parsed.month == month
 
 
+def _in_period_source_row_ids(
+    source_rows: Sequence[ChargeRow], period_label: str
+) -> frozenset[str]:
+    """In-period recurring row ids (typed dates; unrelated rows stay local)."""
+    kept: list[str] = []
+    period_ok = CLOUD_PERIOD_LABEL_RE.fullmatch(period_label) is not None
+    period_year = int(period_label[0:4]) if period_ok else 0
+    period_month = int(period_label[5:7]) if period_ok else 0
+    for row in source_rows:
+        if _row_is_unrelated_purchase(row):
+            continue
+        if period_ok and not _citation_date_in_year_month(
+            row.date, year=period_year, month=period_month
+        ):
+            continue
+        kept.append(row.row_id)
+    return frozenset(kept)
+
+
 def _assert_attached_finding_period_and_kind(
     finding: Finding,
     period_label: str,
     *,
     label: str,
+    source_rows: Optional[Sequence[ChargeRow]] = None,
 ) -> None:
-    """Kind must be allowed; YYYY-MM previews require in-month evidence dates."""
+    """Kind, period dates, and type-based completeness; never parse the id."""
     if finding.kind not in _PRIVATE_ANSWERS_ALLOWED_FINDING_KINDS:
         raise OnlyWhenPrivateAnswersError(
             f"{label}: attached finding kind is outside Private Answers "
@@ -1379,17 +1208,29 @@ def _assert_attached_finding_period_and_kind(
         raise OnlyWhenPrivateAnswersError(
             f"{label}: attached finding has unknown kind; value refused"
         )
-    if CLOUD_PERIOD_LABEL_RE.fullmatch(period_label) is None:
-        return
-    period_year = int(period_label[0:4])
-    period_month = int(period_label[5:7])
-    for cite in finding.evidence:
-        if not _citation_date_in_year_month(
-            cite.date, year=period_year, month=period_month
-        ):
+    if CLOUD_PERIOD_LABEL_RE.fullmatch(period_label) is not None:
+        period_year = int(period_label[0:4])
+        period_month = int(period_label[5:7])
+        for cite in finding.evidence:
+            if not _citation_date_in_year_month(
+                cite.date, year=period_year, month=period_month
+            ):
+                raise OnlyWhenPrivateAnswersError(
+                    f"{label}: attached finding evidence dates must fall "
+                    "within preview period_label; value refused"
+                )
+    # Completeness is type-based: a monthly_total must cite every in-period
+    # source row. Observation / uncertain-match findings may cite a subset.
+    if (
+        source_rows is not None
+        and finding.kind == FINDING_KIND_MONTHLY_TOTAL
+    ):
+        expected = _in_period_source_row_ids(source_rows, period_label)
+        cited = frozenset(cite.row_id for cite in finding.evidence)
+        if not expected.issubset(cited):
             raise OnlyWhenPrivateAnswersError(
-                f"{label}: attached finding evidence dates must fall within "
-                "preview period_label; value refused"
+                f"{label}: monthly_total finding is incomplete for the "
+                "preview period; value refused"
             )
 
 
@@ -1739,6 +1580,7 @@ class PrivateAnswerPreview:
         return render_finding_for_private_answers(self.finding)
 
     def to_dict(self) -> dict[str, Any]:
+        _validate_preview(self)
         payload: dict[str, Any] = {
             "schema_kind": SCHEMA_KIND_PRIVATE_ANSWER_PREVIEW,
             "schema_version": self.schema_version,
@@ -2527,6 +2369,7 @@ def build_local_preview(
             finding,
             period,
             label="build_local_preview",
+            source_rows=source_rows,
         )
     _assert_finding_not_cloud_bound(
         finding=finding,
