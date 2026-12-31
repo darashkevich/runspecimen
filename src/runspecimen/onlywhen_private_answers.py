@@ -42,16 +42,36 @@ from runspecimen.onlywhen_csv import (
     load_csv_text_nofollow,
 )
 from runspecimen.onlywhen_findings import (
-    FINDING_PROSE_DISPLAY_ORDER,
+    FINDING_KIND_MERCHANT_OBSERVATION,
+    FINDING_KIND_MONTHLY_TOTAL,
+    FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
     Finding,
+    KNOWN_FINDING_KINDS,
     OnlyWhenFindingError,
     _require_currency_code,
-    _require_finding_id,
+    _require_finding_id_format,
     _require_money_amount,
     assert_evidence_bound,
     evidence_index_from_charge_rows,
-    finding_prose_display_lines,
     serialize_finding,
+)
+
+# Canonical Private Answers display order (T13); derived from serialize_finding.
+FINDING_PROSE_DISPLAY_ORDER: tuple[str, ...] = (
+    "finding_id",
+    "title",
+    "summary",
+    "labels",
+    "expression",
+    "step_labels",
+)
+
+_PRIVATE_ANSWERS_ALLOWED_FINDING_KINDS = frozenset(
+    {
+        FINDING_KIND_MONTHLY_TOTAL,
+        FINDING_KIND_MERCHANT_OBSERVATION,
+        FINDING_KIND_UNCERTAIN_MERCHANT_MATCH,
+    }
 )
 from runspecimen.onlywhen_schemas import (
     MODEL_DESTINATION_KINDS,
@@ -250,11 +270,7 @@ CLOUD_PREVIEW_ID_RE = re.compile(
 )
 CLOUD_ALLOWED_PREVIEW_IDS = frozenset({DEFAULT_NOVEMBER_PREVIEW_ID})
 DEFAULT_CLOUD_DESTINATION_LABEL = "Example Cloud Model"
-# Private Answers finding ids are opaque ``finding-…`` refs (OW-M1-05 path-safe
-# plus required prefix) so bare merchant tokens like ``alba`` cannot serialize.
-_PRIVATE_ANSWERS_FINDING_ID_RE = re.compile(
-    r"^finding-[a-z0-9][a-z0-9._-]{0,55}$"
-)
+# Wire finding ids use the OW-M1-05 digest shape only (``finding-`` + 64 hex).
 # Merchant tokens include short names (``bp``); length-1 noise stays out.
 _MERCHANT_TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
 # Wire finding_id whose suffix is a single alphabetic merchant name, optionally
@@ -1251,35 +1267,130 @@ def _assert_preview_id_not_merchant_derived(
 def _require_private_answers_finding_id(
     obj: Any, label: str = "finding_id"
 ) -> str:
-    """Opaque path-safe finding id; never echo rejected values.
-
-    Requires the OW-M1-05 path-safe gate plus a ``finding-`` prefix so bare
-    merchant tokens (e.g. ``alba``) cannot serialize on the preview wire.
-    Merchant-shaped suffixes — single alphabetic (+ trailing digits), short
-    alpha glued to digits/letters (``finding-bp0a`` / ``finding-0bp``), or
-    hyphenated short-alpha + digit segments (``finding-bp-0``) — are refused
-    even when charge-row merchant tokens are unavailable (wire parse path).
-    """
+    """Digest-only finding id (``finding-`` + 64 hex); never echo rejected values."""
     failed = False
     value: Optional[str] = None
     try:
-        value = _require_finding_id(obj, label)
+        value = _require_finding_id_format(obj, label)
     except OnlyWhenFindingError:
-        # Capture only; findings messages interpolate the rejected id.
         failed = True
     if failed or value is None:
         raise OnlyWhenPrivateAnswersError(
-            f"{label} must be a path-safe finding id; value refused"
-        )
-    if _PRIVATE_ANSWERS_FINDING_ID_RE.fullmatch(value) is None:
-        raise OnlyWhenPrivateAnswersError(
-            f"{label} must be an opaque finding id; value refused"
-        )
-    if _finding_id_suffix_looks_merchant_shaped(value):
-        raise OnlyWhenPrivateAnswersError(
-            f"{label} must not embed merchant tokens; value refused"
+            f"{label} must be a finding digest id; value refused"
         )
     return value
+
+
+def _merchant_aliases_on_finding(finding: Finding) -> frozenset[str]:
+    return frozenset(
+        cite.merchant_alias
+        for cite in finding.evidence
+        if isinstance(cite.merchant_alias, str) and cite.merchant_alias
+    )
+
+
+def _assert_finding_prose_surfaces_merchant_free(
+    finding: Finding,
+    lines: Sequence[tuple[str, str]],
+) -> None:
+    """Finding display lines must not echo evidence merchant aliases."""
+    merchants = _merchant_aliases_on_finding(finding)
+    for _key, text in lines:
+        if not isinstance(text, str):
+            continue
+        folded = text.casefold()
+        for merchant in merchants:
+            if merchant.casefold() in folded:
+                raise OnlyWhenPrivateAnswersError(
+                    "finding prose must not include merchant names; value refused"
+                )
+
+
+def finding_prose_display_lines(
+    finding: Finding,
+) -> tuple[tuple[str, str], ...]:
+    """Return prose ``(field_key, text)`` lines in canonical render order.
+
+    Re-validates through ``serialize_finding`` and refuses merchant names on
+    template prose surfaces (merchants stay on evidence rows only).
+    """
+    if not isinstance(finding, Finding):
+        raise OnlyWhenPrivateAnswersError(
+            "finding_prose_display_lines requires a Finding"
+        )
+    prose_failed = False
+    payload: Optional[dict[str, Any]] = None
+    try:
+        payload = serialize_finding(finding)
+    except OnlyWhenFindingError:
+        prose_failed = True
+    if prose_failed or payload is None:
+        raise OnlyWhenPrivateAnswersError(
+            "finding prose failed OnlyWhen findings validation; value refused"
+        )
+    lines: list[tuple[str, str]] = [
+        ("finding_id", str(payload["finding_id"])),
+        ("title", str(payload["title"])),
+        ("summary", str(payload["summary"])),
+    ]
+    for lab in payload.get("labels") or ():
+        lines.append(("labels", str(lab)))
+    calc = payload.get("calculation")
+    if not isinstance(calc, Mapping):
+        raise OnlyWhenPrivateAnswersError(
+            "finding calculation missing for display; value refused"
+        )
+    lines.append(("expression", str(calc["expression"])))
+    for step in calc.get("steps") or ():
+        if isinstance(step, Mapping):
+            lines.append(("step_labels", str(step["label"])))
+    _assert_finding_prose_surfaces_merchant_free(finding, lines)
+    return tuple(lines)
+
+
+def _citation_date_in_year_month(
+    date_text: str, *, year: int, month: int
+) -> bool:
+    if not isinstance(date_text, str) or len(date_text) != 10:
+        return False
+    if _EXACT_DATE_TOKEN_RE.fullmatch(date_text) is None:
+        return False
+    try:
+        parsed = datetime.date.fromisoformat(date_text)
+    except ValueError:
+        return False
+    return parsed.year == year and parsed.month == month
+
+
+def _assert_attached_finding_period_and_kind(
+    finding: Finding,
+    period_label: str,
+    *,
+    label: str,
+) -> None:
+    """Kind must be allowed; YYYY-MM previews require in-month evidence dates."""
+    if finding.kind not in _PRIVATE_ANSWERS_ALLOWED_FINDING_KINDS:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached finding kind is outside Private Answers "
+            f"allowlist {sorted(_PRIVATE_ANSWERS_ALLOWED_FINDING_KINDS)}; "
+            "value refused"
+        )
+    if finding.kind not in KNOWN_FINDING_KINDS:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: attached finding has unknown kind; value refused"
+        )
+    if CLOUD_PERIOD_LABEL_RE.fullmatch(period_label) is None:
+        return
+    period_year = int(period_label[0:4])
+    period_month = int(period_label[5:7])
+    for cite in finding.evidence:
+        if not _citation_date_in_year_month(
+            cite.date, year=period_year, month=period_month
+        ):
+            raise OnlyWhenPrivateAnswersError(
+                f"{label}: attached finding evidence dates must fall within "
+                "preview period_label; value refused"
+            )
 
 
 def _assert_attached_finding_evidence_bound(
@@ -1500,6 +1611,15 @@ def assert_no_account_identifiers(
             if parsed is not None:
                 _assert_amount_not_pan_magnitude(parsed, label=label)
                 return
+        if label == "finding_id" or label.endswith(".finding_id"):
+            digest_ok = False
+            try:
+                _require_finding_id_format(payload, "finding_id")
+                digest_ok = True
+            except OnlyWhenFindingError:
+                digest_ok = False
+            if digest_ok:
+                return
         # Preview ids never get calendar exemption (incl. whitespace variants).
         calendar_exempt = not (
             label == "preview_id" or label.endswith(".preview_id")
@@ -1609,142 +1729,8 @@ class PrivateAnswerPreview:
     finding_id: Optional[str] = None
 
     def __post_init__(self) -> None:
-        # Match parse: bool is a subclass of int; refuse True/False and floats.
-        if isinstance(self.schema_version, bool) or not isinstance(
-            self.schema_version, int
-        ):
-            raise OnlyWhenPrivateAnswersError(
-                "schema_version must be a JSON integer; value refused"
-            )
-        if self.schema_version not in SUPPORTED_PRIVATE_ANSWER_SCHEMA_VERSIONS:
-            raise OnlyWhenPrivateAnswersError(
-                "unsupported private-answer schema_version; value refused"
-            )
-        preview_id = _require_str(self.preview_id, "preview_id")
-        query = _require_str(self.query, "query")
-        period = _require_str(self.period_label, "period_label")
-        state = _require_str(self.transmission_state, "transmission_state")
-        if state not in KNOWN_TRANSMISSION_STATES:
-            raise OnlyWhenPrivateAnswersError(
-                f"unknown transmission_state; known: "
-                f"{sorted(KNOWN_TRANSMISSION_STATES)}; value refused"
-            )
-        transmitted = _require_bool(self.transmitted, "transmitted")
-        if state == TRANSMISSION_STATE_PREVIEW and transmitted:
-            raise OnlyWhenPrivateAnswersError(
-                "preview transmission_state must not set transmitted=true "
-                "(preview ≠ transmitted)"
-            )
-        if not isinstance(self.items, tuple):
-            raise OnlyWhenPrivateAnswersError("items must be a tuple")
-        if len(self.items) > _MAX_ITEMS:
-            raise OnlyWhenPrivateAnswersError(
-                f"items exceeds max length {_MAX_ITEMS}"
-            )
-        for item in self.items:
-            if not isinstance(item, MinimizedDisclosureItem):
-                raise OnlyWhenPrivateAnswersError(
-                    "items must be MinimizedDisclosureItem values"
-                )
-        disclosed = _require_disclosed_fields_match_emitted(
-            self.disclosed_fields, items=self.items, label="disclosed_fields"
-        )
-        kept = _require_kept_local_inventory(self.kept_local, label="kept_local")
-        if self.model_destination is not None and not isinstance(
-            self.model_destination, ModelDestination
-        ):
-            raise OnlyWhenPrivateAnswersError(
-                "model_destination must be ModelDestination or None"
-            )
-        resolved_finding_id: Optional[str] = self.finding_id
-        if self.finding is not None:
-            if not isinstance(self.finding, Finding):
-                raise OnlyWhenPrivateAnswersError(
-                    "finding must be a Finding or None"
-                )
-            # Re-run findings gates (construction already did; defence in depth).
-            finding_failed = False
-            try:
-                serialize_finding(self.finding)
-            except OnlyWhenFindingError:
-                # Capture only; raise outside so merchant/path text in findings
-                # errors cannot leak via __context__ / traceback.format_exception.
-                finding_failed = True
-            if finding_failed:
-                raise OnlyWhenPrivateAnswersError(
-                    "attached finding failed findings validation; value refused"
-                )
-            attached_id = _require_private_answers_finding_id(
-                self.finding.finding_id, "finding.finding_id"
-            )
-            if (
-                resolved_finding_id is not None
-                and resolved_finding_id != attached_id
-            ):
-                raise OnlyWhenPrivateAnswersError(
-                    "finding_id must match attached Finding.finding_id; "
-                    "value refused"
-                )
-            resolved_finding_id = attached_id
-            evidence_tokens: set[str] = set()
-            for cite in self.finding.evidence:
-                evidence_tokens |= _merchant_alias_tokens(cite.merchant_alias)
-            _assert_finding_id_not_merchant_derived(
-                resolved_finding_id,
-                frozenset(evidence_tokens),
-                label="finding.finding_id",
-            )
-        elif resolved_finding_id is not None:
-            resolved_finding_id = _require_private_answers_finding_id(
-                resolved_finding_id, "finding_id"
-            )
-        # Construction ≡ serialization: scan finding_id (attached or wire).
-        if resolved_finding_id is not None:
-            assert_no_account_identifiers(
-                resolved_finding_id, label="finding_id"
-            )
-        _assert_finding_not_cloud_bound(
-            finding=self.finding,
-            finding_id=resolved_finding_id,
-            destination=self.model_destination,
-            label="private_answer_preview",
-        )
-        # Cloud destination on a preview requires the same disclosure gate as
-        # cloud mode (fail closed without destination + field disclosure).
-        if (
-            self.model_destination is not None
-            and self.model_destination.kind == "cloud"
-        ):
-            assert_cloud_mode_disclosed(
-                destination=self.model_destination,
-                disclosed_fields=disclosed,
-            )
-            # T7 residual: cloud-intent envelope strings are closed forms only.
-            _require_cloud_safe_envelope_strings(
-                query,
-                period,
-                destination_label=self.model_destination.label,
-                preview_id=preview_id,
-                label="private_answer_preview",
-            )
-        # Envelope string fields (T7): scan at construction, not items-only.
-        assert_no_account_identifiers(preview_id, label="preview_id")
-        assert_no_account_identifiers(query, label="query")
-        assert_no_account_identifiers(period, label="period_label")
-        for i, name in enumerate(kept):
-            assert_no_account_identifiers(name, label=f"kept_local[{i}]")
-        if self.model_destination is not None:
-            assert_no_account_identifiers(
-                self.model_destination.label, label="model_destination.label"
-            )
-        object.__setattr__(self, "preview_id", preview_id)
-        object.__setattr__(self, "query", query)
-        object.__setattr__(self, "period_label", period)
-        object.__setattr__(self, "transmission_state", state)
-        object.__setattr__(self, "transmitted", transmitted)
-        object.__setattr__(self, "disclosed_fields", disclosed)
-        object.__setattr__(self, "kept_local", kept)
-        object.__setattr__(self, "finding_id", resolved_finding_id)
+        _validate_preview(self)
+
 
     def finding_prose_display_lines(self) -> tuple[tuple[str, str], ...]:
         """T13 display lines derived from the attached Finding (never stored)."""
@@ -1785,6 +1771,132 @@ class PrivateAnswerPreview:
         # never evidence / merchants / dates — so it is included in the walk.
         assert_no_account_identifiers(payload, label="private_answer_preview")
         return payload
+
+
+def _validate_preview(preview: PrivateAnswerPreview) -> None:
+    """Shared validation for construction, build_local_preview, and reload."""
+    if isinstance(preview.schema_version, bool) or not isinstance(
+        preview.schema_version, int
+    ):
+        raise OnlyWhenPrivateAnswersError(
+            "schema_version must be a JSON integer; value refused"
+        )
+    if preview.schema_version not in SUPPORTED_PRIVATE_ANSWER_SCHEMA_VERSIONS:
+        raise OnlyWhenPrivateAnswersError(
+            "unsupported private-answer schema_version; value refused"
+        )
+    preview_id = _require_str(preview.preview_id, "preview_id")
+    query = _require_str(preview.query, "query")
+    period = _require_str(preview.period_label, "period_label")
+    state = _require_str(preview.transmission_state, "transmission_state")
+    if state not in KNOWN_TRANSMISSION_STATES:
+        raise OnlyWhenPrivateAnswersError(
+            f"unknown transmission_state; known: "
+            f"{sorted(KNOWN_TRANSMISSION_STATES)}; value refused"
+        )
+    transmitted = _require_bool(preview.transmitted, "transmitted")
+    if state == TRANSMISSION_STATE_PREVIEW and transmitted:
+        raise OnlyWhenPrivateAnswersError(
+            "preview transmission_state must not set transmitted=true "
+            "(preview ≠ transmitted)"
+        )
+    if not isinstance(preview.items, tuple):
+        raise OnlyWhenPrivateAnswersError("items must be a tuple")
+    if len(preview.items) > _MAX_ITEMS:
+        raise OnlyWhenPrivateAnswersError(
+            f"items exceeds max length {_MAX_ITEMS}"
+        )
+    for item in preview.items:
+        if not isinstance(item, MinimizedDisclosureItem):
+            raise OnlyWhenPrivateAnswersError(
+                "items must be MinimizedDisclosureItem values"
+            )
+    disclosed = _require_disclosed_fields_match_emitted(
+        preview.disclosed_fields, items=preview.items, label="disclosed_fields"
+    )
+    kept = _require_kept_local_inventory(preview.kept_local, label="kept_local")
+    if preview.model_destination is not None and not isinstance(
+        preview.model_destination, ModelDestination
+    ):
+        raise OnlyWhenPrivateAnswersError(
+            "model_destination must be ModelDestination or None"
+        )
+    resolved_finding_id: Optional[str] = preview.finding_id
+    if preview.finding is not None:
+        if not isinstance(preview.finding, Finding):
+            raise OnlyWhenPrivateAnswersError(
+                "finding must be a Finding or None"
+            )
+        finding_failed = False
+        try:
+            serialize_finding(preview.finding)
+        except OnlyWhenFindingError:
+            finding_failed = True
+        if finding_failed:
+            raise OnlyWhenPrivateAnswersError(
+                "attached finding failed findings validation; value refused"
+            )
+        attached_id = _require_private_answers_finding_id(
+            preview.finding.finding_id, "finding.finding_id"
+        )
+        if (
+            resolved_finding_id is not None
+            and resolved_finding_id != attached_id
+        ):
+            raise OnlyWhenPrivateAnswersError(
+                "finding_id must match attached Finding.finding_id; "
+                "value refused"
+            )
+        resolved_finding_id = attached_id
+        _assert_attached_finding_period_and_kind(
+            preview.finding,
+            period,
+            label="private_answer_preview",
+        )
+    elif resolved_finding_id is not None:
+        resolved_finding_id = _require_private_answers_finding_id(
+            resolved_finding_id, "finding_id"
+        )
+    if resolved_finding_id is not None:
+        assert_no_account_identifiers(resolved_finding_id, label="finding_id")
+    _assert_finding_not_cloud_bound(
+        finding=preview.finding,
+        finding_id=resolved_finding_id,
+        destination=preview.model_destination,
+        label="private_answer_preview",
+    )
+    if (
+        preview.model_destination is not None
+        and preview.model_destination.kind == "cloud"
+    ):
+        assert_cloud_mode_disclosed(
+            destination=preview.model_destination,
+            disclosed_fields=disclosed,
+        )
+        _require_cloud_safe_envelope_strings(
+            query,
+            period,
+            destination_label=preview.model_destination.label,
+            preview_id=preview_id,
+            label="private_answer_preview",
+        )
+    assert_no_account_identifiers(preview_id, label="preview_id")
+    assert_no_account_identifiers(query, label="query")
+    assert_no_account_identifiers(period, label="period_label")
+    for i, name in enumerate(kept):
+        assert_no_account_identifiers(name, label=f"kept_local[{i}]")
+    if preview.model_destination is not None:
+        assert_no_account_identifiers(
+            preview.model_destination.label, label="model_destination.label"
+        )
+    object.__setattr__(preview, "preview_id", preview_id)
+    object.__setattr__(preview, "query", query)
+    object.__setattr__(preview, "period_label", period)
+    object.__setattr__(preview, "transmission_state", state)
+    object.__setattr__(preview, "transmitted", transmitted)
+    object.__setattr__(preview, "disclosed_fields", disclosed)
+    object.__setattr__(preview, "kept_local", kept)
+    object.__setattr__(preview, "finding_id", resolved_finding_id)
 
 
 def _require_cloud_disclosed_fields_exact(
@@ -1961,19 +2073,14 @@ def render_finding_for_private_answers(
         raise OnlyWhenPrivateAnswersError(
             "render_finding_for_private_answers requires a Finding"
         )
-    prose_failed = False
-    lines: tuple[tuple[str, str], ...] = ()
     try:
-        serialize_finding(finding)
         lines = finding_prose_display_lines(finding)
+    except OnlyWhenPrivateAnswersError:
+        raise
     except OnlyWhenFindingError:
-        # Capture only; raise outside so merchant/path text cannot leak via
-        # __context__ / traceback.format_exception.
-        prose_failed = True
-    if prose_failed:
         raise OnlyWhenPrivateAnswersError(
             "finding prose failed OnlyWhen findings validation; value refused"
-        )
+        ) from None
     seen_keys = [key for key, _ in lines]
     allowed = set(FINDING_PROSE_DISPLAY_ORDER)
     if any(key not in allowed for key in seen_keys):
@@ -2408,24 +2515,17 @@ def build_local_preview(
     )
     merchant_token_set = frozenset(merchant_tokens)
     if finding is not None:
-        # Opaque ``finding-…`` shape first; then refuse merchant-token embeds.
         _require_private_answers_finding_id(
             finding.finding_id, "finding.finding_id"
         )
-        for cite in finding.evidence:
-            merchant_token_set |= _merchant_alias_tokens(cite.merchant_alias)
-        _assert_finding_id_not_merchant_derived(
-            finding.finding_id,
-            merchant_token_set,
-            label="finding.finding_id",
-        )
-        # Bind Finding evidence to the charge rows on this path (same check as
-        # parent ``assert_evidence_bound``). Stale citations (e.g. original
-        # November dates attached after a corrected statement) refuse closed
-        # so display cannot show merchants/dates absent from the preview rows.
         _assert_attached_finding_evidence_bound(
             finding,
             source_rows,
+            label="build_local_preview",
+        )
+        _assert_attached_finding_period_and_kind(
+            finding,
+            period,
             label="build_local_preview",
         )
     _assert_finding_not_cloud_bound(
@@ -2468,6 +2568,7 @@ def build_local_preview(
         finding=finding,
         finding_id=None if finding is None else finding.finding_id,
     )
+    _validate_preview(preview)
     assert_preview_not_transmitted(preview)
     # Full envelope including local finding_id ref (no evidence on the wire).
     assert_no_account_identifiers(preview.to_dict(), label="private_answer_preview")
@@ -2674,6 +2775,7 @@ def preview_from_dict(obj: Mapping[str, Any]) -> PrivateAnswerPreview:
         finding=None,
         finding_id=finding_id,
     )
+    _validate_preview(preview)
     assert_preview_not_transmitted(preview)
     for i, item in enumerate(preview.items):
         assert_no_account_identifiers(item.to_dict(), label=f"items[{i}]")

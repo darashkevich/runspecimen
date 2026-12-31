@@ -2,7 +2,7 @@
 
 **Status:** Implemented (local minimization preview + cloud disclosure gate)  
 **Module:** `src/runspecimen/onlywhen_private_answers.py`  
-**Depends on:** OW-M1-05 (`onlywhen_findings` prose validators + T13 display order)  
+**Depends on:** OW-M1-05 (`onlywhen_findings` template bind + digest finding ids)  
 **Fixtures:** `docs/onlywhen/fixtures/private-answers/recurring-charges-preview.v1.json`
 
 ## Purpose
@@ -50,7 +50,8 @@ Previews **never** accept rendered `finding_prose_lines` on input (fail
 closed if that key is present). An optional attached Finding stays
 **process-local**: preview JSON under `finding` carries only a local
 `{"finding_id": …}` reference — never evidence, merchants, dates, or
-calculation step labels such as `Cafe Alba on 2026-11-03`. Full Finding
+calculation step labels with raw merchant names (template labels such as
+`Evidence row 1 on 2026-11-03` only). Full Finding
 payloads on the preview wire are refused. Attached Findings must already
 satisfy OW-M1-05 template-only claim fields (`render_finding_summary` /
 title / expression / step-label renderers); Private Answers does not invent
@@ -61,10 +62,15 @@ windows). Display lines are always derived afterward with
 
 `finding_id` → `title` → `summary` → `labels` → `expression` → step labels
 
-(`FINDING_PROSE_DISPLAY_ORDER` in `onlywhen_findings.py`). Private Answers
-does not invent a parallel prose gate and does not deserialize display order
-from the preview document. Finding × cloud destination / cloud disclosure
-stays refused.
+(`FINDING_PROSE_DISPLAY_ORDER` in `onlywhen_private_answers.py`). Display
+surfaces must not echo evidence merchant aliases; merchants stay on evidence
+rows only. Wire `finding_id` values use the OW-M1-05 digest shape only
+(`finding-` + 64 lowercase hex). Attached findings must use an allowed
+`kind` and, when `period_label` is `YYYY-MM`, every evidence citation date
+must fall in that month (typed dates, never finding-id parsing). All preview
+construction / reload paths share `_validate_preview`. Private Answers does
+not deserialize display order from the preview document. Finding × cloud
+destination / cloud disclosure stays refused.
 
 ## Typed minimization (structural)
 

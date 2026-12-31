@@ -113,12 +113,12 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     analyze_charges_csv_text,
 )
 from runspecimen.onlywhen_findings import (  # noqa: E402
-    FINDING_PROSE_DISPLAY_ORDER,
     OnlyWhenFindingError,
     build_november_total_finding,
-    finding_prose_display_lines,
+    compute_finding_id,
 )
 from runspecimen.onlywhen_private_answers import (  # noqa: E402
+    FINDING_PROSE_DISPLAY_ORDER,
     CLOUD_ALLOWED_DESTINATION_LABELS,
     CLOUD_ALLOWED_QUERIES,
     CLOUD_PERIOD_LABEL_RE,
@@ -142,6 +142,7 @@ from runspecimen.onlywhen_private_answers import (  # noqa: E402
     build_local_preview,
     build_november_recurring_preview,
     disclosure_alias_for_index,
+    finding_prose_display_lines,
     minimize_charge_rows,
     november_preview_from_workspace,
     preview_from_dict,
@@ -160,7 +161,7 @@ NOVEMBER = FIXTURES / "statements" / "november-charges.csv"
 PREVIEW_FIXTURE = (
     FIXTURES / "private-answers" / "recurring-charges-preview.v1.json"
 )
-FINDING_FIXTURE = FIXTURES / "findings" / "november-total.v1.json"
+FINDING_FIXTURE = FIXTURES / "findings" / "november-total.v2.json"
 
 
 def _november_charges():
@@ -773,6 +774,24 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             [k for k, _ in finding_prose_display_lines(finding)],
         )
 
+    def test_attached_finding_evidence_outside_period_label_refused(self) -> None:
+        charges = _november_charges()
+        finding = build_november_total_finding(
+            charges,
+            source_relpath=(
+                "docs/onlywhen/fixtures/statements/november-charges.csv"
+            ),
+        )
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            build_local_preview(
+                charges,
+                preview_id="pa-period-mismatch",
+                period_label="2026-10",
+                finding=finding,
+            )
+        self.assertIn("period_label", str(ctx.exception).casefold())
+        self.assertNotIn("Cafe Alba", str(ctx.exception))
+
     def test_finding_id_round_trips_without_finding_body(self) -> None:
         """P3-1: wire finding_id persists; Finding body and display stay empty."""
         charges = _november_charges()
@@ -840,11 +859,10 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
             for key, text in rendered
             if key == "step_labels"
         ]
-        self.assertEqual(
-            step_labels.count("Cafe Alba on 2026-11-03"),
-            1,
-        )
-        self.assertIn("Cafe Alba on 2026-11-03", step_labels)
+        self.assertEqual(step_labels.count("Evidence row 1 on 2026-11-03"), 1)
+        self.assertIn("Evidence row 1 on 2026-11-03", step_labels)
+        prose_blob = json.dumps([text for _, text in rendered])
+        self.assertNotIn("Cafe Alba", prose_blob)
         restored = preview_from_dict(payload)
         self.assertIsNone(restored.finding)
         self.assertEqual(restored.finding_id, finding.finding_id)
@@ -1656,22 +1674,14 @@ class PrivateAnswersAstraRun10RegressionTests(unittest.TestCase):
 
     def test_p3_finding_id_construction_matches_serialization(self) -> None:
         charges = _november_charges()
-        finding = build_november_total_finding(
-            charges,
-            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
-        )
-        base = build_november_recurring_preview(charges)
-        # Calendar-shaped eight-digit finding ids must fail closed (run18 /
-        # run20): stripping YYYYMM for prose must not exempt identifiers.
-        for bad_id in ("finding-20261103", "finding-41111111"):
-            bad_finding = dataclasses.replace(finding, finding_id=bad_id)
+        raw = build_november_recurring_preview(charges).to_dict()
+        for bad_id in ("finding-20261103", "finding-41111111", "finding-alba"):
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": bad_id}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-                dataclasses.replace(base, finding=bad_finding)
-            self.assertIn("account identifiers", str(ctx.exception))
+                preview_from_dict(payload)
+            self.assertIn("digest", str(ctx.exception).casefold())
             self.assertNotIn(bad_id.removeprefix("finding-"), str(ctx.exception))
-            # Wire / to_dict path agrees (no construct-then-serialize split).
-            with self.assertRaises(OnlyWhenPrivateAnswersError):
-                build_november_recurring_preview(charges, finding=bad_finding)
 
     def test_p3_ordinary_year_query_not_iban_false_positive(self) -> None:
         queries = (
@@ -1840,29 +1850,14 @@ class PrivateAnswersAstraQa8FindingsTests(unittest.TestCase):
             preview_from_dict(ok)
 
     def test_p2_5_finding_id_refuses_raw_merchant_token(self) -> None:
-        csv_text = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "alba")
-        charges = analyze_charges_csv_text(csv_text)
-        finding = build_november_total_finding(
-            charges,
-            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
-        )
-        bare = dataclasses.replace(finding, finding_id="alba")
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-            build_november_recurring_preview(charges, finding=bare)
-        self.assertNotIn("alba", str(ctx.exception))
-        self.assertIn("opaque finding id", str(ctx.exception).casefold())
-
-        prefixed = dataclasses.replace(finding, finding_id="finding-alba")
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx2:
-            build_november_recurring_preview(charges, finding=prefixed)
-        self.assertNotIn("alba", str(ctx2.exception))
-        self.assertIn("merchant", str(ctx2.exception).casefold())
-
         raw = _base_preview_dict()
-        raw["finding"] = {"finding_id": "alba"}
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx3:
-            preview_from_dict(raw)
-        self.assertNotIn("alba", str(ctx3.exception))
+        for bad_id in ("alba", "finding-alba", "finding-cafe-alba"):
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": bad_id}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(payload)
+            self.assertNotIn("alba", str(ctx.exception))
+            self.assertIn("digest", str(ctx.exception).casefold())
 
     def test_p3_1_year_period_queries_do_not_false_positive(self) -> None:
         charges = _november_charges()
@@ -2023,52 +2018,20 @@ class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
             self.assertNotIn("user@example.org", str(ctx.exception))
 
     def test_p2_5_finding_refs_containing_merchant_names_refused(self) -> None:
-        # Short merchant ``bp`` must not serialize as finding-bp.
-        csv_bp = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "bp")
-        charges_bp = analyze_charges_csv_text(csv_bp)
-        finding_bp = build_november_total_finding(
-            charges_bp,
-            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
-        )
-        bad_bp = dataclasses.replace(finding_bp, finding_id="finding-bp")
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_bp:
-            build_november_recurring_preview(charges_bp, finding=bad_bp)
-        self.assertNotIn(" finding-bp", f" {str(ctx_bp.exception)}")
-        self.assertNotIn('"bp"', str(ctx_bp.exception))
-        self.assertIn("merchant", str(ctx_bp.exception).casefold())
-
-        # Prefixed merchant + trailing digits still embeds the token.
-        csv_alba = NOVEMBER.read_text(encoding="utf-8").replace(
-            "Cafe Alba", "alba"
-        )
-        charges_alba = analyze_charges_csv_text(csv_alba)
-        finding_alba = build_november_total_finding(
-            charges_alba,
-            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
-        )
-        bad_alba = dataclasses.replace(
-            finding_alba, finding_id="finding-alba2026"
-        )
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_alba:
-            build_november_recurring_preview(charges_alba, finding=bad_alba)
-        self.assertNotIn("alba", str(ctx_alba.exception))
-        self.assertIn("merchant", str(ctx_alba.exception).casefold())
-
-        # Wire parser refuses merchant-shaped finding-alba without row context.
         raw = _base_preview_dict()
-        raw["finding"] = {"finding_id": "finding-alba"}
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
-            preview_from_dict(raw)
-        self.assertNotIn("alba", str(ctx_wire.exception))
-        self.assertIn("merchant", str(ctx_wire.exception).casefold())
-
-        # Short suffixed wire refs (finding-bp0) refuse without row context.
-        raw_bp0 = _base_preview_dict()
-        raw_bp0["finding"] = {"finding_id": "finding-bp0"}
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_bp0:
-            preview_from_dict(raw_bp0)
-        self.assertNotIn("bp0", str(ctx_bp0.exception).casefold())
-        self.assertIn("merchant", str(ctx_bp0.exception).casefold())
+        for fid in (
+            "finding-bp",
+            "finding-alba",
+            "finding-alba2026",
+            "finding-bp0",
+        ):
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": fid}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(payload)
+            self.assertNotIn("alba", str(ctx.exception))
+            self.assertNotIn("bp0", str(ctx.exception).casefold())
+            self.assertIn("digest", str(ctx.exception).casefold())
 
     def test_p3_1_year_month_queries_do_not_false_positive(self) -> None:
         charges = _november_charges()
@@ -2164,17 +2127,12 @@ class PrivateAnswersAstraRun16FindingsTests(unittest.TestCase):
         self.assertNotIn("cafe", msg.casefold())
         self.assertNotIn("deadcafe", msg.casefold())
 
-        # Same substring rule on finding ids (trailing digit keeps the suffix
-        # from matching the single-alpha merchant-shaped gate alone).
-        finding = build_november_total_finding(
-            charges,
-            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
-        )
-        bad = dataclasses.replace(finding, finding_id="finding-deadcafe0")
+        raw = build_november_recurring_preview(charges).to_dict()
+        raw["finding"] = {"finding_id": "finding-deadcafe0"}
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_fid:
-            build_november_recurring_preview(charges, finding=bad)
+            preview_from_dict(raw)
         fid_msg = str(ctx_fid.exception)
-        self.assertIn("merchant", fid_msg.casefold())
+        self.assertIn("digest", fid_msg.casefold())
         self.assertNotIn("cafe", fid_msg.casefold())
         self.assertNotIn("deadcafe", fid_msg.casefold())
 
@@ -2290,24 +2248,12 @@ class PrivateAnswersAstraRun18FindingsTests(unittest.TestCase):
         self.assertNotIn("decafcafe", str(ctx_disc.exception).casefold())
 
     def test_p2_3_short_suffixed_finding_refs_refused_construct_and_wire(self) -> None:
-        csv_bp = NOVEMBER.read_text(encoding="utf-8").replace("Cafe Alba", "bp")
-        charges_bp = analyze_charges_csv_text(csv_bp)
-        finding_bp = build_november_total_finding(
-            charges_bp,
-            source_relpath="docs/onlywhen/fixtures/statements/november-charges.csv",
-        )
         for fid in ("finding-bp0", "finding-bp2026"):
-            bad = dataclasses.replace(finding_bp, finding_id=fid)
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-                build_november_recurring_preview(charges_bp, finding=bad)
-            self.assertIn("merchant", str(ctx.exception).casefold())
-            self.assertNotIn("bp", str(ctx.exception).casefold())
-
             raw = _base_preview_dict()
             raw["finding"] = {"finding_id": fid}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
                 preview_from_dict(raw)
-            self.assertIn("merchant", str(ctx_wire.exception).casefold())
+            self.assertIn("digest", str(ctx_wire.exception).casefold())
             self.assertNotIn("bp", str(ctx_wire.exception).casefold())
 
     def test_p2_4_opaque_preview_id_still_faces_eight_digit_check(self) -> None:
@@ -2522,19 +2468,12 @@ class PrivateAnswersAstraRun18ResidualP2Tests(unittest.TestCase):
             "finding-bp-0",
         )
         for fid in bad_ids:
-            bad = dataclasses.replace(finding_bp, finding_id=fid)
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-                build_november_recurring_preview(charges_bp, finding=bad)
-            msg = str(ctx.exception)
-            self.assertIn("merchant", msg.casefold(), msg=fid)
-            self.assertNotIn("bp", msg.casefold(), msg=fid)
-
             raw = _base_preview_dict()
             raw["finding"] = {"finding_id": fid}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
                 preview_from_dict(raw)
             wire_msg = str(ctx_wire.exception)
-            self.assertIn("merchant", wire_msg.casefold(), msg=fid)
+            self.assertIn("digest", wire_msg.casefold(), msg=fid)
             self.assertNotIn("bp", wire_msg.casefold(), msg=fid)
 
             # Document reconstruction via PrivateAnswerPreview also refuses.
@@ -2555,7 +2494,7 @@ class PrivateAnswersAstraRun18ResidualP2Tests(unittest.TestCase):
                     finding_id=fid,
                 )
             doc_msg = str(ctx_doc.exception)
-            self.assertIn("merchant", doc_msg.casefold(), msg=fid)
+            self.assertIn("digest", doc_msg.casefold(), msg=fid)
             self.assertNotIn("bp", doc_msg.casefold(), msg=fid)
 
         # Opaque hex preview ids still accept short hex-charset merchants.
@@ -2709,19 +2648,11 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
             "finding-alba2026",
         )
         for fid in bad_ids:
-            bad = dataclasses.replace(finding_bp, finding_id=fid)
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-                build_november_recurring_preview(charges_bp, finding=bad)
-            self.assertIn("merchant", str(ctx.exception).casefold(), msg=fid)
-            self.assertNotIn("bp", str(ctx.exception).casefold(), msg=fid)
-
             raw = build_november_recurring_preview(charges_bp).to_dict()
             raw["finding"] = {"finding_id": fid}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
                 preview_from_dict(raw)
-            self.assertIn(
-                "merchant", str(ctx_wire.exception).casefold(), msg=fid
-            )
+            self.assertIn("digest", str(ctx_wire.exception).casefold(), msg=fid)
             self.assertNotIn("bp", str(ctx_wire.exception).casefold(), msg=fid)
 
     def test_p2_4_calendar_shaped_eight_digit_identifiers_refused(self) -> None:
@@ -2757,11 +2688,13 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
+        raw = build_november_recurring_preview(charges).to_dict()
         for fid in ("finding-20261103", "finding-2026-11-03"):
-            bad = dataclasses.replace(finding, finding_id=fid)
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": fid}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-                build_november_recurring_preview(charges, finding=bad)
-            self.assertIn("account", str(ctx.exception).casefold())
+                preview_from_dict(payload)
+            self.assertIn("digest", str(ctx.exception).casefold())
 
     def test_p3_1_ordinary_spending_questions_not_iban_false_positive(
         self,
@@ -2808,7 +2741,7 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
             )
             preview = build_november_recurring_preview(charges, finding=finding)
             self.assertEqual(
-                preview.finding_id, "finding-november-total-2026-11"
+                preview.finding_id, compute_finding_id(finding)
             )
             self.assertEqual(len(preview.items), 3)
 
@@ -2828,7 +2761,7 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
         preview = build_november_recurring_preview(
             list(charges.rows) + [gift], finding=finding
         )
-        self.assertEqual(preview.finding_id, "finding-november-total-2026-11")
+        self.assertEqual(preview.finding_id, compute_finding_id(finding))
         self.assertEqual(len(preview.items), 3)
 
         # PA Books prefix collision stays resolved for digit-bearing opaque ids.
@@ -2859,10 +2792,11 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
-        bad = dataclasses.replace(finding, finding_id="finding-20261103")
+        raw = build_november_recurring_preview(charges).to_dict()
+        raw["finding"] = {"finding_id": "finding-20261103"}
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-            build_november_recurring_preview(charges, finding=bad)
-        self.assertIn("account", str(ctx.exception).casefold())
+            preview_from_dict(raw)
+        self.assertIn("digest", str(ctx.exception).casefold())
         self.assertNotIn("20261103", str(ctx.exception))
 
     def test_p3_4_opaque_hex_finding_ids_accepted_without_merchant_embed(
@@ -2870,7 +2804,6 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
     ) -> None:
         from runspecimen.onlywhen_private_answers import (
             _require_private_answers_finding_id,
-            _segment_looks_opaque_hex,
         )
 
         charges = _november_charges()
@@ -2880,56 +2813,26 @@ class PrivateAnswersAstraRun20FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
-        # Short low-entropy merchant-code shapes (``finding-ab12cd34``) refuse
-        # on every path (run22/run27). Longer opaque hex without embedded
-        # merchant tokens stays accepted.
-        for fid in (
-            "finding-1be2fc390d27",
-            "finding-abcdef12",
-            "finding-09a6dcefb3972b14",
-            "finding-deadbeef01",
+        digest_id = compute_finding_id(finding)
+        self.assertEqual(_require_private_answers_finding_id(digest_id), digest_id)
+        preview = build_november_recurring_preview(charges, finding=finding)
+        self.assertEqual(preview.finding_id, digest_id)
+        restored = preview_from_dict(preview.to_dict())
+        self.assertEqual(restored.finding_id, digest_id)
+        wire = preview.to_dict()
+        for bad_id in (
+            "finding-ab12cd34",
+            "finding-deadcafe01",
+            "finding-alba2026-11",
+            "finding-november-total-2026-11",
         ):
-            suffix = fid[len("finding-") :]
-            self.assertTrue(
-                _segment_looks_opaque_hex(suffix), msg=fid
-            )
-            self.assertEqual(_require_private_answers_finding_id(fid), fid)
-            ok = dataclasses.replace(finding, finding_id=fid)
-            preview = build_november_recurring_preview(charges, finding=ok)
-            self.assertEqual(preview.finding_id, fid)
-            restored = preview_from_dict(preview.to_dict())
-            self.assertEqual(restored.finding_id, fid)
-
-        # Real merchant embed inside opaque hex still refuses (fresh + wire).
-        csv_cafe = NOVEMBER.read_text(encoding="utf-8").replace(
-            "Cafe Alba", "cafe"
-        )
-        charges_cafe = analyze_charges_csv_text(csv_cafe)
-        finding_cafe = build_november_total_finding(
-            charges_cafe,
-            source_relpath=(
-                "docs/onlywhen/fixtures/statements/november-charges.csv"
-            ),
-        )
-        embedded = dataclasses.replace(
-            finding_cafe, finding_id="finding-deadcafe01"
-        )
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-            build_november_recurring_preview(charges_cafe, finding=embedded)
-        self.assertIn("merchant", str(ctx.exception).casefold())
-        self.assertNotIn("cafe", str(ctx.exception).casefold())
-        # Reconstruction without row context must also refuse merchant-root hex.
-        raw = build_november_recurring_preview(charges).to_dict()
-        raw["finding"] = {"finding_id": "finding-deadcafe01"}
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
-            preview_from_dict(raw)
-        self.assertIn("merchant", str(ctx_wire.exception).casefold())
-        self.assertNotIn("cafe", str(ctx_wire.exception).casefold())
-        raw["finding"] = {"finding_id": "finding-alba2026-11"}
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_alba:
-            preview_from_dict(raw)
-        self.assertIn("merchant", str(ctx_alba.exception).casefold())
-        self.assertNotIn("alba", str(ctx_alba.exception).casefold())
+            payload = dict(wire)
+            payload["finding"] = {"finding_id": bad_id}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(payload)
+            self.assertIn("digest", str(ctx.exception).casefold(), msg=bad_id)
+            self.assertNotIn("cafe", str(ctx.exception).casefold(), msg=bad_id)
+            self.assertNotIn("alba", str(ctx.exception).casefold(), msg=bad_id)
 
 
 class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
@@ -3032,28 +2935,9 @@ class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
             raw["finding"] = {"finding_id": fid}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
                 preview_from_dict(raw)
-            self.assertIn("merchant", str(ctx.exception).casefold(), msg=fid)
+            self.assertIn("digest", str(ctx.exception).casefold(), msg=fid)
             self.assertNotIn("cafe", str(ctx.exception).casefold(), msg=fid)
             self.assertNotIn("alba", str(ctx.exception).casefold(), msg=fid)
-
-        # Fresh attachment still refuses with merchant row context.
-        csv_alba = NOVEMBER.read_text(encoding="utf-8").replace(
-            "Cafe Alba", "alba"
-        )
-        charges_alba = analyze_charges_csv_text(csv_alba)
-        finding_alba = build_november_total_finding(
-            charges_alba,
-            source_relpath=(
-                "docs/onlywhen/fixtures/statements/november-charges.csv"
-            ),
-        )
-        bad = dataclasses.replace(
-            finding_alba, finding_id="finding-alba2026-11"
-        )
-        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_fresh:
-            build_november_recurring_preview(charges_alba, finding=bad)
-        self.assertIn("merchant", str(ctx_fresh.exception).casefold())
-        self.assertNotIn("alba", str(ctx_fresh.exception).casefold())
 
     def test_p2_4_local_preview_id_date_leak_without_pa_prefix(self) -> None:
         for sample in (
@@ -3132,24 +3016,11 @@ class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
     def test_p3_2_fixed_uncertain_match_id_skips_merchant_collision(
         self,
     ) -> None:
-        source = (
-            "docs/onlywhen/fixtures/statements/november-charges.csv"
-        )
-        fixed_id = "finding-uncertain-merchant-match"
-        for merchant in ("Match Fitness", "Merchant Services"):
-            csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
-                "Cafe Alba", merchant
-            )
-            charges = analyze_charges_csv_text(csv_text)
-            finding = build_november_total_finding(
-                charges, source_relpath=source
-            )
-            attached = dataclasses.replace(finding, finding_id=fixed_id)
-            preview = build_november_recurring_preview(
-                charges, finding=attached
-            )
-            self.assertEqual(preview.finding_id, fixed_id)
-            self.assertEqual(len(preview.items), 3)
+        raw = build_november_recurring_preview(_november_charges()).to_dict()
+        raw["finding"] = {"finding_id": "finding-uncertain-merchant-match"}
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+            preview_from_dict(raw)
+        self.assertIn("digest", str(ctx.exception).casefold())
 
     def test_p3_3_opaque_hexspeak_cloud_ids_restored(self) -> None:
         charges = _november_charges()
@@ -3193,20 +3064,13 @@ class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
-        for fid in (
-            "finding-ab12cd34ef56ab78",
-            "finding-ab12cd34ef56ab78cd90ef12ab34cd56",
-        ):
-            self.assertFalse(
-                text_looks_like_account_identifier(fid), msg=fid
-            )
-            ok = dataclasses.replace(finding, finding_id=fid)
-            preview = build_november_recurring_preview(charges, finding=ok)
-            self.assertEqual(preview.finding_id, fid)
-            restored = preview_from_dict(preview.to_dict())
-            self.assertEqual(restored.finding_id, fid)
+        digest_id = compute_finding_id(finding)
+        preview = build_november_recurring_preview(charges, finding=finding)
+        self.assertEqual(preview.finding_id, digest_id)
+        restored = preview_from_dict(preview.to_dict())
+        self.assertEqual(restored.finding_id, digest_id)
 
-    def test_p3_5_descriptive_finding_ids_accepted(self) -> None:
+    def test_p3_5_descriptive_finding_ids_refused(self) -> None:
         charges = _november_charges()
         finding = build_november_total_finding(
             charges,
@@ -3214,17 +3078,18 @@ class PrivateAnswersAstraRun22FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
+        raw = build_november_recurring_preview(charges).to_dict()
         for fid in (
             "finding-nov-total-2026-11",
             "finding-november-sum",
             "finding-astra-top-agg",
             "finding-astra-row-100",
         ):
-            ok = dataclasses.replace(finding, finding_id=fid)
-            preview = build_november_recurring_preview(charges, finding=ok)
-            self.assertEqual(preview.finding_id, fid, msg=fid)
-            restored = preview_from_dict(preview.to_dict())
-            self.assertEqual(restored.finding_id, fid, msg=fid)
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": fid}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(payload)
+            self.assertIn("digest", str(ctx.exception).casefold(), msg=fid)
 
     def test_p3_6_traceback_path_assertions_use_posix_separators(
         self,
@@ -3412,7 +3277,7 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
             raw["finding"] = {"finding_id": fid}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
                 preview_from_dict(raw)
-            self.assertIn("merchant", str(ctx.exception).casefold(), msg=fid)
+            self.assertIn("digest", str(ctx.exception).casefold(), msg=fid)
             self.assertNotIn("alba", str(ctx.exception).casefold(), msg=fid)
             self.assertNotIn("cafe", str(ctx.exception).casefold(), msg=fid)
             self.assertNotIn("decaf", str(ctx.exception).casefold(), msg=fid)
@@ -3484,45 +3349,20 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
             ("Max", "finding-max-monthly"),
             ("Match", "finding-match-2026-11"),
         )
-        for merchant, fid in cases:
-            csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
-                "Cafe Alba", merchant
-            )
-            charges = analyze_charges_csv_text(csv_text)
-            finding = build_november_total_finding(
-                charges, source_relpath=source
-            )
-            bad = dataclasses.replace(finding, finding_id=fid)
-            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
-                build_november_recurring_preview(charges, finding=bad)
-            self.assertIn("merchant", str(ctx.exception).casefold(), msg=fid)
-            self.assertNotIn(
-                merchant.casefold(), str(ctx.exception).casefold(), msg=fid
-            )
-
-            raw = build_november_recurring_preview(charges).to_dict()
-            raw["finding"] = {"finding_id": fid}
+        charges = _november_charges()
+        raw = build_november_recurring_preview(charges).to_dict()
+        for _merchant, fid in cases:
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": fid}
             with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_wire:
-                preview_from_dict(raw)
-            self.assertIn(
-                "merchant", str(ctx_wire.exception).casefold(), msg=fid
-            )
+                preview_from_dict(payload)
+            self.assertIn("digest", str(ctx_wire.exception).casefold(), msg=fid)
 
-        # Exact built-in uncertain-match id remains exempt.
         fixed_id = "finding-uncertain-merchant-match"
-        for merchant in ("Match Fitness", "Max Fitness"):
-            csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
-                "Cafe Alba", merchant
-            )
-            charges = analyze_charges_csv_text(csv_text)
-            finding = build_november_total_finding(
-                charges, source_relpath=source
-            )
-            attached = dataclasses.replace(finding, finding_id=fixed_id)
-            preview = build_november_recurring_preview(
-                charges, finding=attached
-            )
-            self.assertEqual(preview.finding_id, fixed_id)
+        raw["finding"] = {"finding_id": fixed_id}
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_fixed:
+            preview_from_dict(raw)
+        self.assertIn("digest", str(ctx_fixed.exception).casefold())
 
     def test_p2_7_unicode_guillemet_email_wrappers_detected(self) -> None:
         sample = "Show charges for «user@example.org.»"
@@ -3599,7 +3439,7 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
             )
             self.assertEqual(direct.preview_id, pid)
 
-    def test_p3_3_descriptive_finding_ids_accepted_on_fixture(self) -> None:
+    def test_p3_3_descriptive_finding_ids_refused_on_fixture(self) -> None:
         charges = _november_charges()
         finding = build_november_total_finding(
             charges,
@@ -3607,6 +3447,7 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
+        raw = build_november_recurring_preview(charges).to_dict()
         for fid in (
             "finding-astra-note-ok",
             "finding-codex-qa-base",
@@ -3614,11 +3455,11 @@ class PrivateAnswersAstraRun24FindingsTests(unittest.TestCase):
             "finding-november2026-total",
             "finding-total2026-11",
         ):
-            ok = dataclasses.replace(finding, finding_id=fid)
-            preview = build_november_recurring_preview(charges, finding=ok)
-            self.assertEqual(preview.finding_id, fid, msg=fid)
-            restored = preview_from_dict(preview.to_dict())
-            self.assertEqual(restored.finding_id, fid, msg=fid)
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": fid}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(payload)
+            self.assertIn("digest", str(ctx.exception).casefold(), msg=fid)
 
     def test_p3_4_negative_one_off_flags_keep_recurring_rows(self) -> None:
         charges = _november_charges()
@@ -3753,7 +3594,7 @@ class PrivateAnswersAstraRun27FindingsTests(unittest.TestCase):
             ),
         )
         self.assertIn(
-            "Cafe Alba on 2026-11-03",
+            "Evidence row 1 on 2026-11-03",
             [text for _, text in finding_prose_display_lines(finding)],
         )
         csv_text = NOVEMBER.read_text(encoding="utf-8").replace(
@@ -3762,15 +3603,20 @@ class PrivateAnswersAstraRun27FindingsTests(unittest.TestCase):
         corrected = analyze_charges_csv_text(csv_text)
         with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
             build_november_recurring_preview(corrected, finding=finding)
-        self.assertIn("bound", str(ctx.exception).casefold())
+        msg = str(ctx.exception).casefold()
+        self.assertTrue("bound" in msg or "period_label" in msg, msg=msg)
         self.assertNotIn("Cafe Alba", str(ctx.exception))
         self.assertNotIn("2026-11-03", str(ctx.exception))
         # Matching statement still attaches.
         ok = build_november_recurring_preview(charges, finding=finding)
         self.assertEqual(ok.finding_id, finding.finding_id)
         self.assertIn(
-            "Cafe Alba on 2026-11-03",
+            "Evidence row 1 on 2026-11-03",
             [text for _, text in ok.finding_prose_display_lines()],
+        )
+        self.assertNotIn(
+            "Cafe Alba",
+            json.dumps([t for _, t in ok.finding_prose_display_lines()]),
         )
 
     def test_p3_1_quarter_and_months_queries_are_not_account_ids(self) -> None:
@@ -3814,14 +3660,13 @@ class PrivateAnswersAstraRun27FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
-        for fid in ("finding-1be2fc390d27", "finding-09a6dcefb3972b14"):
-            ok = dataclasses.replace(finding, finding_id=fid)
-            preview = build_november_recurring_preview(charges, finding=ok)
-            self.assertEqual(preview.finding_id, fid, msg=fid)
-            restored = preview_from_dict(preview.to_dict())
-            self.assertEqual(restored.finding_id, fid, msg=fid)
+        digest_id = compute_finding_id(finding)
+        preview = build_november_recurring_preview(charges, finding=finding)
+        self.assertEqual(preview.finding_id, digest_id)
+        restored = preview_from_dict(preview.to_dict())
+        self.assertEqual(restored.finding_id, digest_id)
 
-    def test_p3_3_november_descriptive_finding_ids_accepted(self) -> None:
+    def test_p3_3_november_descriptive_finding_ids_refused(self) -> None:
         charges = _november_charges()
         finding = build_november_total_finding(
             charges,
@@ -3829,17 +3674,18 @@ class PrivateAnswersAstraRun27FindingsTests(unittest.TestCase):
                 "docs/onlywhen/fixtures/statements/november-charges.csv"
             ),
         )
+        raw = build_november_recurring_preview(charges).to_dict()
         for fid in (
             "finding-november-charges",
             "finding-november-observation",
             "finding-november-average",
             "finding-november-subscriptions",
         ):
-            ok = dataclasses.replace(finding, finding_id=fid)
-            preview = build_november_recurring_preview(charges, finding=ok)
-            self.assertEqual(preview.finding_id, fid, msg=fid)
-            restored = preview_from_dict(preview.to_dict())
-            self.assertEqual(restored.finding_id, fid, msg=fid)
+            payload = dict(raw)
+            payload["finding"] = {"finding_id": fid}
+            with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx:
+                preview_from_dict(payload)
+            self.assertIn("digest", str(ctx.exception).casefold(), msg=fid)
 
     def test_p3_4_negated_one_time_and_soft_hyphen_false_keep_rows(
         self,
