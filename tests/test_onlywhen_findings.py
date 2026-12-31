@@ -13797,15 +13797,355 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
 
         self._refuse_both(factory, low, high, "label")
 
-    # --- inventory: Eq/NotEq sites covered bidirectionally ---
+    # --- remaining validation NotEq/Eq sites (public low+high) ---
+
+    def test_bidir_evidence_index_key_row_id_mismatch(self) -> None:
+        """F:595 — index key must equal citation.row_id (lex low and high)."""
+        finding = self._november()
+        index = self._index()
+        spare = dataclasses.replace(finding.evidence[0], row_id="mid-row-zzzz")
+
+        def factory(key: str):
+            bad = {**index, key: spare}
+            return assert_evidence_bound(finding, bad)
+
+        self._refuse_both(factory, "aaa", "zzz", "row_id")
+
+    def test_bidir_uncertain_kind_wrong_certainty(self) -> None:
+        """F:1364 — uncertain kind refuses other known certainties (both sides)."""
+        charges = _november_charges()
+        rows = charges.rows[:2]
+        good = build_uncertain_merchant_match_finding(
+            rows,
+            candidate_alias=rows[0].merchant_alias,
+            source_relpath=SOURCE,
+        )
+        index = {c.row_id: c for c in good.evidence}
+
+        def factory(certainty: str):
+            fields = vars(good).copy()
+            fields.pop("finding_id")
+            fields["certainty"] = certainty
+            fields["evidence_index"] = index
+            return make_finding(**fields)
+
+        # Only non-matching members of KNOWN_CERTAINTIES; both sort before
+        # uncertain_merchant_match, so both kill !=→> admission.
+        self._refuse_both(factory, CERTAINTY_ESTIMATE, CERTAINTY_OBSERVED)
+
+    def test_bidir_note_row_ids_amount_mismatch(self) -> None:
+        """F:1585 — note amount must equal the sum of its cited rows."""
+        finding = self._november()
+        cite = finding.evidence[1]
+        low = cite.amount - Decimal("0.01")
+        high = cite.amount + Decimal("0.01")
+
+        def factory(amt: Decimal):
+            step = CalculationStep(
+                op="note",
+                label=render_note_step_label(2),
+                amount=amt,
+                currency=cite.currency,
+                row_ids=(cite.row_id,),
+            )
+            return self._cited_rows(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=(step,),
+                ),
+            )
+
+        self._refuse_both(factory, low, high, "amount")
+
+    def test_bidir_incomplete_addend_coverage(self) -> None:
+        """F:1622/1627 — addend multiset must be 1:1 with evidence (under/over)."""
+        finding = self._november()
+        index = self._index()
+        addends = [
+            s for s in finding.calculation.steps if s.op == "addend"
+        ]
+        sum_step = [s for s in finding.calculation.steps if s.op == "sum"][0]
+
+        def factory(n_addends: int):
+            # Under: drop addends; over: duplicate the first addend id in an
+            # extra step (unique-len check / 1:1 mismatch).
+            if n_addends < len(addends):
+                steps = tuple(addends[:n_addends]) + (sum_step,)
+            else:
+                extra = dataclasses.replace(addends[0])
+                steps = tuple(addends) + (extra,) + (sum_step,)
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, 1, 4)
+
+    def test_bidir_sum_step_amount_empty_row_ids(self) -> None:
+        """F:1645 — sum amount must equal the finding target (under/over)."""
+        finding = self._november()
+        index = self._index()
+        sum_step = finding.calculation.steps[-1]
+
+        def factory(amt: Decimal):
+            steps = finding.calculation.steps[:-1] + (
+                dataclasses.replace(sum_step, amount=amt, row_ids=()),
+            )
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, self.AMT_LOW, self.AMT_HIGH, "amount")
+
+    def test_bidir_sum_step_partial_row_sum(self) -> None:
+        """F:1655/1698 — sum amount must equal its cited row_ids subset sum."""
+        finding = self._november()
+        index = self._index()
+        sum_step = finding.calculation.steps[-1]
+        # Keep amount == finding.amount (39.00) but cite only a proper subset
+        # so cited_step_sum is under; and cite a duplicated-expanded set that
+        # still unique-sums high by pointing at a high single row repeatedly
+        # is refused earlier — use under (one row) and over via amount on the
+        # amount-less path instead for the high side.
+        one_id = (finding.evidence[0].row_id,)
+        # High: amount set above the full cited sum while row_ids list all rows
+        # (hits amount!=cited_step_sum when target checks are bypassed via
+        # amount-less finding).
+        high_amt = self.AMT_HIGH
+
+        def factory_under():
+            steps = finding.calculation.steps[:-1] + (
+                dataclasses.replace(sum_step, row_ids=one_id),
+            )
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            )
+
+        def factory_high_amount_less():
+            # Amount-less finding: sum step amount over cited_sum.
+            steps = (
+                CalculationStep(
+                    op="sum",
+                    label=render_sum_step_label(finding.evidence),
+                    amount=high_amt,
+                    currency=finding.currency,
+                    row_ids=tuple(c.row_id for c in finding.evidence),
+                ),
+            )
+            return self._cited_rows(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=steps,
+                ),
+            )
+
+        self._refuse(factory_under, "sum")
+        self._refuse(factory_high_amount_less, "sum")
+
+    def test_bidir_monthly_validate_shared_year_month(self) -> None:
+        """F:1717 — monthly_total validate refuses earlier/later mix."""
+        finding = self._november()
+
+        def factory(date: str):
+            mid = finding.evidence[1]
+            ev = (
+                finding.evidence[0],
+                dataclasses.replace(mid, date=date),
+                finding.evidence[2],
+            )
+            index = {c.row_id: c for c in ev}
+            return self._mk(
+                finding,
+                evidence=ev,
+                evidence_index=index,
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, ev
+                ),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression=render_finding_expression(
+                        ev, amount=finding.amount
+                    ),
+                    steps=tuple(
+                        dataclasses.replace(
+                            step,
+                            label=(
+                                render_addend_step_label(
+                                    ev[i], row_number=i + 1
+                                )
+                                if step.op == "addend"
+                                else render_sum_step_label(ev)
+                            ),
+                            row_ids=(
+                                (ev[i].row_id,)
+                                if step.op == "addend"
+                                else tuple(c.row_id for c in ev)
+                            ),
+                            amount=(
+                                ev[i].amount
+                                if step.op == "addend"
+                                else finding.amount
+                            ),
+                        )
+                        for i, step in enumerate(finding.calculation.steps)
+                    ),
+                ),
+            )
+
+        self._refuse_both(factory, self.DATE_LOW, self.DATE_HIGH)
+
+    def test_bidir_note_label_amount_mismatch(self) -> None:
+        """F:2178 — note label row's amount must match step.amount (no row_ids)."""
+        finding = self._november()
+        cite = finding.evidence[1]
+        low = cite.amount - Decimal("0.01")
+        high = cite.amount + Decimal("0.01")
+
+        def factory(amt: Decimal):
+            # Empty row_ids so F:1585 does not dominate. ``amt`` is another
+            # cited row's amount so L1591 membership passes, but the row-2
+            # label makes F:2178 refuse.
+            return self._cited_rows(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(2),
+                            amount=amt,
+                            currency=cite.currency,
+                            row_ids=(),
+                        ),
+                    ),
+                ),
+            )
+
+        # Use other rows' amounts as low/high vs row-2's amount.
+        other_low = finding.evidence[0].amount
+        other_high = finding.evidence[2].amount
+        self.assertNotEqual(other_low, cite.amount)
+        self.assertNotEqual(other_high, cite.amount)
+        self._refuse_both(factory, other_low, other_high)
+
+    def test_bidir_sum_step_label_mismatch(self) -> None:
+        """F:2272 — sum step label must equal the rendered template."""
+        finding = self._november()
+        index = self._index()
+        sum_step = finding.calculation.steps[-1]
+        allowed = sum_step.label
+        low = "aaa" + allowed
+        high = "zzz" + allowed
+
+        def factory(label: str):
+            steps = finding.calculation.steps[:-1] + (
+                dataclasses.replace(sum_step, label=label),
+            )
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, low, high, "label")
+
+    def test_bidir_addend_step_label_mismatch(self) -> None:
+        """F:2290 — addend step label must equal the rendered template."""
+        finding = self._november()
+        index = self._index()
+        step0 = finding.calculation.steps[0]
+        allowed = step0.label
+        low = "aaa" + allowed
+        high = "zzz" + allowed
+
+        def factory(label: str):
+            steps = (dataclasses.replace(step0, label=label),) + finding.calculation.steps[
+                1:
+            ]
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, low, high, "label")
+
+    def test_bidir_november_handoff_month_year(self) -> None:
+        """F:2833 — all cited rows earlier and later than the handoff month."""
+        charges = _november_charges()
+
+        def factory(date: str):
+            rows = tuple(
+                dataclasses.replace(r, date=date) for r in charges.rows[:3]
+            ) + tuple(charges.rows[3:])
+            bad = dataclasses.replace(charges, rows=rows)
+            return build_november_total_finding(bad, source_relpath=SOURCE)
+
+        self._refuse_both(factory, "2026-10-15", "2026-12-15", "handoff")
+
+    def test_bidir_uncertain_candidate_alias(self) -> None:
+        """F:2930 — candidate_alias must equal first merchant (low and high)."""
+        charges = _november_charges()
+        rows = charges.rows[:2]
+
+        def factory(alias: str):
+            return build_uncertain_merchant_match_finding(
+                rows, candidate_alias=alias, source_relpath=SOURCE
+            )
+
+        self._refuse_both(
+            factory, self.MERCH_LOW, self.MERCH_HIGH, "candidate_alias"
+        )
+
+    def test_bidir_schema_kind_mismatch(self) -> None:
+        """F:3074 — schema_kind must be onlywhen.finding (lex low and high)."""
+        finding = self._november()
+        payload = finding.to_dict()
+
+        def factory(kind: str):
+            bad = dict(payload)
+            bad["schema_kind"] = kind
+            return finding_from_dict(bad)
+
+        self._refuse_both(
+            factory, "aaa.finding", "zzz.finding", "schema_kind"
+        )
+
+    # --- inventory: every Eq/NotEq site is tested or proven ---
 
     def test_bidirectional_coverage_inventory(self) -> None:
-        """Document which ``==``/``!=`` sites this class covers bidirectionally."""
+        """Every ``==``/``!=`` site is bidirectionally tested or has a proof."""
+        # Public low+high refusal tests that kill one-sided compare mutants.
         covered = {
+            595: "test_bidir_evidence_index_key_row_id_mismatch",
             690: "test_bidir_duplicate_step_row_ids",
             877: "test_bidir_subcent_round_both_directions",
             1017: "test_bidir_date_length_both_sides",
             1363: "test_bidir_kind_mismatch_lex",
+            1364: "test_bidir_uncertain_kind_wrong_certainty",
             1369: "test_bidir_certainty_mismatch_lex",
             1378: "test_bidir_certainty_mismatch_lex",
             1382: "test_bidir_certainty_mismatch_lex",
@@ -13814,18 +14154,29 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             1531: "test_bidir_result_currency_mismatch",
             1536: "test_bidir_evidence_currency_vs_finding",
             1541: "test_bidir_step_currency_mismatch",
+            1585: "test_bidir_note_row_ids_amount_mismatch",
             1601: "test_bidir_duplicate_step_row_ids",
             1617: "test_bidir_addend_amount_mismatch",
+            1622: "test_bidir_incomplete_addend_coverage",
+            1627: "test_bidir_incomplete_addend_coverage",
             1634: "test_bidir_result_amount_mismatch",
+            1645: "test_bidir_sum_step_amount_empty_row_ids",
+            1655: "test_bidir_sum_step_partial_row_sum",
             1666: "test_bidir_result_amount_mismatch",
             1672: "test_bidir_empty_trace_amount_exactly_one_row",
+            1687: "test_bidir_sum_step_partial_row_sum",
+            1698: "test_bidir_sum_step_partial_row_sum",
+            1717: "test_bidir_monthly_validate_shared_year_month",
             1741: "test_bidir_summary_mixed_evidence_currency",
             1803: "test_bidir_monthly_year_month_mix",
             2054: "test_bidir_result_amount_mismatch",
             2073: "test_bidir_expression_mismatch",
             2167: "test_bidir_note_step_label_mismatch",
+            2178: "test_bidir_note_label_amount_mismatch",
             2191: "test_bidir_duplicate_step_row_ids",
+            2272: "test_bidir_sum_step_label_mismatch",
             2278: "test_bidir_duplicate_step_row_ids",
+            2290: "test_bidir_addend_step_label_mismatch",
             2436: "test_bidir_bind_row_id_mismatch",
             2438: "test_bidir_bind_path_mismatch",
             2440: "test_bidir_bind_amount_mismatch",
@@ -13835,9 +14186,80 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
             2588: "test_bidir_finding_id_mismatch",
             2801: "test_bidir_november_total_currency",
             2820: "test_bidir_november_row_currency",
+            2833: "test_bidir_november_handoff_month_year",
             2838: "test_bidir_monthly_year_month_mix",
             2844: "test_bidir_november_row_amounts_tuple",
             2848: "test_bidir_november_total_amount",
+            2930: "test_bidir_uncertain_candidate_alias",
+            3074: "test_bidir_schema_kind_mismatch",
+        }
+        # Proofs: one-sided mutants cannot admit refused public input.
+        # Categories: closed_enum_or_bool | unreachable | internal | stricter:<file:line>
+        proofs = {
+            645: "internal: currency normalize-and-store after _require_currency_code; no refusal",
+            694: "internal: row_ids normalize-and-store after _require_row_id; no refusal",
+            712: "internal: step currency normalize-and-store; no refusal",
+            758: "internal: result_currency normalize-and-store; no refusal",
+            795: "internal: finding currency normalize-and-store; no refusal",
+            830: "stricter:onlywhen_findings.py:877 — sub-cent refused on every construction path before _decimal_str",
+            883: "internal: signed-zero canonicalize gate; non-negative path already passed L881",
+            885: "internal: zero normalize to Decimal('0.00'); no refusal",
+            1089: "unreachable: validate_onlywhen_relpath (onlywhen_schemas.py:312) only returns when normalized==input",
+            1287: "closed_enum_or_bool: bounds-walk dict key dispatch among fixed schema field names",
+            1289: "closed_enum_or_bool: bounds-walk dict key dispatch among fixed schema field names",
+            1292: "closed_enum_or_bool: bounds-walk dict key dispatch among fixed schema field names",
+            1295: "closed_enum_or_bool: bounds-walk dict key dispatch among fixed schema field names",
+            1297: "closed_enum_or_bool: bounds-walk dict key dispatch among fixed schema field names",
+            1404: "closed_enum_or_bool: certainty wording dispatch after KNOWN_CERTAINTIES membership (L2360)",
+            1406: "closed_enum_or_bool: certainty wording dispatch after KNOWN_CERTAINTIES membership (L2360)",
+            1412: "closed_enum_or_bool: certainty wording dispatch after KNOWN_CERTAINTIES membership (L2360)",
+            1414: "closed_enum_or_bool: certainty wording dispatch after KNOWN_CERTAINTIES membership (L2360)",
+            1516: "unreachable: _bind_evidence (L2458-2467) always passes equal-length cited_amounts",
+            1524: "unreachable: _bind_evidence (L2458-2467) always passes equal-length cited_currencies",
+            1546: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1547: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1576: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1638: "stricter:onlywhen_findings.py:1617 — each addend amount equals evidence before addend_sum check",
+            1643: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1685: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            1707: "internal: early-return skip for non-monthly kinds; monthly_total still always enters the shared-month check",
+            1756: "internal: pluralization helper for summary text; not a refusal gate",
+            1765: "internal: pluralization helper for summary text; not a refusal gate",
+            1840: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
+            1845: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
+            1846: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership in render_finding_summary",
+            1852: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership in render_finding_summary",
+            1863: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
+            1865: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
+            1870: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
+            1876: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
+            1882: "internal: singular/plural body formatting for per-merchant breakdown; not a refusal gate",
+            1887: "closed_enum_or_bool: summary template kind after KNOWN_SUMMARY_TEMPLATE_KINDS membership",
+            1906: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
+            1961: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
+            1964: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
+            1966: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
+            1969: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
+            1971: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
+            1973: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
+            1975: "closed_enum_or_bool: title template kind after KNOWN_TITLE_TEMPLATE_KINDS membership",
+            1986: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
+            1991: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
+            1996: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership (L2360)",
+            2008: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership (L2360)",
+            2120: "closed_enum_or_bool: certainty after KNOWN_CERTAINTIES membership in render_sum_step_label",
+            2157: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
+            2158: "closed_enum_or_bool: uncertain note label constant vs closed STEP_LABEL_UNCERTAIN_MERCHANT_MATCH",
+            2170: "unreachable: unique evidence row_ids (_assert_unique_citation_row_ids) make index_by_id[cite]==row_number",
+            2190: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2202: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2210: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2212: "closed_enum_or_bool: finding.kind after KNOWN_FINDING_KINDS membership (L2355)",
+            2224: "internal: discovery filter only; validation refusals use _note_step_label_is_allowed / assert path",
+            2267: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2273: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2277: "closed_enum_or_bool: step.op already in _KNOWN_CALC_OPS (CalculationStep L677)",
+            2941: "stricter:onlywhen_findings.py:1536 — make_finding arithmetic refuses mixed evidence currencies on every path",
         }
         import ast
         from pathlib import Path as _Path
@@ -13853,14 +14275,32 @@ class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
                 and len(node.ops) == 1
                 and type(node.ops[0]).__name__ in ("Eq", "NotEq")
             ):
-                sites.append(node.lineno)
-        self.assertGreaterEqual(len(covered), 30)
+                sites.append((node.lineno, node.col_offset))
+        site_lines = [ln for ln, _col in sites]
         self.assertEqual(len(sites), 117)
+        # Every site line must appear in covered or proofs (2833 has two compares).
+        missing = []
+        for lineno, col in sites:
+            if lineno in covered:
+                continue
+            if lineno in proofs:
+                continue
+            missing.append((lineno, col))
+        self.assertEqual(
+            missing,
+            [],
+            msg=f"unclassified Eq/NotEq sites: {missing}",
+        )
+        overlap = set(covered) & set(proofs)
+        self.assertEqual(overlap, set(), msg=f"site in both covered and proofs: {overlap}")
         OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_LINES = frozenset(
             covered
         )
-        OnlyWhenBidirectionalCompareTests.ALL_EQ_NOTEQ_LINES = tuple(sites)
+        OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_MAP = dict(covered)
+        OnlyWhenBidirectionalCompareTests.BIDIR_PROOF_LINES = dict(proofs)
+        OnlyWhenBidirectionalCompareTests.ALL_EQ_NOTEQ_LINES = tuple(site_lines)
         OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_COUNT = len(covered)
+        OnlyWhenBidirectionalCompareTests.BIDIR_PROOF_COUNT = len(proofs)
 
 
 if __name__ == "__main__":
