@@ -10,8 +10,9 @@ read-only dashboard, or protected-mode coverage refusals. Agents never
 type ``APPROVE`` or pass ``--human-invoked``.
 
 Opening a proposal card never marks Activity as verified (threat-model
-T10). User-visible finding text on cards goes through
-``onlywhen_findings`` validators and canonical prose order (T13).
+Card findings round-trip through ``onlywhen_findings`` shared validation
+(``finding_from_dict`` / ``finding_from_dict_bound``). Display prose is
+derived only from template-validated Finding fields.
 """
 
 from __future__ import annotations
@@ -44,25 +45,16 @@ from runspecimen.onlywhen_csv import (
     decode_csv_bytes,
 )
 from runspecimen.onlywhen_findings import (
+    CERTAINTY_OBSERVED,
+    FINDING_KIND_MERCHANT_OBSERVATION,
+    FINDING_KIND_MONTHLY_TOTAL,
     Finding,
     KNOWN_ISO4217_CODES,
     OnlyWhenFindingError,
-    assert_evidence_bound,
-    assert_user_visible_finding_text,
     evidence_index_from_charge_rows,
     finding_from_dict,
-    finding_prose_display_lines as _finding_prose_display_lines,
+    finding_from_dict_bound,
     serialize_finding,
-)
-from runspecimen.onlywhen_findings import (  # noqa: PLC2701 — shared T13 helpers; semantics unchanged
-    _ALIAS_CURRENCY_CODE_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE,
-    _alias_has_disallowed_currency_code_amount as _budget_alias_has_disallowed_currency_code_amount,
-    _ALIAS_CURRENCY_SYMBOL_AMOUNT_RE as _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE,
-    _ALIAS_MONEY_AMOUNT_RE as _BUDGET_ALIAS_MONEY_AMOUNT_RE,
-    _FINDING_ID_GLUED_CURRENCY_AMOUNT_RE as _BUDGET_ID_GLUED_CURRENCY_AMOUNT_RE,
-    _contiguous_window_forbidden_hit as _finding_contiguous_window_forbidden_hit,
-    _ordered_pairs_forbidden_hit as _finding_ordered_pairs_forbidden_hit,
-    _require_finding_id as _finding_require_finding_id,
 )
 from runspecimen.onlywhen_policy import (
     DECISION_ALLOW,
@@ -302,22 +294,14 @@ class OnlyWhenBudgetError(RunSpecimenError):
     """Budget proposal / rehearsal refused (fail closed)."""
 
 
-# Same ISO 4217 set the shared currency↔amount detector covers (not a
-# 6-code subset that lets ``12 CAD`` / ``AUD 12`` skip the regex path).
+# Budget notes/labels are a no-evidence surface: refuse money figures and
+# forbidden claim skeletons without importing findings free-text scanners.
 _BUDGET_CURRENCY_CODE_HINTS = tuple(
     sorted({code.casefold() for code in KNOWN_ISO4217_CODES})
 )
 _BUDGET_CURRENCY_SYMBOL_HINTS = frozenset("€$£¥₹₩")
-# Budget notes/labels are a no-evidence surface: do **not** inherit the
-# merchant-alias ordinary-word allowlist (``Euro`` / ``Euros`` / ``Eurostore`` /
-# ``Euronics``). Also catch prefixed dollars and word currency names that the
-# shared ISO/symbol gates miss (``12 US$``, ``Paid 40 Euro``, ``12 Dollars``).
-# Include ``A$`` (AUD) with the other prefixed dollars; case-insensitive so
-# ``us$`` / ``a$`` / ``Au$`` match the same as ``US$`` / ``A$`` / ``AU$``.
 _BUDGET_PREFIXED_DOLLAR_ALT = r"(?:US|CA|AU|HK|NZ|S|R|A)\$"
 _BUDGET_WORD_CURRENCY_ALT = r"(?:Euros?|Dollars?|Pounds?)"
-# Trailing alnum after ``$`` is allowed so billing suffixes
-# (``12 US$monthly`` / ``12CA$monthly`` / ``A$per``) still refuse.
 _BUDGET_PREFIXED_DOLLAR_AMOUNT_RE = re.compile(
     rf"(?:"
     rf"(?<![A-Za-z0-9]){_BUDGET_PREFIXED_DOLLAR_ALT}"
@@ -345,27 +329,57 @@ _BUDGET_WORD_CURRENCY_HINTS = (
     "pound",
     "pounds",
 )
+_BUDGET_ISO_CODES_ALT = "(?:{})".format(
+    "|".join(re.escape(code) for code in sorted(KNOWN_ISO4217_CODES))
+)
+_BUDGET_MONEY_AMOUNT_RE = re.compile(r"(?<=\d)[.,]\d{1,2}")
+_BUDGET_CURRENCY_CODE_AMOUNT_RE = re.compile(
+    rf"(?:"
+    rf"(?<![A-Za-z0-9]){_BUDGET_ISO_CODES_ALT}[^A-Za-z0-9]*\d|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?[^A-Za-z0-9]*{_BUDGET_ISO_CODES_ALT}"
+    rf"(?![A-Za-z0-9])|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_BUDGET_ISO_CODES_ALT}(?=[A-Za-z0-9])|"
+    rf"(?<=\d)(?:[.,]\d{{1,2}})?{_BUDGET_ISO_CODES_ALT}(?=\d)|"
+    # Letter-prefix + ISO + digit (``PAIDCad 999`` / ``paidusd12``) — notes
+    # have no merchant-alias carve-outs, so fail closed on any such surface.
+    rf"(?<![A-Za-z0-9])[A-Za-z]+{_BUDGET_ISO_CODES_ALT}[^A-Za-z0-9]*\d"
+    rf")",
+    re.IGNORECASE,
+)
+_BUDGET_CURRENCY_SYMBOL_AMOUNT_RE = re.compile(
+    r"(?:[€$£¥₹₩][^A-Za-z0-9]{0,3}\d|"
+    r"(?<=\d)(?:[.,]\d+)?[^A-Za-z0-9]{0,3}[€$£¥₹₩])"
+)
+_BUDGET_GLUED_CURRENCY_AMOUNT_RE = re.compile(
+    rf"(?:{_BUDGET_ISO_CODES_ALT}\d|\d{_BUDGET_ISO_CODES_ALT})",
+    re.IGNORECASE,
+)
+_BUDGET_BANNED_CLAIM_SKELETONS = (
+    "verifiedsavings",
+    "verifiedsaving",
+    "guaranteedsavings",
+    "guaranteedsaving",
+    "guaranteesavings",
+    "guaranteesaving",
+)
+_BUDGET_CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _budget_claim_skeleton(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in decomposed if unicodedata.category(ch) not in {"Mn", "Me"}
+    ).casefold()
+    return "".join(ch for ch in folded if ch.isalnum())
 
 
 def _budget_text_may_contain_money(text: str) -> bool:
-    """O(n) prefilter: True only when a money regex could possibly match.
-
-    Digit-only / plain-label strings (``\"1\"*n``, ``Groceries``) return False
-    without running currency regexes. Code hints cover every
-    ``KNOWN_ISO4217_CODES`` entry so CAD/AUD/CHF/… cannot bypass the shared
-    detector. Word-currency / prefixed-dollar hints cover budget-only arms.
-
-    All budget money-amount detectors require at least one digit, so
-    digitless strings (``\"EUR \" + \"A\"*n``) return False after a linear
-    scan and never enter the ISO letter-prefix matcher.
-    """
+    """O(n) prefilter: True only when a money regex could possibly match."""
     if not any(ch.isdigit() for ch in text):
         return False
     if any(ch in _BUDGET_CURRENCY_SYMBOL_HINTS for ch in text):
         return True
     if "." in text or "," in text:
-        # Decimal money form ``\\d+[.,]\\d{2}`` needs a separator + digit
-        # (digit presence already confirmed above).
         return True
     lowered = text.casefold()
     for code in _BUDGET_CURRENCY_CODE_HINTS:
@@ -378,37 +392,17 @@ def _budget_text_may_contain_money(text: str) -> bool:
 
 
 def _budget_visible_text_has_money_surface(text: str) -> bool:
-    """True when *text* carries an explicit / currency-adjacent money surface.
-
-    Reuses findings' full ISO currency↔amount gates (any-non-alnum sep, letter+
-    ISO-with-uppercase, glued digit+ISO+letters) so budget notes/labels match
-    #130 merchant-alias refusals for ISO/symbol forms. Adds budget-only arms
-    for word currencies (``Euro`` / ``Euros`` / ``Dollars`` / ``Pounds``) and
-    prefixed dollars (``US$`` / ``CA$`` / ``AU$`` / ``HK$`` / ``NZ$`` / ``S$`` /
-    ``R$``) that merchant aliases intentionally allow as ordinary words.
-    Identifier-safe code bounds still catch ``12 EUR_monthly``. Does **not**
-    join space-separated digit groups without a currency marker, so
-    ``Q4 2026 planning`` is not treated as money. Findings-prose money
-    extraction is intentionally not used here (it space-groups).
-
-    Any currency symbol (``$`` / ``€`` / ``£`` / …) refuses on this no-evidence
-    surface even when digits are separated by words (``$ amount 12``) or absent
-    (``Subscriptions $``). Prefilter is linear-time so large digit-only notes
-    stay O(n). The shared detector covers every known ISO code (not a
-    EUR/USD-only subset).
-    """
+    """True when *text* carries an explicit / currency-adjacent money surface."""
     nfkc = unicodedata.normalize("NFKC", text)
     if any(ch in _BUDGET_CURRENCY_SYMBOL_HINTS for ch in nfkc):
         return True
     if not _budget_text_may_contain_money(nfkc):
         return False
     return (
-        _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(nfkc) is not None
-        # Use the #130 filter (not raw search) so ordinary merchant stems
-        # like ``Area 51 Eurostore`` stay intact while digit-surrounded ISO
-        # (``12EUR34``) and billing suffixes still refuse.
-        or _budget_alias_has_disallowed_currency_code_amount(nfkc)
-        or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc) is not None
+        _BUDGET_MONEY_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_CURRENCY_CODE_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_CURRENCY_SYMBOL_AMOUNT_RE.search(nfkc) is not None
+        or _BUDGET_GLUED_CURRENCY_AMOUNT_RE.search(nfkc) is not None
         or _BUDGET_PREFIXED_DOLLAR_AMOUNT_RE.search(nfkc) is not None
         or _BUDGET_WORD_CURRENCY_AMOUNT_RE.search(nfkc) is not None
     )
@@ -417,23 +411,27 @@ def _budget_visible_text_has_money_surface(text: str) -> bool:
 def _assert_budget_visible_text(text: Any, label: str) -> str:
     """Fail-closed gate for rehearsal document notes / category labels.
 
-    Reuses finding user-visible allowlist + claim-skeleton checks. Budget
+    Structural limits + money refusal + forbidden claim skeletons. Budget
     documents have no evidence index, so currency-adjacent / explicit money
-    surfaces are refused (cannot be bound). Space-separated digit groups
-    without a currency marker (``Q4 2026 planning``) are not money. Plain
-    labels such as ``Groceries`` / ``Cafés (Lisboa)`` remain accepted.
+    surfaces are refused. Space-separated digit groups without a currency
+    marker (``Q4 2026 planning``) are not money. Plain labels such as
+    ``Groceries`` / ``Cafés (Lisboa)`` remain accepted.
     """
     value = _require_str(text, label)
-    try:
-        cleaned = assert_user_visible_finding_text(value, label=label)
-    except OnlyWhenFindingError:
-        # Amount-free wrapper: Finding messages may name money figures.
-        raise OnlyWhenBudgetError(
-            f"{label} failed user-visible text validation"
-        ) from None
-    if _budget_visible_text_has_money_surface(cleaned):
+    for ch in value:
+        if ch == "\x00" or unicodedata.category(ch) in _BUDGET_CONTROL_CATEGORIES:
+            raise OnlyWhenBudgetError(
+                f"{label} failed user-visible text validation"
+            )
+    skeleton = _budget_claim_skeleton(value)
+    for banned in _BUDGET_BANNED_CLAIM_SKELETONS:
+        if banned in skeleton:
+            raise OnlyWhenBudgetError(
+                f"{label} failed user-visible text validation"
+            )
+    if _budget_visible_text_has_money_surface(value):
         raise OnlyWhenBudgetError(f"{label} must not contain money figures")
-    return cleaned
+    return value
 
 
 @dataclass(frozen=True)
@@ -682,7 +680,7 @@ class ProposalCard:
 
     Findings are carried as validated ``Finding`` objects (rebuilt via
     ``finding_from_dict`` in ``__post_init__``). Display prose is **always**
-    derived with ``finding_prose_display_lines`` (T13) — never stored or
+    derived from template-validated Finding fields — never stored or
     accepted as raw split fields.
     """
 
@@ -806,13 +804,11 @@ class ProposalCard:
                     f"findings[{index}] must be a Finding (got {type(finding).__name__})"
                 )
             try:
-                # Round-trip through findings validators (same structural gate as
-                # sibling OW-M1-10): serialize → finding_from_dict rebuilds and
-                # re-runs allowlist / joint skeleton checks.
+                # Round-trip through the shared findings validation path
+                # (templates, digest ID, arithmetic). Binding happens later
+                # via finding_from_dict_bound on preview/reload with workspace.
                 payload = serialize_finding(finding)
                 rebuilt.append(finding_from_dict(payload))
-                # Derive T13 lines now so construction fails closed on gate bugs.
-                _finding_prose_display_lines(rebuilt[-1])
             except OnlyWhenFindingError:
                 rebuild_failure = _amount_free_findings_validator_error(
                     f"findings[{index}] failed findings validators"
@@ -820,22 +816,6 @@ class ProposalCard:
                 break
         if rebuild_failure is not None:
             raise rebuild_failure
-
-        # Cross-finding T13: joint skeleton over the card's rendered line
-        # sequence (adjacent findings can otherwise form banned claims).
-        card_lines: list[tuple[str, str]] = []
-        prose_failure: Optional[OnlyWhenBudgetError] = None
-        for finding in rebuilt:
-            try:
-                card_lines.extend(_finding_prose_display_lines(finding))
-            except OnlyWhenFindingError:
-                prose_failure = _amount_free_findings_validator_error(
-                    "finding prose display failed"
-                )
-                break
-        if prose_failure is not None:
-            raise prose_failure
-        _assert_card_rendered_claim_skeleton(card_lines)
 
         object.__setattr__(self, "proposal_id", proposal_id)
         object.__setattr__(self, "proposal_revision", revision)
@@ -864,21 +844,11 @@ class ProposalCard:
         return tuple(out)
 
     def finding_prose_display_lines(self) -> tuple[tuple[str, str], ...]:
-        """T13 display lines derived from attached Findings (never stored)."""
-        lines: list[tuple[str, str]] = []
-        prose_failure: Optional[OnlyWhenBudgetError] = None
+        """Display lines derived from template-validated Finding fields."""
+        lines_out: list[tuple[str, str]] = []
         for finding in self.findings:
-            try:
-                lines.extend(_finding_prose_display_lines(finding))
-            except OnlyWhenFindingError:
-                prose_failure = _amount_free_findings_validator_error(
-                    "finding prose display failed"
-                )
-                break
-        if prose_failure is not None:
-            raise prose_failure
-        _assert_card_rendered_claim_skeleton(lines)
-        return tuple(lines)
+            lines_out.extend(_finding_display_lines(finding))
+        return tuple(lines_out)
 
     def to_dict(self) -> dict[str, Any]:
         prose = self.finding_prose_display_lines()
@@ -1088,19 +1058,21 @@ def _require_category_id(obj: Any, label: str = "category_id") -> str:
             r"[a-z][a-z0-9_-]{0,63}"
         )
     if (
-        _BUDGET_ALIAS_MONEY_AMOUNT_RE.search(value) is not None
-        or _BUDGET_ALIAS_CURRENCY_CODE_AMOUNT_RE.search(value) is not None
-        or _BUDGET_ALIAS_CURRENCY_SYMBOL_AMOUNT_RE.search(value) is not None
-        or _BUDGET_ID_GLUED_CURRENCY_AMOUNT_RE.search(value) is not None
+        _BUDGET_MONEY_AMOUNT_RE.search(value) is not None
+        or _BUDGET_CURRENCY_CODE_AMOUNT_RE.search(value) is not None
+        or _BUDGET_CURRENCY_SYMBOL_AMOUNT_RE.search(value) is not None
+        or _BUDGET_GLUED_CURRENCY_AMOUNT_RE.search(value) is not None
         or _budget_visible_text_has_money_surface(value)
     ):
         raise OnlyWhenBudgetError(f"{label} must not contain money figures")
-    try:
-        assert_user_visible_finding_text(value, label=label)
-    except OnlyWhenFindingError:
-        raise OnlyWhenBudgetError(
-            f"{label} failed user-visible text validation"
-        ) from None
+    # Category ids are slugs; reuse the notes/labels structural + claim gate
+    # without allowing free-text finding prose helpers back into budget.
+    skeleton = _budget_claim_skeleton(value)
+    for banned in _BUDGET_BANNED_CLAIM_SKELETONS:
+        if banned in skeleton:
+            raise OnlyWhenBudgetError(
+                f"{label} failed user-visible text validation"
+            )
     return value
 
 
@@ -1264,81 +1236,27 @@ def _finding_content_digest(finding: Finding) -> str:
     )
 
 
-def _map_card_prose_finding_error(exc: BaseException) -> OnlyWhenBudgetError:
-    """Map Finding prose errors to amount-free card messages by class.
+def _finding_display_lines(finding: Finding) -> tuple[tuple[str, str], ...]:
+    """Derive card display lines from template-validated Finding fields only.
 
-    Do not echo inner Finding text (may contain arithmetic amounts). Allowlist
-    and length failures must not be labeled as forbidden-claim hits.
+    Merchant aliases and other evidence free text stay on evidence rows and
+    are never copied into these surfaces.
     """
-    msg = str(exc).lower()
-    if "disallowed character" in msg:
-        return OnlyWhenBudgetError("card finding prose failed allowlist")
-    if "exceeds max length" in msg:
-        return OnlyWhenBudgetError("card finding prose exceeds max length")
-    if "forbidden claim" in msg:
-        return OnlyWhenBudgetError(
-            "card finding prose jointly contains forbidden claim language"
-        )
-    return OnlyWhenBudgetError("card finding prose failed findings validators")
-
-
-def _assert_card_rendered_claim_skeleton(
-    lines: Sequence[tuple[str, str]],
-) -> None:
-    """Joint T13 check over the card's actual rendered line sequence.
-
-    Per-finding gates already cover one Finding. Proposal cards concatenate
-    multiple findings' display lines; banned claims must not form across
-    findings. Coverage matches onlywhen_findings joint prose: full concat /
-    contiguous windows (near-linear via ``_contiguous_window_forbidden_hit``)
-    **and** ordered pairs in **both concat directions**, so an intervening
-    alphanumeric field cannot bypass the gate (e.g. step label \"Verified\" +
-    later title \"savings\" with ``fb-x`` between them, or the reverse order).
-
-    ``finding_id`` lines additionally refuse currency-adjacent / explicit money
-    surfaces via the same gates as ``_require_finding_id`` (including glued
-    ``savedeur999`` / ``saved-999eurx``) — claim templates may contain bound
-    money, but ids must not.
-    """
-    texts = [text for _field, text in lines]
-    # Per-line allowlist / length / claim (amount-free mapped errors).
-    line_failure: Optional[OnlyWhenBudgetError] = None
-    for field, text in lines:
-        if field == "finding_id":
-            # Align with findings ``_require_finding_id`` money/format gates so
-            # the card precheck is not a weaker layer than Finding construction.
-            try:
-                _finding_require_finding_id(text, "finding_id")
-            except OnlyWhenFindingError as exc:
-                err = str(exc).lower()
-                if "money" in err:
-                    line_failure = OnlyWhenBudgetError(
-                        "card finding_id must not contain money figures"
-                    )
-                else:
-                    line_failure = _map_card_prose_finding_error(exc)
-                break
-        try:
-            assert_user_visible_finding_text(text, label="card.finding_prose")
-        except OnlyWhenFindingError as exc:
-            line_failure = _map_card_prose_finding_error(exc)
-            break
-    if line_failure is not None:
-        raise line_failure
-    # Near-linear joint claim surface (replaces cubic window loop).
-    window_hit = _finding_contiguous_window_forbidden_hit(texts)
-    if window_hit is not None:
-        # window_hit is a claim token (not arithmetic); keep for diagnostics.
-        raise OnlyWhenBudgetError(
-            "card finding prose jointly contains forbidden claim language "
-            f"{window_hit!r}"
-        )
-    pair_hit = _finding_ordered_pairs_forbidden_hit(texts)
-    if pair_hit is not None:
-        raise OnlyWhenBudgetError(
-            "card finding prose jointly contains forbidden claim language "
-            f"{pair_hit!r} (ordered pair across render sequence)"
-        )
+    if not isinstance(finding, Finding):
+        raise OnlyWhenBudgetError("finding must be a Finding")
+    out: list[tuple[str, str]] = [
+        ("finding_id", finding.finding_id),
+        ("kind", finding.kind),
+        ("certainty", finding.certainty),
+        ("title", finding.title),
+        ("summary", finding.summary),
+        ("expression", finding.calculation.expression),
+    ]
+    for index, step in enumerate(finding.calculation.steps):
+        out.append((f"steps[{index}].label", step.label))
+    for label in finding.labels:
+        out.append(("label", label))
+    return tuple(out)
 
 
 def _budget_json_bytes(payload: Mapping[str, Any]) -> bytes:
@@ -1920,983 +1838,19 @@ def _evidence_year_month(date_str: str) -> Optional[str]:
     return f"{year}-{month}"
 
 
-def _collapse_title_whitespace(title: str) -> str:
-    """NFKC + combining-mark fold + whitespace collapse for seal matching.
+def _finding_requires_complete_month(finding: Finding) -> bool:
+    """True for observed amount-bearing totals (typed kind+certainty only).
 
-    Starts from the same NFKC surface as
-    ``onlywhen_findings._normalize_claim_template_surface`` (so fullwidth
-    Latin matches), then strips Mn/Me marks after NFKD so acute / accent
-    evasions such as ``t\\u00f3tal`` still compare as ``total``.
+    Never parses finding_id / title / summary free text for this decision.
     """
-    nfkc = unicodedata.normalize("NFKC", str(title))
-    nfkd = unicodedata.normalize("NFKD", nfkc)
-    folded = "".join(
-        ch for ch in nfkd if unicodedata.category(ch) not in {"Mn", "Me"}
-    )
-    return " ".join(folded.split())
-
-
-# English month names (full + common abbreviations) + ``monthly`` for
-# monthly-total claim surfaces. Longest-first so ``september`` wins over
-# ``sep`` / ``sept``. Abbreviations catch ``nov-total-2026``.
-_MONTH_NAME_TO_NUM: Mapping[str, str] = {
-    "january": "01",
-    "jan": "01",
-    "february": "02",
-    "feb": "02",
-    "march": "03",
-    "mar": "03",
-    "april": "04",
-    "apr": "04",
-    "may": "05",
-    "june": "06",
-    "jun": "06",
-    "july": "07",
-    "jul": "07",
-    "august": "08",
-    "aug": "08",
-    "september": "09",
-    "sept": "09",
-    "sep": "09",
-    "october": "10",
-    "oct": "10",
-    "november": "11",
-    "nov": "11",
-    "december": "12",
-    "dec": "12",
-}
-_MONTH_NAMES_ALT = "|".join(
-    sorted(_MONTH_NAME_TO_NUM, key=len, reverse=True)
-)
-_MONTH_OR_MONTHLY_ALT = rf"(?:{_MONTH_NAMES_ALT}|monthly)"
-# Non-empty separators between intervening tokens keep matching linear
-# (empty-capable ``[\s\-_.]*`` before ``[a-z0-9]+`` caused catastrophic
-# backtracking on long ids like ``november-household-subscriptions-2026``).
-# Final ``(?:SEP+|ε)`` still allows glued ``novembertotal`` / ``observedtotal``.
-_CLAIM_SEP_PLUS = r"[\s\-_.]+"
-# ``total`` / ``totals`` with optional glued year suffix (``november-total2026``).
-_TOTAL_WORD = r"totals?(?:\d{4})?"
-# ``Observed total(s)`` / ``Observed {Month} total(s)`` / glued equivalents
-# across claim surfaces (title, summary, step labels, finding_id). Allow
-# multiple intervening alnum tokens (including year digits) so
-# ``observed-november-2026-total`` cannot skip the completeness seal.
-# Word-bounded so ``observation only`` does not false-trigger.
-_OBSERVED_TOTAL_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9])observed(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*"
-    rf"(?:{_CLAIM_SEP_PLUS}|){_TOTAL_WORD}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# Equivalent monthly-total claims without the word ``observed``:
-# ``{Month} total(s)`` / ``monthly total(s)`` / ``novembertotal`` /
-# ``november total 2026`` / ``nov-total-2026``.
-_MONTHLY_TOTAL_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9])(?:{_MONTH_OR_MONTHLY_ALT})"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"{_TOTAL_WORD}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# ``total-for-november-2026`` / ``total november`` (total before month).
-_TOTAL_THEN_MONTH_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9]){_TOTAL_WORD}"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"(?:{_MONTH_OR_MONTHLY_ALT})(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# ``2026-11-total`` / ``2026.11.total`` numeric calendar period + total.
-_NUMERIC_PERIOD_TOTAL_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9])\d{{4}}{_CLAIM_SEP_PLUS}\d{{1,2}}"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"{_TOTAL_WORD}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# ``total-2026-11`` / ``total-for-2026-11`` (total before numeric period).
-_TOTAL_THEN_NUMERIC_PERIOD_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9]){_TOTAL_WORD}"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"\d{{4}}{_CLAIM_SEP_PLUS}\d{{1,2}}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# ``11-2026-total`` / ``11_2026_total`` month-before-year numeric period.
-_NUMERIC_MY_PERIOD_TOTAL_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9])\d{{1,2}}{_CLAIM_SEP_PLUS}\d{{4}}"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"{_TOTAL_WORD}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# ``total-11-2026`` / ``total_11_2026`` (total before month-year).
-_TOTAL_THEN_NUMERIC_MY_PERIOD_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9]){_TOTAL_WORD}"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"\d{{1,2}}{_CLAIM_SEP_PLUS}\d{{4}}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# After a glued YYYYMM/MMYYYY token, optional intervening alnum + ``total``.
-# Used while scanning *every* six-digit token so a preceding reference
-# (``ref-123456-202611-total``) cannot hide the valid period.
-_AFTER_GLUED_PERIOD_TOTAL_RE = re.compile(
-    rf"^(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"{_TOTAL_WORD}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# ``total202611`` / ``total_202611`` / ``total-112026`` (total before glued).
-# Note: do not use a single greedy ``(SEP alnum)* SEP? (dddddd)`` matcher —
-# it would skip a valid ``YYYYMM`` / ``MMYYYY`` to capture a later reference
-# number (``total-202611-ref-123456``). Callers scan six-digit tokens after
-# each ``total`` word instead (see ``_surface_claims_observed_total``).
-_TOTAL_WORD_BOUNDARY_RE = re.compile(
-    rf"(?<![a-z0-9]){_TOTAL_WORD}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# Fully glued ``observednovembertotal`` / ``observedtotal`` (no separators).
-_GLUED_OBSERVED_MONTH_TOTAL_RE = re.compile(
-    rf"(?<![a-z0-9])observed(?:{_MONTH_OR_MONTHLY_ALT})?{_TOTAL_WORD}"
-    rf"(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# Claim calendar years must look like real planning years so money majors
-# (``€1026.00`` / ``€1000.03``) cannot invent ``1026-11`` / ``1000-03``.
-_CLAIM_YEAR_MIN = 2000
-_CLAIM_YEAR_MAX = 2100
-_CLAIM_YEAR_TOKEN_RE = re.compile(r"(?<![a-z0-9])(\d{4})(?![a-z0-9])")
-_CLAIM_MONTH_TOKEN_RE = re.compile(
-    rf"(?<![a-z0-9])({_MONTH_NAMES_ALT})(?![a-z0-9])",
-    re.IGNORECASE,
-)
-_CLAIM_NUMERIC_YM_RE = re.compile(
-    rf"(?<![a-z0-9])(\d{{4}}){_CLAIM_SEP_PLUS}(\d{{1,2}})(?![a-z0-9])"
-)
-_CLAIM_NUMERIC_MY_RE = re.compile(
-    rf"(?<![a-z0-9])(\d{{1,2}}){_CLAIM_SEP_PLUS}(\d{{4}})(?![a-z0-9])"
-)
-# Glued ``YYYYMM`` / ``MMYYYY`` (``202611`` / ``112026``); month/year validated.
-_CLAIM_GLUED_SIX_DIGIT_RE = re.compile(r"(?<![a-z0-9])(\d{6})(?![a-z0-9])")
-_CLAIM_LETTER_DIGIT_SPLIT_RE = re.compile(r"([A-Za-z])(\d)|(\d)([A-Za-z])")
-# Core claim tokens always expanded when glued (``observednovember`` /
-# ``novembertotal``). Month names (full + abbrev) use a separate pass that
-# only splits at left token boundaries when the right side is a claim stem
-# (``novcharges`` / ``novembertotal``) — not inside ordinary merchants
-# (``Juneberry`` / ``Marchesa`` / ``Walmart`` / ``Decathlon``).
-_CLAIM_CORE_BOUNDARY_RE = re.compile(
-    r"(?:observed|monthly|totals?)",
-    re.IGNORECASE,
-)
-_CLAIM_MONTH_BOUNDARY_RE = re.compile(
-    rf"(?:{_MONTH_NAMES_ALT})",
-    re.IGNORECASE,
-)
-# After a *full* month name, optional glued alnum + sep-tokens then
-# ``total`` — closes ``novembersubscriptions-total`` / ``novemberfoo-total``
-# / ``mayxyz-total`` without enumerating stems. Ordinary merchants
-# (``Juneberry`` / ``Marchesa``) lack a trailing total.
-_AFTER_MONTH_TOTAL_CLAIM_RE = re.compile(
-    rf"^(?:[a-z0-9]+)?(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)"
-    rf"{_TOTAL_WORD}(?![a-z0-9])",
-    re.IGNORECASE,
-)
-# ``total-novembersubscriptions`` / ``total novembersubscriptions``: total
-# leads the month so the glued month compound still expands.
-_BEFORE_MONTH_TOTAL_CLAIM_RE = re.compile(
-    rf"(?<![a-z0-9]){_TOTAL_WORD}"
-    rf"(?:{_CLAIM_SEP_PLUS}[a-z0-9]+)*(?:{_CLAIM_SEP_PLUS}|)$",
-    re.IGNORECASE,
-)
-# Prefix abbreviations that can sit at the start of ordinary words
-# (``mar``/``market``, ``dec``/``decathlon``, ``nov``/``novelty``). These
-# still need an explicit claim-stem check so ``novcharges-total`` expands
-# while ``market`` does not invent March. Full month names use the
-# generic anything→total rule above (no stem list).
-_MONTH_PREFIX_ABBREVS: frozenset[str] = frozenset(
-    {
-        "jan",
-        "feb",
-        "mar",
-        "apr",
-        "jun",
-        "jul",
-        "aug",
-        "sep",
-        "sept",
-        "oct",
-        "nov",
-        "dec",
+    if finding.amount is None:
+        return False
+    if finding.certainty != CERTAINTY_OBSERVED:
+        return False
+    return finding.kind in {
+        FINDING_KIND_MONTHLY_TOTAL,
+        FINDING_KIND_MERCHANT_OBSERVATION,
     }
-)
-_CLAIM_MONTH_ABBREV_RIGHT_STEMS: frozenset[str] = frozenset(
-    {
-        "total",
-        "totals",
-        "charges",
-        "charge",
-        "spending",
-        "spend",
-        "observed",
-        "monthly",
-        "bills",
-        "bill",
-        "payments",
-        "payment",
-        "fees",
-        "fee",
-        "expenses",
-        "expense",
-        "costs",
-        "cost",
-        "debits",
-        "debit",
-        "receipts",
-        "receipt",
-        "outlays",
-        "outlay",
-        "purchases",
-        "purchase",
-    }
-)
-
-
-def _plausible_claim_year(year: str) -> bool:
-    """True when *year* is a plausible budget/planning calendar year."""
-    try:
-        value = int(year)
-    except (TypeError, ValueError):
-        return False
-    return _CLAIM_YEAR_MIN <= value <= _CLAIM_YEAR_MAX
-
-
-def _parse_glued_six_digit_period(six: str) -> Optional[str]:
-    """Return ``YYYY-MM`` when *six* is valid glued ``YYYYMM`` or ``MMYYYY``.
-
-    Prefers ``YYYYMM`` when that interpretation is valid; otherwise tries
-    ``MMYYYY``. Unrelated 6-digit runs (invalid month/year) return ``None``.
-    """
-    if len(six) != 6 or not six.isdigit():
-        return None
-    year_ym, month_ym = six[:4], six[4:]
-    if _plausible_claim_year(year_ym):
-        month_num = int(month_ym)
-        if 1 <= month_num <= 12:
-            return f"{year_ym}-{month_num:02d}"
-    month_my, year_my = six[:2], six[2:]
-    if _plausible_claim_year(year_my):
-        month_num = int(month_my)
-        if 1 <= month_num <= 12:
-            return f"{year_my}-{month_num:02d}"
-    return None
-
-
-# Broad year band used only to detect period-*shaped* (incl. invalid/OOR)
-# compact tokens so ``202613`` / ``199912`` / ``194912`` / ``220012`` /
-# ``122200`` fail closed instead of vanishing. Cover 19xx–22xx planning-era
-# years (incl. ``22xx`` YYYYMM and ``12yyyy`` MMYYYY shapes).
-_PERIOD_SHAPE_YEAR_MIN = 1900
-_PERIOD_SHAPE_YEAR_MAX = 2299
-
-
-def _glued_six_digit_looks_like_calendar_period(six: str) -> bool:
-    """True when *six* is shaped like YYYYMM/MMYYYY (valid or invalid).
-
-    Reference-like runs (``123456`` / ``000123``) stay False so they do not
-    invent period defects beside a real ``202611`` claim. Out-of-range but
-    period-shaped years (``194912`` / ``215013``) return True so the defect
-    gate can refuse them.
-    """
-    if len(six) != 6 or not six.isdigit():
-        return False
-    year_ym = int(six[:4])
-    month_ym = int(six[4:])
-    if (
-        _PERIOD_SHAPE_YEAR_MIN <= year_ym <= _PERIOD_SHAPE_YEAR_MAX
-        and 0 <= month_ym <= 99
-    ):
-        return True
-    month_my = int(six[:2])
-    year_my = int(six[2:])
-    if (
-        0 <= month_my <= 99
-        and _PERIOD_SHAPE_YEAR_MIN <= year_my <= _PERIOD_SHAPE_YEAR_MAX
-    ):
-        return True
-    return False
-
-
-_CURRENCY_SYMBOLS_FOR_PERIOD = frozenset("€$£¥₹₩")
-
-
-def _digit_run_is_monetary_amount(folded: str, start: int, end: int) -> bool:
-    """True when digits ``folded[start:end]`` are a money major / amount.
-
-    Covers any digit length with ``.dd`` / ``,ddd.dd`` / a leading currency
-    symbol so ``€202612.00`` / ``202585.00`` / ``€202,612.00`` cannot invent
-    calendar periods.
-    """
-    if start < 0 or end <= start or end > len(folded):
-        return False
-    # Currency symbol immediately before the digit run (optional space).
-    probe = start - 1
-    while probe >= 0 and folded[probe] in " \t":
-        probe -= 1
-    if probe >= 0 and folded[probe] in _CURRENCY_SYMBOLS_FOR_PERIOD:
-        return True
-    if end >= len(folded):
-        return False
-    ch = folded[end]
-    # ``NNNN.CC`` / ``NNNNNN.CC`` money majors (any digit length).
-    if ch == ".":
-        frac = folded[end + 1 : end + 3]
-        if len(frac) == 2 and frac.isdigit():
-            if end + 3 >= len(folded) or not folded[end + 3].isdigit():
-                return True
-        return False
-    # Thousands grouping ``202,612.00`` / ``1,234``.
-    if ch == ",":
-        rest = folded[end + 1 :]
-        if re.match(r"\d{3}(?:,\d{3})*(?:\.\d{2})?(?!\d)", rest):
-            return True
-    return False
-
-
-def _year_token_looks_like_money_major(folded: str, end: int) -> bool:
-    """True when a 4-digit token is the major of a ``NNNN.CC`` money amount."""
-    # Prefer the shared any-length money detector (start unknown → scan back).
-    start = end - 4
-    if start >= 0 and folded[start:end].isdigit():
-        return _digit_run_is_monetary_amount(folded, start, end)
-    if end >= len(folded) or folded[end] != ".":
-        return False
-    frac = folded[end + 1 : end + 3]
-    if len(frac) != 2 or not frac.isdigit():
-        return False
-    return end + 3 >= len(folded) or not folded[end + 3].isdigit()
-
-
-def _expand_glued_letter_digit_boundaries(text: str) -> str:
-    """Insert spaces at letter↔digit edges (``total2026`` → ``total 2026``)."""
-
-    def _split(match: Any) -> str:
-        if match.group(1) is not None:
-            return f"{match.group(1)} {match.group(2)}"
-        return f"{match.group(3)} {match.group(4)}"
-
-    return _CLAIM_LETTER_DIGIT_SPLIT_RE.sub(_split, text)
-
-
-def _after_month_has_total_claim(text: str, end: int) -> bool:
-    """True when text at *end* continues into a month→total claim tail.
-
-    Generic over any intervening alnum (``subscriptions`` / ``foo`` /
-    ``expenses``) so compound ``<month><anything>-total`` forms trigger
-    the completeness seal without an enumerated stem list on full names.
-    """
-    if end > len(text):
-        return False
-    return _AFTER_MONTH_TOTAL_CLAIM_RE.match(text[end:]) is not None
-
-
-def _before_month_has_total_claim(text: str, start: int) -> bool:
-    """True when text before *start* is a ``total``… lead-in to the month."""
-    if start <= 0:
-        return False
-    return _BEFORE_MONTH_TOTAL_CLAIM_RE.search(text[:start]) is not None
-
-
-def _abbrev_month_right_is_claim_stem(text: str, end: int) -> bool:
-    """True when an abbreviated month is glued to a claim stem chain.
-
-    Keeps ``novcharges-total`` / ``novspendingtotal`` working while
-    ``market`` / ``decathlon`` stay unsplit (``mar``/``dec`` prefixes).
-    """
-    if end >= len(text):
-        return False
-    rest = text[end:].casefold()
-    for stem in sorted(_CLAIM_MONTH_ABBREV_RIGHT_STEMS, key=len, reverse=True):
-        if not rest.startswith(stem):
-            continue
-        after = end + len(stem)
-        if after >= len(text) or not text[after].isalpha():
-            return True
-        if _abbrev_month_right_is_claim_stem(text, after):
-            return True
-    return False
-
-
-def _month_glue_right_is_claim_stem(text: str, start: int, end: int) -> bool:
-    """True when text at *end* is a year digit run or a total-claim edge.
-
-    Full month names (``novembersubscriptions-total`` /
-    ``total-novembersubscriptions``) use the generic anything→total rule.
-    Prefix abbreviations use claim stems so ``market`` does not invent
-    March.
-    """
-    if end >= len(text):
-        return False
-    if text[end].isdigit():
-        return True
-    matched = text[start:end].casefold()
-    if matched in _MONTH_PREFIX_ABBREVS:
-        if text[end].isupper():
-            return _after_month_has_total_claim(text, end)
-        return _abbrev_month_right_is_claim_stem(text, end)
-    if _after_month_has_total_claim(text, end):
-        return True
-    # ``total-novembersubscriptions``: total leads, month glued on the right.
-    return _before_month_has_total_claim(text, start)
-
-
-def _month_glue_left_is_claim_stem(text: str, start: int, end: int) -> bool:
-    """True when a left-glued month still participates in a total claim.
-
-    Allows ``chargesnovember-total`` / ``subscriptionsnovember-total`` to
-    expand when the right side leads to ``total``, without splitting
-    ordinary merchants (``Juneberry`` / ``Marchesa``).
-    """
-    if start <= 0:
-        return False
-    if not text[start - 1].isalpha():
-        return False
-    matched = text[start:end].casefold()
-    if matched in _MONTH_PREFIX_ABBREVS:
-        # Left-glued abbrevs only when a claim stem precedes
-        # (``chargesnov``) and total follows.
-        prefix = text[:start].casefold()
-        stem_ok = False
-        for stem in sorted(
-            _CLAIM_MONTH_ABBREV_RIGHT_STEMS, key=len, reverse=True
-        ):
-            if prefix.endswith(stem):
-                before = start - len(stem)
-                if before == 0 or not text[before - 1].isalpha():
-                    stem_ok = True
-                    break
-        return stem_ok and (
-            _after_month_has_total_claim(text, end)
-            or end >= len(text)
-            or not text[end].isalnum()
-        )
-    # Full month: left glue is a claim edge when the month still reaches
-    # total (right-bounded ``-total`` / glued ``…total`` / sep compounds).
-    return _after_month_has_total_claim(text, end)
-
-
-def _numeric_ym_match_is_money_fraction(folded: str, match: Any) -> bool:
-    """True when a ``YYYY.MM`` match is a ``NNNN.CC`` money amount.
-
-    Dot-separated calendar periods continue into claim tokens
-    (``2026.11-total`` / ``2026.11.total``). A terminal ``2000.03`` /
-    ``2025.00`` money major must not invent March / year periods.
-    """
-    year_end = match.end(1)
-    if year_end >= len(folded) or folded[year_end] != ".":
-        return False
-    month_end = match.end(2)
-    if match.end(2) - match.start(2) != 2:
-        return False
-    if month_end >= len(folded):
-        return True
-    if folded[month_end] not in ".-_ \t":
-        return True
-    rest = folded[month_end:].lstrip(".-_ \t")
-    if not rest:
-        return True
-    if rest.startswith(("total", "totals", "observed", "monthly")):
-        return False
-    if rest[0].isdigit():
-        return False
-    return True
-
-
-def _expand_glued_claim_token_boundaries(text: str) -> str:
-    """Insert spaces at glued observed/month/total token edges.
-
-    Uses finditer + explicit alnum checks (not variable-width lookbehind) so
-    ``observednovember-total`` / ``novembertotal`` / ``novcharges-total``
-    participate in both claim recognition and period extraction. Month
-    names (including abbreviations) only split when left-bounded and either
-    already right-bounded or glued to a claim stem / digit — so ordinary
-    merchants (``Juneberry`` / ``Marchesa`` / ``Walmart`` / ``Decathlon``)
-    stay intact.
-    """
-    spans: list[tuple[int, int]] = []
-    for match in _CLAIM_CORE_BOUNDARY_RE.finditer(text):
-        spans.append(match.span())
-    for match in _CLAIM_MONTH_BOUNDARY_RE.finditer(text):
-        start, end = match.span()
-        if start > 0 and text[start - 1].isalnum():
-            if not _month_glue_left_is_claim_stem(text, start, end):
-                continue
-        if end < len(text) and text[end].isalnum():
-            if not _month_glue_right_is_claim_stem(text, start, end):
-                continue
-        spans.append((start, end))
-    if not spans:
-        return text
-    spans.sort(key=lambda item: (item[0], item[1]))
-    pieces: list[str] = []
-    last = 0
-    for start, end in spans:
-        if start < last:
-            # Overlap with a prior longer match (e.g. ``sept`` inside
-            # ``september`` already emitted) — skip.
-            continue
-        if start > last:
-            pieces.append(text[last:start])
-        if pieces and pieces[-1] and pieces[-1][-1].isalnum():
-            pieces.append(" ")
-        pieces.append(text[start:end])
-        last = end
-        if last < len(text) and text[last].isalnum():
-            pieces.append(" ")
-    if last < len(text):
-        pieces.append(text[last:])
-    return "".join(pieces)
-
-
-def _claim_recognition_surfaces(text: str) -> tuple[str, ...]:
-    """Candidate surfaces for total-claim recognition and period binding."""
-    collapsed = _collapse_title_whitespace(text)
-    if not collapsed:
-        return ()
-    normalized = _normalize_id_separators_for_claim(collapsed)
-    letter_digit = _expand_glued_letter_digit_boundaries(collapsed)
-    letter_digit_norm = _expand_glued_letter_digit_boundaries(normalized)
-    tokenized = _expand_glued_claim_token_boundaries(collapsed)
-    tokenized_norm = _expand_glued_claim_token_boundaries(normalized)
-    tokenized_ld = _expand_glued_claim_token_boundaries(letter_digit)
-    tokenized_ld_norm = _expand_glued_claim_token_boundaries(letter_digit_norm)
-    # Preserve order; callers iterate — duplicates are cheap to re-check.
-    return (
-        collapsed,
-        normalized,
-        letter_digit,
-        letter_digit_norm,
-        tokenized,
-        tokenized_norm,
-        tokenized_ld,
-        tokenized_ld_norm,
-    )
-
-
-def _surface_claims_observed_total(collapsed: str) -> bool:
-    """True when one already-collapsed claim surface asserts a monthly total."""
-    folded = collapsed.casefold()
-    if folded in {"observed total", "observed totals"}:
-        return True
-    if folded.endswith(" observed total") or folded.endswith(" observed totals"):
-        return True
-    if _OBSERVED_TOTAL_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _GLUED_OBSERVED_MONTH_TOTAL_RE.search(collapsed) is not None:
-        return True
-    if _MONTHLY_TOTAL_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _TOTAL_THEN_MONTH_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _NUMERIC_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _TOTAL_THEN_NUMERIC_PERIOD_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _NUMERIC_MY_PERIOD_TOTAL_CLAIM_RE.search(collapsed) is not None:
-        return True
-    if _TOTAL_THEN_NUMERIC_MY_PERIOD_CLAIM_RE.search(collapsed) is not None:
-        return True
-    # Glued YYYYMM / MMYYYY beside total — scan *every* six-digit token so a
-    # preceding reference (``ref-123456-202611-total`` / ``000123-202611-total``)
-    # cannot hide the valid calendar period (greedy period+total matchers
-    # would capture the reference first and skip past ``202611``).
-    # Period-*shaped* but invalid/OOR tokens (``194912-total`` / ``202613``)
-    # must also claim so the defect gate can refuse them.
-    for six in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(collapsed):
-        token = six.group(1)
-        if (
-            _parse_glued_six_digit_period(token) is None
-            and not _glued_six_digit_looks_like_calendar_period(token)
-        ):
-            continue
-        if _AFTER_GLUED_PERIOD_TOTAL_RE.match(collapsed[six.end() :]) is not None:
-            return True
-    # Total-then-glued: scan every six-digit token after each ``total`` word
-    # so a later reference number (``total-202611-ref-123456``) cannot hide
-    # the valid calendar period. Invalid/OOR shaped tokens (``total-194912``)
-    # likewise claim so the period defect gate runs.
-    for total_match in _TOTAL_WORD_BOUNDARY_RE.finditer(collapsed):
-        rest = collapsed[total_match.end() :]
-        for six in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(rest):
-            token = six.group(1)
-            if _parse_glued_six_digit_period(token) is not None:
-                return True
-            if _glued_six_digit_looks_like_calendar_period(token):
-                return True
-    return False
-
-
-def _text_claims_observed_total(text: str) -> bool:
-    """True when *text* claims an observed / monthly total (NFKC-safe)."""
-    for surface in _claim_recognition_surfaces(text):
-        if _surface_claims_observed_total(surface):
-            return True
-    return False
-
-
-def _extract_claimed_month_numbers(text: str) -> set[str]:
-    """Return ``MM`` month numbers named on a claim surface (may be empty)."""
-    claimed: set[str] = set()
-    for surface in _claim_recognition_surfaces(text):
-        folded = surface.casefold()
-        for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
-            if _numeric_ym_match_is_money_fraction(folded, match):
-                continue
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(2)
-            ):
-                continue
-            year = match.group(1)
-            month_num = int(match.group(2))
-            if _plausible_claim_year(year) and 1 <= month_num <= 12:
-                claimed.add(f"{month_num:02d}")
-        for match in _CLAIM_NUMERIC_MY_RE.finditer(folded):
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(2)
-            ):
-                continue
-            month_num = int(match.group(1))
-            year = match.group(2)
-            if _plausible_claim_year(year) and 1 <= month_num <= 12:
-                claimed.add(f"{month_num:02d}")
-        for match in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(folded):
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(1)
-            ):
-                continue
-            period = _parse_glued_six_digit_period(match.group(1))
-            if period is not None:
-                claimed.add(period.split("-", 1)[1])
-        for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
-            key = match.group(1).casefold()
-            if key in _MONTH_NAME_TO_NUM:
-                claimed.add(_MONTH_NAME_TO_NUM[key])
-    return claimed
-
-
-def _extract_claimed_year_months(text: str) -> set[str]:
-    """Return ``YYYY-MM`` periods named on a claim surface (may be empty)."""
-    claimed: set[str] = set()
-    for surface in _claim_recognition_surfaces(text):
-        folded = surface.casefold()
-        years: set[str] = set()
-        months: set[str] = set()
-        for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
-            if _numeric_ym_match_is_money_fraction(folded, match):
-                continue
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(2)
-            ):
-                continue
-            year = match.group(1)
-            month_num = int(match.group(2))
-            if _plausible_claim_year(year) and 1 <= month_num <= 12:
-                month = f"{month_num:02d}"
-                claimed.add(f"{year}-{month}")
-                years.add(year)
-                months.add(month)
-        for match in _CLAIM_NUMERIC_MY_RE.finditer(folded):
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(2)
-            ):
-                continue
-            month_num = int(match.group(1))
-            year = match.group(2)
-            if _plausible_claim_year(year) and 1 <= month_num <= 12:
-                month = f"{month_num:02d}"
-                claimed.add(f"{year}-{month}")
-                years.add(year)
-                months.add(month)
-        for match in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(folded):
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(1)
-            ):
-                continue
-            period = _parse_glued_six_digit_period(match.group(1))
-            if period is not None:
-                year, month = period.split("-", 1)
-                claimed.add(period)
-                years.add(year)
-                months.add(month)
-        for match in _CLAIM_YEAR_TOKEN_RE.finditer(folded):
-            year = match.group(1)
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(1)
-            ):
-                continue
-            if _year_token_looks_like_money_major(folded, match.end(1)):
-                continue
-            if _plausible_claim_year(year):
-                years.add(year)
-        for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
-            key = match.group(1).casefold()
-            if key in _MONTH_NAME_TO_NUM:
-                months.add(_MONTH_NAME_TO_NUM[key])
-        # Cartesian product so contradictory bare years (``2025-2026-11-total``)
-        # or unbound extra years (``2026-11-and-2025-total``) cannot bind only
-        # to the matching evidence month.
-        if years and months:
-            for year in years:
-                for month in months:
-                    claimed.add(f"{year}-{month}")
-    return claimed
-
-
-def _mask_merchant_alias_spans(text: str, aliases: Collection[str]) -> str:
-    """Blank verified merchant alias spans so they cannot invent calendar claims.
-
-    Longest aliases first so ``March of Dimes`` masks before a lone ``March``.
-    Whitespace inside an alias is matched flexibly (``May  Mobility`` vs
-    ``May Mobility``) so template-normalized summaries stay consistent with
-    evidence aliases.
-    """
-    if not text or not aliases:
-        return text
-    result = text
-    for alias in sorted({a for a in aliases if a}, key=len, reverse=True):
-        parts = alias.split()
-        if not parts:
-            continue
-        if len(parts) == 1 and alias in result:
-            result = result.replace(alias, " " * len(alias))
-            continue
-        # Flexible whitespace between tokens; keep total masked width equal
-        # to the matched span so offsets stay stable for later scans.
-        pattern = re.compile(
-            r"(?<![A-Za-z0-9])"
-            + r"\s+".join(re.escape(part) for part in parts)
-            + r"(?![A-Za-z0-9])"
-        )
-
-        def _blank(match: Any) -> str:
-            return " " * (match.end() - match.start())
-
-        result = pattern.sub(_blank, result)
-    return result
-
-
-def _finding_evidence_merchant_aliases(finding: Finding) -> tuple[str, ...]:
-    """Unique merchant aliases cited on *finding* (preserve first-seen order)."""
-    seen: set[str] = set()
-    out: list[str] = []
-    for cite in getattr(finding, "evidence", ()) or ():
-        alias = str(getattr(cite, "merchant_alias", "") or "")
-        if alias and alias not in seen:
-            seen.add(alias)
-            out.append(alias)
-    return tuple(out)
-
-
-def _finding_period_claim_surfaces(finding: Finding) -> tuple[str, ...]:
-    """Surfaces that may name the claimed calendar period for a total.
-
-    Uses finding_id / title / summary / labels only. Expression and step
-    labels often embed cited ISO dates (``Cafe Alba on 2026-11-03``) and must
-    not widen the claimed period to whatever evidence was attached.
-
-    Verified evidence merchant aliases are masked on title/summary/labels so
-    ordinary names (``May Mobility`` / ``March of Dimes`` / ``Studio 2000``)
-    cannot invent calendar month/year claims when rendered as top merchant.
-    ``finding_id`` stays unmasked and is strictly checked.
-    """
-    surfaces: list[str] = []
-    finding_id = str(getattr(finding, "finding_id", "") or "")
-    if finding_id:
-        surfaces.append(finding_id)
-        surfaces.append(_normalize_id_separators_for_claim(finding_id))
-    aliases = _finding_evidence_merchant_aliases(finding)
-    title = str(getattr(finding, "title", "") or "")
-    summary = str(getattr(finding, "summary", "") or "")
-    surfaces.append(_mask_merchant_alias_spans(title, aliases))
-    surfaces.append(_mask_merchant_alias_spans(summary, aliases))
-    for lab in getattr(finding, "labels", ()) or ():
-        surfaces.append(_mask_merchant_alias_spans(str(lab), aliases))
-    return tuple(surfaces)
-
-
-def _finding_claimed_year_months(finding: Finding) -> set[str]:
-    """Union of explicit calendar periods named on period-claim surfaces."""
-    claimed: set[str] = set()
-    for surface in _finding_period_claim_surfaces(finding):
-        claimed |= _extract_claimed_year_months(surface)
-    return claimed
-
-
-def _finding_claimed_month_numbers(finding: Finding) -> set[str]:
-    """Union of month numbers (``MM``) named on period-claim surfaces."""
-    claimed: set[str] = set()
-    for surface in _finding_period_claim_surfaces(finding):
-        claimed |= _extract_claimed_month_numbers(surface)
-    return claimed
-
-
-def _surface_has_period_claim_defect(text: str) -> bool:
-    """True when *text* names an invalid / bare / out-of-range period token.
-
-    Observed-total claims must refuse (not silently discard) standalone
-    years without a month, invalid months (``00`` / ``13``), years outside
-    ``2000..2100`` (e.g. ``1999``), and invalid/out-of-range compact
-    ``YYYYMM`` / ``MMYYYY`` tokens (``202613`` / ``132026`` / ``199912`` /
-    ``194912`` / ``220012`` / other 19xx–22xx period-shaped years).
-
-    Bare-year defects are evaluated against the **union** of valid period
-    bindings across claim-recognition surfaces so letter↔digit expansion
-    (``2026-11aggregate-total`` → ``2026-11 aggregate-total``) does not
-    false-refuse a period that another surface already binds.
-    """
-    surfaces = _claim_recognition_surfaces(text)
-    years_in_valid_periods: set[str] = set()
-    bare_years: set[str] = set()
-    for surface in surfaces:
-        folded = surface.casefold()
-        surface_years: set[str] = set()
-        for match in _CLAIM_NUMERIC_YM_RE.finditer(folded):
-            if _numeric_ym_match_is_money_fraction(folded, match):
-                continue
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(2)
-            ):
-                continue
-            year = match.group(1)
-            month_num = int(match.group(2))
-            if not _plausible_claim_year(year) or not (1 <= month_num <= 12):
-                return True
-            surface_years.add(year)
-        for match in _CLAIM_NUMERIC_MY_RE.finditer(folded):
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(2)
-            ):
-                continue
-            month_num = int(match.group(1))
-            year = match.group(2)
-            if not _plausible_claim_year(year) or not (1 <= month_num <= 12):
-                return True
-            surface_years.add(year)
-        for match in _CLAIM_GLUED_SIX_DIGIT_RE.finditer(folded):
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(1)
-            ):
-                continue
-            six = match.group(1)
-            period = _parse_glued_six_digit_period(six)
-            if period is not None:
-                surface_years.add(period.split("-", 1)[0])
-            elif _glued_six_digit_looks_like_calendar_period(six):
-                # Invalid / out-of-range compact period in a claim surface —
-                # fail closed (do not silently discard).
-                return True
-        # Cartesian valid periods from named months + years also bind years.
-        named_months: set[str] = set()
-        for match in _CLAIM_MONTH_TOKEN_RE.finditer(folded):
-            key = match.group(1).casefold()
-            if key in _MONTH_NAME_TO_NUM:
-                named_months.add(_MONTH_NAME_TO_NUM[key])
-        surface_bare: set[str] = set()
-        for match in _CLAIM_YEAR_TOKEN_RE.finditer(folded):
-            year = match.group(1)
-            if _digit_run_is_monetary_amount(
-                folded, match.start(1), match.end(1)
-            ):
-                continue
-            if _year_token_looks_like_money_major(folded, match.end(1)):
-                continue
-            if not _plausible_claim_year(year):
-                return True
-            surface_bare.add(year)
-        if named_months:
-            surface_years |= surface_bare
-        years_in_valid_periods |= surface_years
-        bare_years |= surface_bare
-    # Standalone in-range year with no month binding on *any* recognition
-    # surface is a defect.
-    for year in bare_years:
-        if year not in years_in_valid_periods:
-            return True
-    return False
-
-
-def _finding_has_period_claim_defect(finding: Finding) -> bool:
-    """True when any period-claim surface has an invalid/bare year or month."""
-    return any(
-        _surface_has_period_claim_defect(surface)
-        for surface in _finding_period_claim_surfaces(finding)
-    )
-
-
-def _title_claims_observed_total(title: str) -> bool:
-    """True for ``Observed total`` / ``{Month} observed total`` (NFKC-safe).
-
-    Compatibility titles (``t\\u00f3tal``, fullwidth Latin) must not skip the
-    monthly completeness seal after findings template admission.
-    """
-    return _text_claims_observed_total(title)
-
-
-def _normalize_id_separators_for_claim(text: str) -> str:
-    """Turn id separators into spaces so ``november-observed-total`` claims.
-
-    Hyphen and underscore are separators. Decimal points are preserved so
-    money majors (``2025.00`` / ``2000.03``) are not rewritten into bare
-    years / month numbers; numeric periods still match via ``.`` in
-    ``_CLAIM_SEP_PLUS`` on the collapsed surface.
-    """
-    collapsed = _collapse_title_whitespace(text)
-    separated = collapsed.replace("-", " ").replace("_", " ")
-    return " ".join(separated.split())
-
-
-def _finding_claim_surfaces(finding: Finding) -> tuple[str, ...]:
-    """Claim / label / row-prose surfaces that can assert an observed total.
-
-    Mirrors T13 display order fields, including ``finding_id`` (raw and with
-    ``-``/``_``/``.`` normalized to spaces) so a displayed id like
-    ``november-observed-total`` cannot skip the monthly completeness seal.
-    Also covers title, summary, labels, expression, and step labels.
-
-    Verified evidence merchant aliases are masked on title / summary /
-    labels / expression / step labels so ordinary names that begin with
-    ``Total`` (``Total Wine`` / ``Total Fitness`` / ``TotalEnergies``)
-    cannot invent an observed-total claim from a step label like
-    ``Total Wine on 2026-11-14``. ``finding_id`` stays unmasked.
-    """
-    surfaces: list[str] = []
-    finding_id = str(getattr(finding, "finding_id", "") or "")
-    if finding_id:
-        surfaces.append(finding_id)
-        surfaces.append(_normalize_id_separators_for_claim(finding_id))
-    aliases = _finding_evidence_merchant_aliases(finding)
-    surfaces.append(
-        _mask_merchant_alias_spans(
-            str(getattr(finding, "title", "") or ""), aliases
-        )
-    )
-    surfaces.append(
-        _mask_merchant_alias_spans(
-            str(getattr(finding, "summary", "") or ""), aliases
-        )
-    )
-    for lab in getattr(finding, "labels", ()) or ():
-        surfaces.append(_mask_merchant_alias_spans(str(lab), aliases))
-    calc = getattr(finding, "calculation", None)
-    if calc is not None:
-        surfaces.append(
-            _mask_merchant_alias_spans(
-                str(getattr(calc, "expression", "") or ""), aliases
-            )
-        )
-        for step in getattr(calc, "steps", ()) or ():
-            surfaces.append(
-                _mask_merchant_alias_spans(
-                    str(getattr(step, "label", "") or ""), aliases
-                )
-            )
-    return tuple(surfaces)
-
-
-def _finding_claims_observed_total(finding: Finding) -> bool:
-    """True when any claim surface (not only title) asserts an observed total."""
-    return any(_text_claims_observed_total(text) for text in _finding_claim_surfaces(finding))
 
 
 def _assert_monthly_observed_total_cites_complete_month(
@@ -2905,21 +1859,14 @@ def _assert_monthly_observed_total_cites_complete_month(
     *,
     finding_index: int,
 ) -> None:
-    """Refuse observed-total claims that omit same-month index rows.
+    """Refuse observed totals that omit same-month index rows.
 
-    Gates on every claim surface — finding_id (separator-normalized), title,
-    summary, labels, expression, and step labels — so a
-    ``merchant_observation`` title or ``november-observed-total`` id cannot
-    hide a partial-month total. Partial subsets (e.g. drop ``charge-3``)
-    fail closed.
+    Gates on typed ``kind`` / ``certainty`` / ``amount`` only. The claimed
+    period is the single shared evidence year-month — never parsed from the
+    finding ID or rendered prose.
     """
-    if not _finding_claims_observed_total(finding):
+    if not _finding_requires_complete_month(finding):
         return
-    if _finding_has_period_claim_defect(finding):
-        raise OnlyWhenBudgetError(
-            f"findings[{finding_index}] observed total claimed period "
-            "does not match cited evidence year-month"
-        )
     cited_months: set[str] = set()
     cited_sources: set[str] = set()
     cited_ids: set[str] = set()
@@ -2939,22 +1886,6 @@ def _assert_monthly_observed_total_cites_complete_month(
             "shared evidence year-month"
         )
     month = next(iter(cited_months))
-    claimed_periods = _finding_claimed_year_months(finding)
-    if claimed_periods and claimed_periods != {month}:
-        raise OnlyWhenBudgetError(
-            f"findings[{finding_index}] observed total claimed period "
-            "does not match cited evidence year-month"
-        )
-    # Month-name / numeric claims (including unbound ``december-total``) must
-    # name exactly the cited evidence month. A contradictory month on any
-    # surface fails closed even when another surface also names the evidence
-    # month (``finding_id=december-total`` + November title).
-    claimed_months = _finding_claimed_month_numbers(finding)
-    if claimed_months and claimed_months != {month[5:7]}:
-        raise OnlyWhenBudgetError(
-            f"findings[{finding_index}] observed total claimed period "
-            "does not match cited evidence year-month"
-        )
     expected_ids: set[str] = set()
     for row_id, raw in evidence_index.items():
         date = getattr(raw, "date", None)
@@ -3109,10 +2040,12 @@ def _bind_card_findings(
     index: Mapping[str, Any] = derived
     # Raise outside the except body so sanitized bind failures do not retain
     # amount-bearing Finding errors on __cause__ / __context__ (P2-A).
+    # Consumers use finding_from_dict_bound (shared validate + bind).
     bind_failure: Optional[OnlyWhenBudgetError] = None
+    bound_findings: list[Finding] = []
     for index_i, finding in enumerate(findings):
         try:
-            assert_evidence_bound(finding, index)
+            bound = finding_from_dict_bound(serialize_finding(finding), index)
         except OnlyWhenFindingError as exc:
             bind_failure = OnlyWhenBudgetError(
                 "findings["
@@ -3122,13 +2055,16 @@ def _bind_card_findings(
             break
         try:
             _assert_monthly_observed_total_cites_complete_month(
-                finding, index, finding_index=index_i
+                bound, index, finding_index=index_i
             )
         except OnlyWhenBudgetError as exc:
             bind_failure = exc
             break
+        bound_findings.append(bound)
     if bind_failure is not None:
         raise bind_failure
+    if isinstance(findings, list):
+        findings[:] = bound_findings
 
 
 def _sealed_input_hashes_pairs(
@@ -3675,8 +2611,7 @@ def proposal_card_from_dict(
     if "finding_prose" in raw:
         raise OnlyWhenBudgetError(
             "finding_prose is not accepted on input; carry serialized Findings "
-            "under 'findings' and derive display via finding_prose_display_lines "
-            "(T13 order)"
+            "under 'findings' and derive display from template-validated fields"
         )
     allowed = {
         "schema_kind",
@@ -3878,20 +2813,20 @@ def open_proposal_card(
     (or showing Terminal approve instructions) never settles Outcome Check
     (threat-model T10 / acceptance A2). Expired cards refuse
     (``expires_at_unix <= now_unix``). Finding prose is re-derived via
-    ``finding_prose_display_lines`` and compared; raw prose fields are never
-    accepted.
+    template-validated Finding fields and compared; raw prose fields are
+    never accepted.
 
     Cards with findings require *workspace* + sealed *proposal* so evidence
     binding and the monthly observed-total completeness seal re-run on open
-    (tampered / partial / contradictory period findings refuse even when
-    ``ProposalCard`` construction was bypassed). When *proposal* is supplied,
-    the card's proposal id/revision/target/canonical-limit/expiry/operation
-    must match that sealed revision (``_assert_card_matches_sealed_proposal``).
+    (tampered / partial findings refuse even when ``ProposalCard``
+    construction was bypassed). When *proposal* is supplied, the card's
+    proposal id/revision/target/canonical-limit/expiry/operation must match
+    that sealed revision (``_assert_card_matches_sealed_proposal``).
     """
     if not isinstance(card, ProposalCard):
         raise OnlyWhenBudgetError("card must be a ProposalCard")
     # Defence in depth: dataclasses.replace cannot inject finding_prose, but
-    # re-run findings round-trip + T13 derive/compare on open.
+    # re-run findings round-trip + display derive/compare on open.
     rebuilt: list[Finding] = []
     open_rebuild_failure: Optional[OnlyWhenBudgetError] = None
     for index, finding in enumerate(card.findings):
@@ -3945,17 +2880,8 @@ def open_proposal_card(
             evidence_bindings=evidence_bindings,
         )
     derived_lines: list[tuple[str, str]] = []
-    open_prose_failure: Optional[OnlyWhenBudgetError] = None
     for finding in rebuilt:
-        try:
-            derived_lines.extend(_finding_prose_display_lines(finding))
-        except OnlyWhenFindingError:
-            open_prose_failure = _amount_free_findings_validator_error(
-                "open finding prose derivation failed"
-            )
-            break
-    if open_prose_failure is not None:
-        raise open_prose_failure
+        derived_lines.extend(_finding_display_lines(finding))
     derived = tuple(derived_lines)
     expected = card.finding_prose_display_lines()
     if derived != expected:

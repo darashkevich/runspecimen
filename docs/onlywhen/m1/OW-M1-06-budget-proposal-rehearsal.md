@@ -89,16 +89,18 @@ helper uses the same dirfd write path.
 
 Attached findings are **carried as `Finding` objects** (rebuilt via
 `finding_from_dict` in `ProposalCard.__post_init__`). Display prose is
-**always derived** with `finding_prose_display_lines` (T13 order) — never
-stored or accepted as raw split fields (`proposal_card_from_dict` refuses
-`finding_prose` input). Card construction also runs the joint claim-skeleton
-check over the **full rendered line sequence across findings** (T13
-cross-finding: contiguous windows **and** ordered pairs, same helper as
-OW-M1-05). Reconstruction requires card `evidence` digests to match
-attached findings and `assert_evidence_bound` against sealed `workspace`
-CSV loads (an `evidence_index` alone is refused — digests cannot be
-verified without workspace bytes). When both `patch` and `before_after` are
-present they must agree. Policy `budget_limit_patch` remains `propose_only`.
+**always derived** from template-validated Finding fields (title, summary,
+expression, step labels, kind, certainty, digest id) — never stored or
+accepted as raw split fields (`proposal_card_from_dict` refuses
+`finding_prose` input). Merchant aliases stay only on evidence rows.
+Preview construction / reload with workspace evidence uses
+`finding_from_dict_bound`. Completeness for observed amount-bearing
+`monthly_total` / `merchant_observation` findings uses typed kind +
+certainty + evidence dates (never parses the finding id). Reconstruction
+requires card `evidence` digests to match attached findings and sealed
+`workspace` CSV loads (an `evidence_index` alone is refused). When both
+`patch` and `before_after` are present they must agree. Policy
+`budget_limit_patch` remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 
@@ -143,7 +145,7 @@ amounts. Policy still decides by **operation table only** (open M1-02 P3)
 - `rehearse_budget_patch_on_copy` / `RehearsalResult`
 - `_seed_rehearsal_copy_from_before` (private test helper; not in `__all__`)
 
-Findings helpers used: `finding_prose_display_lines`, `finding_from_dict`,
+Findings helpers used: `finding_from_dict`, `finding_from_dict_bound`,
 `serialize_finding`.
 
 ## Tests
