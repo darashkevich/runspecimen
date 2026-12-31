@@ -33,6 +33,7 @@ Do **not** publish draft `v0.2.0-rc.11` (points at `ecc1709`). Do **not** move `
 
 ## Docs
 
+- [Quick start](docs/QUICKSTART.md) — verified receipt in under 10 minutes (fresh clone or pip install)
 - [About](docs/ABOUT.md) — what RunSpecimen does, lifecycle, safety model, dashboard role
 - [User guide](docs/USER_GUIDE.md) — install, lifecycle, contracts, dashboard, plugins, troubleshooting
 - [CLI and macOS UX review](docs/ux/CLI_AND_MACOS_REVIEW.md) — presentation findings; `--pretty` is opt-in JSON stays default
