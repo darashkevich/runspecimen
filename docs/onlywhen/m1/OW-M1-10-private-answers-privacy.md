@@ -75,9 +75,16 @@ rows only. Wire `finding_id` values use the OW-M1-05 digest shape only
 must fall in that month (typed dates, never finding-id parsing). A
 `monthly_total` finding must cite every in-period recurring source row
 (completeness by type and evidence dates; unrelated purchases stay local).
-Observation and uncertain-match findings may cite a subset. All preview
-construction / reload / serialize paths share `_validate_preview`, which
-runs binding + period/completeness whenever a Finding body is present.
+Observation and uncertain-match findings may cite a subset. Whenever a
+Finding body is attached, disclosed `items` must be exactly
+`minimize_charge_rows` of the in-period rows from that same `source_rows`
+(shared filters; order and amounts included). Superset, subset, reordered,
+or amount-mismatched `items` are refused so a truncated `source_rows` cannot
+pair with a full-period disclosure. Consistent subset worlds built through
+`build_local_preview(subset)` remain valid. All preview construction /
+reload / serialize / `replace` paths share `_validate_preview`, which runs
+items↔source_rows consistency, binding, and period/completeness whenever a
+Finding body is present.
 Private Answers does not deserialize display order from the preview
 document. Finding × cloud destination / cloud disclosure stays refused.
 

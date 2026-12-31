@@ -1194,6 +1194,59 @@ def _in_period_source_row_ids(
     return frozenset(kept)
 
 
+def _period_kind_from_items(
+    items: Sequence[MinimizedDisclosureItem], *, label: str
+) -> str:
+    """Single period_kind for item↔source_rows binding; empty → default."""
+    if not items:
+        return DEFAULT_PERIOD_KIND
+    kinds = {item.period_kind for item in items}
+    if len(kinds) != 1:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: items period_kind must be uniform; value refused"
+        )
+    return next(iter(kinds))
+
+
+def _expected_items_from_source_rows(
+    source_rows: Sequence[ChargeRow],
+    period_label: str,
+    *,
+    period_kind: str,
+) -> tuple[MinimizedDisclosureItem, ...]:
+    """Shared minimization of in-period rows — the only legal ``items`` world."""
+    in_period = _filter_rows_for_period_label(source_rows, period_label)
+    return minimize_charge_rows(in_period, period_kind=period_kind)
+
+
+def _assert_items_match_source_rows(
+    items: Sequence[MinimizedDisclosureItem],
+    source_rows: Sequence[ChargeRow],
+    period_label: str,
+    *,
+    label: str,
+) -> None:
+    """Refuse when disclosed items diverge from minimized ``source_rows``.
+
+    Attached Finding previews disclose exactly one row world: the in-period
+    charge rows in ``source_rows``, run through the same filters and
+    ``minimize_charge_rows`` path as ``build_local_preview``. Superset,
+    subset, reordered, or amount-mismatched ``items`` are refused so a
+    truncated ``source_rows`` cannot pair with a full-period disclosure.
+    """
+    period_kind = _period_kind_from_items(items, label=label)
+    expected = _expected_items_from_source_rows(
+        source_rows, period_label, period_kind=period_kind
+    )
+    actual_payload = tuple(item.to_dict() for item in items)
+    expected_payload = tuple(item.to_dict() for item in expected)
+    if actual_payload != expected_payload:
+        raise OnlyWhenPrivateAnswersError(
+            f"{label}: items must match minimized in-period source_rows; "
+            "value refused"
+        )
+
+
 def _assert_attached_finding_period_and_kind(
     finding: Finding,
     period_label: str,
@@ -1573,7 +1626,8 @@ class PrivateAnswerPreview:
     # after ``preview_from_dict`` so round-trip does not drop the id.
     finding_id: Optional[str] = None
     # Process-local charge rows required whenever ``finding`` is attached.
-    # Never serialized; wire reload keeps finding=None and source_rows=None.
+    # ``items`` must equal minimize(in-period(source_rows)); never serialized.
+    # Wire reload keeps finding=None and source_rows=None.
     source_rows: Optional[tuple[ChargeRow, ...]] = None
 
     def __post_init__(self) -> None:
@@ -1720,10 +1774,17 @@ def _validate_preview(preview: PrivateAnswerPreview) -> None:
                 "value refused"
             )
         resolved_finding_id = attached_id
-        # Finding body requires process-local source rows; bind + completeness
-        # run on every public path (construct / factory / serialize).
+        # Finding body requires process-local source rows. Items, bind, and
+        # completeness share that one row world on every public path
+        # (construct / factory / replace / serialize).
         resolved_source_rows = _require_preview_source_rows(
             preview.source_rows, label="private_answer_preview"
+        )
+        _assert_items_match_source_rows(
+            preview.items,
+            resolved_source_rows,
+            period,
+            label="private_answer_preview",
         )
         _assert_attached_finding_evidence_bound(
             preview.finding,

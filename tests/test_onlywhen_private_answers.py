@@ -995,6 +995,140 @@ class PrivateAnswersFindingGateTests(unittest.TestCase):
         payload = ok.to_dict()
         self.assertEqual(payload["finding"], {"finding_id": complete.finding_id})
 
+    def test_items_must_match_minimized_source_rows(self) -> None:
+        """P1: attached Finding refuses when items and source_rows disagree.
+
+        Completeness alone is not enough: an incomplete monthly_total that
+        cites one of three November rows can pass completeness against
+        ``source_rows=rows[:1]`` while ``items=minimize(full)`` still
+        discloses the whole period. Items must be exactly the shared
+        minimization of in-period ``source_rows``.
+        """
+        charges = _november_charges()
+        source = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        full_rows = tuple(charges.rows)
+        subset_rows = full_rows[:1]
+        incomplete = _subset_monthly_total_finding(subset_rows, source)
+        self.assertIn("€12.00", incomplete.summary)
+        full_items = minimize_charge_rows(full_rows)
+        subset_items = minimize_charge_rows(subset_rows)
+        self.assertEqual(len(full_items), 3)
+        self.assertEqual(len(subset_items), 1)
+        dest = ModelDestination(kind="local", label="On this Mac")
+        disclosed = tuple(sorted(DISCLOSABLE_ITEM_FIELDS))
+
+        def _direct(
+            *,
+            items,
+            source_rows,
+            finding,
+            preview_id: str = "pa-items-mismatch",
+        ) -> PrivateAnswerPreview:
+            return PrivateAnswerPreview(
+                schema_version=1,
+                preview_id=preview_id,
+                query=DEFAULT_RECURRING_QUERY,
+                period_label="2026-11",
+                transmission_state=TRANSMISSION_STATE_PREVIEW,
+                transmitted=False,
+                disclosed_fields=disclosed,
+                kept_local=DEFAULT_KEPT_LOCAL,
+                items=items,
+                model_destination=dest,
+                finding=finding,
+                source_rows=source_rows,
+            )
+
+        # Repro: truncated source_rows + full-period items + incomplete finding.
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_repro:
+            _direct(
+                items=full_items,
+                source_rows=subset_rows,
+                finding=incomplete,
+            )
+        self.assertIn("items", str(ctx_repro.exception).casefold())
+        self.assertIn("source_rows", str(ctx_repro.exception).casefold())
+        self.assertNotIn("Cafe Alba", str(ctx_repro.exception))
+
+        # Items as a strict superset of source_rows (observation cites subset).
+        observation = _subset_merchant_observation_finding(subset_rows, source)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_super:
+            _direct(
+                items=full_items,
+                source_rows=subset_rows,
+                finding=observation,
+                preview_id="pa-items-superset",
+            )
+        self.assertIn("items", str(ctx_super.exception).casefold())
+
+        # Items as a strict subset of source_rows.
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_sub:
+            _direct(
+                items=subset_items,
+                source_rows=full_rows,
+                finding=observation,
+                preview_id="pa-items-subset",
+            )
+        self.assertIn("items", str(ctx_sub.exception).casefold())
+
+        # Same count, different amounts (swap first amount).
+        mutated_amount = dataclasses.replace(
+            full_items[0], amount=Decimal("99.00")
+        )
+        amount_mismatch = (mutated_amount,) + full_items[1:]
+        complete = build_november_total_finding(charges, source_relpath=source)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_amt:
+            _direct(
+                items=amount_mismatch,
+                source_rows=full_rows,
+                finding=complete,
+                preview_id="pa-items-amount",
+            )
+        self.assertIn("items", str(ctx_amt.exception).casefold())
+
+        # Same rows, different order (alias/order is part of the contract).
+        reordered = tuple(reversed(full_items))
+        self.assertEqual(len(reordered), len(full_items))
+        self.assertNotEqual(
+            tuple(item.to_dict() for item in reordered),
+            tuple(item.to_dict() for item in full_items),
+        )
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_order:
+            _direct(
+                items=reordered,
+                source_rows=full_rows,
+                finding=complete,
+                preview_id="pa-items-order",
+            )
+        self.assertIn("items", str(ctx_order.exception).casefold())
+
+        # replace() path: start consistent, then diverge items.
+        ok = build_november_recurring_preview(charges, finding=complete)
+        with self.assertRaises(OnlyWhenPrivateAnswersError) as ctx_replace:
+            dataclasses.replace(ok, items=subset_items)
+        self.assertIn("items", str(ctx_replace.exception).casefold())
+
+        # Consistent subset world through build_local_preview(subset) stays ok.
+        subset_ok = build_local_preview(
+            subset_rows,
+            preview_id="pa-subset-world",
+            period_label="2026-11",
+            finding=incomplete,
+        )
+        self.assertEqual(subset_ok.items, subset_items)
+        self.assertEqual(subset_ok.source_rows, subset_rows)
+        self.assertEqual(len(subset_ok.items), 1)
+
+        # Wire-only reload (opaque finding_id, no body) stays allowed.
+        wire = ok.to_dict()
+        self.assertEqual(
+            wire["finding"], {"finding_id": complete.finding_id}
+        )
+        reloaded = preview_from_dict(wire)
+        self.assertIsNone(reloaded.finding)
+        self.assertIsNone(reloaded.source_rows)
+        self.assertEqual(reloaded.finding_id, complete.finding_id)
+
     def test_stale_finding_refused_on_every_public_path(self) -> None:
         """P1: stale Finding after corrected rows refuses construct/factory/serialize."""
         charges = _november_charges()
