@@ -244,6 +244,30 @@ class ModelDestination:
     kind: str
     label: str
 
+    def __post_init__(self) -> None:
+        # Direct construction must match parse: refuse kinds like "webhook",
+        # enforce the same max label length, and never echo rejected values.
+        if not isinstance(self.kind, str) or not self.kind:
+            raise OnlyWhenSchemaError("model destination kind must be a non-empty string")
+        if self.kind not in MODEL_DESTINATION_KINDS:
+            raise OnlyWhenSchemaError(
+                f"model destination kind must be one of "
+                f"{sorted(MODEL_DESTINATION_KINDS)}; value refused"
+            )
+        if not isinstance(self.label, str) or not self.label:
+            raise OnlyWhenSchemaError(
+                "model destination label must be a non-empty string"
+            )
+        if "\x00" in self.label:
+            raise OnlyWhenSchemaError(
+                "model destination label must not contain NUL bytes"
+            )
+        if len(self.label) > _MAX_STRING_CHARS:
+            raise OnlyWhenSchemaError(
+                f"model destination label exceeds max length "
+                f"{_MAX_STRING_CHARS} characters"
+            )
+
     def to_dict(self) -> dict[str, str]:
         return {"kind": self.kind, "label": self.label}
 
@@ -257,7 +281,7 @@ def _parse_model_destination(raw: Any, label: str) -> Optional[ModelDestination]
     if kind not in MODEL_DESTINATION_KINDS:
         raise OnlyWhenSchemaError(
             f"{label}.kind must be one of {sorted(MODEL_DESTINATION_KINDS)}; "
-            f"got {kind!r}"
+            "value refused"
         )
     return ModelDestination(
         kind=kind,
