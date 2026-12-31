@@ -13181,14 +13181,29 @@ class OnlyWhenRun41K1FindingsTests(unittest.TestCase):
         )
 
 
-class OnlyWhenHonestMutationSurvivorTests(unittest.TestCase):
-    """Isolating negatives for admitting survivors from the honest whole-file run.
+class OnlyWhenBidirectionalCompareTests(unittest.TestCase):
+    """Structural both-sides mismatch coverage for ``==`` / ``!=`` gates.
 
-    Codex QA reported 321 suite-green comparison/bool/loop/get/obb survivors.
-    Public-API probing of every survivor found three that admit refused input;
-    each test below kills one by assertion. Remaining survivors are equivalent
-    under public entry points (reasons live in the mutation report, not here).
+    One-sided compare mutants (``!=``→``>`` / ``!=``→``<``, ``==``→``<`` / ``>``)
+    admit values that sort or compare on only one side of the expected value.
+    Every public equality/inequality site below is exercised with a *low* and a
+    *high* mismatch (e.g. AED and USD vs EUR, under and over amounts, earlier
+    and later dates). Fixture-only reasoning is not used as proof.
     """
+
+    # Lexicographic / numeric neighbors around the november EUR / 39.00 fixture.
+    CCY_LOW = "AED"  # sorts before EUR
+    CCY_HIGH = "USD"  # sorts after EUR
+    AMT_LOW = Decimal("38.00")
+    AMT_HIGH = Decimal("40.00")
+    DATE_LOW = "2026-10-01"
+    DATE_HIGH = "2026-12-31"
+    PATH_LOW = "aaa/onlywhen/fixtures/statements/november-charges.csv"
+    PATH_HIGH = "zzz/onlywhen/fixtures/statements/november-charges.csv"
+    MERCH_LOW = "AAA Merchant"
+    MERCH_HIGH = "zzz Merchant"
+    ROW_LOW = "aaa-row-id"
+    ROW_HIGH = "zzz-row-id"
 
     def _november(self) -> Finding:
         return build_november_total_finding(
@@ -13200,6 +13215,34 @@ class OnlyWhenHonestMutationSurvivorTests(unittest.TestCase):
             _november_charges().rows, source_relpath=SOURCE
         )
 
+    def _mk(self, finding: Finding, **changes):
+        fields = vars(finding).copy()
+        fields.pop("finding_id")
+        fields.update(changes)
+        return make_finding(**fields)
+
+    def _cited_rows(self, finding: Finding, evidence=None, **changes) -> Finding:
+        ev = evidence if evidence is not None else finding.evidence
+        index = {cite.row_id: cite for cite in ev}
+        fields = {
+            "amount": None,
+            "title": "Cited statement rows",
+            "summary": render_finding_summary(
+                SUMMARY_TEMPLATE_CITED_ROWS_NOTE, ev
+            ),
+            "labels": (LABEL_OBSERVATION, LABEL_CITED_ROWS),
+            "calculation": dataclasses.replace(
+                finding.calculation,
+                expression="cited rows",
+                result_amount=None,
+                steps=(),
+            ),
+            "evidence": ev,
+            "evidence_index": index,
+        }
+        fields.update(changes)
+        return self._mk(finding, **fields)
+
     def _refuse(self, fn, *needles: str) -> OnlyWhenFindingError:
         with self.assertRaises(OnlyWhenFindingError) as ctx:
             fn()
@@ -13208,94 +13251,616 @@ class OnlyWhenHonestMutationSurvivorTests(unittest.TestCase):
             self.assertIn(needle.lower(), message, msg=str(ctx.exception))
         return ctx.exception
 
-    def test_subcent_round_up_amount_refuses(self) -> None:
-        """Kills ``quantized != value`` → ``quantized < value`` (F:877).
+    def _refuse_both(self, factory, low, high, *needles: str) -> None:
+        """``factory(variant)`` must refuse both a low and a high mismatch."""
+        for side, value in (("low", low), ("high", high)):
+            with self.subTest(side=side, value=value):
+                self._refuse(lambda value=value: factory(value), *needles)
 
-        Round-up sub-cents (1.006 → 1.01) make ``quantized > value``, so a
-        one-sided ``<`` skips the refusal and would silently store 1.01.
-        """
-        cite = self._november().evidence[0]
-        self._refuse(
-            lambda: EvidenceCitation(
-                row_id=cite.row_id,
-                amount=Decimal("1.006"),
-                currency=cite.currency,
-                merchant_alias=cite.merchant_alias,
-                date=cite.date,
-                source_relpath=SOURCE,
-            ),
-            "sub-cent",
-        )
-        self._refuse(
-            lambda: EvidenceCitation(
-                row_id=cite.row_id,
-                amount=Decimal("1.009"),
-                currency=cite.currency,
-                merchant_alias=cite.merchant_alias,
-                date=cite.date,
-                source_relpath=SOURCE,
-            ),
-            "sub-cent",
-        )
+    # --- currency string-order (F:1531/1536/1541/1741/2801/2442/2820/2941) ---
 
-    def test_result_currency_before_finding_currency_refuses(self) -> None:
-        """Kills ``result_currency != finding.currency`` → ``>`` (F:1531).
-
-        ISO codes that sort before the finding currency (AED/AUD/CHF vs EUR)
-        make ``>`` false while ``!=`` is true, admitting a mismatched result.
-        """
+    def test_bidir_result_currency_mismatch(self) -> None:
+        """F:1531 — result_currency != finding.currency."""
         finding = self._november()
         index = self._index()
-        for ccy in ("AED", "AUD", "CHF"):
-            with self.subTest(result_currency=ccy):
-                self._refuse(
-                    lambda ccy=ccy: make_finding(
-                        **{
-                            **{
-                                k: v
-                                for k, v in vars(finding).items()
-                                if k != "finding_id"
-                            },
-                            "calculation": dataclasses.replace(
-                                finding.calculation, result_currency=ccy
-                            ),
-                            "evidence_index": index,
-                        }
-                    ),
-                    "result_currency",
-                    "currency",
-                )
 
-    def test_step_currency_before_finding_currency_refuses(self) -> None:
-        """Kills step ``currency != finding.currency`` → ``>`` (F:1541).
+        def factory(ccy: str):
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_currency=ccy
+                ),
+                evidence_index=index,
+            )
 
-        Same string-order gap as the result-currency check, on calculation
-        steps that carry an explicit currency.
+        self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "currency")
+
+    def test_bidir_evidence_currency_vs_finding(self) -> None:
+        """F:1536 — every evidence currency must match finding.currency.
+
+        All-AED (or all-USD) evidence with finding.currency EUR reaches the
+        arithmetic invariant on the amount-less cited-rows path.
         """
+        finding = self._november()
+
+        def factory(ccy: str):
+            ev = tuple(
+                dataclasses.replace(c, currency=ccy) for c in finding.evidence
+            )
+            return self._cited_rows(finding, evidence=ev, currency="EUR")
+
+        self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "currency")
+
+    def test_bidir_step_currency_mismatch(self) -> None:
+        """F:1541 — step.currency must match finding.currency."""
         finding = self._november()
         index = self._index()
         ok = finding.calculation.steps[-1]
-        for ccy in ("AED", "AUD", "CHF"):
-            with self.subTest(step_currency=ccy):
-                self._refuse(
-                    lambda ccy=ccy: make_finding(
-                        **{
-                            **{
-                                k: v
-                                for k, v in vars(finding).items()
-                                if k != "finding_id"
-                            },
-                            "calculation": dataclasses.replace(
-                                finding.calculation,
-                                steps=(
-                                    dataclasses.replace(ok, currency=ccy),
-                                ),
-                            ),
-                            "evidence_index": index,
-                        }
+
+        def factory(ccy: str):
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    steps=(dataclasses.replace(ok, currency=ccy),),
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "currency")
+
+    def test_bidir_summary_mixed_evidence_currency(self) -> None:
+        """F:1741 — claim templates require a single evidence currency."""
+        finding = self._november()
+        base = finding.evidence
+
+        def factory(ccy: str):
+            cites = (
+                base[0],
+                dataclasses.replace(base[1], currency=ccy),
+                base[2],
+            )
+            return render_finding_summary(SUMMARY_TEMPLATE_TOTAL_ONLY, cites)
+
+        self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "currency")
+
+    def test_bidir_november_total_currency(self) -> None:
+        """F:2801 — handoff total currency must be EUR."""
+        charges = _november_charges()
+
+        def factory(ccy: str):
+            bad = dataclasses.replace(
+                charges,
+                total=dataclasses.replace(charges.total, currency=ccy),
+            )
+            return build_november_total_finding(bad, source_relpath=SOURCE)
+
+        self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "EUR")
+
+    def test_bidir_november_row_currency(self) -> None:
+        """F:2820 — each handoff row currency must be EUR."""
+        charges = _november_charges()
+
+        def factory(ccy: str):
+            rows = list(charges.rows)
+            rows[0] = dataclasses.replace(rows[0], currency=ccy)
+            bad = dataclasses.replace(charges, rows=tuple(rows))
+            return build_november_total_finding(bad, source_relpath=SOURCE)
+
+        self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "EUR")
+
+    def test_bidir_bind_currency_mismatch(self) -> None:
+        """F:2442 — bound index currency must match citation."""
+        finding = self._november()
+        mid = finding.evidence[1]
+        index = self._index()
+
+        def factory(ccy: str):
+            bad = {
+                **index,
+                mid.row_id: dataclasses.replace(mid, currency=ccy),
+            }
+            return finding_from_dict_bound(finding.to_dict(), bad)
+
+        self._refuse_both(factory, self.CCY_LOW, self.CCY_HIGH, "currency")
+
+    # --- amounts under / over ---
+
+    def test_bidir_result_amount_mismatch(self) -> None:
+        """Arithmetic target must equal cited sum (under and over)."""
+        finding = self._november()
+        index = self._index()
+
+        def factory(amt: Decimal):
+            return self._mk(
+                finding,
+                amount=amt,
+                calculation=dataclasses.replace(
+                    finding.calculation, result_amount=amt
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, self.AMT_LOW, self.AMT_HIGH, "amount")
+
+    def test_bidir_november_total_amount(self) -> None:
+        """Handoff total amount under and over the canonical sum."""
+        charges = _november_charges()
+
+        def factory(amt: Decimal):
+            bad = dataclasses.replace(
+                charges,
+                total=dataclasses.replace(charges.total, amount=amt),
+            )
+            return build_november_total_finding(bad, source_relpath=SOURCE)
+
+        self._refuse_both(factory, self.AMT_LOW, self.AMT_HIGH)
+
+    def test_bidir_subcent_round_both_directions(self) -> None:
+        """F:877 — refuse round-down and round-up sub-cents."""
+        cite = self._november().evidence[0]
+
+        def factory(amt: Decimal):
+            return EvidenceCitation(
+                row_id=cite.row_id,
+                amount=amt,
+                currency=cite.currency,
+                merchant_alias=cite.merchant_alias,
+                date=cite.date,
+                source_relpath=SOURCE,
+            )
+
+        self._refuse_both(
+            factory, Decimal("1.001"), Decimal("1.006"), "sub-cent"
+        )
+
+    def test_bidir_bind_amount_mismatch(self) -> None:
+        """Bound index amount under and over the citation amount."""
+        finding = self._november()
+        mid = finding.evidence[1]
+        index = self._index()
+        low = mid.amount - Decimal("0.01")
+        high = mid.amount + Decimal("0.01")
+
+        def factory(amt: Decimal):
+            bad = {
+                **index,
+                mid.row_id: dataclasses.replace(mid, amount=amt),
+            }
+            return finding_from_dict_bound(finding.to_dict(), bad)
+
+        self._refuse_both(factory, low, high, "amount")
+
+    def test_bidir_addend_amount_mismatch(self) -> None:
+        """Addend step amount under and over the cited evidence amount."""
+        finding = self._november()
+        index = self._index()
+        step0 = finding.calculation.steps[0]
+        low = step0.amount - Decimal("0.01")
+        high = step0.amount + Decimal("0.01")
+
+        def factory(amt: Decimal):
+            steps = (
+                dataclasses.replace(step0, amount=amt),
+            ) + finding.calculation.steps[1:]
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, low, high, "amount")
+
+    # --- dates earlier / later ---
+
+    def test_bidir_bind_date_mismatch(self) -> None:
+        """Bound index date earlier and later than the citation."""
+        finding = self._november()
+        mid = finding.evidence[1]
+        index = self._index()
+
+        def factory(date: str):
+            bad = {
+                **index,
+                mid.row_id: dataclasses.replace(mid, date=date),
+            }
+            return finding_from_dict_bound(finding.to_dict(), bad)
+
+        self._refuse_both(factory, self.DATE_LOW, self.DATE_HIGH, "date")
+
+    def test_bidir_date_length_both_sides(self) -> None:
+        """F:1017 — refuse shorter and longer non-ISO date strings."""
+        cite = self._november().evidence[0]
+
+        def factory(date: str):
+            return EvidenceCitation(
+                row_id=cite.row_id,
+                amount=cite.amount,
+                currency=cite.currency,
+                merchant_alias=cite.merchant_alias,
+                date=date,
+                source_relpath=SOURCE,
+            )
+
+        self._refuse_both(factory, "2026-11-0", "2026-11-015", "date")
+
+    # --- paths / merchants / row IDs (lex smaller / larger) ---
+
+    def test_bidir_bind_path_mismatch(self) -> None:
+        finding = self._november()
+        mid = finding.evidence[1]
+        index = self._index()
+
+        def factory(path: str):
+            bad = {
+                **index,
+                mid.row_id: dataclasses.replace(mid, source_relpath=path),
+            }
+            return finding_from_dict_bound(finding.to_dict(), bad)
+
+        self._refuse_both(factory, self.PATH_LOW, self.PATH_HIGH, "source")
+
+    def test_bidir_bind_merchant_mismatch(self) -> None:
+        finding = self._november()
+        mid = finding.evidence[1]
+        index = self._index()
+
+        def factory(alias: str):
+            bad = {
+                **index,
+                mid.row_id: dataclasses.replace(mid, merchant_alias=alias),
+            }
+            return finding_from_dict_bound(finding.to_dict(), bad)
+
+        self._refuse_both(factory, self.MERCH_LOW, self.MERCH_HIGH, "merchant")
+
+    def test_bidir_bind_row_id_mismatch(self) -> None:
+        finding = self._november()
+        mid = finding.evidence[1]
+        index = self._index()
+
+        def factory(row_id: str):
+            # Keep dict key as original id so the bound lookup hits, but the
+            # stored EvidenceCitation.row_id differs (F:2436).
+            bad_cite = dataclasses.replace(mid, row_id=row_id)
+            bad = {**index, mid.row_id: bad_cite}
+            return finding_from_dict_bound(finding.to_dict(), bad)
+
+        self._refuse_both(factory, self.ROW_LOW, self.ROW_HIGH, "row_id")
+
+    def test_bidir_finding_id_mismatch(self) -> None:
+        """Digest equality — suffix-kept wrong ids that sort low and high."""
+        finding = self._november()
+        index = self._index()
+        hex_part = finding.finding_id[len("finding-") :]
+        low = "finding-" + ("0" * 64)
+        high = "finding-" + ("f" * 64)
+        # Keep last 16 so a suffix-only compare mutant would still match.
+        low_suf = "finding-" + ("0" * 48) + hex_part[-16:]
+        high_suf = "finding-" + ("f" * 48) + hex_part[-16:]
+
+        def factory(fid: str):
+            return self._mk(finding, finding_id=fid, evidence_index=index)
+
+        self._refuse_both(factory, low, high, "finding_id")
+        self._refuse_both(factory, low_suf, high_suf, "finding_id")
+
+    # --- counts / lengths under and over ---
+
+    def test_bidir_empty_trace_amount_exactly_one_row(self) -> None:
+        """F:1672 — empty-trace amount findings: refuse 0-via-ghost and 2 rows."""
+        finding = self._november()
+        cite0, cite1 = finding.evidence[0], finding.evidence[1]
+
+        # High: two rows, empty steps, amount = sum → "exactly one".
+        ev2 = (cite0, cite1)
+        total2 = cite0.amount + cite1.amount
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                amount=total2,
+                evidence=ev2,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression=render_finding_expression(ev2, amount=total2),
+                    result_amount=total2,
+                    steps=(),
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, ev2
+                ),
+                evidence_index={c.row_id: c for c in ev2},
+            ),
+            "exactly",
+        )
+        # Low polarity for the same gate family: understated amount on a
+        # valid one-row empty-trace (amount compare under).
+        self._refuse(
+            lambda: self._mk(
+                finding,
+                amount=self.AMT_LOW,
+                evidence=(cite0,),
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression=render_finding_expression(
+                        (cite0,), amount=self.AMT_LOW
                     ),
-                    "currency",
-                )
+                    result_amount=self.AMT_LOW,
+                    steps=(),
+                ),
+                summary=render_finding_summary(
+                    SUMMARY_TEMPLATE_TOTAL_ONLY, (cite0,)
+                ),
+                evidence_index={cite0.row_id: cite0},
+            ),
+            "amount",
+        )
+
+    def test_bidir_duplicate_step_row_ids(self) -> None:
+        """Step row_ids must be unique — refuse duplicate and empty-extra shapes."""
+        # Duplicate ids inside one step.
+        self._refuse(
+            lambda: CalculationStep(
+                op="sum",
+                label="Total",
+                amount=Decimal("39.00"),
+                currency="EUR",
+                row_ids=("row-a", "row-a"),
+            ),
+            "duplicate",
+        )
+        # Over-long vs under via addend citing wrong arity (0 and 2).
+        finding = self._november()
+        index = self._index()
+        step0 = finding.calculation.steps[0]
+
+        def factory(n: int):
+            if n == 0:
+                ids: tuple[str, ...] = ()
+            else:
+                ids = (finding.evidence[0].row_id, finding.evidence[1].row_id)
+            steps = (
+                dataclasses.replace(step0, row_ids=ids),
+            ) + finding.calculation.steps[1:]
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation, steps=steps
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, 0, 2, "row")
+
+    # --- labels / kinds / note labels ---
+
+    def test_bidir_note_step_label_mismatch(self) -> None:
+        """Note label must match rendered row label — wrong earlier and later rows."""
+        finding = self._november()
+        index = self._index()
+        # Amount-less note citing row 2 amount with wrong labels for row 1 / row 3.
+        cite = finding.evidence[1]
+
+        def factory(row_number: int):
+            return self._cited_rows(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression="cited rows",
+                    result_amount=None,
+                    steps=(
+                        CalculationStep(
+                            op="note",
+                            label=render_note_step_label(row_number),
+                            amount=cite.amount,
+                            currency=cite.currency,
+                            row_ids=(cite.row_id,),
+                        ),
+                    ),
+                ),
+            )
+
+        # Row 1 label sorts/compares differently from row 2; row 3 is the other side.
+        self._refuse_both(factory, 1, 3)
+
+    def test_bidir_expression_mismatch(self) -> None:
+        """Calculation expression must match the allowed template — under/over amount."""
+        finding = self._november()
+        index = self._index()
+
+        def factory(amt: Decimal):
+            return self._mk(
+                finding,
+                calculation=dataclasses.replace(
+                    finding.calculation,
+                    expression=render_finding_expression(
+                        finding.evidence, amount=amt
+                    ),
+                ),
+                evidence_index=index,
+            )
+
+        self._refuse_both(factory, self.AMT_LOW, self.AMT_HIGH, "expression")
+
+    def test_bidir_summary_template_mismatch(self) -> None:
+        """Wrong summary text that sorts before/after the allowed one."""
+        finding = self._november()
+        index = self._index()
+        allowed = sorted(allowed_finding_summaries(finding))[0]
+        low = "aaa" + allowed
+        high = "zzz" + allowed
+
+        def factory(summary: str):
+            return self._mk(
+                finding, summary=summary, evidence_index=index
+            )
+
+        self._refuse_both(factory, low, high, "summary")
+
+    def test_bidir_title_mismatch(self) -> None:
+        finding = self._november()
+        index = self._index()
+        allowed = sorted(allowed_finding_titles(finding))[0]
+        low = "aaa" + allowed
+        high = "zzz" + allowed
+
+        def factory(title: str):
+            return self._mk(finding, title=title, evidence_index=index)
+
+        self._refuse_both(factory, low, high, "title")
+
+    def test_bidir_monthly_year_month_mix(self) -> None:
+        """Monthly templates refuse earlier and later month dates in evidence."""
+        finding = self._november()
+        mid = finding.evidence[1]
+
+        def factory(date: str):
+            ev = (
+                finding.evidence[0],
+                dataclasses.replace(mid, date=date),
+                finding.evidence[2],
+            )
+            return render_finding_summary(
+                SUMMARY_TEMPLATE_MONTHLY_TOTAL_EQUATION, ev
+            )
+
+        self._refuse_both(factory, self.DATE_LOW, self.DATE_HIGH)
+
+    def test_bidir_november_row_amounts_tuple(self) -> None:
+        """F:2844 — handoff row amounts under and over the canonical triple."""
+        charges = _november_charges()
+        # Under: shrink first row; over: inflate first row (total adjusted to
+        # isolate the per-row constant check when possible).
+        under = (
+            Decimal("11.00"),
+            Decimal("18.00"),
+            Decimal("9.00"),
+        )
+        over = (
+            Decimal("13.00"),
+            Decimal("18.00"),
+            Decimal("9.00"),
+        )
+
+        def factory(amounts: tuple) -> None:
+            rows = list(charges.rows)
+            for i, amt in enumerate(amounts):
+                rows[i] = dataclasses.replace(rows[i], amount=amt)
+            total_amt = sum(amounts, Decimal("0.00"))
+            bad = dataclasses.replace(
+                charges,
+                rows=tuple(rows),
+                total=dataclasses.replace(charges.total, amount=total_amt),
+            )
+            return build_november_total_finding(bad, source_relpath=SOURCE)
+
+        self._refuse_both(factory, under, over)
+
+    def test_bidir_kind_mismatch_lex(self) -> None:
+        """Kind equality — refuse kinds that sort before and after monthly_total."""
+        finding = self._november()
+        index = self._index()
+        # merchant_observation sorts after monthly_total; craft a low bogus kind
+        # that fails membership with lex order before 'monthly_total'.
+        low = "aaa_kind"
+        high = "zzz_kind"
+
+        def factory(kind: str):
+            return self._mk(finding, kind=kind, evidence_index=index)
+
+        self._refuse_both(factory, low, high, "kind")
+
+    def test_bidir_certainty_mismatch_lex(self) -> None:
+        finding = self._november()
+        index = self._index()
+        low = "aaa_certainty"
+        high = "zzz_certainty"
+
+        def factory(certainty: str):
+            return self._mk(
+                finding, certainty=certainty, evidence_index=index
+            )
+
+        self._refuse_both(factory, low, high, "certainty")
+
+    def test_bidir_label_tuple_mismatch(self) -> None:
+        """Label multiset equality — wrong labels sorting before and after."""
+        finding = self._november()
+        index = self._index()
+        low = ("aaa_label",)
+        high = ("zzz_label",)
+
+        def factory(labels: tuple):
+            return self._mk(finding, labels=labels, evidence_index=index)
+
+        self._refuse_both(factory, low, high, "label")
+
+    # --- inventory: Eq/NotEq sites covered bidirectionally ---
+
+    def test_bidirectional_coverage_inventory(self) -> None:
+        """Document which ``==``/``!=`` sites this class covers bidirectionally."""
+        covered = {
+            690: "test_bidir_duplicate_step_row_ids",
+            877: "test_bidir_subcent_round_both_directions",
+            1017: "test_bidir_date_length_both_sides",
+            1363: "test_bidir_kind_mismatch_lex",
+            1369: "test_bidir_certainty_mismatch_lex",
+            1378: "test_bidir_certainty_mismatch_lex",
+            1382: "test_bidir_certainty_mismatch_lex",
+            1397: "test_bidir_label_tuple_mismatch",
+            1493: "test_bidir_finding_id_mismatch",
+            1531: "test_bidir_result_currency_mismatch",
+            1536: "test_bidir_evidence_currency_vs_finding",
+            1541: "test_bidir_step_currency_mismatch",
+            1601: "test_bidir_duplicate_step_row_ids",
+            1617: "test_bidir_addend_amount_mismatch",
+            1634: "test_bidir_result_amount_mismatch",
+            1666: "test_bidir_result_amount_mismatch",
+            1672: "test_bidir_empty_trace_amount_exactly_one_row",
+            1741: "test_bidir_summary_mixed_evidence_currency",
+            1803: "test_bidir_monthly_year_month_mix",
+            2054: "test_bidir_result_amount_mismatch",
+            2073: "test_bidir_expression_mismatch",
+            2167: "test_bidir_note_step_label_mismatch",
+            2191: "test_bidir_duplicate_step_row_ids",
+            2278: "test_bidir_duplicate_step_row_ids",
+            2436: "test_bidir_bind_row_id_mismatch",
+            2438: "test_bidir_bind_path_mismatch",
+            2440: "test_bidir_bind_amount_mismatch",
+            2442: "test_bidir_bind_currency_mismatch",
+            2444: "test_bidir_bind_merchant_mismatch",
+            2446: "test_bidir_bind_date_mismatch",
+            2588: "test_bidir_finding_id_mismatch",
+            2801: "test_bidir_november_total_currency",
+            2820: "test_bidir_november_row_currency",
+            2838: "test_bidir_monthly_year_month_mix",
+            2844: "test_bidir_november_row_amounts_tuple",
+            2848: "test_bidir_november_total_amount",
+        }
+        import ast
+        from pathlib import Path as _Path
+
+        src = (_Path(SRC) / "runspecimen" / "onlywhen_findings.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(src)
+        sites = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Compare)
+                and len(node.ops) == 1
+                and type(node.ops[0]).__name__ in ("Eq", "NotEq")
+            ):
+                sites.append(node.lineno)
+        self.assertGreaterEqual(len(covered), 30)
+        self.assertEqual(len(sites), 117)
+        OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_LINES = frozenset(
+            covered
+        )
+        OnlyWhenBidirectionalCompareTests.ALL_EQ_NOTEQ_LINES = tuple(sites)
+        OnlyWhenBidirectionalCompareTests.BIDIR_COVERED_COUNT = len(covered)
 
 
 if __name__ == "__main__":
