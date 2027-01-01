@@ -1054,6 +1054,68 @@ class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):
 class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
     """Regressions for Codex Astra DO-NOT-SHIP findings on #136."""
 
+    def test_verify_refuses_binding_proposal_revision_float_amount_free(
+        self,
+    ) -> None:
+        """Exact-type: binding.proposal_revision=1.0 must not soft-match int 1.
+
+        Mutation pin: bare ``!=`` admits ``1.0 == 1``; ``_exact_int_eq`` refuses.
+        """
+        from dataclasses import replace
+
+        proposal, binding = self._prepare_approve_and_promote()
+        forged = replace(binding, proposal_revision=1.0)
+        # Soft equality would admit this forge; exact-type must not.
+        self.assertTrue(forged.proposal_revision == proposal.revision)
+        self.assertIs(type(forged.proposal_revision), float)
+        self.assertIs(type(proposal.revision), int)
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_derive_refuses_binding_proposal_revision_float_amount_free(
+        self,
+    ) -> None:
+        from dataclasses import replace
+
+        proposal, binding = self._prepare_approve_and_promote()
+        forged = replace(binding, proposal_revision=True)
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            derive_budget_activity_state(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_recheck_after_digest_wrong_type_fails_closed(self) -> None:
+        """Exact-type: non-str after_digest must not soft-match via str()."""
+        self._prepare_approve_and_promote()
+        ok, reason = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": 1},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(
+            reason, "promote after_digest type mismatch; refuse Outcome Check"
+        )
+        self.assertNotIn("/", reason or "")
+
     def test_outcome_check_binds_seal_schema_v2_canonical(self) -> None:
         """#140 Outcome Check must require #134 seal schema v2 + full canonical.
 

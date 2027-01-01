@@ -831,6 +831,59 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
         self.assertIsNotNone(started)
         self.assertIsNotNone(completed)
 
+    def test_lookup_load_contract_wrap_is_path_free(self) -> None:
+        """#140 lookup must wrap load_contract like #134 authorize/prepare."""
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is not an effective refusal when running as root")
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        os.chmod(contract_path, 0o000)
+        try:
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                lookup_promote_events_for_binding(
+                    self.ws, binding, now_unix=NOW_UNIX + 10
+                )
+            message = str(ctx.exception)
+            cause = ctx.exception.__cause__
+            context = ctx.exception.__context__
+        finally:
+            os.chmod(contract_path, 0o644)
+        self.assertEqual(
+            message,
+            "pinned contract unreadable or invalid; refuse promote lookup "
+            "(live unchanged)",
+        )
+        self.assertIsNone(cause)
+        self.assertIsNone(context)
+        self.assertNotIn("/", message)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_lookup_refuses_binding_proposal_seal_wrong_type_amount_free(
+        self,
+    ) -> None:
+        """Exact-type: non-str binding.proposal_seal_sha256 must refuse lookup."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        forged = replace(binding, proposal_seal_sha256=1)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("proposal seal", str(ctx.exception).lower())
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
     def test_outcome_check_refuses_remote_human_confirm_never_verified(
         self,
     ) -> None:

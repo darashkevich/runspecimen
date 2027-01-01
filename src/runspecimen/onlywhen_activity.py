@@ -54,6 +54,7 @@ from runspecimen.onlywhen_approve import (
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
+    PROMOTE_TRAIL_ORDERING_REFUSED,
     BudgetApproveBinding,
     OnlyWhenApproveError,
     lookup_promote_events_for_binding,
@@ -356,14 +357,12 @@ def _activity_view_from_live_outcome_check(
 def assert_activity_transition_allowed(from_state: str, to_state: str) -> None:
     """Refuse illegal Activity state jumps (fail closed)."""
     if from_state not in ACTIVITY_STATES:
-        raise OnlyWhenActivityError(f"unknown from_state: {from_state!r}")
+        raise OnlyWhenActivityError("unknown Activity from_state")
     if to_state not in ACTIVITY_STATES:
-        raise OnlyWhenActivityError(f"unknown to_state: {to_state!r}")
+        raise OnlyWhenActivityError("unknown Activity to_state")
     allowed = _ALLOWED_TRANSITIONS.get(from_state, frozenset())
     if to_state not in allowed:
-        raise OnlyWhenActivityError(
-            f"illegal Activity transition {from_state!r} → {to_state!r}"
-        )
+        raise OnlyWhenActivityError("illegal Activity transition")
 
 
 def transition_record(
@@ -665,9 +664,7 @@ def _load_pinned_contract_nofollow(
     """
     parts = PurePosixPath(DEFAULT_CONTRACT_RELPATH).parts
     if not parts or any(p in {"", ".", ".."} for p in parts):
-        raise OnlyWhenActivityError(
-            f"invalid pinned contract relpath: {DEFAULT_CONTRACT_RELPATH!r}"
-        )
+        raise OnlyWhenActivityError("invalid pinned contract relpath")
     dir_parts = parts[:-1]
     leaf = parts[-1]
     limit = min(byte_limit, MAX_CONTRACT_BYTES)
@@ -681,7 +678,7 @@ def _load_pinned_contract_nofollow(
             label="outcome-check-contract",
         )
     except OnlyWhenApproveError:
-        # Amount-free: never echo nested approve/budget text via cause.
+        # Amount/path-free: never echo nested approve/budget text via cause.
         read_failure = OnlyWhenActivityError(
             "pinned contract missing or unreadable; prepare binding first"
         )
@@ -689,9 +686,7 @@ def _load_pinned_contract_nofollow(
     if read_failure is not None:
         raise read_failure
     if len(payload) > MAX_CONTRACT_BYTES:
-        raise OnlyWhenActivityError(
-            f"pinned contract exceeds max size {MAX_CONTRACT_BYTES} bytes"
-        )
+        raise OnlyWhenActivityError("pinned contract exceeds max size")
     json_failure: Optional[OnlyWhenActivityError] = None
     try:
         text = payload.decode("utf-8")
@@ -733,7 +728,11 @@ def _live_matches_promote_after(
     Prefers the promote event's ``after_digest`` via dirfd nofollow read of
     live ``budget.json``, then financial equality vs the after fixture.
     """
-    after_digest = str(completed_body.get("after_digest", ""))
+    after_digest_raw = completed_body.get("after_digest", "")
+    # Exact-type: non-str after_digest must not soft-match via str() coerce.
+    if type(after_digest_raw) is not str:
+        return False
+    after_digest = after_digest_raw
     # Strip only to classify blank input; comparison stays exact.
     if not after_digest.strip() or len(after_digest) != 64:
         return False
@@ -843,8 +842,10 @@ def _engine_trailing_promote_ok(
 # PathEscapeError is *not* an OSError (RunSpecimenError); lock is_symlink EIO
 # and control-plane symlink refusals must be caught here so public seal/derive
 # map them to executed / outcome_unknown + reconciliation after a promote trail.
+# ContractError: lookup/load_contract path-bearing refusals must not escape seal.
 _EVIDENCE_READ_ERRORS = (
     OnlyWhenApproveError,
+    ContractError,
     ValueError,
     TypeError,
     AttributeError,
@@ -855,6 +856,26 @@ _EVIDENCE_READ_ERRORS = (
     json.JSONDecodeError,
     UnicodeDecodeError,
 )
+
+
+def _is_promote_trail_ordering_refusal(exc: BaseException) -> bool:
+    """True when *exc* is the fixed trail-ordering refusal (no str(exc) sniff)."""
+    if not isinstance(exc, OnlyWhenApproveError):
+        return False
+    args = getattr(exc, "args", ())
+    return bool(args) and args[0] == PROMOTE_TRAIL_ORDERING_REFUSED
+
+
+def _binding_matches_parsed_proposal(
+    binding: BudgetApproveBinding, parsed: Proposal
+) -> None:
+    """Refuse forged binding id/revision types (exact int/str; #134 contract)."""
+    if not _approve._exact_str_eq(binding.proposal_id, parsed.proposal_id):
+        raise OnlyWhenActivityError("binding proposal_id mismatch")
+    if not _approve._exact_int_eq(binding.proposal_revision, parsed.revision):
+        raise OnlyWhenActivityError(
+            "binding proposal_revision mismatch; revision bump requires fresh review"
+        )
 
 
 def derive_budget_activity_state(
@@ -877,12 +898,7 @@ def derive_budget_activity_state(
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
     parsed = _parse_proposal_arg(proposal)
-    if binding.proposal_id != parsed.proposal_id:
-        raise OnlyWhenActivityError("binding proposal_id mismatch")
-    if binding.proposal_revision != parsed.revision:
-        raise OnlyWhenActivityError(
-            "binding proposal_revision mismatch; revision bump requires fresh review"
-        )
+    _binding_matches_parsed_proposal(binding, parsed)
 
     ws = resolve_workspace(workspace)
     try:
@@ -896,7 +912,11 @@ def derive_budget_activity_state(
             return activity_outcome_unknown(
                 binding.proposal_id,
                 contract_version=binding.contract_version,
-                contract_hash=binding.contract_hash.lower(),
+                contract_hash=(
+                    binding.contract_hash.lower()
+                    if type(binding.contract_hash) is str
+                    else None
+                ),
                 campaign_id=DEFAULT_CAMPAIGN_ID,
                 run_id=DEFAULT_RUN_ID,
             )
@@ -904,7 +924,11 @@ def derive_budget_activity_state(
 
     # Astra P2: Activity must bind to the exact approved contract (stale
     # prepare with a different TTL/hash must not show authorized).
-    if binding.contract_hash.lower() != contract.contract_hash.lower():
+    if not _approve._exact_str_eq(
+        binding.contract_hash,
+        contract.contract_hash,
+        casefold=True,
+    ):
         return activity_awaiting_auth(binding)
 
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
@@ -959,8 +983,7 @@ def derive_budget_activity_state(
             ws, binding, contract
         )
     except _EVIDENCE_READ_ERRORS as exc:
-        msg = str(exc).lower()
-        if "promote trail ordering invalid" in msg:
+        if _is_promote_trail_ordering_refusal(exc):
             trail_invalid = True
         elif not approval_settled:
             # Fresh prepare: no approval event yet — empty trail is normal,
@@ -999,17 +1022,23 @@ def derive_budget_activity_state(
         completed_body = completed.body if isinstance(completed.body, dict) else {}
         started_body = started.body if isinstance(started.body, dict) else {}
         expected_before = binding.live_input_sha256.lower()
-        before_ok = (
-            str(started_body.get("before_digest", "")).lower() == expected_before
-            and str(completed_body.get("before_digest", "")).lower()
-            == expected_before
+        before_ok = _approve._exact_str_eq(
+            started_body.get("before_digest"),
+            expected_before,
+            casefold=True,
+        ) and _approve._exact_str_eq(
+            completed_body.get("before_digest"),
+            expected_before,
+            casefold=True,
         )
-        started_after = str(started_body.get("after_digest", "")).lower()
-        completed_after = str(completed_body.get("after_digest", "")).lower()
+        started_after_raw = started_body.get("after_digest")
+        completed_after_raw = completed_body.get("after_digest")
         after_pair_ok = (
-            bool(started_after)
-            and bool(completed_after)
-            and started_after == completed_after
+            type(started_after_raw) is str
+            and type(completed_after_raw) is str
+            and bool(started_after_raw)
+            and bool(completed_after_raw)
+            and started_after_raw.lower() == completed_after_raw.lower()
         )
         if not before_ok or not after_pair_ok:
             # Mismatched before/after digests across the pair — engine would
@@ -1157,7 +1186,18 @@ def _recheck_live_after_under_lease(
             )
             live_digest = hashlib.sha256(live_bytes).hexdigest()
             raw_after = completed_body.get("after_digest", "")
-            after_digest = str(raw_after or "")
+            # Exact-type: non-str after_digest must not soft-match via str() coerce.
+            if raw_after is None or raw_after == "":
+                return (
+                    False,
+                    "promote after_digest missing or empty; refuse Outcome Check",
+                )
+            if type(raw_after) is not str:
+                return (
+                    False,
+                    "promote after_digest type mismatch; refuse Outcome Check",
+                )
+            after_digest = raw_after
             # Strip only to classify blank/whitespace input; comparison stays exact
             # (whitespace-padded digests must not soft-match the live digest).
             if not after_digest.strip():
@@ -1202,13 +1242,14 @@ def _bound_promote_is_engine_trailing_trail(
     ``promote_completed`` whose event hashes match ``started`` / ``completed``.
     """
     certificate_id = cert.get("certificate_id")
-    if not isinstance(certificate_id, str) or not certificate_id:
+    if type(certificate_id) is not str or not certificate_id:
         return False
-    try:
-        started_hash = str(started.event_hash).lower()
-        completed_hash = str(completed.event_hash).lower()
-    except AttributeError:
+    started_hash_raw = getattr(started, "event_hash", None)
+    completed_hash_raw = getattr(completed, "event_hash", None)
+    if type(started_hash_raw) is not str or type(completed_hash_raw) is not str:
         return False
+    started_hash = started_hash_raw.lower()
+    completed_hash = completed_hash_raw.lower()
     if not started_hash or not completed_hash:
         return False
 
@@ -1229,9 +1270,8 @@ def _bound_promote_is_engine_trailing_trail(
     issued_idx: Optional[int] = None
     for i, rec in enumerate(records):
         body = rec.body if isinstance(rec.body, dict) else {}
-        if (
-            rec.type == "certificate_issued"
-            and body.get("certificate_id") == certificate_id
+        if rec.type == "certificate_issued" and _approve._exact_str_eq(
+            body.get("certificate_id"), certificate_id
         ):
             issued_idx = i
             break
@@ -1245,9 +1285,13 @@ def _bound_promote_is_engine_trailing_trail(
         return False
     if trail_completed.type != PROMOTE_COMPLETED_EVENT:
         return False
-    if str(trail_started.event_hash).lower() != started_hash:
+    if not _approve._exact_str_eq(
+        getattr(trail_started, "event_hash", None), started_hash, casefold=True
+    ):
         return False
-    if str(trail_completed.event_hash).lower() != completed_hash:
+    if not _approve._exact_str_eq(
+        getattr(trail_completed, "event_hash", None), completed_hash, casefold=True
+    ):
         return False
     return True
 
@@ -1286,12 +1330,7 @@ def verify_and_seal_budget_activity(
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
     parsed = _parse_proposal_arg(proposal)
-    if binding.proposal_id != parsed.proposal_id:
-        raise OnlyWhenActivityError("binding proposal_id mismatch")
-    if binding.proposal_revision != parsed.revision:
-        raise OnlyWhenActivityError(
-            "binding proposal_revision mismatch; revision bump requires fresh review"
-        )
+    _binding_matches_parsed_proposal(binding, parsed)
 
     ws = resolve_workspace(workspace)
     contract_failure: Optional[OnlyWhenActivityError] = None
@@ -1305,7 +1344,11 @@ def verify_and_seal_budget_activity(
         contract = None  # type: ignore[assignment]
     if contract_failure is not None:
         raise contract_failure
-    if contract.contract_hash != binding.contract_hash:
+    if not _approve._exact_str_eq(
+        binding.contract_hash,
+        contract.contract_hash,
+        casefold=True,
+    ):
         raise OnlyWhenActivityError(
             "contract hash changed since binding; refuse Outcome Check"
         )
@@ -1323,7 +1366,7 @@ def verify_and_seal_budget_activity(
             ws, binding, now_unix=now_unix
         )
     except _EVIDENCE_READ_ERRORS as exc:
-        if "promote trail ordering invalid" in str(exc).lower():
+        if _is_promote_trail_ordering_refusal(exc):
             # Malformed trail — never seal verified (Astra P2).
             trail_invalid = True
             started = None  # type: ignore[assignment]
@@ -1338,7 +1381,7 @@ def verify_and_seal_budget_activity(
                     ws, binding, contract
                 )
             except _EVIDENCE_READ_ERRORS as trail_exc:
-                if "promote trail ordering invalid" in str(trail_exc).lower():
+                if _is_promote_trail_ordering_refusal(trail_exc):
                     trail_invalid = True
                     started = None  # type: ignore[assignment]
                     completed = None  # type: ignore[assignment]
@@ -1358,7 +1401,7 @@ def verify_and_seal_budget_activity(
                             campaign_id=contract.campaign_id,
                             run_id=contract.run_id,
                         )
-                    # Amount-free: approve refusals may echo nested money.
+                    # Amount/path-free: never echo nested approve text / cause.
                     lookup_failure = OnlyWhenActivityError(
                         "Outcome Check approval/promote lookup refused; "
                         "require local tty approval and promote trail"
@@ -1448,19 +1491,29 @@ def verify_and_seal_budget_activity(
 
     # Promote trail must carry lease-verified seal bytes digest (mid-verify
     # seal swap refuse) and the authorized before digest (Astra P2).
+    # Exact-type digests — never str()-coerce JSON numbers/bools.
     expected_before = binding.live_input_sha256.lower()
-    for label, body in (
-        ("promote_started", started_body),
-        ("promote_completed", completed_body),
+    for label, body, mismatch_msg in (
+        (
+            "promote_started",
+            started_body,
+            "promote_started proposal_seal_sha256 does not match lease-verified "
+            "proposal seal bytes digest; refuse Outcome Check",
+        ),
+        (
+            "promote_completed",
+            completed_body,
+            "promote_completed proposal_seal_sha256 does not match lease-verified "
+            "proposal seal bytes digest; refuse Outcome Check",
+        ),
     ):
-        recorded = str(body.get("proposal_seal_sha256", "")).lower()
-        if not recorded or recorded != seal_bytes_sha256.lower():
-            raise OnlyWhenActivityError(
-                f"{label} proposal_seal_sha256 does not match lease-verified "
-                "proposal seal bytes digest; refuse Outcome Check"
-            )
-        before = str(body.get("before_digest", "")).lower()
-        if not before or before != expected_before:
+        recorded_raw = body.get("proposal_seal_sha256")
+        if not _approve._exact_str_eq(
+            recorded_raw, seal_bytes_sha256, casefold=True
+        ):
+            raise OnlyWhenActivityError(mismatch_msg)
+        before_raw = body.get("before_digest")
+        if not _approve._exact_str_eq(before_raw, expected_before, casefold=True):
             return activity_executed(
                 binding,
                 promote_completed_event_hash=str(completed.event_hash),
@@ -1468,12 +1521,14 @@ def verify_and_seal_budget_activity(
             )
 
     # Astra P2: started/completed after_digest must match (engine bind equality).
-    started_after = str(started_body.get("after_digest", "")).lower()
-    completed_after = str(completed_body.get("after_digest", "")).lower()
+    started_after_raw = started_body.get("after_digest")
+    completed_after_raw = completed_body.get("after_digest")
     if (
-        not started_after
-        or not completed_after
-        or started_after != completed_after
+        type(started_after_raw) is not str
+        or type(completed_after_raw) is not str
+        or not started_after_raw
+        or not completed_after_raw
+        or started_after_raw.lower() != completed_after_raw.lower()
     ):
         return activity_executed(
             binding,
@@ -1573,10 +1628,11 @@ def verify_and_seal_budget_activity(
         )
 
     certificate_id = result.get("certificate_id")
-    # Strict lowercase hex (not merely length 64) — non-hex IDs must reconcile
-    # rather than escape into OnlyWhenBudgetError during mint (Astra P3).
+    # Exact-type + strict lowercase hex (not merely length 64) — non-hex /
+    # non-str IDs must reconcile rather than escape into OnlyWhenBudgetError
+    # during mint (Astra P3 / #134 exact-type).
     if (
-        not isinstance(certificate_id, str)
+        type(certificate_id) is not str
         or len(certificate_id) != 64
         or any(ch not in "0123456789abcdef" for ch in certificate_id.lower())
     ):
