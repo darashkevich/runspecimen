@@ -8,7 +8,7 @@ import os
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from runspecimen.errors import PathEscapeError
 from runspecimen.paths import assert_control_plane_not_symlinked, ensure_dir
@@ -25,7 +25,7 @@ def atomic_write_bytes_via_dir_fd(
     name: str,
     data: bytes,
     *,
-    tmp_prefix: str | None = None,
+    tmp_prefix: Optional[str] = None,
 ) -> None:
     """Atomically write ``name`` relative to a held directory fd.
 
@@ -75,7 +75,7 @@ def atomic_write_bytes_via_dir_fd(
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
 
-    tmp_name: str | None = None
+    tmp_name: Optional[str] = None
     fd = -1
     try:
         for _ in range(128):

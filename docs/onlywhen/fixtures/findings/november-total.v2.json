@@ -1,0 +1,85 @@
+{
+  "amount": "39.00",
+  "calculation": {
+    "expression": "\u20ac12.00 + \u20ac18.00 + \u20ac9.00 = \u20ac39.00",
+    "result_amount": "39.00",
+    "result_currency": "EUR",
+    "steps": [
+      {
+        "amount": "12.00",
+        "currency": "EUR",
+        "label": "Evidence row 1 on 2026-11-03",
+        "op": "addend",
+        "row_ids": [
+          "charge-1"
+        ]
+      },
+      {
+        "amount": "18.00",
+        "currency": "EUR",
+        "label": "Evidence row 2 on 2026-11-14",
+        "op": "addend",
+        "row_ids": [
+          "charge-2"
+        ]
+      },
+      {
+        "amount": "9.00",
+        "currency": "EUR",
+        "label": "Evidence row 3 on 2026-11-22",
+        "op": "addend",
+        "row_ids": [
+          "charge-3"
+        ]
+      },
+      {
+        "amount": "39.00",
+        "currency": "EUR",
+        "label": "November observed total",
+        "op": "sum",
+        "row_ids": [
+          "charge-1",
+          "charge-2",
+          "charge-3"
+        ]
+      }
+    ]
+  },
+  "certainty": "observed",
+  "currency": "EUR",
+  "evidence": [
+    {
+      "amount": "12.00",
+      "currency": "EUR",
+      "date": "2026-11-03",
+      "merchant_alias": "Cafe Alba",
+      "row_id": "charge-1",
+      "source_relpath": "docs/onlywhen/fixtures/statements/november-charges.csv"
+    },
+    {
+      "amount": "18.00",
+      "currency": "EUR",
+      "date": "2026-11-14",
+      "merchant_alias": "Northline Transit",
+      "row_id": "charge-2",
+      "source_relpath": "docs/onlywhen/fixtures/statements/november-charges.csv"
+    },
+    {
+      "amount": "9.00",
+      "currency": "EUR",
+      "date": "2026-11-22",
+      "merchant_alias": "Streamlight Media",
+      "row_id": "charge-3",
+      "source_relpath": "docs/onlywhen/fixtures/statements/november-charges.csv"
+    }
+  ],
+  "finding_id": "finding-b72b3ead96d5233a6706bc1d1245dbd74834524f8ec678f0c81499f0dfc46262",
+  "kind": "monthly_total",
+  "labels": [
+    "observation"
+  ],
+  "schema_kind": "onlywhen.finding",
+  "schema_version": 2,
+  "summary": "Observed November total from three cited statement rows (\u20ac12.00 + \u20ac18.00 + \u20ac9.00 = \u20ac39.00). Observation only - not a savings claim.",
+  "title": "November observed total"
+}

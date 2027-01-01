@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import unicodedata
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 
 from tests.helpers import ROOT, SRC
@@ -714,7 +715,7 @@ class OnlyWhenSnapshotIngestTests(unittest.TestCase):
                 assert_proposal_target_path_safe(self.ws, "budgets/budget.json")
         self.assertIn("toctou", str(ctx.exception).lower())
 
-    def _make_outside_victim(self, *, leaf_name: str, nested_resource: str | None = None) -> Path:
+    def _make_outside_victim(self, *, leaf_name: str, nested_resource: Optional[str] = None) -> Path:
         outside = Path(self._tmpdir.name + f"-victim-{leaf_name.replace('.', '_')}")
         outside.mkdir(exist_ok=True)
         if nested_resource is None:

@@ -31,6 +31,7 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     WARNING_LOCALE_AMOUNT,
     WARNING_MIXED_CURRENCY_NO_FX,
     WARNING_REFUND,
+    WARNING_UNSUPPORTED_AMOUNT,
     ChargeRow,
     OnlyWhenCsvError,
     analyze_charges_csv_text,
@@ -40,6 +41,7 @@ from runspecimen.onlywhen_csv import (  # noqa: E402
     handoff_history_matches,
     handoff_november_sum_matches,
     load_csv_text_nofollow,
+    parse_amount_token,
     sum_charge_amounts,
     warn_duplicate_charge_rows,
     warn_locale_amount_rows,
@@ -252,6 +254,30 @@ class OnlyWhenCsvWarningHookTests(unittest.TestCase):
         self.assertNotIn(huge, dup_err)
         self.assertNotIn("Decimal(", dup_err)
 
+    def test_p2_unclosed_quote_refuses_false_complete_month(self) -> None:
+        # Non-strict DictReader absorbed the third charge into the note and
+        # returned two rows with zero warnings (EUR 30 as a false month).
+        text = NOVEMBER.read_text(encoding="utf-8")
+        bad = text.replace("18.00,EUR,synthetic", '18.00,EUR,"synthetic', 1)
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(bad)
+        self.assertRegex(str(ctx.exception).lower(), r"malformed|unclosed|quote")
+        # Control: pristine fixture still parses three rows.
+        ok = analyze_charges_csv_text(text)
+        self.assertEqual(len(ok.rows), 3)
+        self.assertEqual(ok.total.amount, HANDOFF_NOVEMBER_SUM_EUR)
+
+    def test_p2_duplicate_amount_header_refused(self) -> None:
+        # Duplicate amount_eur headers previously kept the last column silently.
+        text = (
+            "date,merchant_alias,category,amount_eur,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,99.00,EUR,synthetic\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        self.assertRegex(str(ctx.exception).lower(), r"duplicate header")
+        self.assertIn("amount_eur", str(ctx.exception))
+
     def test_locale_warning_hook(self) -> None:
         text = (
             "date,merchant_alias,category,amount_eur,currency,note\n"
@@ -454,6 +480,282 @@ class OnlyWhenCsvAdversarialTests(unittest.TestCase):
         self.assertNotIsInstance(csv_ctx.exception, FileNotFoundError)
 
 
+class OnlyWhenCsvAstraQaClosureTests(unittest.TestCase):
+    """Codex Astra CSV fail-closed regressions (surplus columns / headers)."""
+
+    def test_astra_p2_surplus_columns_refuse_confident_total(self) -> None:
+        # DictReader places surplus cells under None; normalization must not
+        # drop them while reporting a confident €39 total.
+        text = NOVEMBER.read_text(encoding="utf-8")
+        patched = (
+            text.rstrip("\n") + "2026-11-29,Cafe,food,5.00,EUR,synthetic\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(patched)
+        self.assertRegex(
+            str(ctx.exception).lower(), r"surplus|malformed|column"
+        )
+        self.assertNotIn("5.00", str(ctx.exception))
+        # Control: pristine fixture still parses three rows confidently.
+        ok = analyze_charges_csv_text(text)
+        self.assertEqual(len(ok.rows), 3)
+        self.assertEqual(ok.total.amount, HANDOFF_NOVEMBER_SUM_EUR)
+        self.assertTrue(ok.total.confident)
+
+    def test_astra_p2_monthly_totals_surplus_columns_refused(self) -> None:
+        text = MONTHLY.read_text(encoding="utf-8")
+        patched = text.rstrip("\n") + ",extra,surplus\n"
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_monthly_totals_csv_text(patched)
+        self.assertRegex(
+            str(ctx.exception).lower(), r"surplus|malformed|column"
+        )
+
+    def test_astra_p3_unclosed_header_quote_typed_error(self) -> None:
+        # Lazy fieldnames access previously escaped the typed csv.Error handler.
+        bad = 'date,merchant_alias,category,amount_eur,currency,"note\n'
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(bad)
+        self.assertRegex(
+            str(ctx.exception).lower(), r"malformed|unclosed|quote|bad rows"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(
+                'month,total_eur,currency,"note\n'
+            )
+        self.assertRegex(
+            str(ctx_m.exception).lower(), r"malformed|unclosed|quote|bad rows"
+        )
+
+
+class OnlyWhenCsvCursorSourceQaDoNotShipTests(unittest.TestCase):
+    """Cursor source QA DO-NOT-SHIP regressions (PR #133) — CSV P2/P3."""
+
+    def test_p2_empty_header_name_refused(self) -> None:
+        # Trailing empty header (``note,`` → ``""``) previously kept confident €39.
+        body = "\n".join(NOVEMBER.read_text(encoding="utf-8").splitlines()[1:])
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note,\n" + body
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        self.assertRegex(str(ctx.exception).lower(), r"empty header")
+        self.assertNotIn("39.00", str(ctx.exception))
+        ws_header = "month,total_eur,currency,note, \n2026-06,30.00,EUR,x\n"
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(ws_header)
+        self.assertRegex(str(ctx_m.exception).lower(), r"empty header")
+
+    def test_p2_unexpected_named_column_refused(self) -> None:
+        # Extra named column with data previously ignored while confident=True.
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note,extra\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic,secret39\n"
+            "2026-11-14,Northline Transit,transit,18.00,EUR,synthetic,\n"
+            "2026-11-22,Streamlight Media,subscriptions,9.00,EUR,synthetic,\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        err = str(ctx.exception).lower()
+        self.assertRegex(err, r"unexpected header|surplus|column")
+        self.assertNotIn("secret39", str(ctx.exception))
+        self.assertNotIn("39.00", str(ctx.exception))
+        monthly = (
+            "month,total_eur,currency,note,bonus\n"
+            "2026-06,30.00,EUR,synthetic,1\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(monthly)
+        self.assertRegex(
+            str(ctx_m.exception).lower(), r"unexpected header|surplus|column"
+        )
+        # Known optional alias columns still accept.
+        alias_ok = (
+            "date,merchant_alias,category,amount,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,EUR,synthetic\n"
+        )
+        analysis = analyze_charges_csv_text(alias_ok)
+        self.assertEqual(len(analysis.rows), 1)
+        self.assertTrue(analysis.total.confident)
+        self.assertEqual(analysis.total.amount, Decimal("12.00"))
+        monthly_alias = (
+            "month,total,currency,note\n"
+            "2026-06,30.00,EUR,synthetic\n"
+        )
+        monthly_ok = analyze_monthly_totals_csv_text(monthly_alias)
+        self.assertEqual(monthly_ok.history_vector, (Decimal("30.00"),))
+        self.assertTrue(monthly_ok.total.confident)
+
+    def test_p2_unsupported_amount_forces_confident_false(self) -> None:
+        text = NOVEMBER.read_text(encoding="utf-8").rstrip("\n")
+        text = text + "\n2026-11-27,Extra,transit,EUR 5.00,EUR,synthetic\n"
+        analysis = analyze_charges_csv_text(text)
+        codes = {w.code for w in analysis.warnings}
+        self.assertIn(WARNING_UNSUPPORTED_AMOUNT, codes)
+        self.assertEqual(len(analysis.rows), 3)
+        self.assertEqual(analysis.total.amount, HANDOFF_NOVEMBER_SUM_EUR)
+        self.assertFalse(analysis.total.confident)
+        # Control: pristine fixture stays confident.
+        ok = analyze_charges_csv_text(NOVEMBER.read_text(encoding="utf-8"))
+        self.assertTrue(ok.total.confident)
+
+    def test_p3_unsupported_amount_warning_redacts_money_token(self) -> None:
+        text = (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,EUR 12.00,EUR,synthetic\n"
+        )
+        analysis = analyze_charges_csv_text(text)
+        unsupported = [
+            w for w in analysis.warnings if w.code == WARNING_UNSUPPORTED_AMOUNT
+        ]
+        self.assertTrue(unsupported)
+        for w in unsupported:
+            self.assertNotIn("EUR 12.00", w.message)
+            self.assertNotIn("12.00", w.message)
+            self.assertNotIn("EUR", w.message)
+            self.assertRegex(w.message.lower(), r"unsupported.*form|no confident")
+
+    def test_astra_run16_p2_conflicting_amount_columns_refused(self) -> None:
+        # P2-03: canonical + alias amount columns must not coexist.
+        text = (
+            "date,merchant_alias,category,amount_eur,amount,currency,note\n"
+            "2026-11-03,Cafe Alba,dining,12.00,99.00,EUR,synthetic\n"
+            "2026-11-14,Northline Transit,transit,18.00,18.00,EUR,synthetic\n"
+            "2026-11-22,Streamlight Media,subscriptions,9.00,9.00,EUR,synthetic\n"
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text(text)
+        err = str(ctx.exception).lower()
+        self.assertRegex(err, r"ambiguous amount|conflict")
+        self.assertNotIn("39.00", str(ctx.exception))
+        self.assertNotIn("99.00", str(ctx.exception))
+        monthly = "month,total_eur,total,currency\n2026-11,39.00,999.00,EUR\n"
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text(monthly)
+        self.assertRegex(
+            str(ctx_m.exception).lower(), r"ambiguous amount|conflict"
+        )
+        self.assertNotIn("999.00", str(ctx_m.exception))
+        self.assertNotIn("39.00", str(ctx_m.exception))
+
+    def test_astra_run16_p3_rejected_header_redacts_amount(self) -> None:
+        # P3-03 / run17 P3-02: unexpected headers carrying money literals
+        # (cent, underscore-separated, spaced ISO+integer) must not echo them.
+        body = "\n".join(NOVEMBER.read_text(encoding="utf-8").splitlines()[1:])
+        for extra in (
+            "EUR999.00",
+            "invoice_999.00",
+            "EUR 999",
+            "invoice_EUR999.5",
+        ):
+            with self.subTest(header=extra):
+                text = (
+                    "date,merchant_alias,category,amount_eur,currency,note,"
+                    + extra
+                    + "\n"
+                    + body
+                )
+                with self.assertRaises(OnlyWhenCsvError) as ctx:
+                    analyze_charges_csv_text(text)
+                err = str(ctx.exception)
+                self.assertRegex(err.lower(), r"unexpected header")
+                self.assertNotIn("999.00", err)
+                self.assertNotIn("999.5", err)
+                self.assertNotIn("999", err)
+                self.assertNotIn("EUR999", err)
+
+    def test_astra_run19_p3_partial_header_redaction_does_not_leak(self) -> None:
+        # P3-04: primary substitution must not return early while leftover
+        # amount fragments remain (``2026_invoiceEUR999``, ``invoiceEUR999.00``).
+        from runspecimen.onlywhen_csv import _csv_header_for_error
+
+        for header in (
+            "2026_invoiceEUR999",
+            "2026_totalUSD999",
+            "invoiceEUR999.00",
+            "note_12abc999",
+            "999USD_extra12",
+        ):
+            with self.subTest(header=header):
+                safe = _csv_header_for_error(header)
+                self.assertNotIn("999", safe)
+                self.assertNotIn("12", safe)
+                self.assertTrue(
+                    safe == "<redacted>" or "<amount>" in safe,
+                    msg=f"unexpected safe header {safe!r}",
+                )
+        body = "\n".join(NOVEMBER.read_text(encoding="utf-8").splitlines()[1:])
+        for extra in (
+            "2026_invoiceEUR999",
+            "2026_totalUSD999",
+            "invoiceEUR999.00",
+        ):
+            with self.subTest(error_header=extra):
+                text = (
+                    "date,merchant_alias,category,amount_eur,currency,note,"
+                    + extra
+                    + "\n"
+                    + body
+                )
+                with self.assertRaises(OnlyWhenCsvError) as ctx:
+                    analyze_charges_csv_text(text)
+                err = str(ctx.exception)
+                self.assertRegex(err.lower(), r"unexpected header")
+                self.assertNotIn("999", err)
+                self.assertNotIn("EUR999", err)
+                self.assertNotIn("USD999", err)
+
+    def test_astra_run16_p3_header_only_missing_financial_columns_refused(
+        self,
+    ) -> None:
+        # P3-06: header-only / note-only files must not yield confident €0.
+        with self.assertRaises(OnlyWhenCsvError) as ctx:
+            analyze_charges_csv_text("note\n")
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"missing required|amount column|financial",
+        )
+        with self.assertRaises(OnlyWhenCsvError) as ctx_m:
+            analyze_monthly_totals_csv_text("note\n")
+        self.assertRegex(
+            str(ctx_m.exception).lower(),
+            r"missing required|amount column|financial",
+        )
+
+    def test_astra_run16_p3_header_only_complete_schema_not_confident(
+        self,
+    ) -> None:
+        # P3-06: complete schema with zero data rows must not claim confident €0.
+        charges_headers = (
+            "date,merchant_alias,category,amount_eur,currency,note\n",
+            "date,merchant_alias,amount_eur,currency\n",
+            "date,merchant_alias,amount,currency\n",
+        )
+        for text in charges_headers:
+            with self.subTest(text=text.strip()):
+                analysis = analyze_charges_csv_text(text)
+                self.assertEqual(len(analysis.rows), 0)
+                self.assertFalse(analysis.total.confident)
+                self.assertIsNone(analysis.total.amount)
+
+        monthly_headers = (
+            "month,total_eur,currency,note\n",
+            "month,total_eur,currency\n",
+            "month,total,currency\n",
+        )
+        for text in monthly_headers:
+            with self.subTest(text=text.strip()):
+                analysis = analyze_monthly_totals_csv_text(text)
+                self.assertEqual(len(analysis.rows), 0)
+                self.assertFalse(analysis.total.confident)
+                self.assertIsNone(analysis.total.amount)
+
+        # Shared empty-row helper stays non-confident.
+        empty_total = sum_charge_amounts(())
+        self.assertFalse(empty_total.confident)
+        self.assertIsNone(empty_total.amount)
+
+
 class OnlyWhenCsvCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         status = evaluate_coverage_status(
@@ -478,6 +780,111 @@ class OnlyWhenCsvCoverageRegressionTests(unittest.TestCase):
             details={"runtime_isolation": DOCKER_PROOFS_OUTSTANDING_DETAIL},
         )
         self.assertFalse(status_after.protected_session_badge)
+
+
+class OnlyWhenCsvAmountDigitBudgetTests(unittest.TestCase):
+    """P2-1: ``_assert_amount_digit_budget`` (bound 16) must refuse >16 digits.
+
+    These cases stay below Decimal/quantize failure paths so the suite goes
+    green if the digit-budget body is replaced with ``return``.
+    """
+
+    # Exactly 16 ASCII digits (accepted) / 17 ASCII digits (refused).
+    _OK_DOT_INT = "1234567890123456"  # 16
+    _OK_DOT_FRAC = "12345678901234.56"  # 14+2=16
+    _BAD_DOT_INT = "12345678901234567"  # 17
+    _BAD_DOT_FRAC = "123456789012345.67"  # 15+2=17
+    _BAD_DOT_QA = "12345678901234567.89"  # 17+2=19 (QA probe)
+    _OK_COMMA = "12345678901234,56"  # 16 (comma-decimal call site)
+    _BAD_COMMA = "123456789012345,67"  # 17
+
+    def _charges_csv(self, amount: str) -> str:
+        # Quote the amount so comma-decimal forms are one CSV field.
+        return (
+            "date,merchant_alias,category,amount_eur,currency,note\n"
+            f'2026-11-03,Cafe Alba,dining,"{amount}",EUR,synthetic\n'
+        )
+
+    def _monthly_csv(self, amount: str) -> str:
+        return (
+            "month,total_eur,currency,note\n"
+            f'2026-11,"{amount}",EUR,synthetic\n'
+        )
+
+    def test_parse_amount_token_accepts_exactly_16_digits(self) -> None:
+        for token in (self._OK_DOT_INT, self._OK_DOT_FRAC):
+            with self.subTest(token=token):
+                amount, warnings = parse_amount_token(
+                    token, row_id="charge-1", label="amount_eur"
+                )
+                self.assertIsNotNone(amount)
+                self.assertEqual(warnings, ())
+
+        amount, warnings = parse_amount_token(
+            self._OK_COMMA, row_id="charge-1", label="amount_eur"
+        )
+        self.assertIsNotNone(amount)
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].code, WARNING_LOCALE_AMOUNT)
+
+    def test_parse_amount_token_refuses_17_digits_dot_and_comma(self) -> None:
+        for token in (self._BAD_DOT_INT, self._BAD_DOT_FRAC, self._BAD_DOT_QA):
+            with self.subTest(token=token):
+                with self.assertRaises(OnlyWhenCsvError) as ctx:
+                    parse_amount_token(
+                        token, row_id="charge-1", label="amount_eur"
+                    )
+                err = str(ctx.exception).lower()
+                self.assertRegex(err, r"max digits")
+                self.assertNotIn(token, str(ctx.exception))
+
+        with self.assertRaises(OnlyWhenCsvError) as ctx_comma:
+            parse_amount_token(
+                self._BAD_COMMA, row_id="charge-1", label="amount_eur"
+            )
+        self.assertRegex(str(ctx_comma.exception).lower(), r"max digits")
+        self.assertNotIn(self._BAD_COMMA, str(ctx_comma.exception))
+
+    def test_analyze_charges_refuses_oversize_digits_no_confident_total(
+        self,
+    ) -> None:
+        ok = analyze_charges_csv_text(self._charges_csv(self._OK_DOT_FRAC))
+        self.assertEqual(len(ok.rows), 1)
+        self.assertTrue(ok.total.confident)
+        self.assertEqual(ok.total.amount, Decimal(self._OK_DOT_FRAC))
+
+        for amount in (
+            self._BAD_DOT_INT,
+            self._BAD_DOT_FRAC,
+            self._BAD_DOT_QA,
+            self._BAD_COMMA,
+        ):
+            with self.subTest(amount=amount):
+                with self.assertRaises(OnlyWhenCsvError) as ctx:
+                    analyze_charges_csv_text(self._charges_csv(amount))
+                self.assertRegex(str(ctx.exception).lower(), r"max digits")
+                # No analysis object — cannot produce a confident CurrencyTotal.
+                self.assertNotIn(amount, str(ctx.exception))
+
+    def test_analyze_monthly_refuses_oversize_digits_no_confident_total(
+        self,
+    ) -> None:
+        ok = analyze_monthly_totals_csv_text(self._monthly_csv(self._OK_DOT_FRAC))
+        self.assertEqual(len(ok.rows), 1)
+        self.assertTrue(ok.total.confident)
+        self.assertEqual(ok.total.amount, Decimal(self._OK_DOT_FRAC))
+
+        for amount in (
+            self._BAD_DOT_INT,
+            self._BAD_DOT_FRAC,
+            self._BAD_DOT_QA,
+            self._BAD_COMMA,
+        ):
+            with self.subTest(amount=amount):
+                with self.assertRaises(OnlyWhenCsvError) as ctx:
+                    analyze_monthly_totals_csv_text(self._monthly_csv(amount))
+                self.assertRegex(str(ctx.exception).lower(), r"max digits")
+                self.assertNotIn(amount, str(ctx.exception))
 
 
 if __name__ == "__main__":

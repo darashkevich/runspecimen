@@ -78,6 +78,7 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     verify_and_seal_budget_activity,
 )
 from runspecimen.onlywhen_approve import (  # noqa: E402
+    CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION,
     DEFAULT_CAMPAIGN_ID,
     DEFAULT_CONTRACT_RELPATH,
     DEFAULT_LIVE_BUDGET_RELPATH,
@@ -87,6 +88,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     PROMOTE_STARTED_EVENT,
     OnlyWhenApproveError,
     prepare_budget_approve_binding,
+    proposal_seal_document,
     run_budget_patch_after_approval,
 )
 from runspecimen.paths import run_state_dir  # noqa: E402
@@ -934,6 +936,71 @@ class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):
 
 class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
     """Regressions for Codex Astra DO-NOT-SHIP findings on #136."""
+
+    def test_outcome_check_binds_seal_schema_v2_canonical(self) -> None:
+        """#140 Outcome Check must require #134 seal schema v2 + full canonical.
+
+        Prepare writes schema_version=2 with ``proposal_canonical_sha256`` over
+        every ``Proposal.to_dict()`` field. Live verify still seals when the
+        caller proposal matches; rewriting a non-money field covered only by
+        that full canonical (``expires_at_unix``) refuses amount-free and never
+        mints verified. Dropping the schema v2 / canonical gate would admit
+        this path.
+        """
+        from runspecimen.hashutil import canonical_json_bytes, sha256_bytes
+
+        proposal, binding = self._prepare_approve_and_promote()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        seal = json.loads(seal_path.read_text(encoding="utf-8"))
+        self.assertEqual(CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION, 2)
+        self.assertEqual(seal["schema_version"], 2)
+        expected_doc = proposal_seal_document(proposal)
+        self.assertEqual(expected_doc["schema_version"], 2)
+        self.assertEqual(
+            seal["proposal_canonical_sha256"],
+            expected_doc["proposal_canonical_sha256"],
+        )
+        self.assertEqual(
+            seal["proposal_canonical_sha256"],
+            sha256_bytes(canonical_json_bytes(proposal.to_dict())),
+        )
+        # Happy path still seals under the v2 trailing-trail contract.
+        sealed = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(sealed.state, ACTIVITY_STATE_VERIFIED)
+        self.assertTrue(activity_state_is_verified(sealed))
+
+        # Non-money field rewrite (expiry) must refuse via full canonical bind.
+        raw = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw["target"] = {
+            "path": proposal.target.path,
+            "sha256": proposal.target.sha256,
+        }
+        raw["canonical_arguments"] = dict(proposal.canonical_arguments)
+        raw["proposal_id"] = proposal.proposal_id
+        raw["revision"] = proposal.revision
+        raw["expires_at_unix"] = int(proposal.expires_at_unix) + 1
+        changed = parse_proposal(raw)
+        self.assertEqual(changed.proposal_id, proposal.proposal_id)
+        self.assertEqual(changed.revision, proposal.revision)
+        self.assertEqual(
+            changed.canonical_arguments.get("limit_eur_after"),
+            proposal.canonical_arguments.get("limit_eur_after"),
+        )
+        self.assertNotEqual(changed.expires_at_unix, proposal.expires_at_unix)
+        self.assertNotEqual(
+            sha256_bytes(canonical_json_bytes(changed.to_dict())),
+            seal["proposal_canonical_sha256"],
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, changed, now_unix=NOW_UNIX + 20
+            )
+        self.assertIn("approval-bound seal", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
 
     def test_changed_money_cannot_seal_verified(self) -> None:
         # P1: Activity must bind to approval-bound canonical arguments.
