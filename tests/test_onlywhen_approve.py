@@ -113,6 +113,7 @@ from runspecimen.run import run_contract  # noqa: E402
 from runspecimen.onlywhen_budget import (  # noqa: E402
     DEFAULT_BUDGET_AFTER_RELPATH,
     DEFAULT_BUDGET_BEFORE_RELPATH,
+    OnlyWhenBudgetError,
     activity_state_is_verified,
     build_proposal_card,
     budget_documents_financially_equal,
@@ -492,11 +493,19 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
         self.assertTrue((self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH).is_file())
 
         findings = findings_from_fixture_pack(ROOT)
-        # Parent #133 requires workspace/evidence_index when findings are bound.
         card = build_proposal_card(
             proposal, findings=findings, workspace=ROOT
         )
-        opened = open_proposal_card(card, now_unix=NOW_UNIX)
+        # Findings-bearing cards re-bind on open (workspace + sealed proposal).
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=NOW_UNIX)
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"requires workspace|sealed proposal|evidence binding",
+        )
+        opened = open_proposal_card(
+            card, now_unix=NOW_UNIX, workspace=ROOT, proposal=proposal
+        )
         self.assertFalse(activity_state_is_verified(opened))
         self.assertFalse(opened.verified)
 

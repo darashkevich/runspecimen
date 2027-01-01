@@ -152,7 +152,7 @@ compatibility-sensitive.
 | Read-only dashboard | **Existing** — reuse; keep read-only |
 | Companion observe + remote confirm | **Existing** — reuse as phone surface |
 | Mac SwiftUI shell + PTY approve | **Existing** — evolve branding / UX |
-| Financial CSV analysis, Private Answers, proposal cards | **Partial (OW-M1-04/05/06):** CSV fixture arithmetic + warning hooks in `onlywhen_csv.py`; evidence-backed findings in `onlywhen_findings.py`; proposal card + typed patch + rehearsal in `onlywhen_budget.py`; Private Answers still new |
+| Financial CSV analysis, Private Answers, proposal cards | **Partial (OW-M1-04/05/06/10):** CSV fixture arithmetic + warning hooks in `onlywhen_csv.py`; evidence-backed findings in `onlywhen_findings.py`; proposal card + typed patch + rehearsal in `onlywhen_budget.py`; Private Answers local minimization preview in `onlywhen_private_answers.py` |
 | Typed budget-file patch executor + rehearsal copies | **Partial (OW-M1-06/07):** typed patch + non-authoritative rehearsal-on-copy; dry approve binding with non-destructive prepare + postflight-gated leased dirfd promote (validated applied bytes + promote-only resume) in `onlywhen_approve.py`; full Activity verify machine still OW-M1-08 |
 | Session / DataGrant / Proposal domain objects | **New (OW-M1-01)** — `src/runspecimen/onlywhen_schemas.py`; map onto contract `version: 1` |
 | Managed restricted agent runtime with coverage badge | **New** — fail closed if containment missing |

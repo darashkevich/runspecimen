@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -20,7 +20,7 @@ if str(SRC) not in sys.path:
 from runspecimen.approve import approve_contract  # noqa: E402
 
 
-def assert_paths_same(test_case: unittest.TestCase, path1: Union[str, Path], path2: Union[str, Path], msg: str | None = None) -> None:
+def assert_paths_same(test_case: unittest.TestCase, path1: Union[str, Path], path2: Union[str, Path], msg: Optional[str] = None) -> None:
     """Assert that two paths refer to the same file/directory.
 
     This handles platform-specific symlink aliasing like macOS /var -> /private/var.
@@ -70,7 +70,7 @@ def base_contract(**overrides: Any) -> dict[str, Any]:
     return doc
 
 
-def seed_workspace(job_source: str | None = None) -> tempfile.TemporaryDirectory[str]:
+def seed_workspace(job_source: Optional[str] = None) -> tempfile.TemporaryDirectory[str]:
     td = tempfile.TemporaryDirectory(prefix="runspecimen-")
     ws = Path(td.name)
     (ws / "work").mkdir()
