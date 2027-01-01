@@ -686,6 +686,11 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         view = verify_and_seal_budget_activity(
             self.ws, binding, proposal, now_unix=NOW_UNIX + 20
         )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
 
     def test_promote_before_postflight_refuses_to_seal(self) -> None:
         # Reviewer probe: promote_* before certificate_issued must not seal.
@@ -1163,6 +1168,17 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertEqual(
             reason_pad, "live digest does not match promote after_digest"
         )
+
+    def test_recheck_fails_closed_when_after_digest_missing(self) -> None:
+        self._prepare_approve_and_promote()
+        ok, reason = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": ""},
+            byte_limit=1_048_576,
+        )
+        self.assertFalse(ok)
+        self.assertIsNotNone(reason)
+        self.assertRegex(str(reason).lower(), r"after_digest|missing|refuse")
 
     def test_transition_record_tracks_authorize_execute_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
@@ -2099,6 +2115,10 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
     def test_p2_8_promote_before_postflight_not_clean_in_derive(self) -> None:
         # Promote pair before postflight — verification reconciles; derive must too.
         proposal, binding = self._plant_promote_pair_before_postflight()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
         with self._spy_engine_verify() as refusals:
             derived = derive_budget_activity_state(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
@@ -2212,8 +2232,28 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
         from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
 
         proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
+        # #140 pin: non-hex right-length id; #136 also covers short/None ids.
+        non_hex_id = "g" * 64
+        self.assertEqual(len(non_hex_id), 64)
+        self.assertTrue(
+            any(ch not in "0123456789abcdef" for ch in non_hex_id.lower())
+        )
         promoted_digest = _sha256_file(self.live_path)
-        for bad_id in ("g" * 64, "a" * 63, None):
+        for bad_id in (non_hex_id, "a" * 63, None):
             with self.subTest(certificate_id=bad_id):
                 with patch(
                     "runspecimen.onlywhen_activity.verify_run_receipt",
