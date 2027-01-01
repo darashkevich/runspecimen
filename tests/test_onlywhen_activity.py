@@ -37,7 +37,7 @@ if str(SRC) not in sys.path:
 
 from runspecimen.approve import CONFIRM_PHRASE, latest_approval_event  # noqa: E402
 from runspecimen.certificate import CertificateError  # noqa: E402
-from runspecimen.errors import ProvenanceError  # noqa: E402
+from runspecimen.errors import PathEscapeError, ProvenanceError  # noqa: E402
 from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.coverage_status import (  # noqa: E402
     DOCKER_PROOFS_OUTSTANDING_DETAIL,
@@ -717,6 +717,112 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(view_lock.verified)
         self.assertFalse(activity_state_is_verified(view_lock))
 
+    def test_public_path_lock_symlink_eio_reconciles_without_helper_patch(
+        self,
+    ) -> None:
+        """QA P2: append-lock is_symlink EIO must not escape public seal/derive.
+
+        Does **not** patch ``_bound_promote_is_engine_trailing_trail``. After a
+        complete promote trail, ``PathEscapeError`` (not an ``OSError``) from
+        lock validation must map to executed / outcome_unknown + reconciliation
+        — never raise, never mint verified.
+        """
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        lock_path = EventLog.for_state_dir(state_dir).append_lock_path
+        lock_names = {str(lock_path), lock_path.name}
+        real_is_symlink = Path.is_symlink
+
+        def _is_symlink_eio_on_append_lock(self: Path, *args: object, **kwargs: object):
+            if str(self) in lock_names or self.name in lock_names:
+                raise OSError(errno.EIO, "I/O error")
+            return real_is_symlink(self)
+
+        # Direct lock check still raises PathEscapeError with OSError cause.
+        with patch.object(Path, "is_symlink", new=_is_symlink_eio_on_append_lock):
+            with self.assertRaises(PathEscapeError) as lock_ctx:
+                from runspecimen.filelock import assert_lock_target_safe
+
+                assert_lock_target_safe(lock_path)
+            self.assertIsInstance(lock_ctx.exception.__cause__, OSError)
+
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
+
+    def test_public_path_approval_symlink_reconciles_without_helper_patch(
+        self,
+    ) -> None:
+        """QA P2: approval.json symlink must not escape public seal/derive.
+
+        ``load_approval`` raises ``PathEscapeError`` (not ``OSError``). After a
+        complete promote trail, verify/derive must return executed /
+        outcome_unknown + reconciliation — never raise, never mint verified.
+        """
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval_path = state_dir / "approval.json"
+        self.assertTrue(approval_path.is_file())
+        # Replace with a symlink (control-plane refuse → PathEscapeError).
+        target = state_dir / "approval.json.target"
+        approval_path.replace(target)
+        approval_path.symlink_to(target.name)
+        self.assertTrue(approval_path.is_symlink())
+
+        with self.assertRaises(PathEscapeError) as load_ctx:
+            from runspecimen.approve import load_approval
+
+            load_approval(state_dir)
+        # Symlink refuse may set __cause__; public Activity paths must not.
+
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
+        # Silence unused load_ctx if assertRaises already consumed it.
+        self.assertIsInstance(load_ctx.exception, PathEscapeError)
+
     def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
         contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
@@ -817,7 +923,16 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(activity_state_is_verified(view))
 
     def test_recheck_empty_after_digest_fails_closed(self) -> None:
-        """P3: empty/missing/whitespace after_digest must not soft-skip."""
+        """P3: empty/missing/whitespace after_digest must not soft-skip.
+
+        Exact-reason pin: removing only the empty/blank ``after_digest`` gate
+        lets ``""`` / ``"   "`` fall through to the live-digest mismatch
+        reason, so this test fails (mutation target). Soft-skip would return
+        ok=True.
+        """
+        empty_reason = (
+            "promote after_digest missing or empty; refuse Outcome Check"
+        )
         self._prepare_approve_and_promote()
         ok_empty, reason_empty = _recheck_live_after_under_lease(
             self.ws,
@@ -825,8 +940,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
         )
         self.assertFalse(ok_empty)
-        self.assertIsNotNone(reason_empty)
-        self.assertIn("after_digest", (reason_empty or "").lower())
+        self.assertEqual(reason_empty, empty_reason)
 
         ok_missing, reason_missing = _recheck_live_after_under_lease(
             self.ws,
@@ -834,8 +948,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
         )
         self.assertFalse(ok_missing)
-        self.assertIsNotNone(reason_missing)
-        self.assertIn("after_digest", (reason_missing or "").lower())
+        self.assertEqual(reason_missing, empty_reason)
 
         ok_ws, reason_ws = _recheck_live_after_under_lease(
             self.ws,
@@ -843,8 +956,7 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
             byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
         )
         self.assertFalse(ok_ws)
-        self.assertIsNotNone(reason_ws)
-        self.assertIn("after_digest", (reason_ws or "").lower())
+        self.assertEqual(reason_ws, empty_reason)
 
         after_digest = _sha256_file(self.live_path)
         ok_good, reason_good = _recheck_live_after_under_lease(
@@ -864,6 +976,11 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(ok_pad)
         self.assertIsNotNone(reason_pad)
         self.assertIn("digest", (reason_pad or "").lower())
+        # Padded digest is non-blank — must use the mismatch reason, not empty.
+        self.assertNotEqual(reason_pad, empty_reason)
+        self.assertEqual(
+            reason_pad, "live digest does not match promote after_digest"
+        )
 
     def test_transition_record_tracks_authorize_execute_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
@@ -1812,6 +1929,62 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
         self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(view.needs_reconciliation)
         self.assertFalse(activity_state_is_verified(view))
+
+    def test_p3_3_non_hex_right_length_charset_gate_uniquely_pinned(
+        self,
+    ) -> None:
+        """Charset gate alone must refuse a non-hex but len-64 certificate_id.
+
+        Mutation pin: if only the ``0123456789abcdef`` charset check is
+        removed, mint would be reached. This test stubs mint to raise so a
+        removed gate fails loudly instead of soft-reconciling inside mint.
+        """
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
+        # Right length, wrong alphabet — length-only gates must not admit this.
+        non_hex_id = "g" * 64
+        self.assertEqual(len(non_hex_id), 64)
+        self.assertTrue(
+            any(ch not in "0123456789abcdef" for ch in non_hex_id.lower())
+        )
+        with patch(
+            "runspecimen.onlywhen_activity.verify_run_receipt",
+            return_value={"ok": True, "certificate_id": non_hex_id},
+        ):
+            with patch(
+                "runspecimen.onlywhen_activity._mint_live_outcome_check_success",
+                side_effect=AssertionError(
+                    "charset gate must refuse before live mint"
+                ),
+            ) as mint:
+                view = verify_and_seal_budget_activity(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+                )
+        mint.assert_not_called()
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
 
 
 class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):

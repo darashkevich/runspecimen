@@ -834,11 +834,15 @@ def _engine_trailing_promote_ok(
         KeyError,
         OSError,
         PermissionError,
+        PathEscapeError,
     ):
         return False
     return isinstance(result, dict) and result.get("ok") is True
 
 
+# PathEscapeError is *not* an OSError (RunSpecimenError); lock is_symlink EIO
+# and control-plane symlink refusals must be caught here so public seal/derive
+# map them to executed / outcome_unknown + reconciliation after a promote trail.
 _EVIDENCE_READ_ERRORS = (
     OnlyWhenApproveError,
     ValueError,
@@ -847,6 +851,7 @@ _EVIDENCE_READ_ERRORS = (
     KeyError,
     OSError,
     PermissionError,
+    PathEscapeError,
     json.JSONDecodeError,
     UnicodeDecodeError,
 )
@@ -1512,6 +1517,7 @@ def verify_and_seal_budget_activity(
         ValueError,
         OSError,
         PermissionError,
+        PathEscapeError,
     ):
         return activity_executed(
             binding,
@@ -1545,11 +1551,14 @@ def verify_and_seal_budget_activity(
         KeyError,
         OSError,
         PermissionError,
+        PathEscapeError,
     ):
         # AttributeError: malformed state.json (e.g. JSON array) makes
         # load_state(...).get fail inside verify_run_receipt (Astra P3).
         # ProvenanceError / PermissionError: unavailable recorded executable
         # or unreadable certificate I/O must reconcile (Astra P2).
+        # PathEscapeError: lock is_symlink EIO / control-plane symlink refuse
+        # is not an OSError — must reconcile after a completed promote (QA P2).
         return activity_executed(
             binding,
             promote_completed_event_hash=str(completed.event_hash),
