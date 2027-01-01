@@ -792,6 +792,50 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
             binding.canonical_arguments_sha256,
         )
 
+    def _rewrite_seal_after_prepare(self, **fields):
+        """Rewrite seal fields after prepare; return (proposal, binding, seal_doc).
+
+        Caller must approve afterward so ``source_hash`` covers the rewritten
+        bytes. Embedded digests / other fields are left alone unless overridden.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        seal = json.loads(seal_path.read_text(encoding="utf-8"))
+        seal.update(fields)
+        seal_path.write_text(
+            json.dumps(seal, indent=2, sort_keys=False) + "\n", encoding="utf-8"
+        )
+        rewritten = json.loads(seal_path.read_text(encoding="utf-8"))
+        for key, value in fields.items():
+            self.assertEqual(rewritten.get(key), value)
+        return proposal, binding, rewritten
+
+    def _approve_engine_run_only(self, binding, proposal):
+        """Approve + engine preflight/run (no authorize seal gate) for resume tests."""
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX)
+        )
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        return proposal, binding
+
+    def _assert_schema_version_refusal(self, ctx) -> None:
+        self.assertEqual(
+            str(ctx.exception),
+            "approval-bound proposal seal schema_version mismatch",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
     def test_run_refuses_seal_schema_version_mismatch_amount_free(self) -> None:
         """Seal schema_version != 2 must refuse even with a correct canonical digest.
 
@@ -802,33 +846,101 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         gate; live stays unchanged. Removing only that gate lets this path
         succeed (mutation target).
         """
-        proposal = self._proposal_for_live_budget()
-        binding = prepare_budget_approve_binding(
-            self.ws, proposal, now_unix=NOW_UNIX
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            schema_version=1
         )
-        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
-        seal = json.loads(seal_path.read_text(encoding="utf-8"))
-        self.assertEqual(seal["schema_version"], 2)
-        canonical = seal["proposal_canonical_sha256"]
-        embedded_digest = seal["proposal_seal_sha256"]
-        seal["schema_version"] = 1
-        seal_path.write_text(
-            json.dumps(seal, indent=2, sort_keys=False) + "\n", encoding="utf-8"
-        )
-        rewritten = json.loads(seal_path.read_text(encoding="utf-8"))
         self.assertEqual(rewritten["schema_version"], 1)
-        self.assertEqual(rewritten["proposal_canonical_sha256"], canonical)
-        self.assertEqual(rewritten["proposal_seal_sha256"], embedded_digest)
-        self.assertEqual(binding.proposal_seal_sha256, embedded_digest)
+        self.assertEqual(
+            rewritten["proposal_seal_sha256"], binding.proposal_seal_sha256
+        )
         contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
         approve(self.ws, contract_path, now=float(NOW_UNIX))
         with self.assertRaises(OnlyWhenApproveError) as ctx:
             run_budget_patch_after_approval(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 10
             )
-        self.assertIn("schema_version", str(ctx.exception).lower())
-        self._assert_amount_free_exception(ctx.exception)
-        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+        self._assert_schema_version_refusal(ctx)
+
+    def test_run_refuses_seal_schema_version_float_2_0_amount_free(self) -> None:
+        """JSON float ``2.0`` must not satisfy ``type is int`` (``2.0 == 2``)."""
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            schema_version=2.0
+        )
+        self.assertIs(type(rewritten["schema_version"]), float)
+        self.assertEqual(rewritten["schema_version"], 2.0)
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_schema_version_refusal(ctx)
+
+    def test_run_refuses_seal_schema_version_bool_true_amount_free(self) -> None:
+        """Bool ``True`` is an ``int`` subclass; ``type is int`` must refuse it."""
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            schema_version=True
+        )
+        self.assertIs(type(rewritten["schema_version"]), bool)
+        self.assertIs(rewritten["schema_version"], True)
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_schema_version_refusal(ctx)
+
+    def test_run_refuses_seal_schema_version_str_2_amount_free(self) -> None:
+        """String ``\"2\"`` must not satisfy the exact-int schema_version gate."""
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            schema_version="2"
+        )
+        self.assertIs(type(rewritten["schema_version"]), str)
+        self.assertEqual(rewritten["schema_version"], "2")
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_schema_version_refusal(ctx)
+
+    def test_resume_refuses_seal_schema_version_float_2_0_amount_free(self) -> None:
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            schema_version=2.0
+        )
+        self.assertIs(type(rewritten["schema_version"]), float)
+        self._approve_engine_run_only(binding, proposal)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_schema_version_refusal(ctx)
+
+    def test_resume_refuses_seal_schema_version_bool_true_amount_free(self) -> None:
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            schema_version=True
+        )
+        self.assertIs(type(rewritten["schema_version"]), bool)
+        self._approve_engine_run_only(binding, proposal)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_schema_version_refusal(ctx)
+
+    def test_resume_refuses_seal_schema_version_str_2_amount_free(self) -> None:
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            schema_version="2"
+        )
+        self.assertIs(type(rewritten["schema_version"]), str)
+        self._approve_engine_run_only(binding, proposal)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_schema_version_refusal(ctx)
 
     def test_run_refuses_rewritten_money_amount_free(self) -> None:
         proposal, binding = self._prepare_and_approve()
@@ -916,13 +1028,50 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def _assert_canonical_seal_refusal(self, ctx) -> None:
-        msg = str(ctx.exception).lower()
-        self.assertTrue(
-            "canonical digest" in msg or "approval-bound proposal seal" in msg,
-            msg=f"unexpected refusal text: {ctx.exception!r}",
+        """Pin the field-level canonical-digest refusal (not a generic seal miss)."""
+        self.assertEqual(
+            str(ctx.exception),
+            "proposal canonical digest does not match sealed approved proposal",
         )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
         self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_run_refuses_disk_rewritten_canonical_digest_amount_free(self) -> None:
+        """Disk-only ``proposal_canonical_sha256`` rewrite must hit the field check.
+
+        Keeps embedded ``proposal_seal_sha256`` so removing only the canonical
+        compare would admit this path (mutation target).
+        """
+        forged = "0" * 64
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            proposal_canonical_sha256=forged
+        )
+        self.assertEqual(rewritten["proposal_canonical_sha256"], forged)
+        self.assertEqual(
+            rewritten["proposal_seal_sha256"], binding.proposal_seal_sha256
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
+
+    def test_resume_refuses_disk_rewritten_canonical_digest_amount_free(self) -> None:
+        forged = "0" * 64
+        proposal, binding, rewritten = self._rewrite_seal_after_prepare(
+            proposal_canonical_sha256=forged
+        )
+        self.assertEqual(rewritten["proposal_canonical_sha256"], forged)
+        self._approve_engine_run_only(binding, proposal)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
 
     def test_run_refuses_rewritten_session_id_amount_free(self) -> None:
         proposal, binding = self._prepare_and_approve()

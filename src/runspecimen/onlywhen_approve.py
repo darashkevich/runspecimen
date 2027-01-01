@@ -2157,7 +2157,12 @@ def _read_approval_bound_proposal_seal(
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_kind mismatch"
         )
-    if doc.get("schema_version") != CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION:
+    # Exact int (not bool / float / str): ``2.0 == 2`` and ``isinstance(True, int)``.
+    seal_schema_version = doc.get("schema_version")
+    if not (
+        type(seal_schema_version) is int
+        and seal_schema_version == CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION
+    ):
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_version mismatch"
         )
