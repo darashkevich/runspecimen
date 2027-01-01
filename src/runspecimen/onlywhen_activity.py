@@ -66,6 +66,7 @@ from runspecimen.onlywhen_approve import (
     lookup_promote_events_for_binding,
 )
 import runspecimen.onlywhen_approve as _approve
+import runspecimen.onlywhen_budget as _budget
 from runspecimen.onlywhen_budget import (
     ACTIVITY_AUTHORIZE_STATES,
     ACTIVITY_EXECUTE_STATES,
@@ -404,11 +405,14 @@ class ActivityTransition:
                 f"contract_version must be {CURRENT_CONTRACT_VERSION}"
             )
         # Same identity rule as ActivityView (Astra run22 P3-4).
+        # Amount-free: never echo budget validator text via str(exc).
         proposal_id_failure: Optional[OnlyWhenActivityError] = None
         try:
             _require_str(self.proposal_id, "proposal_id")
-        except OnlyWhenBudgetError as exc:
-            proposal_id_failure = OnlyWhenActivityError(str(exc))
+        except OnlyWhenBudgetError:
+            proposal_id_failure = OnlyWhenActivityError(
+                "proposal_id must be a non-empty string"
+            )
         if proposal_id_failure is not None:
             raise proposal_id_failure
         if self.from_state not in ACTIVITY_STATES:
@@ -1029,78 +1033,47 @@ def activity_outcome_unknown(
     return view
 
 
-# Interpreter-independent JSON nesting cap (match onlywhen_budget / approve).
-_MAX_JSON_NESTING_DEPTH = 64
-# Match onlywhen_budget / approve int-digit gate (Python 3.12+ default 4300).
-_MAX_JSON_INT_DIGITS = 4300
+def _loads_activity_json(text: str) -> Any:
+    """Parse Activity JSON via the shared budget/approve JSON gates.
 
-
-def _assert_json_nesting_within_limit(text: str) -> None:
-    """Refuse JSON whose ``{`` / ``[`` container nesting exceeds the max depth."""
+    Duplicate keys, signed-zero ints/floats, nesting depth, and int-digit
+    limits match ``onlywhen_budget._loads_budget_json`` (and approve's copy).
+    Refusals are fixed Activity messages raised outside ``except`` (no
+    ``__cause__`` / ``__context__``, no path or amount echo).
+    """
     if not isinstance(text, str):
         raise OnlyWhenActivityError("JSON payload must be a string")
-    depth = 0
-    in_string = False
-    escape = False
-    for ch in text:
-        if in_string:
-            if escape:
-                escape = False
-                continue
-            if ch == "\\":
-                escape = True
-                continue
-            if ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-            continue
-        if ch == "{" or ch == "[":
-            depth += 1
-            if depth > _MAX_JSON_NESTING_DEPTH:
-                raise OnlyWhenActivityError("JSON nesting too deep")
-        elif ch == "}" or ch == "]":
-            if depth > 0:
-                depth -= 1
-
-
-def _activity_json_parse_int(token: str) -> int:
-    """Refuse oversized JSON integers before ``int()`` (Astra run20 P2)."""
-    body = token[1:] if token.startswith("-") else token
-    if not body.isdigit() or len(body) > _MAX_JSON_INT_DIGITS:
-        raise OnlyWhenActivityError("JSON integer exceeds conversion limits")
-    try:
-        return int(token)
-    except ValueError:
-        # Amount-free: raise outside except (no __cause__ / __context__).
-        overflow = OnlyWhenActivityError(
-            "JSON integer exceeds conversion limits"
-        )
-    raise overflow
-
-
-def _loads_activity_json(text: str) -> Any:
-    """Parse JSON with nesting + int-digit limits (Python 3.9–3.14 safe)."""
-    _assert_json_nesting_within_limit(text)
-    nesting_failure: Optional[OnlyWhenActivityError] = None
-    integer_failure: Optional[OnlyWhenActivityError] = None
+    gate_failure: Optional[OnlyWhenActivityError] = None
     parsed: Any = None
     try:
-        parsed = json.loads(text, parse_int=_activity_json_parse_int)
+        parsed = _budget._loads_budget_json(text)
+    except OnlyWhenBudgetError as exc:
+        # Remap known shared-gate messages; never re-raise with cause/context.
+        lower = str(exc).lower()
+        if "duplicate" in lower:
+            gate_failure = OnlyWhenActivityError("duplicate JSON field")
+        elif "signed zero" in lower:
+            gate_failure = OnlyWhenActivityError(
+                "JSON number must not be signed zero"
+            )
+        elif "nesting" in lower:
+            gate_failure = OnlyWhenActivityError("JSON nesting too deep")
+        elif "integer" in lower or "conversion" in lower:
+            gate_failure = OnlyWhenActivityError(
+                "JSON integer exceeds conversion limits"
+            )
+        elif "invalid json number" in lower:
+            gate_failure = OnlyWhenActivityError("invalid JSON number token")
+        elif "must be a string" in lower:
+            gate_failure = OnlyWhenActivityError("JSON payload must be a string")
+        else:
+            gate_failure = OnlyWhenActivityError("JSON parse refused")
     except RecursionError:
-        # Amount-free: raise outside except (no __cause__ / __context__).
-        nesting_failure = OnlyWhenActivityError("JSON nesting too deep")
-    except ValueError:
-        # Defense: CPython int-digit conversion may still raise ValueError
-        # when parse_int is bypassed or the runtime limit is lower.
-        integer_failure = OnlyWhenActivityError(
-            "JSON integer exceeds conversion limits"
-        )
-    if nesting_failure is not None:
-        raise nesting_failure
-    if integer_failure is not None:
-        raise integer_failure
+        gate_failure = OnlyWhenActivityError("JSON nesting too deep")
+    except json.JSONDecodeError:
+        gate_failure = OnlyWhenActivityError("JSON parse refused")
+    if gate_failure is not None:
+        raise gate_failure
     return parsed
 
 
@@ -1727,9 +1700,9 @@ def derive_budget_activity_state(
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
     clock = _require_activity_unix_clock(now_unix)
     parsed = _parse_proposal_arg(proposal)
-    if binding.proposal_id != parsed.proposal_id:
+    if not _approve._exact_str_eq(binding.proposal_id, parsed.proposal_id):
         raise OnlyWhenActivityError("binding proposal_id mismatch")
-    if binding.proposal_revision != parsed.revision:
+    if not _approve._exact_int_eq(binding.proposal_revision, parsed.revision):
         raise OnlyWhenActivityError(
             "binding proposal_revision mismatch; revision bump requires fresh review"
         )
@@ -2254,9 +2227,9 @@ def verify_and_seal_budget_activity(
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
     clock = _require_activity_unix_clock(now_unix)
     parsed = _parse_proposal_arg(proposal)
-    if binding.proposal_id != parsed.proposal_id:
+    if not _approve._exact_str_eq(binding.proposal_id, parsed.proposal_id):
         raise OnlyWhenActivityError("binding proposal_id mismatch")
-    if binding.proposal_revision != parsed.revision:
+    if not _approve._exact_int_eq(binding.proposal_revision, parsed.revision):
         raise OnlyWhenActivityError(
             "binding proposal_revision mismatch; revision bump requires fresh review"
         )
@@ -2362,7 +2335,12 @@ def verify_and_seal_budget_activity(
     #     when approval still covers those bytes; otherwise reconcile after
     #     promote (damaged-but-parsable seal fields)
     seal_mismatch = OnlyWhenActivityError(_SEAL_CALLER_MISMATCH)
-    if _approve.proposal_seal_sha256(parsed) != binding.proposal_seal_sha256.lower():
+    # Exact-type: binding.proposal_seal_sha256 must be a str digest (not 1.0/True).
+    if not _approve._exact_str_eq(
+        binding.proposal_seal_sha256,
+        _approve.proposal_seal_sha256(parsed),
+        casefold=True,
+    ):
         raise seal_mismatch
     seal_bytes_sha256 = ""
     seal_failed = False

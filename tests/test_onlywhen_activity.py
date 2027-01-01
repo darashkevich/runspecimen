@@ -104,6 +104,8 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     proposal_seal_sha256,
     run_budget_patch_after_approval,
 )
+import runspecimen.onlywhen_activity as activity_mod  # noqa: E402
+import runspecimen.onlywhen_approve as approve_mod  # noqa: E402
 from runspecimen.paths import run_state_dir  # noqa: E402
 from runspecimen.postflight import postflight  # noqa: E402
 from runspecimen.preflight import preflight  # noqa: E402
@@ -2365,6 +2367,64 @@ class OnlyWhenActivityAstraRun20Tests(_OnlyWhenActivityWorkspace):
                 self.ws, binding, changed, now_unix=NOW_UNIX + 20
             )
         self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_a_activity_json_refuses_duplicate_keys(self) -> None:
+        """Activity JSON loader shares budget/approve duplicate-key refusal."""
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            activity_mod._loads_activity_json(
+                '{"a": 1, "a": 2, "notes": "dup"}'
+            )
+        self.assertEqual(str(ctx.exception), "duplicate JSON field")
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_a_activity_json_refuses_signed_zero_int(self) -> None:
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            activity_mod._loads_activity_json('{"n": -0}')
+        self.assertIn("signed zero", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_a_activity_json_refuses_signed_zero_float(self) -> None:
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            activity_mod._loads_activity_json('{"n": -0.0}')
+        self.assertIn("signed zero", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_c_seal_match_wrap_swallows_amount_bearing_inner(
+        self,
+    ) -> None:
+        """Outer seal-match wrap must not echo / chain the inner approve error.
+
+        Drives ``_require_proposal_matches_approval_bound_seal`` directly so a
+        mutation to ``raise OnlyWhenActivityError(str(exc)) from exc`` is
+        visible (verify_and_seal would otherwise replace the wrapped error
+        with a fresh fixed ``seal_mismatch``).
+        """
+        proposal, binding = self._prepare_approve_and_promote()
+        amount_bearing = OnlyWhenApproveError(
+            "proposal money fields do not match sealed approved proposal "
+            "(to_limit=99.00 path=/tmp/budget.json)"
+        )
+        amount_bearing.__cause__ = ValueError("leak 99.00")
+        amount_bearing.__context__ = RuntimeError("ctx 35.00")
+
+        def _boom(*_args, **_kwargs):
+            raise amount_bearing
+
+        with patch.object(
+            approve_mod,
+            "_assert_proposal_matches_approval_bound_seal",
+            side_effect=_boom,
+        ):
+            with self.assertRaises(OnlyWhenActivityError) as ctx:
+                activity_mod._require_proposal_matches_approval_bound_seal(
+                    self.ws, binding, proposal
+                )
+        self.assertEqual(
+            str(ctx.exception), activity_mod._SEAL_CALLER_MISMATCH
+        )
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertNotIn("/tmp", str(ctx.exception))
+        self.assertNotIn("budget.json", str(ctx.exception))
 
     def test_p2_4_lost_promote_suffix_reconciles(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
