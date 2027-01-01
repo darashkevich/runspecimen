@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -438,6 +439,88 @@ class TestAtomicWriteBytesViaDirFd(unittest.TestCase):
                 self.assertEqual(len(close_calls), 1)
             finally:
                 os.close(dir_fd)
+
+    def test_refuses_fifo_leaf_unchanged(self) -> None:
+        """P2-2: non-regular FIFO leaf must raise PathEscapeError and stay FIFO."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            leaf = td_path / "leaf.fifo"
+            try:
+                os.mkfifo(leaf)
+            except (OSError, AttributeError) as exc:
+                self.skipTest(f"mkfifo not supported: {exc}")
+            before = os.lstat(leaf)
+            self.assertTrue(stat.S_ISFIFO(before.st_mode))
+            dir_fd = os.open(str(td_path), os.O_RDONLY)
+            try:
+                with self.assertRaises(PathEscapeError) as ctx:
+                    atomic_write_bytes_via_dir_fd(dir_fd, "leaf.fifo", b"hijack")
+                self.assertRegex(
+                    str(ctx.exception).lower(), r"non-regular|refusing"
+                )
+            finally:
+                os.close(dir_fd)
+            after = os.lstat(leaf)
+            self.assertTrue(stat.S_ISFIFO(after.st_mode))
+            self.assertEqual(before.st_ino, after.st_ino)
+            self.assertFalse(stat.S_ISREG(after.st_mode))
+
+    def test_refuses_directory_leaf_unchanged(self) -> None:
+        """P2-2: directory leaf must raise PathEscapeError and stay a directory."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            leaf = td_path / "leaf.dir"
+            leaf.mkdir()
+            marker = leaf / "keep-me.txt"
+            marker.write_text("intact", encoding="utf-8")
+            before = os.lstat(leaf)
+            self.assertTrue(stat.S_ISDIR(before.st_mode))
+            dir_fd = os.open(str(td_path), os.O_RDONLY)
+            try:
+                with self.assertRaises(PathEscapeError) as ctx:
+                    atomic_write_bytes_via_dir_fd(dir_fd, "leaf.dir", b"hijack")
+                self.assertRegex(
+                    str(ctx.exception).lower(), r"non-regular|refusing"
+                )
+            finally:
+                os.close(dir_fd)
+            after = os.lstat(leaf)
+            self.assertTrue(stat.S_ISDIR(after.st_mode))
+            self.assertEqual(before.st_ino, after.st_ino)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "intact")
+
+    def test_refuses_unix_socket_leaf_unchanged(self) -> None:
+        """P2-2: Unix-socket leaf must raise PathEscapeError and stay a socket."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            leaf_name = "leaf.sock"
+            leaf = td_path / leaf_name
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                try:
+                    sock.bind(str(leaf))
+                except OSError as exc:
+                    self.skipTest(f"AF_UNIX bind not supported: {exc}")
+                before = os.lstat(leaf)
+                if not stat.S_ISSOCK(before.st_mode):
+                    self.skipTest("bound path is not a Unix socket on this OS")
+                dir_fd = os.open(str(td_path), os.O_RDONLY)
+                try:
+                    with self.assertRaises(PathEscapeError) as ctx:
+                        atomic_write_bytes_via_dir_fd(
+                            dir_fd, leaf_name, b"hijack"
+                        )
+                    self.assertRegex(
+                        str(ctx.exception).lower(), r"non-regular|refusing"
+                    )
+                finally:
+                    os.close(dir_fd)
+                after = os.lstat(leaf)
+                self.assertTrue(stat.S_ISSOCK(after.st_mode))
+                self.assertEqual(before.st_ino, after.st_ino)
+                self.assertFalse(stat.S_ISREG(after.st_mode))
+            finally:
+                sock.close()
 
 
 if __name__ == "__main__":

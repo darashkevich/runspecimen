@@ -6,6 +6,7 @@ import copy
 import json
 import sys
 import unittest
+from typing import Optional
 
 from tests.helpers import ROOT, SRC
 
@@ -47,7 +48,7 @@ _MATCHING_CONTRACT_HASH = (
 )
 
 
-def _auth_ok(auth, proposal, *, now_unix: int | None = None) -> bool:
+def _auth_ok(auth, proposal, *, now_unix: Optional[int] = None) -> bool:
     return authorization_reference_valid(
         auth,
         proposal,
