@@ -94,7 +94,7 @@ observations, not guaranteed savings or cancellable-subscription claims.
 **Given** executed run (OW-M1-07 promote_completed)  
 **When** OnlyWhen live Outcome Check (`verify_and_seal_budget_activity`) completes  
 **Then** Activity shows distinct states: authorized → executed → **verified**  
-**And** receipt binds contract/output hashes + promote_completed event hash  
+**And** the engine certificate is issued before promotion (certificate ``event_head`` is ``postflight_assertions_ok``); the live Activity seal separately binds certificate ID and ``promote_completed`` event hash  
 **And** green verified copy appears only after live verify success  
 **And** verify failure leaves executed side effect visible as needing reconciliation  
 **And** unknown promote paths set `outcome_unknown` + `needs_reconciliation`  

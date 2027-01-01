@@ -114,7 +114,8 @@ Pinned writers (no caller-chosen destinations):
 - **At-most-once promote** (**T14**) with the hash-chained event log as the
   trust anchor (same model as approvals), under workspace lease:
   1. dirfd `O_NOFOLLOW` + fstat read of applied bytes once; validate
-     financial after-state + bind to proposal/contract/before digests;
+     financial after-state, require the digest postflight certified, and
+     bind to proposal/contract/before digests;
   2. durably append chained `promote_started` (fsync'd) bound to `run_id`,
      approval event hash, proposal/contract digests, and before/after digests
      **before any live mutation**;

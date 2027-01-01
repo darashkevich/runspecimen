@@ -12,12 +12,12 @@ type ``APPROVE`` or pass ``--human-invoked``.
 Opening a proposal card never marks Activity as verified (threat-model
 T10). Green verified requires OW-M1-08 live Outcome Check sealing
 (``onlywhen_activity.verify_and_seal_budget_activity``); bare
-``OutcomeCheckSuccess`` construction is refused. Card findings are
-attached only by ``build_proposal_card`` / ``proposal_card_from_dict``
-after shared validation + evidence binding (``finding_from_dict`` /
+``OutcomeCheckSuccess`` construction is refused. Card findings are attached
+only by ``build_proposal_card`` / ``proposal_card_from_dict`` after shared
+validation + evidence binding (``finding_from_dict`` /
 ``finding_from_dict_bound``); direct ``ProposalCard`` construction with
-findings is refused. Display prose is derived only from
-template-validated Finding fields.
+findings is refused. Display prose is derived only from template-validated
+Finding fields.
 """
 
 from __future__ import annotations
@@ -179,10 +179,12 @@ ACTIVITY_EXECUTE_STATES = frozenset(
     }
 )
 ACTIVITY_VERIFY_STATES = frozenset({ACTIVITY_STATE_VERIFIED})
+# Terminal failures only. ``outcome_unknown`` is recoverable (promotion
+# recovery may legally move to executed / failed / conflicted) and must not
+# be classified as terminal (Astra run20 P3).
 ACTIVITY_TERMINAL_FAILURE_STATES = frozenset(
     {
         ACTIVITY_STATE_FAILED,
-        ACTIVITY_STATE_OUTCOME_UNKNOWN,
         ACTIVITY_STATE_REJECTED,
         ACTIVITY_STATE_EXPIRED,
         ACTIVITY_STATE_REVOKED,

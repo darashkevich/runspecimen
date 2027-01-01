@@ -36,6 +36,10 @@ _PROMOTE_EVENT_TYPES = frozenset(
     }
 )
 
+# Certified output that promotion copies onto the live target. Defined here so
+# the engine and ``onlywhen_approve`` (which imports this module) share one path.
+PROMOTED_OUTPUT_RELPATH = "onlywhen/applied/budget-applied.json"
+
 _PROMOTE_BODY_REQUIRED_KEYS = frozenset(
     {
         "campaign_id",
@@ -139,6 +143,34 @@ def _require_sha256_hex_field(value: Any, label: str) -> str:
     return value.lower()
 
 
+def certified_promoted_output_digest(cert: Any) -> str:
+    """Digest postflight certified for the output that promotion makes live.
+
+    Prefers the pinned applied output. A receipt with exactly one certified
+    output is unambiguous, so its digest is used. Anything else refuses:
+    promoted bytes must never be accepted without a certified counterpart.
+    """
+    digests = cert.get("output_digests") if isinstance(cert, dict) else None
+    if not isinstance(digests, dict):
+        raise CertificateError("certificate output_digests missing or invalid")
+    if PROMOTED_OUTPUT_RELPATH in digests:
+        certified = digests[PROMOTED_OUTPUT_RELPATH]
+    elif len(digests) == 1:
+        certified = next(iter(digests.values()))
+    else:
+        raise CertificateError(
+            "certificate does not identify the certified output a promote "
+            "trail must match"
+        )
+    if (
+        not isinstance(certified, str)
+        or len(certified) != 64
+        or any(ch not in "0123456789abcdef" for ch in certified.lower())
+    ):
+        raise CertificateError("certified output digest must be a 64-char hex digest")
+    return certified.lower()
+
+
 def _latest_approval_event_hash(records: list[EventRecord], *, before_idx: int) -> str:
     """Latest ``approval`` event hash strictly before ``before_idx``."""
     for rec in reversed(records[:before_idx]):
@@ -196,7 +228,11 @@ def _validate_bound_promote_body(
         body.get("proposal_seal_sha256"), "proposal_seal_sha256"
     )
     _require_sha256_hex_field(body.get("before_digest"), "before_digest")
-    _require_sha256_hex_field(body.get("after_digest"), "after_digest")
+    after_digest = _require_sha256_hex_field(body.get("after_digest"), "after_digest")
+    if after_digest != certified_promoted_output_digest(cert):
+        raise CertificateError(
+            f"{label} after_digest does not match the certified output digest"
+        )
     return {
         "campaign_id": body["campaign_id"],
         "run_id": body["run_id"],
@@ -206,7 +242,7 @@ def _validate_bound_promote_body(
         "contract_hash": contract_hash,
         "proposal_seal_sha256": proposal_seal,
         "before_digest": str(body["before_digest"]).lower(),
-        "after_digest": str(body["after_digest"]).lower(),
+        "after_digest": after_digest,
     }
 
 
@@ -231,7 +267,9 @@ def _verify_bound_promote_trail(
 
     Each promote event must bind run_id, approval event hash, proposal id /
     revision, contract digest, approval-bound ``proposal_seal_sha256``, and
-    before/after digests. ``promote_completed`` must reference its
+    before/after digests. ``after_digest`` must equal the certified output
+    digest: a receipt never vouches for promoted bytes that postflight did not
+    certify (Astra run22 P2-1). ``promote_completed`` must reference its
     ``promote_started`` (same bindings + hash-chain link). Refuse duplicates,
     reorders, legacy ``onlywhen_budget_promoted``, foreign bindings, and any
     other event type.
@@ -516,7 +554,8 @@ def verify_run_receipt(
     When require_trailing_promote is True (OnlyWhen Outcome Check), the trail
     must be exactly ``promote_started`` then ``promote_completed`` after
     ``certificate_issued``, bound to this run/approval/digests; promote events
-    anywhere else refuse. Plain receipts without a promote trail remain valid
+    anywhere else refuse. In both modes any trailing promote event must carry
+    the certified output digest as its ``after_digest``. Plain receipts without a promote trail remain valid
     when this flag is False (default).
     """
     workspace = workspace.resolve()

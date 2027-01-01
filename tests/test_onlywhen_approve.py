@@ -116,6 +116,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     proposal_seal_sha256,
     run_budget_patch_after_approval,
 )
+import runspecimen.onlywhen_approve as approve_mod  # noqa: E402
 from runspecimen.remote_confirm import (  # noqa: E402
     arm_remote_confirm,
     read_local_challenge_for_display,
@@ -1055,8 +1056,9 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
         # Wrapped OnlyWhenApproveError may be __cause__; still amount-free text.
         for amount in ("99.00", "35.00", "40.00", "1200.00", "1205.00", "12.00"):
             self.assertNotIn(amount, str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
-
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
 class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
     """Run/resume must bind to approval-bound seal (not forgeable binding)."""
@@ -1462,6 +1464,53 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         self._resume_seal_rewrite_refusal(
             "proposal canonical digest does not match sealed approved proposal",
             proposal_canonical_sha256=1,
+        )
+
+    def test_run_refuses_missing_proposal_canonical_sha256_structurally_invalid(
+        self,
+    ) -> None:
+        """Missing ``proposal_canonical_sha256`` under covering approval.
+
+        Mutation lock: removing that key from the structural digest loop
+        admits this path (field compare would see ``None`` / absent and emit a
+        different mismatch message, or worse accept).
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        seal = json.loads(seal_path.read_text(encoding="utf-8"))
+        self.assertIn("proposal_canonical_sha256", seal)
+        del seal["proposal_canonical_sha256"]
+        seal_path.write_text(
+            json.dumps(seal, indent=2, sort_keys=False) + "\n", encoding="utf-8"
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_fixed_seal_refusal(
+            ctx, approve_mod.PROPOSAL_SEAL_STRUCTURALLY_INVALID
+        )
+
+    def test_run_refuses_malformed_proposal_canonical_sha256_structurally_invalid(
+        self,
+    ) -> None:
+        """Non-hex digest string is corrupt stored evidence, not a mismatch."""
+        self._run_seal_rewrite_refusal(
+            approve_mod.PROPOSAL_SEAL_STRUCTURALLY_INVALID,
+            proposal_canonical_sha256="g" * 64,
+        )
+
+    def test_run_refuses_null_proposal_canonical_sha256_structurally_invalid(
+        self,
+    ) -> None:
+        self._run_seal_rewrite_refusal(
+            approve_mod.PROPOSAL_SEAL_STRUCTURALLY_INVALID,
+            proposal_canonical_sha256=None,
         )
 
     def test_run_refuses_seal_proposal_seal_sha256_wrong_type_amount_free(self) -> None:

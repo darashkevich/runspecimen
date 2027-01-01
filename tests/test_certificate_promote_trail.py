@@ -6,7 +6,8 @@ After ``certificate_issued``, only:
   - exactly ``promote_started``, or
   - exactly ``promote_started`` then ``promote_completed``
 are permitted, each bound to run_id / approval / proposal / contract /
-before+after digests; ``promote_completed`` must reference its started event.
+before+after digests; ``promote_completed`` must reference its started event,
+and ``after_digest`` must equal the certified output digest.
 """
 
 from __future__ import annotations
@@ -29,6 +30,10 @@ from runspecimen.certificate import (  # noqa: E402
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_LEGACY_EVENT,
     PROMOTE_STARTED_EVENT,
+    PROMOTED_OUTPUT_RELPATH,
+    certificate_path,
+    certified_promoted_output_digest,
+    load_certificate,
     verify_run_receipt,
 )
 from runspecimen.contract import load_contract  # noqa: E402
@@ -74,6 +79,11 @@ class TestCertificatePromoteTrail(RunSpecimenTestCase):
         postflight(contract_path=cpath, workspace=self.ws)
         return cpath
 
+    def _certified_digest(self) -> str:
+        cert = load_certificate(run_state_dir(self.ws, "camp", "run-a"))
+        assert cert is not None
+        return cert["output_digests"]["outputs/out.json"]
+
     def _append_bound_promote(
         self,
         *,
@@ -94,6 +104,7 @@ class TestCertificatePromoteTrail(RunSpecimenTestCase):
             run_id=contract.run_id,
             approval_event_hash=str(approval.event_hash),
             contract_hash=contract.contract_hash,
+            after_digest=self._certified_digest(),
         )
         if mutate_body:
             body = {**body, **mutate_body}
@@ -222,13 +233,84 @@ class TestCertificatePromoteTrail(RunSpecimenTestCase):
             run_id=contract.run_id,
             approval_event_hash=str(approval.event_hash),
             contract_hash=contract.contract_hash,
+            after_digest=self._certified_digest(),
         )
         log.append(PROMOTE_STARTED_EVENT, dict(body))
-        tampered = {**body, "after_digest": "f" * 64}
+        # Tamper a field with no certificate counterpart, so only the
+        # started/completed pair comparison can refuse.
+        tampered = {**body, "before_digest": "f" * 64}
         log.append(PROMOTE_COMPLETED_EVENT, tampered)
         with self.assertRaises(CertificateError) as ctx:
             verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
-        self.assertRegex(str(ctx.exception).lower(), r"match|binding|foreign")
+        self.assertIn("bindings must match promote_started", str(ctx.exception))
+
+    def _assert_uncertified_digest_refused(self, *, modes: Tuple[bool, ...]) -> None:
+        contract = load_contract(self.ws / "contract.json")
+        for require_trailing_promote in modes:
+            with self.subTest(require_trailing_promote=require_trailing_promote):
+                with self.assertRaises(CertificateError) as ctx:
+                    verify_run_receipt(
+                        workspace=self.ws,
+                        campaign_id="camp",
+                        run_id="run-a",
+                        contract=contract,
+                        require_live_provenance=True,
+                        require_trailing_promote=require_trailing_promote,
+                    )
+                self.assertIn(
+                    "after_digest does not match the certified output digest",
+                    str(ctx.exception),
+                )
+
+    def test_refuse_promoted_digest_that_was_not_certified(self) -> None:
+        # Run22 P2-1: both events agree with each other but not the certificate.
+        self._happy_path()
+        self.assertNotEqual(self._certified_digest(), "9" * 64)
+        self._append_bound_promote(mutate_body={"after_digest": "9" * 64})
+        self._assert_uncertified_digest_refused(modes=(False, True))
+
+    def test_refuse_started_only_digest_that_was_not_certified(self) -> None:
+        self._happy_path()
+        self._append_bound_promote(
+            started_only=True, mutate_body={"after_digest": "9" * 64}
+        )
+        self._assert_uncertified_digest_refused(modes=(False,))
+
+    def test_certified_promoted_output_digest_never_guesses(self) -> None:
+        pinned, other = "1" * 64, "2" * 64
+        self.assertEqual(
+            certified_promoted_output_digest(
+                {"output_digests": {"a.json": other, PROMOTED_OUTPUT_RELPATH: pinned}}
+            ),
+            pinned,
+        )
+        self.assertEqual(
+            certified_promoted_output_digest({"output_digests": {"a.json": other}}),
+            other,
+        )
+        for cert in (
+            None,
+            {},
+            {"output_digests": None},
+            {"output_digests": {}},
+            {"output_digests": {"a.json": pinned, "b.json": other}},
+            {"output_digests": {PROMOTED_OUTPUT_RELPATH: "abc"}},
+            {"output_digests": {PROMOTED_OUTPUT_RELPATH: None, "a.json": other}},
+        ):
+            with self.subTest(cert=cert), self.assertRaises(CertificateError):
+                certified_promoted_output_digest(cert)
+
+    def test_refuse_non_hex_certificate_id(self) -> None:
+        # Run22 P3-5: the engine itself never returns a non-hex id.
+        self._happy_path()
+        state_dir = run_state_dir(self.ws, "camp", "run-a")
+        cert = load_certificate(state_dir)
+        assert cert is not None
+        cert["certificate_id"] = "g" * 64
+        certificate_path(state_dir).write_text(json.dumps(cert), encoding="utf-8")
+        with self.assertRaises(CertificateError) as ctx:
+            verify_run_receipt(workspace=self.ws, campaign_id="camp", run_id="run-a")
+        self.assertIn("certificate_id mismatch", str(ctx.exception))
 
     def test_require_trailing_promote_refuses_plain_receipt(self) -> None:
         cpath = self._happy_path()

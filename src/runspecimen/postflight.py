@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from runspecimen.approve import load_approval, typed_phrase_fallback_refusal
 from runspecimen.certificate import build_certificate, write_certificate
-from runspecimen.contract import check_contract_paths, load_contract
+from runspecimen.contract import Contract, check_contract_paths, load_contract
 from runspecimen.errors import LeaseError, PostflightError
 from runspecimen.events import EventLog
 from runspecimen.hashutil import hash_source, sha256_file
@@ -59,11 +60,30 @@ def postflight(
         raise PostflightError(str(exc)) from exc
 
 
-def _postflight_under_lease(*, contract, workspace: Path) -> dict:
-    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
-    state = load_state(state_dir)
-    approval = load_approval(state_dir)
+@dataclass(frozen=True)
+class PostflightEvaluation:
+    """Outcome of every postflight assertion against live evidence."""
 
+    failures: list[str]
+    output_digests: dict[str, str]
+    source_hash: str
+    runtime: dict[str, Any]
+
+
+def evaluate_postflight(
+    *,
+    contract: Contract,
+    workspace: Path,
+    state: dict[str, Any],
+    approval: Optional[dict[str, Any]],
+) -> PostflightEvaluation:
+    """Evaluate a finished run without certifying it.
+
+    Read-only: appends no event, issues no certificate and does not move the
+    run to ``failed``, so status views can ask whether postflight would pass.
+    Raises ``PostflightError`` when the run is not eligible for assertions at
+    all; assertion mismatches are returned in ``failures``.
+    """
     phase = state.get("phase")
     if phase == "abandoned":
         raise PostflightError(
@@ -182,6 +202,26 @@ def _postflight_under_lease(*, contract, workspace: Path) -> dict:
     if approved_policy != run_policy:
         failures.append("shared policy applied at run does not match the approval")
 
+    return PostflightEvaluation(
+        failures=failures,
+        output_digests=output_digests,
+        source_hash=source_hash,
+        runtime=runtime,
+    )
+
+
+def _postflight_under_lease(*, contract: Contract, workspace: Path) -> dict:
+    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    state = load_state(state_dir)
+    approval = load_approval(state_dir)
+    evaluation = evaluate_postflight(
+        contract=contract, workspace=workspace, state=state, approval=approval
+    )
+    failures = evaluation.failures
+    output_digests = evaluation.output_digests
+    source_hash = evaluation.source_hash
+    runtime = evaluation.runtime
+
     log = EventLog.for_state_dir(state_dir)
     if failures:
         log.append("postflight_failed", {"failures": failures})
@@ -194,7 +234,7 @@ def _postflight_under_lease(*, contract, workspace: Path) -> dict:
 
     assertions_body = {
         "contract_hash": contract.contract_hash,
-        "exit_code": actual_exit,
+        "exit_code": state.get("exit_code"),
         "output_digests": dict(sorted(output_digests.items())),
         "source_hash": source_hash,
         "runtime": runtime,

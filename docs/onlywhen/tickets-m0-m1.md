@@ -6,8 +6,8 @@ OW-M1-02 deterministic policy engine landed; OW-M1-03 immutable snapshot
 ingestion landed; OW-M1-04 financial CSV fixture pack automation landed;
 OW-M1-05 evidence-backed finding objects landed; OW-M1-06 budget proposal +
 rehearsal landed; OW-M1-07 approve lifecycle dry integration landed;
-OW-M1-08 Outcome Check / Activity wiring landed;
-OW-M1-10 Private Answers privacy defaults landed
+OW-M1-08 Outcome Check / Activity wiring landed; OW-M1-10 Private Answers
+privacy defaults landed
 
 **Engine baseline:** RunSpecimen `0.2.0` final  
 **Rules:** Preserve TTY `APPROVE`, read-only dashboard, no agent approve, no live
