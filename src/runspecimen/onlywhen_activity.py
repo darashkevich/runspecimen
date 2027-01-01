@@ -1072,25 +1072,36 @@ def _activity_json_parse_int(token: str) -> int:
         raise OnlyWhenActivityError("JSON integer exceeds conversion limits")
     try:
         return int(token)
-    except ValueError as exc:
-        raise OnlyWhenActivityError(
+    except ValueError:
+        # Amount-free: raise outside except (no __cause__ / __context__).
+        overflow = OnlyWhenActivityError(
             "JSON integer exceeds conversion limits"
-        ) from exc
+        )
+    raise overflow
 
 
 def _loads_activity_json(text: str) -> Any:
     """Parse JSON with nesting + int-digit limits (Python 3.9–3.14 safe)."""
     _assert_json_nesting_within_limit(text)
+    nesting_failure: Optional[OnlyWhenActivityError] = None
+    integer_failure: Optional[OnlyWhenActivityError] = None
+    parsed: Any = None
     try:
-        return json.loads(text, parse_int=_activity_json_parse_int)
-    except RecursionError as exc:
-        raise OnlyWhenActivityError("JSON nesting too deep") from exc
-    except ValueError as exc:
+        parsed = json.loads(text, parse_int=_activity_json_parse_int)
+    except RecursionError:
+        # Amount-free: raise outside except (no __cause__ / __context__).
+        nesting_failure = OnlyWhenActivityError("JSON nesting too deep")
+    except ValueError:
         # Defense: CPython int-digit conversion may still raise ValueError
         # when parse_int is bypassed or the runtime limit is lower.
-        raise OnlyWhenActivityError(
+        integer_failure = OnlyWhenActivityError(
             "JSON integer exceeds conversion limits"
-        ) from exc
+        )
+    if nesting_failure is not None:
+        raise nesting_failure
+    if integer_failure is not None:
+        raise integer_failure
+    return parsed
 
 
 def _load_pinned_contract_nofollow(

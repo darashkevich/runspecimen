@@ -24,20 +24,23 @@ planted/cross-channel refusal). Promote itself is the leased at-most-once
 live replace (**T14**).
 Run and resume re-bind the caller proposal to an **approval-bound** seal:
 prepare writes ``onlywhen/bindings/proposal-seal.v1.json`` under contract
-source roots (``operation``, ``target`` path+sha256, money digest) so TTY
-approval's ``source_hash`` covers it. Authorize reads those seal bytes
-exactly once and derives both the field assert and the audit
-``proposal_seal_sha256`` (bytes digest) from that read. Under the promote
-lease, after revalidating approval/``source_hash``, the seal is reloaded
-and re-asserted against the proposal and the authorize-time bytes digest;
-``promote_started`` / ``promote_completed`` and applied-bind record the
-lease-verified bytes digest (closes swap-restore TOCTOU).
-``dataclasses.replace`` on the binding cannot forge past the disk seal.
-Amount-free refusals; raise outside ``except``. Promote is **at most once**
-per authorization with the hash-chained event log as the trust anchor
-(same model as approvals): under the lease, after validation, append a
-durable ``promote_started`` event **before** any live mutation; then rename
-+ fsyncs; then append ``promote_completed``. A receipt file is only a
+source roots as **schema_version 2** (``operation``, ``target`` path+sha256,
+``canonical_arguments_sha256``, and full ``proposal_canonical_sha256`` over
+``Proposal.to_dict()``) so TTY approval's ``source_hash`` covers it.
+Authorize reads those seal bytes exactly once and derives both the field
+assert and the audit ``proposal_seal_sha256`` (bytes digest) from that
+read. Under the promote lease, after revalidating approval/``source_hash``,
+the seal is reloaded and re-asserted against the proposal and the
+authorize-time bytes digest; ``promote_started`` / ``promote_completed``
+and applied-bind record the lease-verified bytes digest (closes
+swap-restore TOCTOU). ``dataclasses.replace`` on the binding cannot forge
+past the disk seal. Postflight / lease / preflight refusals are fixed
+amount-free ``OnlyWhenApproveError`` messages raised outside ``except``
+(no ``__cause__`` / ``__context__``). Promote is **at most once** per
+authorization with the hash-chained event log as the trust anchor (same
+model as approvals): under the lease, after validation, append a durable
+``promote_started`` event **before** any live mutation; then rename +
+fsyncs; then append ``promote_completed``. A receipt file is only a
 derived convenience and never authorizes anything. If ``promote_started``
 exists without ``promote_completed`` and live already equals the bound
 after-state, recovery appends ``promote_completed`` only (no mutation). If
@@ -2495,6 +2498,7 @@ def _assert_proposal_seal_fields_structurally_valid(
     for key in (
         "target_sha256",
         "canonical_arguments_sha256",
+        "proposal_canonical_sha256",
         "proposal_seal_sha256",
     ):
         value = seal_doc.get(key)

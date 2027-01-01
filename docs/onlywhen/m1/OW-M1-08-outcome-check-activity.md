@@ -74,6 +74,13 @@ A trail recorded under any other seal digest is not returned by the public
 lookup. Activity still finds it, because a side effect may exist, but always
 reports it with `needs_reconciliation=True`.
 
+Activity uses the same OW-M1-07 approval-bound seal reader/assert: seal
+`schema_version` must be **2**, and the seal must carry
+`proposal_canonical_sha256` over the full `Proposal.to_dict()` (plus the
+other prepare-written digest fields). A v1 seal, a missing/null/bad-hex
+`proposal_canonical_sha256`, or other structurally invalid seal fields are
+treated as damaged stored evidence.
+
 When the stored proposal seal does not match, the check decides which side
 changed. It raises if the caller's proposal is not the one the binding was
 prepared for, or if the approval still covers the stored seal. Otherwise the

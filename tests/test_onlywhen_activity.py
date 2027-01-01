@@ -2275,11 +2275,19 @@ class OnlyWhenActivityAstraRun20Tests(_OnlyWhenActivityWorkspace):
         proposal, binding = self._prepare_approve_and_promote()
         seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
         doc = json.loads(seal_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc.get("schema_version"), 2)
+        self.assertEqual(len(doc.get("proposal_canonical_sha256", "")), 64)
         for field, bad in (
             ("proposal_revision", []),
             ("proposal_id", ["x"]),
             ("target_sha256", ["a" * 64]),
             ("canonical_arguments_sha256", ["b" * 64]),
+            # OW-M1-07 seal v2: missing/null/bad-hex canonical digest is
+            # corrupt stored evidence (reconcile), not a caller mismatch.
+            ("proposal_canonical_sha256", None),
+            ("proposal_canonical_sha256", ""),
+            ("proposal_canonical_sha256", "g" * 64),
+            ("proposal_canonical_sha256", ["c" * 64]),
         ):
             mutated = dict(doc)
             mutated[field] = bad
@@ -2303,6 +2311,42 @@ class OnlyWhenActivityAstraRun20Tests(_OnlyWhenActivityWorkspace):
                 view.state,
                 {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
             )
+
+    def test_p2_3_seal_schema_v1_reconciles_after_promote(self) -> None:
+        """Seal schema_version != 2 must not mint verified after promote.
+
+        #134 writes schema v2 with proposal_canonical_sha256. Downgrading the
+        stored seal to v1 (even with an otherwise intact canonical digest) is
+        damaged stored evidence: Activity reconciles, never seals verified.
+        """
+        proposal, binding = self._prepare_approve_and_promote()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        doc = json.loads(seal_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema_version"], 2)
+        self.assertEqual(len(doc["proposal_canonical_sha256"]), 64)
+        mutated = dict(doc)
+        mutated["schema_version"] = 1
+        seal_path.write_text(
+            json.dumps(mutated, indent=2) + "\n", encoding="utf-8"
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
 
     def test_p2_3_changed_money_still_raises_on_verify(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
