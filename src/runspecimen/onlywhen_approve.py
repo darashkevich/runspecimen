@@ -1517,6 +1517,7 @@ def _promote_under_lease(
     prepare-recorded local-TTY ``confirm_channel`` pin, then reloads seal file
     bytes; promote events record that lease-verified bytes digest.
     """
+    lease_failure: Optional[OnlyWhenApproveError] = None
     try:
         with hold_workspace_lease(workspace, holder="onlywhen-budget-promote"):
             state_dir = run_state_dir(
@@ -1723,8 +1724,15 @@ def _promote_under_lease(
 
             _append_promote_completed(workspace, state_dir, auth_body)
             return bound_digest
-    except LeaseError as exc:
-        raise OnlyWhenApproveError(str(exc)) from exc
+    except LeaseError:
+        # Amount-free: LeaseError text can embed paths / holder metadata.
+        # Raise a fixed message outside the except block so __cause__ /
+        # __context__ stay unset (same pattern as postflight).
+        lease_failure = OnlyWhenApproveError(
+            "workspace promote lease unavailable; refuse promote (live unchanged)"
+        )
+    if lease_failure is not None:
+        raise lease_failure
 
 
 def prepare_budget_approve_binding(
@@ -2426,11 +2434,19 @@ def run_budget_patch_after_approval(
             "live budget no longer matches authorized input digest; refuse run"
         )
 
+    # Amount-free: PreflightError / ApprovalError text can embed raw values
+    # from public inputs. Raise a fixed message outside the except block so
+    # __cause__ / __context__ stay unset (same pattern as postflight).
+    preflight_run_failure: Optional[OnlyWhenApproveError] = None
     try:
         preflight(contract_path=contract_path, workspace=ws, now=float(clock))
         run_contract(contract_path=contract_path, workspace=ws, now=float(clock))
-    except (PreflightError, ApprovalError) as exc:
-        raise OnlyWhenApproveError(str(exc)) from exc
+    except (PreflightError, ApprovalError):
+        preflight_run_failure = OnlyWhenApproveError(
+            "contract preflight or run refused; refuse execution (live unchanged)"
+        )
+    if preflight_run_failure is not None:
+        raise preflight_run_failure
 
     # Contract postflight (json_equals / source_unchanged) before any live replace.
     _ensure_contract_postflight(ws, contract, contract_path)

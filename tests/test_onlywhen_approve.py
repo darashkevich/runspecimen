@@ -66,7 +66,8 @@ from runspecimen.coverage_status import (  # noqa: E402
     evaluate_coverage_status,
 )
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
-from runspecimen.errors import ApprovalError  # noqa: E402
+from runspecimen.errors import ApprovalError, LeaseError, PreflightError  # noqa: E402
+from runspecimen.lease import hold_workspace_lease  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.contract import load_contract  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
@@ -790,6 +791,44 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
             payload["canonical_arguments_sha256"],
             binding.canonical_arguments_sha256,
         )
+
+    def test_run_refuses_seal_schema_version_mismatch_amount_free(self) -> None:
+        """Seal schema_version != 2 must refuse even with a correct canonical digest.
+
+        Rewrite the on-disk seal to schema_version=1 after prepare (keeping every
+        other field, including ``proposal_canonical_sha256`` and the embedded
+        ``proposal_seal_sha256``), then approve so ``source_hash`` covers the
+        rewritten bytes. Authorize must refuse at the dedicated schema_version
+        gate; live stays unchanged. Removing only that gate lets this path
+        succeed (mutation target).
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        seal = json.loads(seal_path.read_text(encoding="utf-8"))
+        self.assertEqual(seal["schema_version"], 2)
+        canonical = seal["proposal_canonical_sha256"]
+        embedded_digest = seal["proposal_seal_sha256"]
+        seal["schema_version"] = 1
+        seal_path.write_text(
+            json.dumps(seal, indent=2, sort_keys=False) + "\n", encoding="utf-8"
+        )
+        rewritten = json.loads(seal_path.read_text(encoding="utf-8"))
+        self.assertEqual(rewritten["schema_version"], 1)
+        self.assertEqual(rewritten["proposal_canonical_sha256"], canonical)
+        self.assertEqual(rewritten["proposal_seal_sha256"], embedded_digest)
+        self.assertEqual(binding.proposal_seal_sha256, embedded_digest)
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("schema_version", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_run_refuses_rewritten_money_amount_free(self) -> None:
         proposal, binding = self._prepare_and_approve()
@@ -2103,6 +2142,128 @@ class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
         self.assertIsNone(ctx.exception.__cause__)
         self.assertIsNone(ctx.exception.__context__)
         self._assert_no_input_digit_runs(ctx.exception, marker, expected)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_lease_wrap_refusal_is_amount_free(self) -> None:
+        """LeaseError text must not leak via promote wrap (digit-run regression)."""
+        marker = "9999.99"
+        expected = "1205.00"
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        import runspecimen.onlywhen_approve as mod
+
+        def _boom(*_a, **_k):
+            raise LeaseError(
+                f"workspace execution lease unavailable "
+                f"(held by pid=4242 holder={marker!r} expected={expected!r})"
+            )
+
+        with patch.object(mod, "hold_workspace_lease", side_effect=_boom):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(
+            str(ctx.exception),
+            "workspace promote lease unavailable; refuse promote (live unchanged)",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self._assert_no_input_digit_runs(ctx.exception, marker, expected)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_preflight_wrap_refusal_is_amount_free(self) -> None:
+        """PreflightError text must not leak via run wrap (digit-run regression)."""
+        marker = "9999.99"
+        expected = "1205.00"
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        import runspecimen.onlywhen_approve as mod
+
+        def _boom(*_a, **_k):
+            raise PreflightError(
+                f"json_equals budget.json:planned_annual_total_eur: "
+                f"expected {expected!r}, got {marker!r}"
+            )
+
+        with patch.object(mod, "preflight", side_effect=_boom):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                run_budget_patch_after_approval(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(
+            str(ctx.exception),
+            "contract preflight or run refused; refuse execution (live unchanged)",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self._assert_no_input_digit_runs(ctx.exception, marker, expected)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_held_lease_public_path_refusal_is_amount_free(self) -> None:
+        """Real held-lease conflict on promote (public path) uses fixed message.
+
+        Finish contract postflight first so resume reaches ``_promote_under_lease``
+        (postflight itself also takes the workspace lease).
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        from runspecimen.postflight import postflight
+
+        postflight(
+            contract_path=self.ws / DEFAULT_CONTRACT_RELPATH,
+            workspace=self.ws,
+        )
+        holder = "qa-held-lease-9999.99"
+        with hold_workspace_lease(self.ws, holder=holder):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(
+            str(ctx.exception),
+            "workspace promote lease unavailable; refuse promote (live unchanged)",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        # Holder string embeds digit runs; fixed wrap must not echo LeaseError.
+        self._assert_no_input_digit_runs(ctx.exception, holder, "9999.99")
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_held_lease_preflight_public_path_refusal_is_amount_free(self) -> None:
+        """Held lease during run hits preflight wrap with a fixed amount-free message."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with hold_workspace_lease(self.ws, holder="qa-preflight-lease-9999"):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                run_budget_patch_after_approval(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(
+            str(ctx.exception),
+            "contract preflight or run refused; refuse execution (live unchanged)",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self._assert_no_input_digit_runs(ctx.exception, "qa-preflight-lease-9999")
         self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
