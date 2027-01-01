@@ -78,7 +78,7 @@ from runspecimen.approve import (
     load_approval,
 )
 from runspecimen.atomic import atomic_write_bytes_via_dir_fd
-from runspecimen.contract import Contract, load_contract
+from runspecimen.contract import Contract, ContractError, load_contract
 from runspecimen.errors import (
     ApprovalError,
     LeaseError,
@@ -800,10 +800,15 @@ def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Pat
     """Refuse prepare-time writes that alias protected before/after fixtures."""
     _assert_prepare_write_relpath_allowed(relpath)
     dest = workspace / relpath
+    path_failure: Optional[OnlyWhenApproveError] = None
     try:
         assert_proposal_target_path_safe(workspace, relpath, must_exist=False)
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+    except OnlyWhenSnapshotError:
+        path_failure = OnlyWhenApproveError(
+            "prepare path safety refused (live unchanged)"
+        )
+    if path_failure is not None:
+        raise path_failure
 
     resolved = dest.resolve()
     for protected in _PROTECTED_READ_ONLY_RELPATHS:
@@ -813,8 +818,8 @@ def _assert_prepare_write_destination_safe(workspace: Path, relpath: str) -> Pat
         try:
             if resolved.samefile(protected_path):
                 raise OnlyWhenApproveError(
-                    f"write destination {relpath!r} aliases protected path "
-                    f"{protected!r} (realpath/inode/hardlink)"
+                    "prepare write destination aliases a protected fixture "
+                    "(live unchanged)"
                 )
         except OSError:
             continue
@@ -835,6 +840,7 @@ def _atomic_write_pinned_bytes(workspace: Path, relpath: str, data: bytes) -> Pa
     _assert_prepare_write_relpath_allowed(relpath)
     parts = PurePosixPath(relpath).parts
     *dir_parts, leaf = parts
+    write_failure: Optional[OnlyWhenApproveError] = None
     try:
         with _snaps._held_dir_walk(
             workspace, dir_parts, create=True, label=relpath
@@ -844,12 +850,16 @@ def _atomic_write_pinned_bytes(workspace: Path, relpath: str, data: bytes) -> Pa
             _assert_prepare_write_destination_safe(workspace, relpath)
             try:
                 atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
-            except PathEscapeError as exc:
-                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
-            except OSError as exc:
-                raise OnlyWhenApproveError(f"pinned write refused: {exc}") from exc
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(f"pinned write path refused: {exc}") from exc
+            except (PathEscapeError, OSError):
+                write_failure = OnlyWhenApproveError(
+                    "pinned prepare write refused (live unchanged)"
+                )
+    except OnlyWhenSnapshotError:
+        write_failure = OnlyWhenApproveError(
+            "pinned prepare write path refused (live unchanged)"
+        )
+    if write_failure is not None:
+        raise write_failure
     # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
     return _assert_prepare_write_destination_safe(workspace, relpath)
 
@@ -876,10 +886,13 @@ def format_tty_approve_command(
     )
     ws = resolve_workspace(workspace)
     contract_abs = (ws / DEFAULT_CONTRACT_RELPATH).resolve()
+    escape_failure: Optional[OnlyWhenApproveError] = None
     try:
         contract_abs.relative_to(ws)
-    except ValueError as exc:
-        raise OnlyWhenApproveError("contract path escapes workspace") from exc
+    except ValueError:
+        escape_failure = OnlyWhenApproveError("contract path escapes workspace")
+    if escape_failure is not None:
+        raise escape_failure
     return (
         "runspecimen approve"
         f" --workspace {shlex.quote(str(ws))}"
@@ -905,12 +918,17 @@ def _capture_live_input_copy(
             f"{input_rel!r} must not be a symlink"
         )
     if input_path.exists():
+        capture_read_failure: Optional[OnlyWhenApproveError] = None
         try:
             existing = read_workspace_relpath_bytes(
                 workspace, input_rel, byte_limit=byte_limit
             )
-        except OnlyWhenSnapshotError as exc:
-            raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+        except (OnlyWhenSnapshotError, OSError):
+            capture_read_failure = OnlyWhenApproveError(
+                "live-budget input capture path refused (live unchanged)"
+            )
+        if capture_read_failure is not None:
+            raise capture_read_failure
         if existing != live_bytes:
             raise OnlyWhenApproveError(
                 "live-budget input capture already exists with different bytes; "
@@ -966,22 +984,26 @@ def _build_contract_document(
 
 def _dirfd_unlink_temp_if_present(parent_fd: int, leaf_name: str) -> None:
     """Remove a leftover promote temp leaf via dirfd (never path-based unlink)."""
+    inspect_failure: Optional[OnlyWhenApproveError] = None
     try:
         info = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return
-    except OSError as exc:
-        raise OnlyWhenApproveError(
-            f"cannot inspect promote temp leaf {leaf_name!r}: {exc}"
-        ) from exc
+    except OSError:
+        inspect_failure = OnlyWhenApproveError(
+            "cannot inspect promote temp leaf; refuse promote (live unchanged)"
+        )
+    if inspect_failure is not None:
+        raise inspect_failure
     if stat.S_ISLNK(info.st_mode):
         raise OnlyWhenApproveError(
-            f"refusing symlink promote temp leaf {leaf_name!r}"
+            "refusing symlink promote temp leaf; refuse promote (live unchanged)"
         )
     if not stat.S_ISREG(info.st_mode):
         raise OnlyWhenApproveError(
-            f"refusing non-regular promote temp leaf {leaf_name!r}"
+            "refusing non-regular promote temp leaf; refuse promote (live unchanged)"
         )
+    cleanup_failure: Optional[OnlyWhenApproveError] = None
     try:
         _snaps._unlink_verified_via_dirfd(
             parent_fd,
@@ -990,8 +1012,12 @@ def _dirfd_unlink_temp_if_present(parent_fd: int, leaf_name: str) -> None:
             info.st_ino,
             label=leaf_name,
         )
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(f"promote temp cleanup refused: {exc}") from exc
+    except OnlyWhenSnapshotError:
+        cleanup_failure = OnlyWhenApproveError(
+            "promote temp cleanup refused (live unchanged)"
+        )
+    if cleanup_failure is not None:
+        raise cleanup_failure
 
 
 def _write_all_fsync(fd: int, data: bytes) -> None:
@@ -1015,29 +1041,35 @@ def _read_leaf_bytes_dirfd(
 ) -> bytes:
     """Read a regular leaf via dirfd ``O_NOFOLLOW`` + fstat (caller holds lease)."""
     path_label = workspace.joinpath(*dir_parts, leaf_name)
+    read_failure: Optional[OnlyWhenApproveError] = None
+    result: Optional[bytes] = None
     try:
         with _snaps._held_dir_walk(
             workspace, dir_parts, create=False, label=label
         ) as (parent_fd, _parent_path):
-            try:
-                fd = _snaps._open_leaf_readonly(
-                    parent_fd, leaf_name, path_label=path_label
-                )
-            except OnlyWhenSnapshotError as exc:
-                raise OnlyWhenApproveError(
-                    f"{label} unreadable: {exc}"
-                ) from exc
+            fd = _snaps._open_leaf_readonly(
+                parent_fd, leaf_name, path_label=path_label
+            )
             try:
                 _snaps._assert_regular_fd_safe(
                     fd, path_label, allow_hardlink=False
                 )
-                return _snaps._read_fd_bounded(
+                result = _snaps._read_fd_bounded(
                     fd, byte_limit=byte_limit, path_label=path_label
                 )
             finally:
                 _snaps._close_quiet(fd)
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(f"{label} path refused: {exc}") from exc
+    except OnlyWhenSnapshotError:
+        read_failure = OnlyWhenApproveError(
+            "applied output unreadable; refuse promote (live unchanged)"
+        )
+    if read_failure is not None:
+        raise read_failure
+    if result is None:
+        raise OnlyWhenApproveError(
+            "applied output unreadable; refuse promote (live unchanged)"
+        )
+    return result
 
 
 def _budget_document_from_utf8_bytes(raw: bytes) -> BudgetDocument:
@@ -1166,16 +1198,19 @@ def _bind_or_verify_applied_digest(
     )
     digest = expected["applied_sha256"]
     digest_label = workspace.joinpath(*_APPLIED_DIR_PARTS, _APPLIED_DIGEST_LEAF)
+    inspect_failure: Optional[OnlyWhenApproveError] = None
     try:
         existing_info = os.stat(
             _APPLIED_DIGEST_LEAF, dir_fd=applied_parent_fd, follow_symlinks=False
         )
     except FileNotFoundError:
         existing_info = None
-    except OSError as exc:
-        raise OnlyWhenApproveError(
-            f"cannot inspect applied digest bind: {exc}"
-        ) from exc
+    except OSError:
+        inspect_failure = OnlyWhenApproveError(
+            "cannot inspect applied digest bind; refuse promote (live unchanged)"
+        )
+    if inspect_failure is not None:
+        raise inspect_failure
 
     if existing_info is not None:
         if stat.S_ISLNK(existing_info.st_mode) or not stat.S_ISREG(
@@ -1196,12 +1231,17 @@ def _bind_or_verify_applied_digest(
             )
         finally:
             _snaps._close_quiet(fd)
+        bind_parse_failure: Optional[OnlyWhenApproveError] = None
         try:
             bound = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise OnlyWhenApproveError(
-                f"applied digest bind is not valid JSON: {exc}"
-            ) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            bind_parse_failure = OnlyWhenApproveError(
+                "applied digest bind is not valid JSON; refuse promote "
+                "(live unchanged)"
+            )
+            bound = None
+        if bind_parse_failure is not None:
+            raise bind_parse_failure
         if not isinstance(bound, dict):
             raise OnlyWhenApproveError(
                 "applied digest bind must be a JSON object; refuse promote"
@@ -1218,14 +1258,18 @@ def _bind_or_verify_applied_digest(
     payload = (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode(
         "utf-8"
     )
+    bind_create_failure: Optional[OnlyWhenApproveError] = None
     try:
         fd = _snaps._create_leaf_exclusive(
             applied_parent_fd, _APPLIED_DIGEST_LEAF, path_label=digest_label
         )
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(
-            f"cannot bind applied digest: {exc}"
-        ) from exc
+    except OnlyWhenSnapshotError:
+        bind_create_failure = OnlyWhenApproveError(
+            "cannot bind applied digest; refuse promote (live unchanged)"
+        )
+        fd = None  # type: ignore[assignment]
+    if bind_create_failure is not None:
+        raise bind_create_failure
     try:
         _write_all_fsync(fd, payload)
     finally:
@@ -1474,16 +1518,19 @@ def _write_derived_promote_receipt(
     directory alone is insufficient: an intermediate symlink would still
     redirect the write.
     """
+    rel_failure: Optional[OnlyWhenApproveError] = None
     try:
         rel = state_dir.relative_to(workspace)
-    except ValueError as exc:
-        raise OnlyWhenApproveError(
+    except ValueError:
+        rel_failure = OnlyWhenApproveError(
             "promote receipt state_dir escapes workspace"
-        ) from exc
+        )
+    if rel_failure is not None:
+        raise rel_failure
     dir_parts = PurePosixPath(rel.as_posix()).parts
     if not dir_parts or any(p in {"", ".", ".."} for p in dir_parts):
         raise OnlyWhenApproveError(
-            f"invalid promote receipt state_dir relative path: {rel.as_posix()!r}"
+            "invalid promote receipt state_dir relative path"
         )
     receipt = {
         "schema_kind": SCHEMA_KIND_PROMOTE_RECEIPT,
@@ -1498,19 +1545,18 @@ def _write_derived_promote_receipt(
         json.dumps(receipt, indent=2, sort_keys=True, separators=(",", ": "))
         + "\n"
     ).encode("utf-8")
+    receipt_failure: Optional[OnlyWhenApproveError] = None
     try:
         with _snaps._held_dir_walk(
             workspace, dir_parts, create=True, label="promote-receipt"
         ) as (dir_fd, _dir_path):
             atomic_write_bytes_via_dir_fd(dir_fd, PROMOTE_RECEIPT_FILENAME, data)
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(
-            f"promote receipt path refused: {exc}"
-        ) from exc
-    except PathEscapeError as exc:
-        raise OnlyWhenApproveError(
-            f"promote receipt write refused: {exc}"
-        ) from exc
+    except (OnlyWhenSnapshotError, PathEscapeError):
+        receipt_failure = OnlyWhenApproveError(
+            "promote receipt write refused (live unchanged)"
+        )
+    if receipt_failure is not None:
+        raise receipt_failure
 
 
 def _append_promote_completed(
@@ -1674,17 +1720,21 @@ def _promote_under_lease(
                     byte_limit=byte_limit,
                 )
 
+            live_promote_failure: Optional[OnlyWhenApproveError] = None
             try:
                 assert_proposal_target_path_safe(
                     workspace, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
                 )
-            except OnlyWhenSnapshotError as exc:
-                raise OnlyWhenApproveError(
-                    f"live budget missing or unsafe at promote: {exc}"
-                ) from exc
-            live_now = read_workspace_relpath_bytes(
-                workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
-            )
+                live_now = read_workspace_relpath_bytes(
+                    workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+                )
+            except (OnlyWhenSnapshotError, OSError):
+                live_promote_failure = OnlyWhenApproveError(
+                    "live budget missing or unsafe at promote; refuse promote "
+                    "(live unchanged)"
+                )
+            if live_promote_failure is not None:
+                raise live_promote_failure
             live_digest = _sha256_hex(live_now)
             promote_parse_failure: Optional[OnlyWhenApproveError] = None
             try:
@@ -1774,18 +1824,24 @@ def _promote_under_lease(
             ) as (root_fd, _root_path):
                 _dirfd_unlink_temp_if_present(root_fd, _PROMOTE_TEMP_LEAF)
                 tmp_label = workspace / _PROMOTE_TEMP_LEAF
+                temp_create_failure: Optional[OnlyWhenApproveError] = None
                 try:
                     tmp_fd = _snaps._create_leaf_exclusive(
                         root_fd, _PROMOTE_TEMP_LEAF, path_label=tmp_label
                     )
-                except OnlyWhenSnapshotError as exc:
-                    raise OnlyWhenApproveError(
-                        f"cannot create promote temp leaf: {exc}"
-                    ) from exc
+                except OnlyWhenSnapshotError:
+                    temp_create_failure = OnlyWhenApproveError(
+                        "cannot create promote temp leaf; refuse promote "
+                        "(live unchanged)"
+                    )
+                    tmp_fd = None  # type: ignore[assignment]
+                if temp_create_failure is not None:
+                    raise temp_create_failure
                 try:
                     _write_all_fsync(tmp_fd, applied_bytes)
                 finally:
                     _snaps._close_quiet(tmp_fd)
+                rename_failure: Optional[OnlyWhenApproveError] = None
                 try:
                     os.rename(
                         _PROMOTE_TEMP_LEAF,
@@ -1793,24 +1849,29 @@ def _promote_under_lease(
                         src_dir_fd=root_fd,
                         dst_dir_fd=root_fd,
                     )
-                except TypeError as exc:
-                    raise OnlyWhenApproveError(
+                except TypeError:
+                    rename_failure = OnlyWhenApproveError(
                         "dir_fd rename unsupported on this platform (fail closed)"
-                    ) from exc
-                except OSError as exc:
+                    )
+                except OSError:
                     try:
                         _dirfd_unlink_temp_if_present(root_fd, _PROMOTE_TEMP_LEAF)
                     except OnlyWhenApproveError:
                         pass
-                    raise OnlyWhenApproveError(
-                        f"promote rename failed: {exc}"
-                    ) from exc
+                    rename_failure = OnlyWhenApproveError(
+                        "promote rename failed; refuse promote (live unchanged)"
+                    )
+                if rename_failure is not None:
+                    raise rename_failure
+                fsync_failure: Optional[OnlyWhenApproveError] = None
                 try:
                     os.fsync(root_fd)
-                except OSError as exc:
-                    raise OnlyWhenApproveError(
-                        f"promote parent-directory fsync failed: {exc}"
-                    ) from exc
+                except OSError:
+                    fsync_failure = OnlyWhenApproveError(
+                        "promote parent-directory fsync failed; refuse promote"
+                    )
+                if fsync_failure is not None:
+                    raise fsync_failure
 
             live_after = read_workspace_relpath_bytes(
                 workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
@@ -1911,6 +1972,7 @@ def prepare_budget_approve_binding(
     if money_mismatch is not None:
         raise money_mismatch
 
+    policy_failure: Optional[OnlyWhenApproveError] = None
     try:
         decision = evaluate_operation(
             "budget_limit_patch",
@@ -1919,8 +1981,14 @@ def prepare_budget_approve_binding(
                 kind=RESOURCE_KIND_BUDGET_FILE,
             ),
         )
-    except OnlyWhenPolicyError as exc:
-        raise OnlyWhenApproveError(f"policy evaluation failed: {exc}") from exc
+    except OnlyWhenPolicyError:
+        # Path-/detail-free: policy errors can embed resource ids / reasons.
+        policy_failure = OnlyWhenApproveError(
+            "policy evaluation failed; refuse prepare (live unchanged)"
+        )
+        decision = None  # type: ignore[assignment]
+    if policy_failure is not None:
+        raise policy_failure
     if not decision_is_propose_only(decision):
         raise OnlyWhenApproveError(
             "budget_limit_patch must remain propose_only until TTY APPROVE"
@@ -1943,16 +2011,29 @@ def prepare_budget_approve_binding(
             "moving/unlinking another file"
         )
 
+    live_path_failure: Optional[OnlyWhenApproveError] = None
     try:
         assert_proposal_target_path_safe(
             ws, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
         )
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(f"path safety refused: {exc}") from exc
+    except OnlyWhenSnapshotError:
+        live_path_failure = OnlyWhenApproveError(
+            "live budget path safety refused; refuse prepare (live unchanged)"
+        )
+    if live_path_failure is not None:
+        raise live_path_failure
 
-    live_bytes = read_workspace_relpath_bytes(
-        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
-    )
+    live_read_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        live_bytes = read_workspace_relpath_bytes(
+            ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+        )
+    except (OnlyWhenSnapshotError, OSError):
+        live_read_failure = OnlyWhenApproveError(
+            "live budget unreadable; refuse prepare (live unchanged)"
+        )
+    if live_read_failure is not None:
+        raise live_read_failure
     live_digest = _sha256_hex(live_bytes)
 
     # Finish digest + financial validation BEFORE any capture / binding writes.
@@ -2025,7 +2106,16 @@ def prepare_budget_approve_binding(
     contract_path = _atomic_write_pinned_json(
         ws, DEFAULT_CONTRACT_RELPATH, contract_doc
     )
-    contract = load_contract(contract_path)
+    # Path-free: load_contract wraps PermissionError into ContractError with paths.
+    prepare_contract_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        contract = load_contract(contract_path)
+    except (OSError, ContractError):
+        prepare_contract_failure = OnlyWhenApproveError(
+            "pinned contract unreadable or invalid; refuse prepare (live unchanged)"
+        )
+    if prepare_contract_failure is not None:
+        raise prepare_contract_failure
 
     # Final integrity: live still present and byte-identical.
     final_live = read_workspace_relpath_bytes(
@@ -2139,9 +2229,18 @@ def _require_valid_approval(
     ok_chain, chain_reason = approval_matches_latest_event(approval, state_dir)
     if not ok_chain:
         raise OnlyWhenApproveError(chain_reason)
-    source_hash, _ = hash_source(
-        workspace, list(contract.source.roots), list(contract.source.excludes)
-    )
+    # Path-free: hash_source may raise PermissionError (chmod) with abs paths.
+    source_hash_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        source_hash, _ = hash_source(
+            workspace, list(contract.source.roots), list(contract.source.excludes)
+        )
+    except OSError:
+        source_hash_failure = OnlyWhenApproveError(
+            "approval source hash unavailable; refuse execution (live unchanged)"
+        )
+    if source_hash_failure is not None:
+        raise source_hash_failure
     ok, reason = approval_is_valid(
         approval,
         contract,
@@ -2218,6 +2317,20 @@ def proposal_seal_sha256(proposal: Proposal) -> str:
     return sha256_bytes(canonical_json_bytes(proposal_seal_document(proposal)))
 
 
+def _exact_int_eq(got: Any, expected: int) -> bool:
+    """True only when ``got`` is a real ``int`` (not bool/float) equal to expected."""
+    return type(got) is int and got == expected
+
+
+def _exact_str_eq(got: Any, expected: str, *, casefold: bool = False) -> bool:
+    """True only when ``got`` is a real ``str`` equal to expected."""
+    if type(got) is not str:
+        return False
+    if casefold:
+        return got.lower() == expected.lower()
+    return got == expected
+
+
 def _read_approval_bound_proposal_seal(
     workspace: Path,
 ) -> tuple[bytes, dict[str, Any], str]:
@@ -2226,16 +2339,20 @@ def _read_approval_bound_proposal_seal(
     Assert and audit digests must both derive from this single read so a
     swap-restore between parse and record cannot diverge.
     """
+    # Amount/path-free: snapshot refusals embed abs paths / hardlink detail.
+    seal_read_failure: Optional[OnlyWhenApproveError] = None
     try:
         raw = read_workspace_relpath_bytes(
             workspace,
             DEFAULT_PROPOSAL_SEAL_RELPATH,
             byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
         )
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(
-            f"approval-bound proposal seal unreadable: {exc}"
-        ) from exc
+    except (OnlyWhenSnapshotError, OSError):
+        seal_read_failure = OnlyWhenApproveError(
+            "approval-bound proposal seal unreadable"
+        )
+    if seal_read_failure is not None:
+        raise seal_read_failure
     bytes_digest = _sha256_hex(raw)
     load_failure: Optional[OnlyWhenApproveError] = None
     try:
@@ -2251,16 +2368,12 @@ def _read_approval_bound_proposal_seal(
         raise OnlyWhenApproveError(
             "approval-bound proposal seal must be a JSON object"
         )
-    if doc.get("schema_kind") != SCHEMA_KIND_PROPOSAL_SEAL:
+    if not _exact_str_eq(doc.get("schema_kind"), SCHEMA_KIND_PROPOSAL_SEAL):
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_kind mismatch"
         )
     # Exact int (not bool / float / str): ``2.0 == 2`` and ``isinstance(True, int)``.
-    seal_schema_version = doc.get("schema_version")
-    if not (
-        type(seal_schema_version) is int
-        and seal_schema_version == CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION
-    ):
+    if not _exact_int_eq(doc.get("schema_version"), CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION):
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_version mismatch"
         )
@@ -2280,69 +2393,88 @@ def _assert_proposal_matches_approval_bound_seal(
     authoritative — not the caller-supplied ``BudgetApproveBinding`` fields
     alone. Returns the embedded canonical ``proposal_seal_sha256`` field from
     ``seal_doc`` after checks. Failures never echo money literals and never
-    set ``__cause__`` / ``__context__``.
+    set ``__cause__`` / ``__context__``. Disk JSON values must match expected
+    types exactly (``type is int`` / ``type is str``) before equality — bare
+    ``!=`` would admit ``1.0`` / ``True`` for int fields.
     """
-    if binding.proposal_id != parsed.proposal_id:
+    if not _exact_str_eq(binding.proposal_id, parsed.proposal_id):
         raise OnlyWhenApproveError("binding proposal_id mismatch")
-    if binding.proposal_revision != parsed.revision:
+    if not _exact_int_eq(binding.proposal_revision, parsed.revision):
         raise OnlyWhenApproveError(
             "binding proposal_revision mismatch; revision bump requires fresh review"
         )
 
     expected = proposal_seal_document(parsed)
     seal_digest = proposal_seal_sha256(parsed)
-    disk_digest = str(seal_doc.get("proposal_seal_sha256", "")).lower()
+    disk_digest_raw = seal_doc.get("proposal_seal_sha256")
+    if type(disk_digest_raw) is not str:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal proposal_seal_sha256 type mismatch"
+        )
+    disk_digest = disk_digest_raw.lower()
     if not disk_digest:
         raise OnlyWhenApproveError(
             "approval-bound proposal seal missing proposal_seal_sha256"
         )
 
     # Field-level checks against the approval-bound disk seal (not binding).
-    if expected["proposal_id"] != seal_doc.get("proposal_id"):
+    if not _exact_str_eq(seal_doc.get("proposal_id"), expected["proposal_id"]):
         raise OnlyWhenApproveError(
             "proposal_id does not match sealed approved proposal"
         )
-    if expected["proposal_revision"] != seal_doc.get("proposal_revision"):
+    if not _exact_int_eq(
+        seal_doc.get("proposal_revision"), expected["proposal_revision"]
+    ):
         raise OnlyWhenApproveError(
             "proposal_revision does not match sealed approved proposal"
         )
-    if expected["contract_version"] != seal_doc.get("contract_version"):
+    if not _exact_int_eq(
+        seal_doc.get("contract_version"), expected["contract_version"]
+    ):
         raise OnlyWhenApproveError(
             "proposal contract_version does not match sealed approved proposal"
         )
-    if expected["operation"] != seal_doc.get("operation"):
+    if not _exact_str_eq(seal_doc.get("operation"), expected["operation"]):
         raise OnlyWhenApproveError(
             "proposal operation does not match sealed approved proposal"
         )
-    if expected["target_path"] != seal_doc.get("target_path"):
+    if not _exact_str_eq(seal_doc.get("target_path"), expected["target_path"]):
         raise OnlyWhenApproveError(
             "proposal target.path does not match sealed approved proposal"
         )
-    if expected["target_sha256"] != str(seal_doc.get("target_sha256", "")).lower():
+    if not _exact_str_eq(
+        seal_doc.get("target_sha256"),
+        expected["target_sha256"],
+        casefold=True,
+    ):
         raise OnlyWhenApproveError(
             "proposal target.sha256 does not match sealed approved proposal"
         )
-    if expected["canonical_arguments_sha256"] != str(
-        seal_doc.get("canonical_arguments_sha256", "")
-    ).lower():
+    if not _exact_str_eq(
+        seal_doc.get("canonical_arguments_sha256"),
+        expected["canonical_arguments_sha256"],
+        casefold=True,
+    ):
         raise OnlyWhenApproveError(
             "proposal money fields do not match sealed approved proposal"
         )
-    if expected["proposal_canonical_sha256"] != str(
-        seal_doc.get("proposal_canonical_sha256", "")
-    ).lower():
+    if not _exact_str_eq(
+        seal_doc.get("proposal_canonical_sha256"),
+        expected["proposal_canonical_sha256"],
+        casefold=True,
+    ):
         raise OnlyWhenApproveError(
             "proposal canonical digest does not match sealed approved proposal"
         )
 
     # Full seal-document digest must match disk (covers combined rewrites).
-    if seal_digest != disk_digest:
+    if not _exact_str_eq(seal_digest, disk_digest, casefold=True):
         raise OnlyWhenApproveError(
             "proposal does not match approval-bound proposal seal; refuse execution"
         )
 
     # Binding seal claim must also equal the approval-bound digest (forge refuse).
-    if binding.proposal_seal_sha256.lower() != disk_digest:
+    if not _exact_str_eq(binding.proposal_seal_sha256, disk_digest, casefold=True):
         raise OnlyWhenApproveError(
             "binding proposal seal does not match approval-bound seal; "
             "refuse forged binding"
@@ -2387,7 +2519,16 @@ def _authorize_binding_context(
     contract_path = ws / DEFAULT_CONTRACT_RELPATH
     if not contract_path.is_file():
         raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
-    contract = load_contract(contract_path)
+    # Path-free: load_contract wraps PermissionError into ContractError with paths.
+    contract_load_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        contract = load_contract(contract_path)
+    except (OSError, ContractError):
+        contract_load_failure = OnlyWhenApproveError(
+            "pinned contract unreadable or invalid; refuse execution (live unchanged)"
+        )
+    if contract_load_failure is not None:
+        raise contract_load_failure
     if contract.contract_hash != binding.contract_hash:
         raise OnlyWhenApproveError(
             "contract hash changed since binding; refuse stale authorization"
@@ -2529,9 +2670,17 @@ def run_budget_patch_after_approval(
     )
 
     # Live must still be the authorized before-state before run/promote.
-    live_before_run = read_workspace_relpath_bytes(
-        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
-    )
+    live_read_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        live_before_run = read_workspace_relpath_bytes(
+            ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+        )
+    except (OnlyWhenSnapshotError, OSError):
+        live_read_failure = OnlyWhenApproveError(
+            "live budget unreadable; refuse execution (live unchanged)"
+        )
+    if live_read_failure is not None:
+        raise live_read_failure
     if _sha256_hex(live_before_run) != binding.live_input_sha256.lower():
         raise OnlyWhenApproveError(
             "live budget no longer matches authorized input digest; refuse run"
