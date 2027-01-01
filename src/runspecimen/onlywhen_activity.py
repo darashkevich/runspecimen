@@ -236,6 +236,7 @@ __all__ = [
     "ActivityTransition",
     "ActivityView",
     "CURRENT_ACTIVITY_SCHEMA_VERSION",
+    "ILLEGAL_ACTIVITY_TRANSITION_REFUSED",
     "OnlyWhenActivityError",
     "SCHEMA_KIND_ACTIVITY_TRANSITION",
     "SUPPORTED_ACTIVITY_SCHEMA_VERSIONS",
@@ -354,6 +355,10 @@ def _activity_view_from_live_outcome_check(
     )
 
 
+# Fixed path-/amount-free illegal transition (never echo from/to state names).
+ILLEGAL_ACTIVITY_TRANSITION_REFUSED = "illegal Activity transition"
+
+
 def assert_activity_transition_allowed(from_state: str, to_state: str) -> None:
     """Refuse illegal Activity state jumps (fail closed)."""
     if from_state not in ACTIVITY_STATES:
@@ -362,7 +367,8 @@ def assert_activity_transition_allowed(from_state: str, to_state: str) -> None:
         raise OnlyWhenActivityError("unknown Activity to_state")
     allowed = _ALLOWED_TRANSITIONS.get(from_state, frozenset())
     if to_state not in allowed:
-        raise OnlyWhenActivityError("illegal Activity transition")
+        # Fixed message: never interpolate from_state/to_state into the refusal.
+        raise OnlyWhenActivityError(ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
 
 
 def transition_record(
@@ -788,6 +794,23 @@ def _promotion_evidence_present(
     return False
 
 
+def _binding_live_input_digest(binding: BudgetApproveBinding) -> Optional[str]:
+    """Exact-str live_input_sha256 lowercased, or None when type-forged."""
+    raw = binding.live_input_sha256
+    if type(raw) is not str:
+        return None
+    return raw.lower()
+
+
+def _require_activity_unix_clock(value: Any, label: str = "now_unix") -> int:
+    """Exact-int unix clock (bool refused), matching public lookup."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OnlyWhenActivityError(f"{label} must be a JSON integer")
+    if value < 0:
+        raise OnlyWhenActivityError(f"{label} must be >= 0")
+    return value
+
+
 def _live_input_matches_binding(
     workspace: Path,
     binding: BudgetApproveBinding,
@@ -795,6 +818,9 @@ def _live_input_matches_binding(
     byte_limit: int,
 ) -> bool:
     """True when live budget bytes still match the binding's authorized digest."""
+    expected = _binding_live_input_digest(binding)
+    if expected is None:
+        return False
     try:
         live_bytes = _approve._read_leaf_bytes_dirfd(
             workspace,
@@ -805,7 +831,7 @@ def _live_input_matches_binding(
         )
     except OnlyWhenApproveError:
         return False
-    return hashlib.sha256(live_bytes).hexdigest() == binding.live_input_sha256.lower()
+    return hashlib.sha256(live_bytes).hexdigest() == expected
 
 
 def _engine_trailing_promote_ok(
@@ -897,6 +923,7 @@ def derive_budget_activity_state(
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    now_unix = _require_activity_unix_clock(now_unix)
     parsed = _parse_proposal_arg(proposal)
     _binding_matches_parsed_proposal(binding, parsed)
 
@@ -1021,7 +1048,15 @@ def derive_budget_activity_state(
     if started is not None and completed is not None:
         completed_body = completed.body if isinstance(completed.body, dict) else {}
         started_body = started.body if isinstance(started.body, dict) else {}
-        expected_before = binding.live_input_sha256.lower()
+        # Exact-type: non-str live_input_sha256 must not AttributeError on .lower().
+        expected_before = _binding_live_input_digest(binding)
+        if expected_before is None:
+            return activity_executed(
+                binding,
+                promote_completed_event_hash=str(completed.event_hash),
+                card_opened=True,
+                needs_reconciliation=True,
+            )
         before_ok = _approve._exact_str_eq(
             started_body.get("before_digest"),
             expected_before,
@@ -1329,6 +1364,7 @@ def verify_and_seal_budget_activity(
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenActivityError("binding must be a BudgetApproveBinding")
+    now_unix = _require_activity_unix_clock(now_unix)
     parsed = _parse_proposal_arg(proposal)
     _binding_matches_parsed_proposal(binding, parsed)
 
@@ -1492,7 +1528,15 @@ def verify_and_seal_budget_activity(
     # Promote trail must carry lease-verified seal bytes digest (mid-verify
     # seal swap refuse) and the authorized before digest (Astra P2).
     # Exact-type digests — never str()-coerce JSON numbers/bools.
-    expected_before = binding.live_input_sha256.lower()
+    # Exact-type live_input: non-str must reconcile after completed promote,
+    # never AttributeError on .lower().
+    expected_before = _binding_live_input_digest(binding)
+    if expected_before is None:
+        return activity_executed(
+            binding,
+            promote_completed_event_hash=str(completed.event_hash),
+            needs_reconciliation=True,
+        )
     for label, body, mismatch_msg in (
         (
             "promote_started",

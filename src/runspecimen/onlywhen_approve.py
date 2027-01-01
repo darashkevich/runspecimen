@@ -174,6 +174,14 @@ PROMOTE_COMPLETED_EVENT = "promote_completed"
 PROMOTE_TRAIL_ORDERING_REFUSED = (
     "promote trail ordering invalid; refuse promote lookup"
 )
+# Fixed path-free binding identity refusal at public lookup entry.
+LOOKUP_BINDING_IDENTITY_REFUSED = (
+    "binding identity type mismatch; refuse promote lookup"
+)
+# Fixed path-free PathEscapeError/OSError wrap on public lookup IO.
+LOOKUP_PATH_IO_REFUSED = (
+    "promote lookup path unreadable; refuse promote lookup"
+)
 # Legacy single-shot event from earlier M1-07 revisions (still refuse if present).
 PROMOTE_LEGACY_EVENT = "onlywhen_budget_promoted"
 SCHEMA_KIND_PROMOTE_RECEIPT = "onlywhen.budget_promote_receipt"
@@ -745,11 +753,14 @@ __all__ = [
     "DEFAULT_RUN_ID",
     "EXECUTOR_IDENTITY",
     "HUMAN_APPROVE_STEPS",
+    "LOOKUP_BINDING_IDENTITY_REFUSED",
+    "LOOKUP_PATH_IO_REFUSED",
     "OnlyWhenApproveError",
     "PLANTED_OR_EDITED_APPROVAL",
     "PROMOTE_COMPLETED_EVENT",
     "PROMOTE_RECEIPT_FILENAME",
     "PROMOTE_STARTED_EVENT",
+    "PROMOTE_TRAIL_ORDERING_REFUSED",
     "SCHEMA_KIND_APPROVE_BINDING",
     "SCHEMA_KIND_PROMOTE_RECEIPT",
     "SCHEMA_KIND_PROPOSAL_SEAL",
@@ -1499,6 +1510,25 @@ def _promote_events_from_seal_and_log(
     )
 
 
+def _require_exact_binding_identity_for_lookup(binding: BudgetApproveBinding) -> None:
+    """Refuse forged binding identity types at public lookup entry.
+
+    ``_promote_body_matches_auth`` returning False for a float/bool revision
+    would soft-admit an empty trail ``(None, None)`` while the real promote
+    events remain on disk. Exact-type gate fails closed with a fixed message.
+    """
+    # Identity fields compared into promote bodies / seal. live_input_sha256 is
+    # Activity-side (before_digest); non-str there reconciles after promote
+    # rather than refusing lookup.
+    if (
+        type(binding.proposal_id) is not str
+        or type(binding.proposal_revision) is not int
+        or type(binding.proposal_seal_sha256) is not str
+        or type(binding.contract_hash) is not str
+    ):
+        raise OnlyWhenApproveError(LOOKUP_BINDING_IDENTITY_REFUSED)
+
+
 def lookup_promote_events_for_binding(
     workspace: Union[Path, str],
     binding: BudgetApproveBinding,
@@ -1518,6 +1548,7 @@ def lookup_promote_events_for_binding(
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
+    _require_exact_binding_identity_for_lookup(binding)
     clock = _require_unix_clock(now_unix)
     ws = resolve_workspace(workspace)
     contract_path = ws / DEFAULT_CONTRACT_RELPATH
@@ -1542,14 +1573,27 @@ def lookup_promote_events_for_binding(
         raise OnlyWhenApproveError(
             "contract hash changed since binding; refuse stale promote lookup"
         )
-    # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
-    _require_valid_approval(
-        ws,
-        contract,
-        now_unix=clock,
-        expected_confirm_channel=binding.approval_method,
-    )
-    return _promote_events_from_seal_and_log(ws, binding, contract)
+    # Path-free: PathEscapeError is not an OSError; wrap both so public lookup
+    # never leaks abs paths / __cause__. Trail-ordering OnlyWhenApproveError
+    # (PROMOTE_TRAIL_ORDERING_REFUSED) must still propagate by identity so
+    # Activity reconcile mapping keeps working.
+    lookup_io_failure: Optional[OnlyWhenApproveError] = None
+    started: Optional[Any] = None
+    completed: Optional[Any] = None
+    try:
+        # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
+        _require_valid_approval(
+            ws,
+            contract,
+            now_unix=clock,
+            expected_confirm_channel=binding.approval_method,
+        )
+        started, completed = _promote_events_from_seal_and_log(ws, binding, contract)
+    except (PathEscapeError, OSError):
+        lookup_io_failure = OnlyWhenApproveError(LOOKUP_PATH_IO_REFUSED)
+    if lookup_io_failure is not None:
+        raise lookup_io_failure
+    return started, completed
 
 
 def _write_derived_promote_receipt(

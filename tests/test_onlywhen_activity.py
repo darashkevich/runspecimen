@@ -62,7 +62,9 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_STATE_PROPOSED,
     ACTIVITY_STATE_VERIFIED,
     ACTIVITY_VERIFY_STATES,
+    ILLEGAL_ACTIVITY_TRANSITION_REFUSED,
     OnlyWhenActivityError,
+    _is_promote_trail_ordering_refusal,
     _recheck_live_after_under_lease,
     activity_authorized,
     activity_awaiting_auth,
@@ -86,6 +88,7 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
+    PROMOTE_TRAIL_ORDERING_REFUSED,
     OnlyWhenApproveError,
     prepare_budget_approve_binding,
     proposal_seal_document,
@@ -189,18 +192,30 @@ class OnlyWhenActivityStateMachineTests(unittest.TestCase):
         self.assertEqual(ACTIVITY_VERIFY_STATES, frozenset({ACTIVITY_STATE_VERIFIED}))
 
     def test_illegal_transitions_refuse(self) -> None:
-        with self.assertRaises(OnlyWhenActivityError):
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
             assert_activity_transition_allowed(
                 ACTIVITY_STATE_PROPOSED, ACTIVITY_STATE_VERIFIED
             )
-        with self.assertRaises(OnlyWhenActivityError):
+        self.assertEqual(str(ctx.exception), ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        self.assertIs(ctx.exception.args[0], ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        # Mutation pin: never echo from/to state names into the refusal.
+        self.assertNotIn(ACTIVITY_STATE_PROPOSED, str(ctx.exception))
+        self.assertNotIn(ACTIVITY_STATE_VERIFIED, str(ctx.exception))
+        self.assertNotIn("->", str(ctx.exception))
+        self.assertNotIn("/", str(ctx.exception))
+        with self.assertRaises(OnlyWhenActivityError) as ctx2:
             assert_activity_transition_allowed(
                 ACTIVITY_STATE_AUTHORIZED, ACTIVITY_STATE_VERIFIED
             )
-        with self.assertRaises(OnlyWhenActivityError):
+        self.assertEqual(str(ctx2.exception), ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        self.assertNotIn(ACTIVITY_STATE_AUTHORIZED, str(ctx2.exception))
+        with self.assertRaises(OnlyWhenActivityError) as ctx3:
             assert_activity_transition_allowed(
                 ACTIVITY_STATE_CARD_OPENED, ACTIVITY_STATE_EXECUTED
             )
+        self.assertEqual(str(ctx3.exception), ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        self.assertNotIn(ACTIVITY_STATE_CARD_OPENED, str(ctx3.exception))
+        self.assertNotIn(ACTIVITY_STATE_EXECUTED, str(ctx3.exception))
         assert_activity_transition_allowed(
             ACTIVITY_STATE_AWAITING_AUTH, ACTIVITY_STATE_AUTHORIZED
         )
@@ -823,6 +838,57 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         # Silence unused load_ctx if assertRaises already consumed it.
         self.assertIsInstance(load_ctx.exception, PathEscapeError)
 
+    def test_public_path_state_json_symlink_reconciles_seal_and_derive(
+        self,
+    ) -> None:
+        """P3-1: state.json symlink must not escape public seal/derive.
+
+        ``load_state`` / ``verify_run_receipt`` raise ``PathEscapeError`` (not
+        an ``OSError``). After a complete promote trail, verify/derive must
+        reconcile — never raise, never mint verified.
+
+        Mutation pin: removing ``PathEscapeError`` from the ``verify_run_receipt``
+        except in ``verify_and_seal_budget_activity`` makes seal raise.
+        """
+        from runspecimen.state import load_state
+
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        state_path = state_dir / "state.json"
+        self.assertTrue(state_path.is_file())
+        target = state_dir / "state.json.target"
+        state_path.replace(target)
+        state_path.symlink_to(target.name)
+        self.assertTrue(state_path.is_symlink())
+
+        with self.assertRaises(PathEscapeError):
+            load_state(state_dir)
+
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
+
     def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
         contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
@@ -1115,6 +1181,92 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
             reason, "promote after_digest type mismatch; refuse Outcome Check"
         )
         self.assertNotIn("/", reason or "")
+
+    def test_promote_trail_ordering_refusal_matches_by_identity(self) -> None:
+        """Residual (a): identity match — str-sniff fallback must fail this pin.
+
+        Mutation pin: replacing ``args[0] == PROMOTE_TRAIL_ORDERING_REFUSED``
+        with ``PROMOTE_TRAIL_ORDERING_REFUSED in str(exc)`` admits a prefixed
+        message that is not the fixed constant.
+        """
+        exact = OnlyWhenApproveError(PROMOTE_TRAIL_ORDERING_REFUSED)
+        self.assertTrue(_is_promote_trail_ordering_refusal(exact))
+        self.assertIs(exact.args[0], PROMOTE_TRAIL_ORDERING_REFUSED)
+        prefixed = OnlyWhenApproveError(
+            "note: " + PROMOTE_TRAIL_ORDERING_REFUSED
+        )
+        self.assertIn(PROMOTE_TRAIL_ORDERING_REFUSED, str(prefixed))
+        self.assertFalse(_is_promote_trail_ordering_refusal(prefixed))
+        other = OnlyWhenApproveError("unrelated promote lookup refusal")
+        self.assertFalse(_is_promote_trail_ordering_refusal(other))
+
+    def test_seal_and_derive_refuse_now_unix_bool_amount_free(self) -> None:
+        """Residual (d): public derive/verify refuse now_unix=True (exact-int)."""
+        proposal, binding = self._prepare_approve_and_promote()
+        with self.assertRaises(OnlyWhenActivityError) as seal_ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=True  # type: ignore[arg-type]
+            )
+        self.assertEqual(str(seal_ctx.exception), "now_unix must be a JSON integer")
+        self.assertIsNone(seal_ctx.exception.__cause__)
+        self.assertIsNone(seal_ctx.exception.__context__)
+        self.assertNotIn("/", str(seal_ctx.exception))
+        self._assert_amount_free_exception(seal_ctx.exception)
+
+        with self.assertRaises(OnlyWhenActivityError) as derive_ctx:
+            derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=True  # type: ignore[arg-type]
+            )
+        self.assertEqual(str(derive_ctx.exception), "now_unix must be a JSON integer")
+        self.assertIsNone(derive_ctx.exception.__cause__)
+        self.assertIsNone(derive_ctx.exception.__context__)
+        self.assertNotIn("/", str(derive_ctx.exception))
+        self._assert_amount_free_exception(derive_ctx.exception)
+
+        with self.assertRaises(OnlyWhenActivityError) as float_ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=1.0  # type: ignore[arg-type]
+            )
+        self.assertEqual(str(float_ctx.exception), "now_unix must be a JSON integer")
+
+    def test_seal_and_derive_live_input_sha256_wrong_type_reconciles(
+        self,
+    ) -> None:
+        """P3-3: non-str live_input_sha256 must not AttributeError after promote.
+
+        After a complete promote trail, seal/derive return executed /
+        outcome_unknown + reconcile — never raise, never mint verified.
+        Mutation pin: bare ``binding.live_input_sha256.lower()`` raises.
+        """
+        from dataclasses import replace
+
+        proposal, binding = self._prepare_approve_and_promote()
+        forged = replace(binding, live_input_sha256=1)
+        self.assertIs(type(forged.live_input_sha256), int)
+
+        view = verify_and_seal_budget_activity(
+            self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+        )
+        derived = derive_budget_activity_state(
+            self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+        )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
 
     def test_outcome_check_binds_seal_schema_v2_canonical(self) -> None:
         """#140 Outcome Check must require #134 seal schema v2 + full canonical.

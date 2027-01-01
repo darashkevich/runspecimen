@@ -66,7 +66,12 @@ from runspecimen.coverage_status import (  # noqa: E402
     evaluate_coverage_status,
 )
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
-from runspecimen.errors import ApprovalError, LeaseError, PreflightError  # noqa: E402
+from runspecimen.errors import (  # noqa: E402
+    ApprovalError,
+    LeaseError,
+    PathEscapeError,
+    PreflightError,
+)
 from runspecimen.lease import hold_workspace_lease  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.contract import ContractError, load_contract  # noqa: E402
@@ -87,11 +92,14 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_RUN_ID,
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
+    LOOKUP_BINDING_IDENTITY_REFUSED,
+    LOOKUP_PATH_IO_REFUSED,
     OnlyWhenApproveError,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_LEGACY_EVENT,
     PROMOTE_RECEIPT_FILENAME,
     PROMOTE_STARTED_EVENT,
+    PROMOTE_TRAIL_ORDERING_REFUSED,
     _REVIEWED_EXECUTOR_SOURCE,
     _assert_approval_matches_prepare_channel,
     _atomic_write_pinned_bytes,
@@ -878,11 +886,155 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
             lookup_promote_events_for_binding(
                 self.ws, forged, now_unix=NOW_UNIX + 10
             )
-        self.assertIn("proposal seal", str(ctx.exception).lower())
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
         self.assertIsNone(ctx.exception.__cause__)
         self.assertIsNone(ctx.exception.__context__)
         self.assertNotIn("/", str(ctx.exception))
         self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_forged_binding_revision_float_not_empty_trail(
+        self,
+    ) -> None:
+        """P3-2: proposal_revision=1.0 must raise, not return (None, None).
+
+        Mutation pin: removing the entry identity gate lets soft ``1.0 == 1``
+        match promote bodies and return the real trail while the suite stays
+        green on older empty-trail soft-miss behavior.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        real_started, real_completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(real_started)
+        self.assertIsNotNone(real_completed)
+        forged = replace(binding, proposal_revision=1.0)
+        self.assertTrue(forged.proposal_revision == binding.proposal_revision)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIs(ctx.exception.args[0], LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_forged_binding_revision_bool_not_empty_trail(
+        self,
+    ) -> None:
+        """P3-2: proposal_revision=True must raise at lookup entry."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        forged = replace(binding, proposal_revision=True)
+        self.assertTrue(forged.proposal_revision == 1)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_forged_binding_proposal_id_non_str(
+        self,
+    ) -> None:
+        """P3-2: non-str proposal_id must raise at lookup entry."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        forged = replace(binding, proposal_id=1)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 10
+            )
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_path_escape_and_oserror_wrap_is_path_free(self) -> None:
+        """Residual (c): public lookup wraps PathEscapeError/OSError path-free.
+
+        Trail-ordering ``PROMOTE_TRAIL_ORDERING_REFUSED`` still propagates by
+        identity for Activity reconcile mapping.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with patch(
+            "runspecimen.onlywhen_approve._require_valid_approval",
+            side_effect=PathEscapeError("escaped /abs/path/approval.json"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                lookup_promote_events_for_binding(
+                    self.ws, binding, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(str(ctx.exception), LOOKUP_PATH_IO_REFUSED)
+        self.assertIs(ctx.exception.args[0], LOOKUP_PATH_IO_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self.assertNotIn("approval.json", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+        with patch(
+            "runspecimen.onlywhen_approve._require_valid_approval",
+            side_effect=OSError(13, "Permission denied: /abs/events.jsonl"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as os_ctx:
+                lookup_promote_events_for_binding(
+                    self.ws, binding, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(str(os_ctx.exception), LOOKUP_PATH_IO_REFUSED)
+        self.assertIsNone(os_ctx.exception.__cause__)
+        self.assertIsNone(os_ctx.exception.__context__)
+        self.assertNotIn("/", str(os_ctx.exception))
+        self._assert_amount_free_exception(os_ctx.exception)
+
+        # Identity: trail-ordering refusal must not be rewritten by the IO wrap.
+        with patch(
+            "runspecimen.onlywhen_approve._require_valid_approval",
+            return_value=None,
+        ):
+            with patch(
+                "runspecimen.onlywhen_approve._promote_events_from_seal_and_log",
+                side_effect=OnlyWhenApproveError(PROMOTE_TRAIL_ORDERING_REFUSED),
+            ):
+                with self.assertRaises(OnlyWhenApproveError) as trail_ctx:
+                    lookup_promote_events_for_binding(
+                        self.ws, binding, now_unix=NOW_UNIX + 10
+                    )
+        self.assertIs(
+            trail_ctx.exception.args[0], PROMOTE_TRAIL_ORDERING_REFUSED
+        )
+        self.assertEqual(str(trail_ctx.exception), PROMOTE_TRAIL_ORDERING_REFUSED)
 
     def test_outcome_check_refuses_remote_human_confirm_never_verified(
         self,
