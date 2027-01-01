@@ -942,6 +942,295 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
             )
         self._assert_schema_version_refusal(ctx)
 
+    def _assert_fixed_seal_refusal(self, ctx, message: str) -> None:
+        self.assertEqual(str(ctx.exception), message)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertNotIn("/", str(ctx.exception))
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def _run_seal_rewrite_refusal(self, message: str, **fields) -> None:
+        proposal, binding, _rewritten = self._rewrite_seal_after_prepare(**fields)
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_fixed_seal_refusal(ctx, message)
+
+    def _resume_seal_rewrite_refusal(self, message: str, **fields) -> None:
+        proposal, binding, _rewritten = self._rewrite_seal_after_prepare(**fields)
+        self._approve_engine_run_only(binding, proposal)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_fixed_seal_refusal(ctx, message)
+
+    # --- Exact-type int field negatives (float / bool / str) ---
+
+    def test_run_refuses_seal_proposal_revision_float_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal_revision does not match sealed approved proposal",
+            proposal_revision=1.0,
+        )
+
+    def test_run_refuses_seal_proposal_revision_bool_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal_revision does not match sealed approved proposal",
+            proposal_revision=True,
+        )
+
+    def test_run_refuses_seal_proposal_revision_str_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal_revision does not match sealed approved proposal",
+            proposal_revision="1",
+        )
+
+    def test_resume_refuses_seal_proposal_revision_float_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal_revision does not match sealed approved proposal",
+            proposal_revision=1.0,
+        )
+
+    def test_resume_refuses_seal_proposal_revision_bool_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal_revision does not match sealed approved proposal",
+            proposal_revision=True,
+        )
+
+    def test_resume_refuses_seal_proposal_revision_str_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal_revision does not match sealed approved proposal",
+            proposal_revision="1",
+        )
+
+    def test_run_refuses_seal_contract_version_float_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal contract_version does not match sealed approved proposal",
+            contract_version=1.0,
+        )
+
+    def test_run_refuses_seal_contract_version_bool_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal contract_version does not match sealed approved proposal",
+            contract_version=True,
+        )
+
+    def test_run_refuses_seal_contract_version_str_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal contract_version does not match sealed approved proposal",
+            contract_version="1",
+        )
+
+    def test_resume_refuses_seal_contract_version_float_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal contract_version does not match sealed approved proposal",
+            contract_version=1.0,
+        )
+
+    def test_resume_refuses_seal_contract_version_bool_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal contract_version does not match sealed approved proposal",
+            contract_version=True,
+        )
+
+    def test_resume_refuses_seal_contract_version_str_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal contract_version does not match sealed approved proposal",
+            contract_version="1",
+        )
+
+    # --- Exact-type string field wrong-type negatives ---
+
+    def test_run_refuses_seal_schema_kind_wrong_type_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "approval-bound proposal seal schema_kind mismatch",
+            schema_kind=1,
+        )
+
+    def test_resume_refuses_seal_schema_kind_wrong_type_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "approval-bound proposal seal schema_kind mismatch",
+            schema_kind=1,
+        )
+
+    def test_run_refuses_seal_proposal_id_wrong_type_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal_id does not match sealed approved proposal",
+            proposal_id=1,
+        )
+
+    def test_resume_refuses_seal_proposal_id_wrong_type_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal_id does not match sealed approved proposal",
+            proposal_id=1,
+        )
+
+    def test_run_refuses_seal_operation_wrong_type_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal operation does not match sealed approved proposal",
+            operation=1,
+        )
+
+    def test_resume_refuses_seal_operation_wrong_type_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal operation does not match sealed approved proposal",
+            operation=1,
+        )
+
+    def test_run_refuses_seal_target_path_wrong_type_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal target.path does not match sealed approved proposal",
+            target_path=1,
+        )
+
+    def test_resume_refuses_seal_target_path_wrong_type_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal target.path does not match sealed approved proposal",
+            target_path=1,
+        )
+
+    def test_run_refuses_seal_target_sha256_wrong_type_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal target.sha256 does not match sealed approved proposal",
+            target_sha256=1,
+        )
+
+    def test_resume_refuses_seal_target_sha256_wrong_type_amount_free(self) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal target.sha256 does not match sealed approved proposal",
+            target_sha256=1,
+        )
+
+    def test_run_refuses_seal_canonical_arguments_sha256_wrong_type_amount_free(
+        self,
+    ) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal money fields do not match sealed approved proposal",
+            canonical_arguments_sha256=1,
+        )
+
+    def test_resume_refuses_seal_canonical_arguments_sha256_wrong_type_amount_free(
+        self,
+    ) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal money fields do not match sealed approved proposal",
+            canonical_arguments_sha256=1,
+        )
+
+    def test_run_refuses_seal_proposal_canonical_sha256_wrong_type_amount_free(
+        self,
+    ) -> None:
+        self._run_seal_rewrite_refusal(
+            "proposal canonical digest does not match sealed approved proposal",
+            proposal_canonical_sha256=1,
+        )
+
+    def test_resume_refuses_seal_proposal_canonical_sha256_wrong_type_amount_free(
+        self,
+    ) -> None:
+        self._resume_seal_rewrite_refusal(
+            "proposal canonical digest does not match sealed approved proposal",
+            proposal_canonical_sha256=1,
+        )
+
+    def test_run_refuses_seal_proposal_seal_sha256_wrong_type_amount_free(self) -> None:
+        self._run_seal_rewrite_refusal(
+            "approval-bound proposal seal proposal_seal_sha256 type mismatch",
+            proposal_seal_sha256=1,
+        )
+
+    def test_resume_refuses_seal_proposal_seal_sha256_wrong_type_amount_free(
+        self,
+    ) -> None:
+        self._resume_seal_rewrite_refusal(
+            "approval-bound proposal seal proposal_seal_sha256 type mismatch",
+            proposal_seal_sha256=1,
+        )
+
+    # --- P2-X hardlink / P2-Y chmod seal IO ---
+
+    def test_run_refuses_hardlinked_seal_amount_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        alias = self.ws / "outside-source-seal-alias.json"
+        try:
+            os.link(seal_path, alias)
+        except OSError as exc:
+            self.skipTest(f"hardlink unavailable: {exc}")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_fixed_seal_refusal(
+            ctx, "approval-bound proposal seal unreadable"
+        )
+
+    def test_resume_refuses_hardlinked_seal_amount_free(self) -> None:
+        proposal, binding = self._prepare_approve_run_only()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        alias = self.ws / "outside-source-seal-alias.json"
+        try:
+            os.link(seal_path, alias)
+        except OSError as exc:
+            self.skipTest(f"hardlink unavailable: {exc}")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_fixed_seal_refusal(
+            ctx, "approval-bound proposal seal unreadable"
+        )
+
+    def test_run_refuses_chmod_000_seal_amount_free(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is not an effective refusal when running as root")
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        os.chmod(seal_path, 0o000)
+        try:
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                run_budget_patch_after_approval(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+            self._assert_fixed_seal_refusal(
+                ctx,
+                "approval source hash unavailable; refuse execution (live unchanged)",
+            )
+        finally:
+            os.chmod(seal_path, 0o644)
+
+    def test_resume_refuses_chmod_000_seal_amount_free(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is not an effective refusal when running as root")
+        proposal, binding = self._prepare_approve_run_only()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        os.chmod(seal_path, 0o000)
+        try:
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+            self._assert_fixed_seal_refusal(
+                ctx,
+                "approval source hash unavailable; refuse execution (live unchanged)",
+            )
+        finally:
+            os.chmod(seal_path, 0o644)
+
     def test_run_refuses_rewritten_money_amount_free(self) -> None:
         proposal, binding = self._prepare_and_approve()
         tampered = self._rewrite_proposal(

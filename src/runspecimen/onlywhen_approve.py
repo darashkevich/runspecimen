@@ -78,7 +78,7 @@ from runspecimen.approve import (
     load_approval,
 )
 from runspecimen.atomic import atomic_write_bytes_via_dir_fd
-from runspecimen.contract import Contract, load_contract
+from runspecimen.contract import Contract, ContractError, load_contract
 from runspecimen.errors import (
     ApprovalError,
     LeaseError,
@@ -1576,17 +1576,21 @@ def _promote_under_lease(
                     byte_limit=byte_limit,
                 )
 
+            live_promote_failure: Optional[OnlyWhenApproveError] = None
             try:
                 assert_proposal_target_path_safe(
                     workspace, DEFAULT_LIVE_BUDGET_RELPATH, must_exist=True
                 )
-            except OnlyWhenSnapshotError as exc:
-                raise OnlyWhenApproveError(
-                    f"live budget missing or unsafe at promote: {exc}"
-                ) from exc
-            live_now = read_workspace_relpath_bytes(
-                workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
-            )
+                live_now = read_workspace_relpath_bytes(
+                    workspace, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+                )
+            except (OnlyWhenSnapshotError, OSError):
+                live_promote_failure = OnlyWhenApproveError(
+                    "live budget missing or unsafe at promote; refuse promote "
+                    "(live unchanged)"
+                )
+            if live_promote_failure is not None:
+                raise live_promote_failure
             live_digest = _sha256_hex(live_now)
             promote_parse_failure: Optional[OnlyWhenApproveError] = None
             try:
@@ -2041,9 +2045,18 @@ def _require_valid_approval(
     ok_chain, chain_reason = approval_matches_latest_event(approval, state_dir)
     if not ok_chain:
         raise OnlyWhenApproveError(chain_reason)
-    source_hash, _ = hash_source(
-        workspace, list(contract.source.roots), list(contract.source.excludes)
-    )
+    # Path-free: hash_source may raise PermissionError (chmod) with abs paths.
+    source_hash_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        source_hash, _ = hash_source(
+            workspace, list(contract.source.roots), list(contract.source.excludes)
+        )
+    except OSError:
+        source_hash_failure = OnlyWhenApproveError(
+            "approval source hash unavailable; refuse execution (live unchanged)"
+        )
+    if source_hash_failure is not None:
+        raise source_hash_failure
     ok, reason = approval_is_valid(
         approval,
         contract,
@@ -2120,6 +2133,20 @@ def proposal_seal_sha256(proposal: Proposal) -> str:
     return sha256_bytes(canonical_json_bytes(proposal_seal_document(proposal)))
 
 
+def _exact_int_eq(got: Any, expected: int) -> bool:
+    """True only when ``got`` is a real ``int`` (not bool/float) equal to expected."""
+    return type(got) is int and got == expected
+
+
+def _exact_str_eq(got: Any, expected: str, *, casefold: bool = False) -> bool:
+    """True only when ``got`` is a real ``str`` equal to expected."""
+    if type(got) is not str:
+        return False
+    if casefold:
+        return got.lower() == expected.lower()
+    return got == expected
+
+
 def _read_approval_bound_proposal_seal(
     workspace: Path,
 ) -> tuple[bytes, dict[str, Any], str]:
@@ -2128,16 +2155,20 @@ def _read_approval_bound_proposal_seal(
     Assert and audit digests must both derive from this single read so a
     swap-restore between parse and record cannot diverge.
     """
+    # Amount/path-free: snapshot refusals embed abs paths / hardlink detail.
+    seal_read_failure: Optional[OnlyWhenApproveError] = None
     try:
         raw = read_workspace_relpath_bytes(
             workspace,
             DEFAULT_PROPOSAL_SEAL_RELPATH,
             byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
         )
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenApproveError(
-            f"approval-bound proposal seal unreadable: {exc}"
-        ) from exc
+    except (OnlyWhenSnapshotError, OSError):
+        seal_read_failure = OnlyWhenApproveError(
+            "approval-bound proposal seal unreadable"
+        )
+    if seal_read_failure is not None:
+        raise seal_read_failure
     bytes_digest = _sha256_hex(raw)
     load_failure: Optional[OnlyWhenApproveError] = None
     try:
@@ -2153,16 +2184,12 @@ def _read_approval_bound_proposal_seal(
         raise OnlyWhenApproveError(
             "approval-bound proposal seal must be a JSON object"
         )
-    if doc.get("schema_kind") != SCHEMA_KIND_PROPOSAL_SEAL:
+    if not _exact_str_eq(doc.get("schema_kind"), SCHEMA_KIND_PROPOSAL_SEAL):
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_kind mismatch"
         )
     # Exact int (not bool / float / str): ``2.0 == 2`` and ``isinstance(True, int)``.
-    seal_schema_version = doc.get("schema_version")
-    if not (
-        type(seal_schema_version) is int
-        and seal_schema_version == CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION
-    ):
+    if not _exact_int_eq(doc.get("schema_version"), CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION):
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_version mismatch"
         )
@@ -2182,69 +2209,88 @@ def _assert_proposal_matches_approval_bound_seal(
     authoritative — not the caller-supplied ``BudgetApproveBinding`` fields
     alone. Returns the embedded canonical ``proposal_seal_sha256`` field from
     ``seal_doc`` after checks. Failures never echo money literals and never
-    set ``__cause__`` / ``__context__``.
+    set ``__cause__`` / ``__context__``. Disk JSON values must match expected
+    types exactly (``type is int`` / ``type is str``) before equality — bare
+    ``!=`` would admit ``1.0`` / ``True`` for int fields.
     """
-    if binding.proposal_id != parsed.proposal_id:
+    if not _exact_str_eq(binding.proposal_id, parsed.proposal_id):
         raise OnlyWhenApproveError("binding proposal_id mismatch")
-    if binding.proposal_revision != parsed.revision:
+    if not _exact_int_eq(binding.proposal_revision, parsed.revision):
         raise OnlyWhenApproveError(
             "binding proposal_revision mismatch; revision bump requires fresh review"
         )
 
     expected = proposal_seal_document(parsed)
     seal_digest = proposal_seal_sha256(parsed)
-    disk_digest = str(seal_doc.get("proposal_seal_sha256", "")).lower()
+    disk_digest_raw = seal_doc.get("proposal_seal_sha256")
+    if type(disk_digest_raw) is not str:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal proposal_seal_sha256 type mismatch"
+        )
+    disk_digest = disk_digest_raw.lower()
     if not disk_digest:
         raise OnlyWhenApproveError(
             "approval-bound proposal seal missing proposal_seal_sha256"
         )
 
     # Field-level checks against the approval-bound disk seal (not binding).
-    if expected["proposal_id"] != seal_doc.get("proposal_id"):
+    if not _exact_str_eq(seal_doc.get("proposal_id"), expected["proposal_id"]):
         raise OnlyWhenApproveError(
             "proposal_id does not match sealed approved proposal"
         )
-    if expected["proposal_revision"] != seal_doc.get("proposal_revision"):
+    if not _exact_int_eq(
+        seal_doc.get("proposal_revision"), expected["proposal_revision"]
+    ):
         raise OnlyWhenApproveError(
             "proposal_revision does not match sealed approved proposal"
         )
-    if expected["contract_version"] != seal_doc.get("contract_version"):
+    if not _exact_int_eq(
+        seal_doc.get("contract_version"), expected["contract_version"]
+    ):
         raise OnlyWhenApproveError(
             "proposal contract_version does not match sealed approved proposal"
         )
-    if expected["operation"] != seal_doc.get("operation"):
+    if not _exact_str_eq(seal_doc.get("operation"), expected["operation"]):
         raise OnlyWhenApproveError(
             "proposal operation does not match sealed approved proposal"
         )
-    if expected["target_path"] != seal_doc.get("target_path"):
+    if not _exact_str_eq(seal_doc.get("target_path"), expected["target_path"]):
         raise OnlyWhenApproveError(
             "proposal target.path does not match sealed approved proposal"
         )
-    if expected["target_sha256"] != str(seal_doc.get("target_sha256", "")).lower():
+    if not _exact_str_eq(
+        seal_doc.get("target_sha256"),
+        expected["target_sha256"],
+        casefold=True,
+    ):
         raise OnlyWhenApproveError(
             "proposal target.sha256 does not match sealed approved proposal"
         )
-    if expected["canonical_arguments_sha256"] != str(
-        seal_doc.get("canonical_arguments_sha256", "")
-    ).lower():
+    if not _exact_str_eq(
+        seal_doc.get("canonical_arguments_sha256"),
+        expected["canonical_arguments_sha256"],
+        casefold=True,
+    ):
         raise OnlyWhenApproveError(
             "proposal money fields do not match sealed approved proposal"
         )
-    if expected["proposal_canonical_sha256"] != str(
-        seal_doc.get("proposal_canonical_sha256", "")
-    ).lower():
+    if not _exact_str_eq(
+        seal_doc.get("proposal_canonical_sha256"),
+        expected["proposal_canonical_sha256"],
+        casefold=True,
+    ):
         raise OnlyWhenApproveError(
             "proposal canonical digest does not match sealed approved proposal"
         )
 
     # Full seal-document digest must match disk (covers combined rewrites).
-    if seal_digest != disk_digest:
+    if not _exact_str_eq(seal_digest, disk_digest, casefold=True):
         raise OnlyWhenApproveError(
             "proposal does not match approval-bound proposal seal; refuse execution"
         )
 
     # Binding seal claim must also equal the approval-bound digest (forge refuse).
-    if binding.proposal_seal_sha256.lower() != disk_digest:
+    if not _exact_str_eq(binding.proposal_seal_sha256, disk_digest, casefold=True):
         raise OnlyWhenApproveError(
             "binding proposal seal does not match approval-bound seal; "
             "refuse forged binding"
@@ -2289,7 +2335,16 @@ def _authorize_binding_context(
     contract_path = ws / DEFAULT_CONTRACT_RELPATH
     if not contract_path.is_file():
         raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
-    contract = load_contract(contract_path)
+    # Path-free: load_contract wraps PermissionError into ContractError with paths.
+    contract_load_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        contract = load_contract(contract_path)
+    except (OSError, ContractError):
+        contract_load_failure = OnlyWhenApproveError(
+            "pinned contract unreadable or invalid; refuse execution (live unchanged)"
+        )
+    if contract_load_failure is not None:
+        raise contract_load_failure
     if contract.contract_hash != binding.contract_hash:
         raise OnlyWhenApproveError(
             "contract hash changed since binding; refuse stale authorization"
@@ -2431,9 +2486,17 @@ def run_budget_patch_after_approval(
     )
 
     # Live must still be the authorized before-state before run/promote.
-    live_before_run = read_workspace_relpath_bytes(
-        ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
-    )
+    live_read_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        live_before_run = read_workspace_relpath_bytes(
+            ws, DEFAULT_LIVE_BUDGET_RELPATH, byte_limit=byte_limit
+        )
+    except (OnlyWhenSnapshotError, OSError):
+        live_read_failure = OnlyWhenApproveError(
+            "live budget unreadable; refuse execution (live unchanged)"
+        )
+    if live_read_failure is not None:
+        raise live_read_failure
     if _sha256_hex(live_before_run) != binding.live_input_sha256.lower():
         raise OnlyWhenApproveError(
             "live budget no longer matches authorized input digest; refuse run"
