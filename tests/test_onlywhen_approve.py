@@ -69,7 +69,7 @@ from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import ApprovalError, LeaseError, PreflightError  # noqa: E402
 from runspecimen.lease import hold_workspace_lease  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
-from runspecimen.contract import load_contract  # noqa: E402
+from runspecimen.contract import ContractError, load_contract  # noqa: E402
 from runspecimen.onlywhen_approve import (  # noqa: E402
     APPROVAL_METHOD_LOCAL_TTY,
     DEFAULT_APPLIED_DIGEST_RELPATH,
@@ -1231,6 +1231,80 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         finally:
             os.chmod(seal_path, 0o644)
 
+    # --- P2-1: binding exact-type gates ---
+
+    def _run_forged_binding_refusal(self, message: str, **binding_fields) -> None:
+        proposal, binding = self._prepare_and_approve()
+        forged = replace(binding, **binding_fields)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_fixed_seal_refusal(ctx, message)
+
+    def _resume_forged_binding_refusal(self, message: str, **binding_fields) -> None:
+        proposal, binding = self._prepare_approve_run_only()
+        forged = replace(binding, **binding_fields)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 10
+            )
+        self._assert_fixed_seal_refusal(ctx, message)
+
+    def test_run_refuses_binding_proposal_revision_float_amount_free(self) -> None:
+        self._run_forged_binding_refusal(
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+            proposal_revision=1.0,
+        )
+
+    def test_run_refuses_binding_proposal_revision_bool_amount_free(self) -> None:
+        self._run_forged_binding_refusal(
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+            proposal_revision=True,
+        )
+
+    def test_resume_refuses_binding_proposal_revision_float_amount_free(self) -> None:
+        self._resume_forged_binding_refusal(
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+            proposal_revision=1.0,
+        )
+
+    def test_resume_refuses_binding_proposal_revision_bool_amount_free(self) -> None:
+        self._resume_forged_binding_refusal(
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+            proposal_revision=True,
+        )
+
+    def test_run_refuses_binding_proposal_id_wrong_type_amount_free(self) -> None:
+        self._run_forged_binding_refusal(
+            "binding proposal_id mismatch",
+            proposal_id=1,
+        )
+
+    def test_resume_refuses_binding_proposal_id_wrong_type_amount_free(self) -> None:
+        self._resume_forged_binding_refusal(
+            "binding proposal_id mismatch",
+            proposal_id=1,
+        )
+
+    def test_run_refuses_binding_proposal_seal_sha256_wrong_type_amount_free(
+        self,
+    ) -> None:
+        self._run_forged_binding_refusal(
+            "binding proposal seal does not match approval-bound seal; "
+            "refuse forged binding",
+            proposal_seal_sha256=1,
+        )
+
+    def test_resume_refuses_binding_proposal_seal_sha256_wrong_type_amount_free(
+        self,
+    ) -> None:
+        self._resume_forged_binding_refusal(
+            "binding proposal seal does not match approval-bound seal; "
+            "refuse forged binding",
+            proposal_seal_sha256=b"not-a-digest",
+        )
+
     def test_run_refuses_rewritten_money_amount_free(self) -> None:
         proposal, binding = self._prepare_and_approve()
         tampered = self._rewrite_proposal(
@@ -1714,7 +1788,12 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
                 promote_authorized_budget_patch(
                     self.ws, binding, proposal, now_unix=NOW_UNIX + 10
                 )
-        self.assertIn("promote rename failed", str(ctx.exception).lower())
+        self.assertEqual(
+            str(ctx.exception),
+            "promote rename failed; refuse promote (live unchanged)",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
         state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
         events = (state_dir / "events.jsonl").read_text(encoding="utf-8")
@@ -1818,7 +1897,12 @@ class OnlyWhenApprovePromoteSafetyTests(_OnlyWhenApproveWorkspace):
                     promote_authorized_budget_patch(
                         self.ws, binding, proposal, now_unix=NOW_UNIX + 10
                     )
-        self.assertIn("fsync", str(ctx.exception).lower())
+        self.assertEqual(
+            str(ctx.exception),
+            "promote parent-directory fsync failed; refuse promote",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
         after = load_budget_document_nofollow(
             self.ws, DEFAULT_BUDGET_AFTER_RELPATH
         )
@@ -2239,11 +2323,16 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
                     "after_digest": "abc",
                 },
             )
-        self.assertIn("symlink", str(ctx.exception).lower())
+        self.assertEqual(
+            str(ctx.exception),
+            "promote receipt write refused (live unchanged)",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
         self.assertFalse((real_run / PROMOTE_RECEIPT_FILENAME).exists())
 
     def test_pinned_write_refuses_unsafe_destination_before_any_byte(self) -> None:
-        """(b) Alias of a protected fixture must refuse before dirfd write."""
+        """(b) Hardlinked prepare dest must refuse before dirfd write."""
         bindings = self.ws / "onlywhen" / "bindings"
         bindings.mkdir(parents=True)
         dest = self.ws / DEFAULT_LIVE_INPUT_RELPATH
@@ -2266,11 +2355,13 @@ class OnlyWhenApprovePathHardeningP3Tests(_OnlyWhenApproveWorkspace):
                 _atomic_write_pinned_bytes(
                     self.ws, DEFAULT_LIVE_INPUT_RELPATH, b'{"evil":true}\n'
                 )
-        msg = str(ctx.exception).lower()
-        self.assertTrue(
-            "alias" in msg or "protected" in msg or "hardlink" in msg,
-            msg=str(ctx.exception),
+        # Hardlinks hit path-safety before the samefile alias message.
+        self.assertEqual(
+            str(ctx.exception),
+            "prepare path safety refused (live unchanged)",
         )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
         self.assertEqual(write_calls, [])
         self.assertEqual(protected.read_bytes(), protected_bytes)
         self.assertEqual(dest.read_bytes(), protected_bytes)
@@ -2457,6 +2548,426 @@ class OnlyWhenApprovePy39TypeHintsTests(unittest.TestCase):
             with self.subTest(api=getattr(obj, "__name__", repr(obj))):
                 hints = typing.get_type_hints(obj)
                 self.assertIsInstance(hints, dict)
+
+
+class OnlyWhenApprovePublicIoWrapTests(_OnlyWhenApproveWorkspace):
+    """Authorize/run/promote/prepare file-IO wraps must be fixed and path-free."""
+
+    def _assert_fixed_io_refusal(self, ctx, message: str) -> None:
+        self.assertEqual(str(ctx.exception), message)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_authorize_load_contract_wrap_is_path_free(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is not an effective refusal when running as root")
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        os.chmod(contract_path, 0o000)
+        try:
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                run_budget_patch_after_approval(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+            message = str(ctx.exception)
+            cause = ctx.exception.__cause__
+            context = ctx.exception.__context__
+        finally:
+            os.chmod(contract_path, 0o644)
+        self.assertEqual(
+            message,
+            "pinned contract unreadable or invalid; refuse execution "
+            "(live unchanged)",
+        )
+        self.assertIsNone(cause)
+        self.assertIsNone(context)
+        self.assertNotIn("/", message)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_run_live_read_wrap_is_path_free(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is not an effective refusal when running as root")
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        os.chmod(self.live_path, 0o000)
+        try:
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                run_budget_patch_after_approval(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+            message = str(ctx.exception)
+            cause = ctx.exception.__cause__
+            context = ctx.exception.__context__
+        finally:
+            os.chmod(self.live_path, 0o644)
+        self.assertEqual(
+            message,
+            "live budget unreadable; refuse execution (live unchanged)",
+        )
+        self.assertIsNone(cause)
+        self.assertIsNone(context)
+        self.assertNotIn("/", message)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_promote_live_read_wrap_is_path_free(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is not an effective refusal when running as root")
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        from runspecimen.postflight import postflight
+
+        postflight(
+            contract_path=self.ws / DEFAULT_CONTRACT_RELPATH,
+            workspace=self.ws,
+        )
+        os.chmod(self.live_path, 0o000)
+        try:
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+            message = str(ctx.exception)
+            cause = ctx.exception.__cause__
+            context = ctx.exception.__context__
+        finally:
+            os.chmod(self.live_path, 0o644)
+        self.assertEqual(
+            message,
+            "live budget missing or unsafe at promote; refuse promote "
+            "(live unchanged)",
+        )
+        self.assertIsNone(cause)
+        self.assertIsNone(context)
+        self.assertNotIn("/", message)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_prepare_load_contract_wrap_is_path_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        import runspecimen.onlywhen_approve as mod
+
+        with patch.object(
+            mod, "load_contract", side_effect=OSError("permission denied /abs/path")
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "pinned contract unreadable or invalid; refuse prepare (live unchanged)",
+        )
+
+    def test_prepare_load_contract_wrap_refuses_contract_error(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        import runspecimen.onlywhen_approve as mod
+
+        with patch.object(
+            mod,
+            "load_contract",
+            side_effect=ContractError("invalid contract JSON: /abs/path"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "pinned contract unreadable or invalid; refuse prepare (live unchanged)",
+        )
+
+    def test_prepare_live_path_safety_wrap_is_path_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        with patch.object(
+            mod,
+            "assert_proposal_target_path_safe",
+            side_effect=OnlyWhenSnapshotError(
+                f"refusing hardlinked source: {self.live_path}"
+            ),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "live budget path safety refused; refuse prepare (live unchanged)",
+        )
+
+    def test_prepare_live_read_wrap_is_path_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        with patch.object(
+            mod,
+            "read_workspace_relpath_bytes",
+            side_effect=OnlyWhenSnapshotError(
+                f"nofollow read refused (fail closed): {self.live_path}"
+            ),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "live budget unreadable; refuse prepare (live unchanged)",
+        )
+
+    def test_prepare_write_destination_path_safety_wrap_is_path_free(self) -> None:
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        (self.ws / "onlywhen" / "bindings").mkdir(parents=True, exist_ok=True)
+        with patch.object(
+            mod,
+            "assert_proposal_target_path_safe",
+            side_effect=OnlyWhenSnapshotError(
+                f"refusing hardlinked source: {self.ws / DEFAULT_LIVE_INPUT_RELPATH}"
+            ),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                _atomic_write_pinned_bytes(
+                    self.ws, DEFAULT_LIVE_INPUT_RELPATH, b'{"x":1}\n'
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "prepare path safety refused (live unchanged)",
+        )
+
+    def test_prepare_write_destination_alias_wrap_is_path_free(self) -> None:
+        """samefile alias refusal after path_safe allows the leaf."""
+        import runspecimen.onlywhen_approve as mod
+
+        (self.ws / "onlywhen" / "bindings").mkdir(parents=True, exist_ok=True)
+        dest = self.ws / DEFAULT_LIVE_INPUT_RELPATH
+        protected = self.ws / DEFAULT_BUDGET_BEFORE_RELPATH
+        protected_bytes = protected.read_bytes()
+        os.link(protected, dest)
+
+        with patch.object(
+            mod,
+            "assert_proposal_target_path_safe",
+            return_value=dest,
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                mod._assert_prepare_write_destination_safe(
+                    self.ws, DEFAULT_LIVE_INPUT_RELPATH
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "prepare write destination aliases a protected fixture "
+            "(live unchanged)",
+        )
+        self.assertEqual(protected.read_bytes(), protected_bytes)
+
+    def test_pinned_prepare_write_oserror_wrap_is_path_free(self) -> None:
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.errors import PathEscapeError
+
+        (self.ws / "onlywhen" / "bindings").mkdir(parents=True, exist_ok=True)
+        with patch.object(
+            mod,
+            "atomic_write_bytes_via_dir_fd",
+            side_effect=OSError("EACCES /abs/protected"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                _atomic_write_pinned_bytes(
+                    self.ws, DEFAULT_LIVE_INPUT_RELPATH, b'{"x":1}\n'
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "pinned prepare write refused (live unchanged)",
+        )
+        with patch.object(
+            mod,
+            "atomic_write_bytes_via_dir_fd",
+            side_effect=PathEscapeError("escaped /abs"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx2:
+                _atomic_write_pinned_bytes(
+                    self.ws, DEFAULT_LIVE_INPUT_RELPATH, b'{"x":1}\n'
+                )
+        self._assert_fixed_io_refusal(
+            ctx2,
+            "pinned prepare write refused (live unchanged)",
+        )
+
+    def test_pinned_prepare_write_path_refused_wrap_is_path_free(self) -> None:
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        (self.ws / "onlywhen" / "bindings").mkdir(parents=True, exist_ok=True)
+        with patch.object(
+            mod._snaps,
+            "_held_dir_walk",
+            side_effect=OnlyWhenSnapshotError("refusing symlink directory: /abs"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                _atomic_write_pinned_bytes(
+                    self.ws, DEFAULT_LIVE_INPUT_RELPATH, b'{"x":1}\n'
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "pinned prepare write path refused (live unchanged)",
+        )
+
+    def test_capture_live_input_read_wrap_is_path_free(self) -> None:
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        dest = self.ws / DEFAULT_LIVE_INPUT_RELPATH
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b'{"captured":true}\n')
+        with patch.object(
+            mod,
+            "read_workspace_relpath_bytes",
+            side_effect=OnlyWhenSnapshotError(
+                f"nofollow read refused (fail closed): {dest}"
+            ),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                mod._capture_live_input_copy(
+                    self.ws, b'{"captured":true}\n', byte_limit=1_000_000
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "live-budget input capture path refused (live unchanged)",
+        )
+
+    def test_promote_temp_create_wrap_is_path_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        real_create = mod._snaps._create_leaf_exclusive
+
+        def _create(parent_fd, name, *, path_label):
+            if name == mod._PROMOTE_TEMP_LEAF:
+                raise OnlyWhenSnapshotError(
+                    f"cannot create snapshot destination: {path_label}"
+                )
+            return real_create(parent_fd, name, path_label=path_label)
+
+        with patch.object(mod._snaps, "_create_leaf_exclusive", side_effect=_create):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "cannot create promote temp leaf; refuse promote (live unchanged)",
+        )
+
+    def test_promote_parent_fsync_wrap_is_path_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        import runspecimen.onlywhen_approve as mod
+
+        real_fsync = mod.os.fsync
+        fail_next = {"armed": False}
+
+        def _fsync(fd):
+            if fail_next["armed"]:
+                raise OSError(f"EIO on fd={fd} path=/abs/live")
+            return real_fsync(fd)
+
+        real_rename = mod.os.rename
+
+        def _rename(*args, **kwargs):
+            fail_next["armed"] = True
+            return real_rename(*args, **kwargs)
+
+        with patch.object(mod.os, "fsync", side_effect=_fsync):
+            with patch.object(mod.os, "rename", side_effect=_rename):
+                with self.assertRaises(OnlyWhenApproveError) as ctx:
+                    promote_authorized_budget_patch(
+                        self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                    )
+        # fsync fails after rename; assert fixed path-free message only.
+        self.assertEqual(
+            str(ctx.exception),
+            "promote parent-directory fsync failed; refuse promote",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_applied_output_read_wrap_is_path_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        real_open = mod._snaps._open_leaf_readonly
+
+        def _open_applied_only(parent_fd, name, *, path_label):
+            if name == mod._APPLIED_OUTPUT_LEAF:
+                raise OnlyWhenSnapshotError(
+                    f"refusing hardlinked source: {path_label}"
+                )
+            return real_open(parent_fd, name, path_label=path_label)
+
+        with patch.object(
+            mod._snaps, "_open_leaf_readonly", side_effect=_open_applied_only
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "applied output unreadable; refuse promote (live unchanged)",
+        )
+
+    def test_prepare_policy_evaluation_wrap_is_path_free(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        import runspecimen.onlywhen_approve as mod
+        from runspecimen.onlywhen_policy import OnlyWhenPolicyError
+
+        with patch.object(
+            mod,
+            "evaluate_operation",
+            side_effect=OnlyWhenPolicyError(
+                "policy denied resource /abs/budget.json amount=12.34"
+            ),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                prepare_budget_approve_binding(
+                    self.ws, proposal, now_unix=NOW_UNIX
+                )
+        self._assert_fixed_io_refusal(
+            ctx,
+            "policy evaluation failed; refuse prepare (live unchanged)",
+        )
 
 
 class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
