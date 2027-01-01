@@ -156,7 +156,8 @@ DEFAULT_LIVE_INPUT_RELPATH = "onlywhen/bindings/live-budget-input.json"
 # approval.source_hash). Digests only — never raw money amounts.
 DEFAULT_PROPOSAL_SEAL_RELPATH = "onlywhen/bindings/proposal-seal.v1.json"
 SCHEMA_KIND_PROPOSAL_SEAL = "onlywhen.proposal_seal.v1"
-CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION = 1
+# v2: full canonical proposal digest (every Proposal field, expiry included).
+CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION = 2
 # Engine asserted output (outside source roots). Promoted to live after run.
 DEFAULT_APPLIED_OUTPUT_RELPATH = "onlywhen/applied/budget-applied.json"
 DEFAULT_APPLIED_DIGEST_RELPATH = "onlywhen/applied/budget-applied.bound-sha256"
@@ -2077,10 +2078,21 @@ def proposal_seal_document(proposal: Proposal) -> dict[str, Any]:
 
     Digests only — never embeds raw monetary amounts. Written under contract
     source roots at prepare so TTY approval's ``source_hash`` covers it.
+
+    Includes a full ``proposal_canonical_sha256`` over ``Proposal.to_dict()``
+    so every defining field (session, agent, evidence/input hashes,
+    preconditions, expected_effects, idempotency_key, expiry, …) is bound —
+    not only operation / target / money.
     """
     if not isinstance(proposal, Proposal):
         raise OnlyWhenApproveError("proposal must be a Proposal")
     args_digest = _canonical_arguments_sha256(proposal.canonical_arguments)
+    # Full canonical digest of every proposal field (amounts appear only as
+    # already-stringified canonical_arguments values hashed here — never
+    # re-echoed into refusal text).
+    proposal_canonical_sha256 = sha256_bytes(
+        canonical_json_bytes(proposal.to_dict())
+    )
     return {
         "schema_kind": SCHEMA_KIND_PROPOSAL_SEAL,
         "schema_version": CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION,
@@ -2091,6 +2103,7 @@ def proposal_seal_document(proposal: Proposal) -> dict[str, Any]:
         "target_path": proposal.target.path,
         "target_sha256": proposal.target.sha256.lower(),
         "canonical_arguments_sha256": args_digest,
+        "proposal_canonical_sha256": proposal_canonical_sha256,
     }
 
 
@@ -2204,8 +2217,14 @@ def _assert_proposal_matches_approval_bound_seal(
         raise OnlyWhenApproveError(
             "proposal money fields do not match sealed approved proposal"
         )
+    if expected["proposal_canonical_sha256"] != str(
+        seal_doc.get("proposal_canonical_sha256", "")
+    ).lower():
+        raise OnlyWhenApproveError(
+            "proposal canonical digest does not match sealed approved proposal"
+        )
 
-    # Full digest must match disk (covers combined rewrites).
+    # Full seal-document digest must match disk (covers combined rewrites).
     if seal_digest != disk_digest:
         raise OnlyWhenApproveError(
             "proposal does not match approval-bound proposal seal; refuse execution"
@@ -2295,10 +2314,17 @@ def _ensure_contract_postflight(
         raise OnlyWhenApproveError(
             f"promote requires completed or postflighted run; phase={phase!r}"
         )
+    # Amount-free: PostflightError text embeds expected/got money literals
+    # (json_equals). Raise a fixed message outside the except block so
+    # __cause__ / __context__ stay unset (``raise … from None`` alone is not
+    # enough when context would otherwise leak).
+    postflight_failure: Optional[OnlyWhenApproveError] = None
     try:
         postflight(contract_path=contract_path, workspace=workspace)
-    except PostflightError as exc:
-        raise OnlyWhenApproveError(f"contract postflight refused: {exc}") from exc
+    except PostflightError:
+        postflight_failure = OnlyWhenApproveError("contract postflight refused")
+    if postflight_failure is not None:
+        raise postflight_failure
 
 
 def _assert_before_fixture_untouched(

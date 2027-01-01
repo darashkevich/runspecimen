@@ -178,6 +178,14 @@ class _OnlyWhenApproveWorkspace(unittest.TestCase):
         target_path: str | None = None,
         target_sha256: str | None = None,
         canonical_arguments: dict | None = None,
+        session_id: str | None = None,
+        evidence_hashes: dict | None = None,
+        expected_effects: list | None = None,
+        agent: dict | None = None,
+        preconditions: list | None = None,
+        idempotency_key: str | None = None,
+        expires_at_unix: int | None = None,
+        input_hashes: dict | None = None,
     ):
         raw = proposal.to_dict()
         if operation is not None:
@@ -196,6 +204,22 @@ class _OnlyWhenApproveWorkspace(unittest.TestCase):
                 **raw["canonical_arguments"],
                 **canonical_arguments,
             }
+        if session_id is not None:
+            raw["session_id"] = session_id
+        if evidence_hashes is not None:
+            raw["evidence_hashes"] = evidence_hashes
+        if expected_effects is not None:
+            raw["expected_effects"] = expected_effects
+        if agent is not None:
+            raw["agent"] = agent
+        if preconditions is not None:
+            raw["preconditions"] = preconditions
+        if idempotency_key is not None:
+            raw["idempotency_key"] = idempotency_key
+        if expires_at_unix is not None:
+            raw["expires_at_unix"] = expires_at_unix
+        if input_hashes is not None:
+            raw["input_hashes"] = input_hashes
         return parse_proposal(raw)
 
     def _assert_amount_free_exception(self, exc: BaseException) -> None:
@@ -497,10 +521,23 @@ class OnlyWhenApproveLifecycleTests(_OnlyWhenApproveWorkspace):
             proposal, findings=findings, workspace=ROOT
         )
         # Findings-bearing cards re-bind on open (workspace + sealed proposal).
-        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+        # Three-way negatives: omit both, workspace-only, proposal-only.
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_none:
             open_proposal_card(card, now_unix=NOW_UNIX)
         self.assertRegex(
-            str(ctx.exception).lower(),
+            str(ctx_none.exception).lower(),
+            r"requires workspace|sealed proposal|evidence binding",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_ws:
+            open_proposal_card(card, now_unix=NOW_UNIX, workspace=ROOT)
+        self.assertRegex(
+            str(ctx_ws.exception).lower(),
+            r"requires workspace|sealed proposal|evidence binding",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_prop:
+            open_proposal_card(card, now_unix=NOW_UNIX, proposal=proposal)
+        self.assertRegex(
+            str(ctx_prop.exception).lower(),
             r"requires workspace|sealed proposal|evidence binding",
         )
         opened = open_proposal_card(
@@ -664,6 +701,34 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
         )
         self.assertTrue(result.promoted)
 
+    def test_forged_binding_approval_method_remote_refused(self) -> None:
+        """``dataclasses.replace(binding, approval_method=remote)`` must refuse.
+
+        Prepare always records ``local_tty_approve``. Forging the binding to
+        ``remote_human_confirm`` plus a remote settle must not promote; live
+        stays unchanged. Deleting the prepare-method pin admits this path.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(binding.approval_method, APPROVAL_METHOD_LOCAL_TTY)
+        forged = replace(binding, approval_method="remote_human_confirm")
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        self._settle_remote_human_confirm(contract_path)
+        approval = load_approval(
+            run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        )
+        self.assertIsNotNone(approval)
+        self.assertEqual(approval["confirm_channel"], "remote_human_confirm")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
 
 class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
     """Run/resume must bind to approval-bound seal (not forgeable binding)."""
@@ -716,6 +781,9 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         self.assertTrue(seal_path.is_file())
         seal = json.loads(seal_path.read_text(encoding="utf-8"))
         self.assertEqual(seal["proposal_seal_sha256"], binding.proposal_seal_sha256)
+        self.assertEqual(seal["schema_version"], 2)
+        self.assertEqual(len(seal["proposal_canonical_sha256"]), 64)
+        self.assertIn("proposal_canonical_sha256", seal)
         payload = binding.to_dict()
         self.assertEqual(payload["operation"], "budget_limit_patch")
         self.assertEqual(
@@ -807,6 +875,97 @@ class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):
         self.assertIn("money", str(ctx.exception).lower())
         self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def _assert_canonical_seal_refusal(self, ctx) -> None:
+        msg = str(ctx.exception).lower()
+        self.assertTrue(
+            "canonical digest" in msg or "approval-bound proposal seal" in msg,
+            msg=f"unexpected refusal text: {ctx.exception!r}",
+        )
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_run_refuses_rewritten_session_id_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal, session_id="sess-forged-other"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
+
+    def test_run_refuses_rewritten_evidence_hashes_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal,
+            evidence_hashes={"november-charges.csv": "ab" * 32},
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
+
+    def test_run_refuses_rewritten_expected_effects_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal,
+            expected_effects=["forged_effect_without_money"],
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
+
+    def test_run_refuses_rewritten_agent_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal,
+            agent={"identity": "onlywhen.forged-agent", "version": "9.9.9"},
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
+
+    def test_run_refuses_rewritten_preconditions_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal,
+            preconditions=["forged_precondition_only"],
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
+
+    def test_run_refuses_rewritten_idempotency_key_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        tampered = self._rewrite_proposal(
+            proposal, idempotency_key="idem-forged-other-r1"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
+
+    def test_run_refuses_rewritten_expires_at_unix_amount_free(self) -> None:
+        proposal, binding = self._prepare_and_approve()
+        # Keep expiry in the future so the clock gate is not what refuses.
+        tampered = self._rewrite_proposal(
+            proposal, expires_at_unix=proposal.expires_at_unix + 3600
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, tampered, now_unix=NOW_UNIX + 10
+            )
+        self._assert_canonical_seal_refusal(ctx)
 
     def test_resume_refuses_rewritten_money_amount_free(self) -> None:
         proposal, binding = self._prepare_approve_run_only()
@@ -1918,6 +2077,32 @@ class OnlyWhenApproveBudgetParseAmountFreeTests(_OnlyWhenApproveWorkspace):
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 10
             )
         self._assert_no_input_digit_runs(ctx.exception, self.SUBCENT_MARKER)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_postflight_refusal_is_amount_free(self) -> None:
+        """Rewritten applied annual total must not leak via postflight wrap."""
+        marker = "9999.99"
+        expected = "1205.00"
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        applied_path = self.ws / DEFAULT_APPLIED_OUTPUT_RELPATH
+        doc = json.loads(applied_path.read_text(encoding="utf-8"))
+        doc["planned_annual_total_eur"] = marker
+        applied_path.write_text(
+            json.dumps(doc, indent=2) + "\n", encoding="utf-8"
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertEqual(str(ctx.exception), "contract postflight refused")
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self._assert_no_input_digit_runs(ctx.exception, marker, expected)
         self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 

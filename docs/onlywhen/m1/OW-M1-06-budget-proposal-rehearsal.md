@@ -88,20 +88,24 @@ helper uses the same dirfd write path.
 - **expiry** — `expires_at_unix`
 - **approval method** — `local_tty_approve` (display only; does not settle)
 
-Attached findings are **carried as `Finding` objects** (rebuilt via
-`finding_from_dict` in `ProposalCard.__post_init__`). Display prose is
+Attached findings are **carried as `Finding` objects** attached only by
+`build_proposal_card` / `proposal_card_from_dict` (validate via
+`finding_from_dict`, then bind via `finding_from_dict_bound` /
+`assert_evidence_bound` against sealed workspace evidence). Direct
+`ProposalCard(..., findings=non_empty)` construction is refused so an
+evidence-unsafe card cannot bypass the factory. Display prose is
 **always derived** from template-validated Finding fields (title, summary,
 expression, step labels, kind, certainty, digest id) — never stored or
 accepted as raw split fields (`proposal_card_from_dict` refuses
 `finding_prose` input). Merchant aliases stay only on evidence rows.
-Preview construction / reload with workspace evidence uses
-`finding_from_dict_bound`. Completeness for observed amount-bearing
-`monthly_total` / `merchant_observation` findings uses typed kind +
-certainty + evidence dates (never parses the finding id). Reconstruction
-requires card `evidence` digests to match attached findings and sealed
-`workspace` CSV loads (an `evidence_index` alone is refused). Monthly
-observed-total citation completeness and digest `finding_id` surfaces are
-**card-path gates** (findings + `build_proposal_card` /
+`proposal_card_from_dict` requires an explicit `findings` key (empty array
+allowed only when present and otherwise valid). Completeness for observed
+amount-bearing `monthly_total` / `merchant_observation` findings uses typed
+kind + certainty + evidence dates (never parses the finding id).
+Reconstruction requires card `evidence` digests to match attached findings
+and sealed `workspace` CSV loads (an `evidence_index` alone is refused).
+Monthly observed-total citation completeness and digest `finding_id`
+surfaces are **card-path gates** (findings + `build_proposal_card` /
 `proposal_card_from_dict`); they are not preconditions of OW-M1-07
 prepare/promote. When both `patch` and `before_after` are present they must
 agree. Policy `budget_limit_patch` remains `propose_only`.

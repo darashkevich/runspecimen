@@ -86,7 +86,7 @@ Pinned writers (no caller-chosen destinations):
 | `onlywhen/bindings/typed-budget-patch.json` | Immutable patch input |
 | `onlywhen/bindings/live-budget-input.json` | Immutable before-state copy |
 | `onlywhen/bindings/apply_typed_budget_patch.py` | Reviewed executor |
-| `onlywhen/bindings/proposal-seal.v1.json` | Approval-bound proposal seal (operation / target / money digests; covered by approval `source_hash`) |
+| `onlywhen/bindings/proposal-seal.v1.json` | Approval-bound proposal seal (full canonical proposal digest covering every Proposal field including expiry, plus operation / target / money digests; covered by approval `source_hash`) |
 | `onlywhen/bindings/budget-limit-patch.contract.json` | Contract |
 | `onlywhen/applied/budget-applied.json` | Engine asserted output (created by `run`) |
 | `onlywhen/applied/budget-applied.bound-sha256` | Bound applied digest + proposal/contract/before digests (written under promote lease before replace) |
@@ -100,8 +100,9 @@ Pinned writers (no caller-chosen destinations):
 - Requires a chained approval event matching `approval.json`
   (`PLANTED_OR_EDITED_APPROVAL` otherwise).
 - Re-checks authorization reference + contract hash + expiry + live digest.
-- Recomputes the proposal seal (operation / target / money digests) and
-  compares to the approval-bound seal under source roots (not just the
+- Recomputes the proposal seal (full canonical proposal digest of every
+  Proposal field including expiry, plus operation / target / money digests)
+  and compares to the approval-bound seal under source roots (not just the
   caller binding object).
 - Runs `preflight` then `run` (writes pinned applied output only).
 - Runs (or honors) contract **postflight** (`json_equals` /
