@@ -2628,7 +2628,9 @@ def verify_and_seal_budget_activity(
         cert_path = state_dir / "certificate.json"
         if cert_path.is_file():
             cert_text = cert_path.read_text(encoding="utf-8")
-            _assert_json_nesting_within_limit(cert_text)
+            # Shared budget/approve nesting gate (OnlyWhenBudgetError ⊂
+            # RunSpecimenError → caught by _EVIDENCE_READ_ERRORS below).
+            _budget._assert_budget_json_nesting_within_limit(cert_text)
         cert = load_certificate(state_dir)
     except _EVIDENCE_READ_ERRORS:
         return activity_executed(
