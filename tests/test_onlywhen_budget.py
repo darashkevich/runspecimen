@@ -1666,10 +1666,14 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 expires_at_unix=proposal.expires_at_unix,
                 operation=proposal.operation,
                 contract_version=proposal.contract_version,
+                session_id=proposal.session_id,
+                input_hashes=budget_mod._sealed_input_hashes_pairs(proposal),
+                expected_effects=tuple(proposal.expected_effects),
+                idempotency_key=proposal.idempotency_key,
             )
-        self.assertRegex(
+        self.assertIn(
+            "card money/category/currency must match",
             str(ctx_recon.exception).lower(),
-            r"must match sealed|canonical",
         )
 
     def test_p3_open_proposal_card_caps_findings_count(self) -> None:
