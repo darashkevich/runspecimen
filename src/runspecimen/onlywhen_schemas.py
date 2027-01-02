@@ -868,7 +868,8 @@ def authorization_reference_valid(
         return False
     if auth.contract_hash != expected_hash:
         return False
-    if clock > auth.expires_at_unix:
+    # Inclusive expiry: now >= expires_at is expired (engine approval_is_valid).
+    if clock >= auth.expires_at_unix:
         return False
     return True
 

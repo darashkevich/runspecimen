@@ -68,10 +68,12 @@ from runspecimen.coverage_status import (  # noqa: E402
 from runspecimen.dashboard import dashboard_document, make_handler  # noqa: E402
 from runspecimen.errors import (  # noqa: E402
     ApprovalError,
+    CertificateError,
     LeaseError,
     PathEscapeError,
     PreflightError,
 )
+from runspecimen.postflight import postflight  # noqa: E402
 from runspecimen.lease import hold_workspace_lease  # noqa: E402
 from runspecimen.events import EventLog  # noqa: E402
 from runspecimen.contract import ContractError, load_contract  # noqa: E402
@@ -174,6 +176,16 @@ class _OnlyWhenApproveWorkspace(unittest.TestCase):
         shutil.copy2(BEFORE, self.ws / DEFAULT_LIVE_BUDGET_RELPATH)
         self.live_path = self.ws / DEFAULT_LIVE_BUDGET_RELPATH
         self.live_bytes = self.live_path.read_bytes()
+        # Under-lease TTL re-reads wall clock in production; keep the synthetic
+        # campaign clock for existing lifecycle tests (Astra final-main P2).
+        self._lease_clock = NOW_UNIX + 10
+        lease_patch = patch.object(
+            approve_mod,
+            "_lease_now_unix",
+            side_effect=lambda _entry: self._lease_clock,
+        )
+        lease_patch.start()
+        self.addCleanup(lease_patch.stop)
 
     def _proposal_for_live_budget(self, *, live_path: Path | None = None):
         path = live_path or self.live_path
@@ -3775,6 +3787,175 @@ class OnlyWhenApproveBudgetJsonGateTests(_OnlyWhenApproveWorkspace):
             )
         self.assertIn("validation at promote", str(ctx.exception).lower())
         self._assert_approve_json_gate_refused(ctx.exception)
+
+
+
+class OnlyWhenApproveFinalMainQaTests(_OnlyWhenApproveWorkspace):
+    """Regressions for Codex Astra final-main QA on approve (DO-NOT-SHIP)."""
+
+    def test_p2_1_promote_requires_engine_certificate_verification(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        # Postflight so phase is postflighted and applied digest is certified.
+        postflight(
+            contract_path=self.ws / DEFAULT_CONTRACT_RELPATH,
+            workspace=self.ws,
+        )
+        with patch.object(
+            approve_mod,
+            "verify_run_receipt",
+            side_effect=CertificateError("planted certificate"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                promote_authorized_budget_patch(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+                )
+        self.assertIn("certificate engine verification", str(ctx.exception).lower())
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_p2_3_under_lease_expiry_rereads_clock(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        postflight(
+            contract_path=self.ws / DEFAULT_CONTRACT_RELPATH,
+            workspace=self.ws,
+        )
+        # Entry clock still valid; under-lease clock past approval TTL.
+        self._lease_clock = NOW_UNIX + 10_000
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertRegex(str(ctx.exception).lower(), r"expir|stale")
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_p2_5_prepare_target_path_error_is_path_free(self) -> None:
+        proposal = self._rewrite_proposal(
+            self._proposal_for_live_budget(),
+            target_path="other-budget.json",
+            target_sha256="a" * 64,
+        )
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(self.ws, proposal, now_unix=NOW_UNIX)
+        msg = str(ctx.exception)
+        self.assertIn("pinned for first-pack", msg.lower())
+        self.assertNotIn("other-budget.json", msg)
+        self.assertNotIn(DEFAULT_LIVE_BUDGET_RELPATH, msg)
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_1_typed_proposal_bool_revision_refused(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        forged = replace(proposal, revision=True)  # type: ignore[arg-type]
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(self.ws, forged, now_unix=NOW_UNIX)
+        self.assertIn("invalid proposal", str(ctx.exception).lower())
+
+    def test_p3_1_typed_proposal_unsupported_schema_version_refused(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        forged = replace(proposal, schema_version=99)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(self.ws, forged, now_unix=NOW_UNIX)
+        self.assertIn("invalid proposal", str(ctx.exception).lower())
+
+    def test_p3_2_seal_reader_rejects_unknown_fields(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        doc = json.loads(seal_path.read_text(encoding="utf-8"))
+        doc["extra_field"] = "nope"
+        seal_path.write_text(json.dumps(doc), encoding="utf-8")
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("unknown fields", str(ctx.exception).lower())
+
+    def test_p3_3_prepare_expires_at_exact_boundary(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=proposal.expires_at_unix
+            )
+        self.assertIn("expired", str(ctx.exception).lower())
+
+    def test_p3_4_intenum_clock_refused(self) -> None:
+        import enum
+
+        class Clock(enum.IntEnum):
+            NOW = NOW_UNIX
+
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(
+                self.ws, proposal, now_unix=Clock.NOW
+            )
+        self.assertIn("json integer", str(ctx.exception).lower())
+
+    def test_p3_6_malformed_approval_raises_typed_error(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self._approve_run_stop_before_promote(binding, proposal)
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        (state_dir / "approval.json").write_text("[1,2,3]\n", encoding="utf-8")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIsInstance(ctx.exception, OnlyWhenApproveError)
+        self.assertNotIn("AttributeError", type(ctx.exception).__name__)
+
+    def test_p3_6_unexpected_phase_does_not_echo_value(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        state_dir = run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        state_path = state_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["phase"] = "weird-phase-token-xyz"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            promote_authorized_budget_patch(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+            )
+        msg = str(ctx.exception)
+        self.assertIn("completed or postflighted", msg.lower())
+        self.assertNotIn("weird-phase-token-xyz", msg)
+
+    def test_p3_9_prepare_refuses_lowercase_eur(self) -> None:
+        doc = json.loads(self.live_path.read_text(encoding="utf-8"))
+        doc["currency"] = "eur"
+        self.live_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        proposal = self._proposal_for_live_budget()
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            prepare_budget_approve_binding(self.ws, proposal, now_unix=NOW_UNIX)
+        self.assertIn("currency must be eur", str(ctx.exception).lower())
+
+    def test_p3_11_executor_close_releases_fd_before_close(self) -> None:
+        # Mirror atomic.py: ownership cleared before os.close so a raising
+        # close cannot be retried (double-close).
+        src = _REVIEWED_EXECUTOR_SOURCE
+        self.assertIn("close_fd = fd", src)
+        self.assertIn("fd = -1", src)
+        # close_fd assignment must precede os.close(close_fd) in the write path.
+        write_idx = src.index("os.fsync(fd)")
+        snippet = src[write_idx : write_idx + 400]
+        self.assertLess(snippet.index("close_fd = fd"), snippet.index("os.close(close_fd)"))
+
 
 
 if __name__ == "__main__":

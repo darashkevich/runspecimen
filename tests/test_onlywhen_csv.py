@@ -106,6 +106,46 @@ class OnlyWhenCsvFixtureArithmeticTests(unittest.TestCase):
         self.assertTrue(handoff_november_sum_matches(pack))
         self.assertTrue(handoff_history_matches(pack))
 
+    def test_p2_4_handoff_history_requires_confidence_and_eur(self) -> None:
+        """Vector+months alone must not match when confidence or currency fails."""
+        monthly = MONTHLY.read_text(encoding="utf-8").rstrip("\n")
+        unsupported = monthly + "\n2026-12,EUR 1.00,EUR,unsupported extra\n"
+        analysis = analyze_monthly_totals_csv_text(unsupported)
+        self.assertEqual(analysis.history_vector, HANDOFF_HISTORY_EUR)
+        self.assertEqual(analysis.history_months, HANDOFF_HISTORY_MONTHS)
+        self.assertFalse(analysis.total.confident)
+        self.assertFalse(handoff_history_matches(analysis))
+
+        usd_text = MONTHLY.read_text(encoding="utf-8").replace(",EUR,", ",USD,")
+        usd = analyze_monthly_totals_csv_text(usd_text)
+        self.assertEqual(usd.history_vector, HANDOFF_HISTORY_EUR)
+        self.assertEqual(usd.history_months, HANDOFF_HISTORY_MONTHS)
+        self.assertTrue(usd.total.confident)
+        self.assertEqual(usd.total.currency, "USD")
+        self.assertFalse(handoff_history_matches(usd))
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+            stmt.mkdir(parents=True)
+            (stmt / "november-charges.csv").write_text(
+                NOVEMBER.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            (stmt / "monthly-totals.csv").write_text(
+                unsupported + "\n", encoding="utf-8"
+            )
+            pack = analyze_fixture_pack(ws)
+            self.assertEqual(pack.monthly.history_vector, HANDOFF_HISTORY_EUR)
+            self.assertFalse(pack.monthly.total.confident)
+            self.assertFalse(pack.history_matches_handoff)
+            self.assertFalse(handoff_history_matches(pack))
+
+            (stmt / "monthly-totals.csv").write_text(usd_text, encoding="utf-8")
+            usd_pack = analyze_fixture_pack(ws)
+            self.assertEqual(usd_pack.monthly.total.currency, "USD")
+            self.assertFalse(usd_pack.history_matches_handoff)
+            self.assertFalse(handoff_history_matches(usd_pack))
+
 
 class OnlyWhenCsvWarningHookTests(unittest.TestCase):
     def test_warning_hook_codes_are_defined(self) -> None:

@@ -22,6 +22,12 @@ warning and **no** confident total.
 | History vector | `30, 30, 32, 34, 36, 39` (Jun–Nov 2026) |
 | November vs monthly | `monthly-totals` Nov `39.00` equals row sum |
 | Currency | All EUR in happy-path fixtures; no silent FX |
+| History match | Vector, months, EUR currency, and a confident monthly total |
+
+`handoff_history_matches` / `history_matches_handoff` fail closed when the
+monthly total is not confident (for example an unsupported amount row) or
+when the currency is not EUR, even if the numeric Jun–Nov vector still
+matches.
 
 Use `Decimal` major-unit math. Findings remain observations — not guaranteed
 savings.
@@ -59,7 +65,7 @@ TOCTOU cases fail closed. Sources are never written.
 ## Acceptance
 
 - Nov rows sum to €39.00
-- History vector matches handoff
+- History vector matches handoff only with confident EUR totals
 - Duplicate / locale / refund warning hooks defined
 - Mixed-currency without FX → visible warning, not confident total
 

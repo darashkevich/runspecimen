@@ -49,11 +49,14 @@ _MATCHING_CONTRACT_HASH = (
 
 
 def _auth_ok(auth, proposal, *, now_unix: Optional[int] = None) -> bool:
+    # Inclusive expiry: default to one second before expires_at.
     return authorization_reference_valid(
         auth,
         proposal,
         contract_hash=_MATCHING_CONTRACT_HASH,
-        now_unix=auth.expires_at_unix if now_unix is None else now_unix,
+        now_unix=(
+            auth.expires_at_unix - 1 if now_unix is None else now_unix
+        ),
     )
 
 
@@ -287,12 +290,21 @@ class ProposalRevisionInvalidatesAuthTests(unittest.TestCase):
                 now_unix=auth.expires_at_unix + 1,
             )
         )
-        self.assertTrue(
+        # Inclusive expiry: now == expires_at is expired.
+        self.assertFalse(
             authorization_reference_valid(
                 auth,
                 proposal,
                 contract_hash=_MATCHING_CONTRACT_HASH,
                 now_unix=auth.expires_at_unix,
+            )
+        )
+        self.assertTrue(
+            authorization_reference_valid(
+                auth,
+                proposal,
+                contract_hash=_MATCHING_CONTRACT_HASH,
+                now_unix=auth.expires_at_unix - 1,
             )
         )
 

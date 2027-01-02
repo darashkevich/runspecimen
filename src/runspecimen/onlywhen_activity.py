@@ -1321,8 +1321,9 @@ def _binding_live_input_digest(binding: BudgetApproveBinding) -> Optional[str]:
 
 
 def _require_activity_unix_clock(value: Any, label: str = "now_unix") -> int:
-    """Exact-int unix clock (bool refused), matching public lookup."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    """Exact-int unix clock (bool / IntEnum refused; Astra final-main P3-4)."""
+    # Exact int only — ``isinstance(..., int)`` admits IntEnum / bool subclasses.
+    if type(value) is not int:
         raise OnlyWhenActivityError(f"{label} must be a JSON integer")
     if value < 0:
         raise OnlyWhenActivityError(f"{label} must be >= 0")
@@ -1495,8 +1496,13 @@ def _promote_would_refuse(
             if evaluation.failures:
                 return True
         else:
+            actual_exit = state_doc.get("exit_code")
+            expected_exit = contract.postflight.exit_code
+            # Exact int: False/0.0 must not equal 0 (Astra final-main P3).
             if (
-                state_doc.get("exit_code") != contract.postflight.exit_code
+                type(actual_exit) is not int
+                or type(expected_exit) is not int
+                or actual_exit != expected_exit
                 or state_doc.get("run_result") != "completed"
             ):
                 return True
@@ -1652,7 +1658,8 @@ def _unapproved_view(
     ``awaiting_auth``: an expired proposal cannot be approved, whatever else is
     wrong with its contract or seal (Astra run22 P2-6).
     """
-    if now_unix > binding.expires_at_unix or now_unix > parsed.expires_at_unix:
+    # Inclusive expiry: now >= expires_at is expired (engine approval_is_valid).
+    if now_unix >= binding.expires_at_unix or now_unix >= parsed.expires_at_unix:
         return _base_view(
             proposal_id=binding.proposal_id,
             state=ACTIVITY_STATE_EXPIRED,
@@ -2012,6 +2019,16 @@ def derive_budget_activity_state(
                 needs_reconciliation=True,
             )
         completed_after = completed_after_raw.lower()
+        # Same authorization-reference consistency check as the pre-promote
+        # path (Astra final-main P2): a completed trail must not look clean
+        # when the reference no longer binds this proposal/contract.
+        reference = binding.authorization_reference
+        auth_ref_ok = authorization_reference_valid(
+            reference,
+            parsed,
+            contract_hash=binding.contract_hash.lower(),
+            now_unix=0,
+        )
         if _live_matches_promote_after(
             ws, completed_body=completed_body, byte_limit=byte_limit
         ):
@@ -2028,6 +2045,7 @@ def derive_budget_activity_state(
             needs_recon = (
                 seal_relaxed
                 or approval_status != _APPROVAL_VALID
+                or not auth_ref_ok
                 or not _engine_receipt_ok(ws, contract, require_trailing_promote=True)
                 or not certified_ok
             )
@@ -2118,10 +2136,11 @@ def derive_budget_activity_state(
             )
 
         reference = binding.authorization_reference
+        # Inclusive expiry: now >= expires_at is expired (engine approval_is_valid).
         past_deadline = (
-            clock > binding.expires_at_unix
-            or clock > parsed.expires_at_unix
-            or clock > reference.expires_at_unix
+            clock >= binding.expires_at_unix
+            or clock >= parsed.expires_at_unix
+            or clock >= reference.expires_at_unix
         )
         if phase != "approved" and not approval_settled and not past_deadline:
             return activity_outcome_unknown(
@@ -2304,7 +2323,10 @@ def _bound_promote_is_engine_trailing_trail(
         if not ok:
             return False
         records = log.read_all()
-    except (OSError, PathEscapeError):
+    except _EVIDENCE_READ_ERRORS:
+        # Align with earlier trail/receipt readers: corrupt-log ValueError and
+        # other evidence failures must reconcile, not escape seal (Astra
+        # final-main P3-7).
         return False
     issued_idx: Optional[int] = None
     for i, rec in enumerate(records):

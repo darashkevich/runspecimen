@@ -114,7 +114,9 @@ agree. Policy `budget_limit_patch` remains `propose_only`.
 
 `open_proposal_card(card, *, now_unix=…, workspace=…, proposal=…)` returns
 `ActivityView` with `state=card_opened`, `verified=False`, and refuses
-expired cards (`expires_at_unix <= now_unix`). Cards with findings require
+expired cards (`expires_at_unix <= now_unix`, i.e. `now >= expires_at`).
+Expiry is inclusive: a clock value equal to `expires_at_unix` is expired.
+Cards with findings require
 `workspace` plus the sealed `proposal` so evidence binding, monthly
 observed-total completeness, and proposal-card identity/money/target/expiry
 binding re-run on open. Green verified requires a **live** Outcome Check

@@ -181,14 +181,14 @@ ACTIVITY_EXECUTE_STATES = frozenset(
 ACTIVITY_VERIFY_STATES = frozenset({ACTIVITY_STATE_VERIFIED})
 # Terminal failures only. ``outcome_unknown`` is recoverable (promotion
 # recovery may legally move to executed / failed / conflicted) and must not
-# be classified as terminal (Astra run20 P3).
+# be classified as terminal (Astra run20 P3). ``expired`` and ``conflicted``
+# describe current evidence and may legally return to ``authorized`` after
+# an approval refresh or restored file, so they are not terminal.
 ACTIVITY_TERMINAL_FAILURE_STATES = frozenset(
     {
         ACTIVITY_STATE_FAILED,
         ACTIVITY_STATE_REJECTED,
-        ACTIVITY_STATE_EXPIRED,
         ACTIVITY_STATE_REVOKED,
-        ACTIVITY_STATE_CONFLICTED,
     }
 )
 
@@ -702,7 +702,7 @@ class BudgetDocument:
                 f"got {schema!r}"
             )
         object.__setattr__(self, "schema", schema)
-        currency = _require_str(self.currency, "currency").upper()
+        currency = _require_str(self.currency, "currency")
         if currency != HANDOFF_CURRENCY:
             raise OnlyWhenBudgetError(
                 f"first-pack budget currency must be {HANDOFF_CURRENCY!r}; "
@@ -1464,8 +1464,12 @@ _MAX_UNIX_CLOCK = 4_102_444_800  # 2100-01-01 UTC
 
 
 def _require_unix_clock(value: Any, label: str = "now_unix") -> int:
-    """Require a finite non-negative unix clock integer (fail closed)."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    """Require a finite non-negative unix clock integer (fail closed).
+
+    Exact ``int`` only: ``bool`` and ``IntEnum`` are refused because
+    ``type(value) is int`` is false for those subclasses.
+    """
+    if type(value) is not int:
         raise OnlyWhenBudgetError(
             f"{label} must be a finite non-negative JSON integer"
         )
@@ -2289,6 +2293,8 @@ def _load_evidence_index_for_sources(
 
     When ``evidence_bindings`` is provided, each source's raw bytes must match
     the sealed sha256 before the CSV is parsed into an evidence index.
+    The same ``row_id`` from more than one source refuses, even if citations
+    compare equal. A single source keeps ``charge-N`` ids unchanged.
     """
     bindings = dict(evidence_bindings) if evidence_bindings is not None else None
     if bindings is not None:
@@ -2362,9 +2368,12 @@ def _load_evidence_index_for_sources(
         if index_failure is not None:
             raise index_failure
         for row_id, citation in index.items():
-            if row_id in merged and merged[row_id] != citation:
+            if row_id in merged:
+                # Same row_id from more than one source is ambiguous even
+                # when the citation payloads compare equal. Single-source
+                # charge-N ids stay unchanged.
                 raise OnlyWhenBudgetError(
-                    f"conflicting evidence index entries for row_id {row_id!r}"
+                    f"duplicate evidence row_id {row_id!r} across sources"
                 )
             merged[row_id] = citation
     return merged
@@ -2612,7 +2621,7 @@ def parse_budget_document(raw: Mapping[str, Any]) -> BudgetDocument:
         raise OnlyWhenBudgetError(
             f"budget.schema must be {SCHEMA_KIND_BUDGET_DOCUMENT!r}; got {schema!r}"
         )
-    currency = _require_str(raw.get("currency"), "currency").upper()
+    currency = _require_str(raw.get("currency"), "currency")
     if currency != HANDOFF_CURRENCY:
         raise OnlyWhenBudgetError(
             f"first-pack budget currency must be {HANDOFF_CURRENCY!r}; got {currency!r}"
@@ -2860,11 +2869,13 @@ def build_proposal_card(
 ) -> ProposalCard:
     """Build an exact proposal card; findings go through findings validators."""
     if isinstance(proposal, Mapping):
+        parse_failure: Optional[OnlyWhenBudgetError] = None
         try:
             parsed = parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            safe = _redact_diagnostic_money_literals(str(exc))
-            raise OnlyWhenBudgetError(f"invalid proposal: {safe}") from None
+        except OnlyWhenSchemaError:
+            parse_failure = _budget_error_without_chain("invalid proposal")
+        if parse_failure is not None:
+            raise parse_failure
     elif isinstance(proposal, Proposal):
         parsed = proposal
     else:
@@ -2980,11 +2991,13 @@ def proposal_card_from_dict(
             "proposal card reconstruction requires sealed proposal"
         )
     if isinstance(proposal, Mapping):
+        parse_failure: Optional[OnlyWhenBudgetError] = None
         try:
             sealed = parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            safe = _redact_diagnostic_money_literals(str(exc))
-            raise OnlyWhenBudgetError(f"invalid proposal: {safe}") from None
+        except OnlyWhenSchemaError:
+            parse_failure = _budget_error_without_chain("invalid proposal")
+        if parse_failure is not None:
+            raise parse_failure
     elif isinstance(proposal, Proposal):
         sealed = proposal
     else:
@@ -3444,20 +3457,30 @@ def _atomic_write_rehearsal_json(
     rel = DEFAULT_BUDGET_REHEARSAL_RELPATH
     parts = PurePosixPath(rel).parts
     *dir_parts, leaf = parts
+    write_failure: Optional[OnlyWhenBudgetError] = None
     try:
         with _held_dir_walk(
             workspace, dir_parts, create=False, label=rel
         ) as (parent_fd, _parent_path):
+            inner_failure: Optional[OnlyWhenBudgetError] = None
             try:
                 atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
-            except PathEscapeError as exc:
-                raise OnlyWhenBudgetError(f"rehearsal write refused: {exc}") from exc
-            except OSError as exc:
-                raise OnlyWhenBudgetError(
-                    f"rehearsal write refused: {exc}"
-                ) from exc
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenBudgetError(f"rehearsal write path refused: {exc}") from exc
+            except PathEscapeError:
+                inner_failure = _budget_error_without_chain(
+                    "rehearsal write refused"
+                )
+            except OSError:
+                inner_failure = _budget_error_without_chain(
+                    "rehearsal write refused"
+                )
+            if inner_failure is not None:
+                raise inner_failure
+    except OnlyWhenSnapshotError:
+        write_failure = _budget_error_without_chain(
+            "rehearsal write path refused"
+        )
+    if write_failure is not None:
+        raise write_failure
 
     # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
     _assert_rehearsal_write_destination_safe(
