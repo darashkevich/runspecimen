@@ -70,6 +70,7 @@ from runspecimen.errors import (  # noqa: E402
     ApprovalError,
     CertificateError,
     LeaseError,
+    PathEscapeError,
     PreflightError,
 )
 from runspecimen.postflight import postflight  # noqa: E402
@@ -93,11 +94,14 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_RUN_ID,
     EXECUTOR_IDENTITY,
     HUMAN_APPROVE_STEPS,
+    LOOKUP_BINDING_IDENTITY_REFUSED,
+    LOOKUP_PATH_IO_REFUSED,
     OnlyWhenApproveError,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_LEGACY_EVENT,
     PROMOTE_RECEIPT_FILENAME,
     PROMOTE_STARTED_EVENT,
+    PROMOTE_TRAIL_ORDERING_REFUSED,
     _REVIEWED_EXECUTOR_SOURCE,
     _assert_approval_matches_prepare_channel,
     _atomic_write_pinned_bytes,
@@ -724,6 +728,34 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
         )
         self.assertTrue(result.promoted)
 
+    def test_forged_binding_approval_method_remote_refused(self) -> None:
+        """``dataclasses.replace(binding, approval_method=remote)`` must refuse.
+
+        Prepare always records ``local_tty_approve``. Forging the binding to
+        ``remote_human_confirm`` plus a remote settle must not promote; live
+        stays unchanged. Deleting the prepare-method pin admits this path.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        self.assertEqual(binding.approval_method, APPROVAL_METHOD_LOCAL_TTY)
+        forged = replace(binding, approval_method="remote_human_confirm")
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        self._settle_remote_human_confirm(contract_path)
+        approval = load_approval(
+            run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
+        )
+        self.assertIsNotNone(approval)
+        self.assertEqual(approval["confirm_channel"], "remote_human_confirm")
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            run_budget_patch_after_approval(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 10
+            )
+        self.assertIn("local tty", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
     def _prepare_and_tty_approve(self):
         proposal = self._proposal_for_live_budget()
         binding = prepare_budget_approve_binding(
@@ -783,6 +815,7 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
             )
         self.assertIn("local tty", str(ctx.exception).lower())
         self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
     def test_lookup_refuses_missing_confirm_channel(self) -> None:
         _proposal, binding, _cpath, _approval = self._prepare_and_tty_approve()
@@ -819,6 +852,203 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
         self.assertIsNotNone(started)
         self.assertIsNotNone(completed)
 
+    def test_lookup_load_contract_wrap_is_path_free(self) -> None:
+        """#140 lookup must wrap load_contract like #134 authorize/prepare."""
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is not an effective refusal when running as root")
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        os.chmod(contract_path, 0o000)
+        try:
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                lookup_promote_events_for_binding(
+                    self.ws, binding, now_unix=NOW_UNIX + 10
+                )
+            message = str(ctx.exception)
+            cause = ctx.exception.__cause__
+            context = ctx.exception.__context__
+        finally:
+            os.chmod(contract_path, 0o644)
+        self.assertEqual(
+            message,
+            "pinned contract unreadable or invalid; refuse promote lookup "
+            "(live unchanged)",
+        )
+        self.assertIsNone(cause)
+        self.assertIsNone(context)
+        self.assertNotIn("/", message)
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
+
+    def test_lookup_refuses_binding_proposal_seal_wrong_type_amount_free(
+        self,
+    ) -> None:
+        """Exact-type: non-str binding.proposal_seal_sha256 must refuse lookup."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        forged = replace(binding, proposal_seal_sha256=1)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 10
+            )
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_forged_binding_revision_float_not_empty_trail(
+        self,
+    ) -> None:
+        """P3-2: proposal_revision=1.0 must raise, not return (None, None).
+
+        Mutation pin: removing the entry identity gate lets soft ``1.0 == 1``
+        match promote bodies and return the real trail while the suite stays
+        green on older empty-trail soft-miss behavior.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        real_started, real_completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(real_started)
+        self.assertIsNotNone(real_completed)
+        forged = replace(binding, proposal_revision=1.0)
+        self.assertTrue(forged.proposal_revision == binding.proposal_revision)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIs(ctx.exception.args[0], LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_forged_binding_revision_bool_not_empty_trail(
+        self,
+    ) -> None:
+        """P3-2: proposal_revision=True must raise at lookup entry."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        result = run_budget_patch_after_approval(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 10
+        )
+        self.assertTrue(result.promoted)
+        forged = replace(binding, proposal_revision=True)
+        self.assertTrue(forged.proposal_revision == 1)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_refuses_forged_binding_proposal_id_non_str(
+        self,
+    ) -> None:
+        """P3-2: non-str proposal_id must raise at lookup entry."""
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        forged = replace(binding, proposal_id=1)
+        with self.assertRaises(OnlyWhenApproveError) as ctx:
+            lookup_promote_events_for_binding(
+                self.ws, forged, now_unix=NOW_UNIX + 10
+            )
+        self.assertEqual(str(ctx.exception), LOOKUP_BINDING_IDENTITY_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_lookup_path_escape_and_oserror_wrap_is_path_free(self) -> None:
+        """Residual (c): public lookup wraps PathEscapeError/OSError path-free.
+
+        Trail-ordering ``PROMOTE_TRAIL_ORDERING_REFUSED`` still propagates by
+        identity for Activity reconcile mapping.
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        with patch(
+            "runspecimen.onlywhen_approve._require_valid_approval",
+            side_effect=PathEscapeError("escaped /abs/path/approval.json"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as ctx:
+                lookup_promote_events_for_binding(
+                    self.ws, binding, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(str(ctx.exception), LOOKUP_PATH_IO_REFUSED)
+        self.assertIs(ctx.exception.args[0], LOOKUP_PATH_IO_REFUSED)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self.assertNotIn("approval.json", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+        with patch(
+            "runspecimen.onlywhen_approve._require_valid_approval",
+            side_effect=OSError(13, "Permission denied: /abs/events.jsonl"),
+        ):
+            with self.assertRaises(OnlyWhenApproveError) as os_ctx:
+                lookup_promote_events_for_binding(
+                    self.ws, binding, now_unix=NOW_UNIX + 10
+                )
+        self.assertEqual(str(os_ctx.exception), LOOKUP_PATH_IO_REFUSED)
+        self.assertIsNone(os_ctx.exception.__cause__)
+        self.assertIsNone(os_ctx.exception.__context__)
+        self.assertNotIn("/", str(os_ctx.exception))
+        self._assert_amount_free_exception(os_ctx.exception)
+
+        # Identity: trail-ordering refusal must not be rewritten by the IO wrap.
+        with patch(
+            "runspecimen.onlywhen_approve._require_valid_approval",
+            return_value=None,
+        ):
+            with patch(
+                "runspecimen.onlywhen_approve._promote_events_from_seal_and_log",
+                side_effect=OnlyWhenApproveError(PROMOTE_TRAIL_ORDERING_REFUSED),
+            ):
+                with self.assertRaises(OnlyWhenApproveError) as trail_ctx:
+                    lookup_promote_events_for_binding(
+                        self.ws, binding, now_unix=NOW_UNIX + 10
+                    )
+        self.assertIs(
+            trail_ctx.exception.args[0], PROMOTE_TRAIL_ORDERING_REFUSED
+        )
+        self.assertEqual(str(trail_ctx.exception), PROMOTE_TRAIL_ORDERING_REFUSED)
+
     def test_outcome_check_refuses_remote_human_confirm_never_verified(
         self,
     ) -> None:
@@ -835,35 +1065,11 @@ class OnlyWhenApproveConfirmChannelPinTests(_OnlyWhenApproveWorkspace):
             )
         msg = str(ctx.exception).lower()
         self.assertIn("local tty", msg)
+        # Wrapped OnlyWhenApproveError may be __cause__; still amount-free text.
+        for amount in ("99.00", "35.00", "40.00", "1200.00", "1205.00", "12.00"):
+            self.assertNotIn(amount, str(ctx.exception))
         self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
-
-    def test_forged_binding_approval_method_remote_refused(self) -> None:
-        """``dataclasses.replace(binding, approval_method=remote)`` must refuse.
-
-        Prepare always records ``local_tty_approve``. Forging the binding to
-        ``remote_human_confirm`` plus a remote settle must not promote; live
-        stays unchanged. Deleting the prepare-method pin admits this path.
-        """
-        proposal = self._proposal_for_live_budget()
-        binding = prepare_budget_approve_binding(
-            self.ws, proposal, now_unix=NOW_UNIX
-        )
-        self.assertEqual(binding.approval_method, APPROVAL_METHOD_LOCAL_TTY)
-        forged = replace(binding, approval_method="remote_human_confirm")
-        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
-        self._settle_remote_human_confirm(contract_path)
-        approval = load_approval(
-            run_state_dir(self.ws, DEFAULT_CAMPAIGN_ID, DEFAULT_RUN_ID)
-        )
-        self.assertIsNotNone(approval)
-        self.assertEqual(approval["confirm_channel"], "remote_human_confirm")
-        with self.assertRaises(OnlyWhenApproveError) as ctx:
-            run_budget_patch_after_approval(
-                self.ws, forged, proposal, now_unix=NOW_UNIX + 10
-            )
-        self.assertIn("local tty", str(ctx.exception).lower())
-        self._assert_amount_free_exception(ctx.exception)
         self.assertEqual(self.live_path.read_bytes(), self.live_bytes)
 
 class OnlyWhenApproveSealedProposalBindTests(_OnlyWhenApproveWorkspace):

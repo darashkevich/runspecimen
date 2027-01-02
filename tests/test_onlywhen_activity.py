@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import json
 import os
 import shutil
@@ -72,7 +73,9 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ACTIVITY_VERIFY_STATES,
     ActivityTransition,
     CURRENT_ACTIVITY_SCHEMA_VERSION,
+    ILLEGAL_ACTIVITY_TRANSITION_REFUSED,
     OnlyWhenActivityError,
+    _is_promote_trail_ordering_refusal,
     _recheck_live_after_under_lease,
     activity_authorized,
     activity_awaiting_auth,
@@ -88,6 +91,7 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     verify_and_seal_budget_activity,
 )
 from runspecimen.onlywhen_approve import (  # noqa: E402
+    CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION,
     DEFAULT_APPLIED_DIGEST_RELPATH,
     DEFAULT_APPLIED_OUTPUT_RELPATH,
     DEFAULT_CAMPAIGN_ID,
@@ -97,10 +101,12 @@ from runspecimen.onlywhen_approve import (  # noqa: E402
     DEFAULT_RUN_ID,
     PROMOTE_COMPLETED_EVENT,
     PROMOTE_STARTED_EVENT,
+    PROMOTE_TRAIL_ORDERING_REFUSED,
     OnlyWhenApproveError,
     lookup_promote_events_for_binding,
     prepare_budget_approve_binding,
     promote_authorized_budget_patch,
+    proposal_seal_document,
     proposal_seal_sha256,
     run_budget_patch_after_approval,
 )
@@ -123,6 +129,7 @@ from runspecimen.onlywhen_budget import (  # noqa: E402
 )
 import runspecimen.onlywhen_budget as budget_mod  # noqa: E402
 from runspecimen.onlywhen_schemas import parse_proposal  # noqa: E402
+from runspecimen.onlywhen_snapshots import DEFAULT_PER_FILE_BYTE_LIMIT  # noqa: E402
 FIXTURES = ROOT / "docs" / "onlywhen" / "fixtures"
 BUDGET_DIR = FIXTURES / "budget"
 BEFORE = BUDGET_DIR / "budget-before.json"
@@ -295,18 +302,30 @@ class OnlyWhenActivityStateMachineTests(unittest.TestCase):
         self.assertEqual(ACTIVITY_VERIFY_STATES, frozenset({ACTIVITY_STATE_VERIFIED}))
 
     def test_illegal_transitions_refuse(self) -> None:
-        with self.assertRaises(OnlyWhenActivityError):
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
             assert_activity_transition_allowed(
                 ACTIVITY_STATE_PROPOSED, ACTIVITY_STATE_VERIFIED
             )
-        with self.assertRaises(OnlyWhenActivityError):
+        self.assertEqual(str(ctx.exception), ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        self.assertIs(ctx.exception.args[0], ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        # Mutation pin: never echo from/to state names into the refusal.
+        self.assertNotIn(ACTIVITY_STATE_PROPOSED, str(ctx.exception))
+        self.assertNotIn(ACTIVITY_STATE_VERIFIED, str(ctx.exception))
+        self.assertNotIn("->", str(ctx.exception))
+        self.assertNotIn("/", str(ctx.exception))
+        with self.assertRaises(OnlyWhenActivityError) as ctx2:
             assert_activity_transition_allowed(
                 ACTIVITY_STATE_AUTHORIZED, ACTIVITY_STATE_VERIFIED
             )
-        with self.assertRaises(OnlyWhenActivityError):
+        self.assertEqual(str(ctx2.exception), ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        self.assertNotIn(ACTIVITY_STATE_AUTHORIZED, str(ctx2.exception))
+        with self.assertRaises(OnlyWhenActivityError) as ctx3:
             assert_activity_transition_allowed(
                 ACTIVITY_STATE_CARD_OPENED, ACTIVITY_STATE_EXECUTED
             )
+        self.assertEqual(str(ctx3.exception), ILLEGAL_ACTIVITY_TRANSITION_REFUSED)
+        self.assertNotIn(ACTIVITY_STATE_CARD_OPENED, str(ctx3.exception))
+        self.assertNotIn(ACTIVITY_STATE_EXECUTED, str(ctx3.exception))
         assert_activity_transition_allowed(
             ACTIVITY_STATE_AWAITING_AUTH, ACTIVITY_STATE_AUTHORIZED
         )
@@ -623,6 +642,65 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(activity_state_is_verified(view))
         self.assertEqual(self.live_path.read_bytes(), before_bytes)
 
+    def test_promote_before_issuance_never_seals_verified(self) -> None:
+        """P3 coverage: promote events before certificate_issued never seal verified.
+
+        Restores the #140 regression from 44f190e, adapted to current seal
+        semantics: approval-bound proposal seal, lease-verified seal-bytes
+        digest in promote events, and Outcome Check
+        ``require_trailing_promote=True`` (engine refuses empty trailing trail
+        after issuance when promote was recorded earlier).
+        """
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        contract_path = self.ws / DEFAULT_CONTRACT_RELPATH
+        approve(self.ws, contract_path, now=float(NOW_UNIX))
+        preflight(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 5)
+        )
+        run_contract(
+            contract_path=contract_path, workspace=self.ws, now=float(NOW_UNIX + 6)
+        )
+
+        # Live looks promoted so financial equality is not the refusal reason.
+        after_bytes = (self.ws / DEFAULT_BUDGET_AFTER_RELPATH).read_bytes()
+        self.live_path.write_bytes(after_bytes)
+
+        contract = load_contract(contract_path)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
+        # Promote events record lease-verified seal *file bytes* digest.
+        seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+        body = {
+            "campaign_id": contract.campaign_id,
+            "run_id": contract.run_id,
+            "approval_event_hash": str(approval.event_hash),
+            "proposal_id": binding.proposal_id,
+            "proposal_revision": binding.proposal_revision,
+            "contract_hash": binding.contract_hash.lower(),
+            "proposal_seal_sha256": seal_bytes_sha256,
+            "before_digest": binding.live_input_sha256.lower(),
+            "after_digest": _sha256_file(self.live_path),
+        }
+        log = EventLog.for_state_dir(state_dir)
+        log.append(PROMOTE_STARTED_EVENT, dict(body))
+        log.append(PROMOTE_COMPLETED_EVENT, dict(body))
+
+        # Issuance after the promote pair → trail after certificate_issued empty.
+        postflight(contract_path=contract_path, workspace=self.ws)
+
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
     def test_promote_before_postflight_refuses_to_seal(self) -> None:
         # Reviewer probe: promote_* before certificate_issued must not seal.
         proposal, binding = self._plant_promote_pair_before_postflight()
@@ -636,6 +714,321 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(view.verified)
         self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+    def test_event_log_eio_after_promote_needs_reconciliation(self) -> None:
+        """P3: OSError(EIO) reading the event log after promote → executed+reconcile.
+
+        OW-M1-08: verify failure after a complete promote trail returns
+        ``executed`` with ``needs_reconciliation=True`` (never raises / seals).
+        Includes Path.exists EIO and lock ``is_symlink`` OSError wrapped as
+        PathEscapeError so filesystem errors cannot escape the public seal.
+        """
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        # Minimal cert / event doubles — helper only needs certificate_id + hashes
+        # before it touches the event log.
+        class _Evt:
+            def __init__(self, event_hash: str) -> None:
+                self.event_hash = event_hash
+
+        started = _Evt("a" * 64)
+        completed = _Evt("b" * 64)
+        cert = {"certificate_id": "c" * 64}
+
+        event_log_path = EventLog.for_state_dir(state_dir).path
+        event_log_names = {
+            str(event_log_path),
+            str(event_log_path.resolve()),
+        }
+        # Patch Path.exists (not Path.stat): Python 3.14 exists() uses
+        # os.path.exists and no longer calls Path.stat.
+        real_exists = Path.exists
+
+        def _exists_eio_on_event_log(self: Path, *args: object, **kwargs: object):
+            """Raise EIO only for the run event log; other paths keep working."""
+            # Compare via str only — Path.resolve() would re-enter this patch.
+            if str(self) in event_log_names:
+                raise OSError(errno.EIO, "I/O error")
+            return real_exists(self, *args, **kwargs)
+
+        # Case 0: Path.exists EIO → helper False (not raise).
+        with patch.object(Path, "exists", new=_exists_eio_on_event_log):
+            self.assertFalse(
+                _bound_promote_is_engine_trailing_trail(
+                    state_dir, cert, started=started, completed=completed
+                )
+            )
+
+        # Case 1: verify_chain raises EIO → helper False (not raise).
+        with patch.object(
+            EventLog,
+            "verify_chain",
+            side_effect=OSError(errno.EIO, "injected EIO on verify_chain"),
+        ):
+            self.assertFalse(
+                _bound_promote_is_engine_trailing_trail(
+                    state_dir, cert, started=started, completed=completed
+                )
+            )
+
+        # Case 2: read_all raises EIO after verify_chain ok → helper False.
+        with patch.object(EventLog, "verify_chain", return_value=(True, "ok")):
+            with patch.object(
+                EventLog,
+                "read_all",
+                side_effect=OSError(errno.EIO, "injected EIO on read_all"),
+            ):
+                self.assertFalse(
+                    _bound_promote_is_engine_trailing_trail(
+                        state_dir, cert, started=started, completed=completed
+                    )
+                )
+
+        # Case 2b (Astra final-main P3-7): corrupt-log ValueError from read_all
+        # must reconcile like earlier evidence readers — not escape seal.
+        with patch.object(EventLog, "verify_chain", return_value=(True, "ok")):
+            with patch.object(
+                EventLog,
+                "read_all",
+                side_effect=ValueError("injected corrupt event log"),
+            ):
+                self.assertFalse(
+                    _bound_promote_is_engine_trailing_trail(
+                        state_dir, cert, started=started, completed=completed
+                    )
+                )
+
+        # Case 3: lock-target is_symlink OSError wraps as PathEscapeError
+        # (filelock.assert_lock_target_safe) during read_all → helper False.
+        from runspecimen.errors import PathEscapeError
+
+        lock_path = EventLog.for_state_dir(state_dir).append_lock_path
+        lock_names = {str(lock_path), lock_path.name}
+        real_is_symlink = Path.is_symlink
+
+        def _is_symlink_eio_on_append_lock(self: Path, *args: object, **kwargs: object):
+            if str(self) in lock_names or self.name in lock_names:
+                raise OSError(errno.EIO, "I/O error")
+            return real_is_symlink(self)
+
+        with patch.object(Path, "exists", return_value=True):
+            with patch.object(Path, "is_symlink", new=_is_symlink_eio_on_append_lock):
+                # Direct lock check raises PathEscapeError caused by OSError.
+                with self.assertRaises(PathEscapeError) as lock_ctx:
+                    from runspecimen.filelock import assert_lock_target_safe
+
+                    assert_lock_target_safe(lock_path)
+                self.assertIsInstance(lock_ctx.exception.__cause__, OSError)
+                self.assertFalse(
+                    _bound_promote_is_engine_trailing_trail(
+                        state_dir, cert, started=started, completed=completed
+                    )
+                )
+
+        # Public seal: inject Path.exists EIO only inside the trailing-trail
+        # helper (after verify_run_receipt) so exists() I/O maps to
+        # executed + needs_reconciliation and never raises from seal.
+        real_helper = _bound_promote_is_engine_trailing_trail
+
+        def _helper_with_event_log_exists_eio(*args: object, **kwargs: object):
+            with patch.object(Path, "exists", new=_exists_eio_on_event_log):
+                return real_helper(*args, **kwargs)
+
+        with patch(
+            "runspecimen.onlywhen_activity._bound_promote_is_engine_trailing_trail",
+            side_effect=_helper_with_event_log_exists_eio,
+        ):
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+
+        # Public seal: lock is_symlink EIO → PathEscapeError must also map to
+        # executed + needs_reconciliation (never raise after completed promote).
+        def _helper_with_lock_symlink_eio(*args: object, **kwargs: object):
+            with patch.object(Path, "exists", return_value=True):
+                with patch.object(Path, "is_symlink", new=_is_symlink_eio_on_append_lock):
+                    return real_helper(*args, **kwargs)
+
+        with patch(
+            "runspecimen.onlywhen_activity._bound_promote_is_engine_trailing_trail",
+            side_effect=_helper_with_lock_symlink_eio,
+        ):
+            view_lock = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 21
+            )
+        self.assertEqual(view_lock.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view_lock.needs_reconciliation)
+        self.assertFalse(view_lock.verified)
+        self.assertFalse(activity_state_is_verified(view_lock))
+
+    def test_public_path_lock_symlink_eio_reconciles_without_helper_patch(
+        self,
+    ) -> None:
+        """QA P2: append-lock is_symlink EIO must not escape public seal/derive.
+
+        Does **not** patch ``_bound_promote_is_engine_trailing_trail``. After a
+        complete promote trail, ``PathEscapeError`` (not an ``OSError``) from
+        lock validation must map to executed / outcome_unknown + reconciliation
+        — never raise, never mint verified.
+        """
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        lock_path = EventLog.for_state_dir(state_dir).append_lock_path
+        lock_names = {str(lock_path), lock_path.name}
+        real_is_symlink = Path.is_symlink
+
+        def _is_symlink_eio_on_append_lock(self: Path, *args: object, **kwargs: object):
+            if str(self) in lock_names or self.name in lock_names:
+                raise OSError(errno.EIO, "I/O error")
+            return real_is_symlink(self)
+
+        # Direct lock check still raises PathEscapeError with OSError cause.
+        with patch.object(Path, "is_symlink", new=_is_symlink_eio_on_append_lock):
+            with self.assertRaises(PathEscapeError) as lock_ctx:
+                from runspecimen.filelock import assert_lock_target_safe
+
+                assert_lock_target_safe(lock_path)
+            self.assertIsInstance(lock_ctx.exception.__cause__, OSError)
+
+            view = verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+            derived = derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+            )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
+
+    def test_public_path_approval_symlink_reconciles_without_helper_patch(
+        self,
+    ) -> None:
+        """QA P2: approval.json symlink must not escape public seal/derive.
+
+        ``load_approval`` raises ``PathEscapeError`` (not ``OSError``). After a
+        complete promote trail, verify/derive must return executed /
+        outcome_unknown + reconciliation — never raise, never mint verified.
+        """
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval_path = state_dir / "approval.json"
+        self.assertTrue(approval_path.is_file())
+        # Replace with a symlink (control-plane refuse → PathEscapeError).
+        target = state_dir / "approval.json.target"
+        approval_path.replace(target)
+        approval_path.symlink_to(target.name)
+        self.assertTrue(approval_path.is_symlink())
+
+        with self.assertRaises(PathEscapeError) as load_ctx:
+            from runspecimen.approve import load_approval
+
+            load_approval(state_dir)
+        # Symlink refuse may set __cause__; public Activity paths must not.
+
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
+        # Silence unused load_ctx if assertRaises already consumed it.
+        self.assertIsInstance(load_ctx.exception, PathEscapeError)
+
+    def test_public_path_state_json_symlink_reconciles_seal_and_derive(
+        self,
+    ) -> None:
+        """P3-1: state.json symlink must not escape public seal/derive.
+
+        ``load_state`` / ``verify_run_receipt`` raise ``PathEscapeError`` (not
+        an ``OSError``). After a complete promote trail, verify/derive must
+        reconcile — never raise, never mint verified.
+
+        Mutation pin: removing ``PathEscapeError`` from the ``verify_run_receipt``
+        except in ``verify_and_seal_budget_activity`` makes seal raise.
+        """
+        from runspecimen.state import load_state
+
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        state_path = state_dir / "state.json"
+        self.assertTrue(state_path.is_file())
+        target = state_dir / "state.json.target"
+        state_path.replace(target)
+        state_path.symlink_to(target.name)
+        self.assertTrue(state_path.is_symlink())
+
+        with self.assertRaises(PathEscapeError):
+            load_state(state_dir)
+
+        view = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        derived = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
 
     def test_duplicate_promote_trail_refuses_to_seal(self) -> None:
         proposal, binding = self._prepare_approve_and_promote()
@@ -739,6 +1132,66 @@ class OnlyWhenActivityLiveVerifyTests(_OnlyWhenActivityWorkspace):
         self.assertFalse(view.verified)
         self.assertFalse(activity_state_is_verified(view))
 
+    def test_recheck_empty_after_digest_fails_closed(self) -> None:
+        """P3: empty/missing/whitespace after_digest must not soft-skip.
+
+        Exact-reason pin: removing only the empty/blank ``after_digest`` gate
+        lets ``""`` / ``"   "`` fall through to the live-digest mismatch
+        reason, so this test fails (mutation target). Soft-skip would return
+        ok=True.
+        """
+        empty_reason = (
+            "promote after_digest missing or empty; refuse Outcome Check"
+        )
+        self._prepare_approve_and_promote()
+        ok_empty, reason_empty = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": ""},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_empty)
+        self.assertEqual(reason_empty, empty_reason)
+
+        ok_missing, reason_missing = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_missing)
+        self.assertEqual(reason_missing, empty_reason)
+
+        ok_ws, reason_ws = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": "   "},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_ws)
+        self.assertEqual(reason_ws, empty_reason)
+
+        after_digest = _sha256_file(self.live_path)
+        ok_good, reason_good = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": after_digest},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertTrue(ok_good)
+        self.assertIsNone(reason_good)
+
+        # Whitespace-padded digests must not soft-match (strip is blank-only).
+        ok_pad, reason_pad = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": f" {after_digest} "},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok_pad)
+        self.assertIsNotNone(reason_pad)
+        self.assertIn("digest", (reason_pad or "").lower())
+        # Padded digest is non-blank — must use the mismatch reason, not empty.
+        self.assertNotEqual(reason_pad, empty_reason)
+        self.assertEqual(
+            reason_pad, "live digest does not match promote after_digest"
+        )
+
     def test_recheck_fails_closed_when_after_digest_missing(self) -> None:
         self._prepare_approve_and_promote()
         ok, reason = _recheck_live_after_under_lease(
@@ -822,6 +1275,219 @@ class OnlyWhenActivityInvariantTests(_OnlyWhenActivityWorkspace):
 class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
     """Regressions for Codex Astra DO-NOT-SHIP findings on #136."""
 
+    def test_verify_refuses_binding_proposal_revision_float_amount_free(
+        self,
+    ) -> None:
+        """Exact-type: binding.proposal_revision=1.0 must not soft-match int 1.
+
+        Mutation pin: bare ``!=`` admits ``1.0 == 1``; ``_exact_int_eq`` refuses.
+        """
+        from dataclasses import replace
+
+        proposal, binding = self._prepare_approve_and_promote()
+        forged = replace(binding, proposal_revision=1.0)
+        # Soft equality would admit this forge; exact-type must not.
+        self.assertTrue(forged.proposal_revision == proposal.revision)
+        self.assertIs(type(forged.proposal_revision), float)
+        self.assertIs(type(proposal.revision), int)
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_derive_refuses_binding_proposal_revision_float_amount_free(
+        self,
+    ) -> None:
+        from dataclasses import replace
+
+        proposal, binding = self._prepare_approve_and_promote()
+        forged = replace(binding, proposal_revision=True)
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            derive_budget_activity_state(
+                self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "binding proposal_revision mismatch; revision bump requires fresh review",
+        )
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn("/", str(ctx.exception))
+        self._assert_amount_free_exception(ctx.exception)
+
+    def test_recheck_after_digest_wrong_type_fails_closed(self) -> None:
+        """Exact-type: non-str after_digest must not soft-match via str()."""
+        self._prepare_approve_and_promote()
+        ok, reason = _recheck_live_after_under_lease(
+            self.ws,
+            completed_body={"after_digest": 1},
+            byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(
+            reason, "promote after_digest type mismatch; refuse Outcome Check"
+        )
+        self.assertNotIn("/", reason or "")
+
+    def test_promote_trail_ordering_refusal_matches_by_identity(self) -> None:
+        """Residual (a): identity match — str-sniff fallback must fail this pin.
+
+        Mutation pin: replacing ``args[0] == PROMOTE_TRAIL_ORDERING_REFUSED``
+        with ``PROMOTE_TRAIL_ORDERING_REFUSED in str(exc)`` admits a prefixed
+        message that is not the fixed constant.
+        """
+        exact = OnlyWhenApproveError(PROMOTE_TRAIL_ORDERING_REFUSED)
+        self.assertTrue(_is_promote_trail_ordering_refusal(exact))
+        self.assertIs(exact.args[0], PROMOTE_TRAIL_ORDERING_REFUSED)
+        prefixed = OnlyWhenApproveError(
+            "note: " + PROMOTE_TRAIL_ORDERING_REFUSED
+        )
+        self.assertIn(PROMOTE_TRAIL_ORDERING_REFUSED, str(prefixed))
+        self.assertFalse(_is_promote_trail_ordering_refusal(prefixed))
+        other = OnlyWhenApproveError("unrelated promote lookup refusal")
+        self.assertFalse(_is_promote_trail_ordering_refusal(other))
+
+    def test_seal_and_derive_refuse_now_unix_bool_amount_free(self) -> None:
+        """Residual (d): public derive/verify refuse now_unix=True (exact-int)."""
+        proposal, binding = self._prepare_approve_and_promote()
+        with self.assertRaises(OnlyWhenActivityError) as seal_ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=True  # type: ignore[arg-type]
+            )
+        self.assertEqual(str(seal_ctx.exception), "now_unix must be a JSON integer")
+        self.assertIsNone(seal_ctx.exception.__cause__)
+        self.assertIsNone(seal_ctx.exception.__context__)
+        self.assertNotIn("/", str(seal_ctx.exception))
+        self._assert_amount_free_exception(seal_ctx.exception)
+
+        with self.assertRaises(OnlyWhenActivityError) as derive_ctx:
+            derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=True  # type: ignore[arg-type]
+            )
+        self.assertEqual(str(derive_ctx.exception), "now_unix must be a JSON integer")
+        self.assertIsNone(derive_ctx.exception.__cause__)
+        self.assertIsNone(derive_ctx.exception.__context__)
+        self.assertNotIn("/", str(derive_ctx.exception))
+        self._assert_amount_free_exception(derive_ctx.exception)
+
+        with self.assertRaises(OnlyWhenActivityError) as float_ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, proposal, now_unix=1.0  # type: ignore[arg-type]
+            )
+        self.assertEqual(str(float_ctx.exception), "now_unix must be a JSON integer")
+
+    def test_seal_and_derive_live_input_sha256_wrong_type_reconciles(
+        self,
+    ) -> None:
+        """P3-3: non-str live_input_sha256 must not AttributeError after promote.
+
+        After a complete promote trail, seal/derive return executed /
+        outcome_unknown + reconcile — never raise, never mint verified.
+        Mutation pin: bare ``binding.live_input_sha256.lower()`` raises.
+        """
+        from dataclasses import replace
+
+        proposal, binding = self._prepare_approve_and_promote()
+        forged = replace(binding, live_input_sha256=1)
+        self.assertIs(type(forged.live_input_sha256), int)
+
+        view = verify_and_seal_budget_activity(
+            self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+        )
+        derived = derive_budget_activity_state(
+            self.ws, forged, proposal, now_unix=NOW_UNIX + 20
+        )
+
+        self.assertIn(
+            view.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
+
+        self.assertIn(
+            derived.state,
+            {ACTIVITY_STATE_EXECUTED, ACTIVITY_STATE_OUTCOME_UNKNOWN},
+        )
+        self.assertTrue(derived.needs_reconciliation)
+        self.assertFalse(activity_state_is_verified(derived))
+        self.assertNotEqual(derived.state, ACTIVITY_STATE_VERIFIED)
+
+    def test_outcome_check_binds_seal_schema_v2_canonical(self) -> None:
+        """#140 Outcome Check must require #134 seal schema v2 + full canonical.
+
+        Prepare writes schema_version=2 with ``proposal_canonical_sha256`` over
+        every ``Proposal.to_dict()`` field. Live verify still seals when the
+        caller proposal matches; rewriting a non-money field covered only by
+        that full canonical (``expires_at_unix``) refuses amount-free and never
+        mints verified. Dropping the schema v2 / canonical gate would admit
+        this path.
+        """
+        from runspecimen.hashutil import canonical_json_bytes, sha256_bytes
+
+        proposal, binding = self._prepare_approve_and_promote()
+        seal_path = self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH
+        seal = json.loads(seal_path.read_text(encoding="utf-8"))
+        self.assertEqual(CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION, 2)
+        self.assertEqual(seal["schema_version"], 2)
+        expected_doc = proposal_seal_document(proposal)
+        self.assertEqual(expected_doc["schema_version"], 2)
+        self.assertEqual(
+            seal["proposal_canonical_sha256"],
+            expected_doc["proposal_canonical_sha256"],
+        )
+        self.assertEqual(
+            seal["proposal_canonical_sha256"],
+            sha256_bytes(canonical_json_bytes(proposal.to_dict())),
+        )
+        # Happy path still seals under the v2 trailing-trail contract.
+        sealed = verify_and_seal_budget_activity(
+            self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(sealed.state, ACTIVITY_STATE_VERIFIED)
+        self.assertTrue(activity_state_is_verified(sealed))
+
+        # Non-money field rewrite (expiry) must refuse via full canonical bind.
+        raw = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        raw["target"] = {
+            "path": proposal.target.path,
+            "sha256": proposal.target.sha256,
+        }
+        raw["canonical_arguments"] = dict(proposal.canonical_arguments)
+        raw["proposal_id"] = proposal.proposal_id
+        raw["revision"] = proposal.revision
+        raw["expires_at_unix"] = int(proposal.expires_at_unix) + 1
+        changed = parse_proposal(raw)
+        self.assertEqual(changed.proposal_id, proposal.proposal_id)
+        self.assertEqual(changed.revision, proposal.revision)
+        self.assertEqual(
+            changed.canonical_arguments.get("limit_eur_after"),
+            proposal.canonical_arguments.get("limit_eur_after"),
+        )
+        self.assertNotEqual(changed.expires_at_unix, proposal.expires_at_unix)
+        self.assertNotEqual(
+            sha256_bytes(canonical_json_bytes(changed.to_dict())),
+            seal["proposal_canonical_sha256"],
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            verify_and_seal_budget_activity(
+                self.ws, binding, changed, now_unix=NOW_UNIX + 20
+            )
+        self.assertIn("approval-bound seal", str(ctx.exception).lower())
+        self._assert_amount_free_exception(ctx.exception)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+
     def test_changed_money_cannot_seal_verified(self) -> None:
         # P1: Activity must bind to approval-bound canonical arguments.
         proposal, binding = self._prepare_approve_and_promote()
@@ -904,13 +1570,29 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
 
     def test_wrong_before_digest_never_seals_verified(self) -> None:
         # P2: matching after_digest with forged before_digest must not verify.
+        # Use real promote event hashes so engine trailing-trail verification
+        # still passes; only the forged before_digest must force reconcile
+        # (Astra run19 — fake hashes would mask a removed before_digest check).
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
         proposal, binding = self._prepare_approve_and_promote()
         contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
         state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
         approval = latest_approval_event(state_dir)
         self.assertIsNotNone(approval)
+        real_started, real_completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(real_started)
+        self.assertIsNotNone(real_completed)
         seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
         after_digest = _sha256_file(self.live_path)
+        forged_before = "0" * 64
+        self.assertNotEqual(forged_before, binding.live_input_sha256.lower())
         body = {
             "campaign_id": contract.campaign_id,
             "run_id": contract.run_id,
@@ -919,20 +1601,26 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
             "proposal_revision": binding.proposal_revision,
             "contract_hash": binding.contract_hash.lower(),
             "proposal_seal_sha256": seal_bytes_sha256,
-            "before_digest": "0" * 64,
+            "before_digest": forged_before,
             "after_digest": after_digest,
         }
-        # Replace trail by appending a forged completed pair after wiping is
-        # not possible; plant via lookup mock returning forged bodies.
-        class _FakeRec:
-            def __init__(self, event_hash: str, body: dict) -> None:
-                self.event_hash = event_hash
-                self.body = body
-                self.prev_hash = "p" * 64
 
-        started = _FakeRec("a" * 64, dict(body))
-        completed = _FakeRec("b" * 64, dict(body))
-        completed.prev_hash = started.event_hash
+        class _ForgedBodyRec:
+            def __init__(self, real, body: dict) -> None:
+                self.event_hash = real.event_hash
+                self.body = body
+                self.prev_hash = getattr(real, "prev_hash", "")
+
+        started = _ForgedBodyRec(real_started, dict(body))
+        completed = _ForgedBodyRec(real_completed, dict(body))
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        # Trail check must pass — refusal must be the forged before_digest.
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
         with patch(
             "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
             return_value=(started, completed),
@@ -940,6 +1628,7 @@ class OnlyWhenActivityAstraQaTests(_OnlyWhenActivityWorkspace):
             view = verify_and_seal_budget_activity(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
             )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
         self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
         self.assertFalse(activity_state_is_verified(view))
         self.assertTrue(view.needs_reconciliation)
@@ -1157,25 +1846,43 @@ class OnlyWhenActivityAstraRun10Tests(_OnlyWhenActivityWorkspace):
 
     def test_mismatched_after_digest_requires_reconciliation(self) -> None:
         # P2-3: started.after != completed.after (completed matches live).
+        # Seal path keeps real promote event hashes so trailing-trail
+        # verification passes; only the after_digest mismatch must reconcile
+        # (Astra run19 — fake hashes would mask a removed pair-equality check).
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
         proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        real_started, real_completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(real_started)
+        self.assertIsNotNone(real_completed)
         seal_bytes_sha256 = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
 
-        class _FakeRec:
-            def __init__(self, event_hash: str, body: dict, prev_hash: str = "") -> None:
-                self.event_hash = event_hash
+        class _ForgedBodyRec:
+            def __init__(self, real, body: dict) -> None:
+                self.event_hash = real.event_hash
                 self.body = body
-                self.prev_hash = prev_hash
+                self.prev_hash = getattr(real, "prev_hash", "")
 
         after_digest = _sha256_file(self.live_path)
+        mismatched_started_after = "a" * 64
+        self.assertNotEqual(mismatched_started_after, after_digest.lower())
         before = binding.live_input_sha256.lower()
         base = {
             "before_digest": before,
             "proposal_seal_sha256": seal_bytes_sha256,
         }
-        started_body = {**base, "after_digest": "a" * 64}
+        started_body = {**base, "after_digest": mismatched_started_after}
         completed_body = {**base, "after_digest": after_digest}
-        started = _FakeRec("1" * 64, started_body)
-        completed = _FakeRec("2" * 64, completed_body, prev_hash=started.event_hash)
+        started = _ForgedBodyRec(real_started, started_body)
+        completed = _ForgedBodyRec(real_completed, completed_body)
         with patch(
             "runspecimen.onlywhen_activity._approve._promote_events_from_seal_and_log",
             return_value=(started, completed),
@@ -1187,6 +1894,14 @@ class OnlyWhenActivityAstraRun10Tests(_OnlyWhenActivityWorkspace):
         self.assertTrue(derived.needs_reconciliation)
         self.assertFalse(activity_state_is_verified(derived))
 
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        # Trail check must pass — refusal must be the after_digest mismatch.
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
         with patch(
             "runspecimen.onlywhen_activity.lookup_promote_events_for_binding",
             return_value=(started, completed),
@@ -1423,6 +2138,10 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
     def test_p2_8_promote_before_postflight_not_clean_in_derive(self) -> None:
         # Promote pair before postflight — verification reconciles; derive must too.
         proposal, binding = self._plant_promote_pair_before_postflight()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        approval = latest_approval_event(state_dir)
+        self.assertIsNotNone(approval)
         with self._spy_engine_verify() as refusals:
             derived = derive_budget_activity_state(
                 self.ws, binding, proposal, now_unix=NOW_UNIX + 20
@@ -1527,12 +2246,40 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
     def test_p3_3_non_hex_certificate_id_reconciles(self) -> None:
         """Short/non-hex receipt ids must hit the real length/hex gate.
 
-        Only ``verify_run_receipt`` is stubbed so the engine can return a bad
-        id; ``load_certificate`` and the live re-check stay real (Astra
-        final-main P3-14).
+        Keep the real certificate for trailing-trail verification so a
+        removed hex-id gate cannot hide behind certificate_id mismatch in
+        the trail helper (Astra run19). Only ``verify_run_receipt`` is
+        stubbed; ``load_certificate`` and the live re-check stay real
+        (Astra final-main P3-14).
         """
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
         proposal, binding = self._prepare_approve_and_promote()
-        for bad_id in ("g" * 64, "a" * 63, None):
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
+        # #140 pin: non-hex right-length id; #136 also covers short/None ids.
+        non_hex_id = "g" * 64
+        self.assertEqual(len(non_hex_id), 64)
+        self.assertTrue(
+            any(ch not in "0123456789abcdef" for ch in non_hex_id.lower())
+        )
+        for bad_id in (non_hex_id, "a" * 63, None):
             with self.subTest(certificate_id=bad_id):
                 with patch(
                     "runspecimen.onlywhen_activity.verify_run_receipt",
@@ -3608,6 +4355,62 @@ class OnlyWhenActivityAstraRun22Tests(_OnlyWhenActivityWorkspace):
                 with self.assertRaises(OnlyWhenActivityError) as ctx:
                     _transition(bad)
                 self._assert_amount_free_exception(ctx.exception)
+
+    def test_p3_3_non_hex_right_length_charset_gate_uniquely_pinned(
+        self,
+    ) -> None:
+        """Charset gate alone must refuse a non-hex but len-64 certificate_id.
+
+        Mutation pin: if only the ``0123456789abcdef`` charset check is
+        removed, mint would be reached. This test stubs mint to raise so a
+        removed gate fails loudly instead of soft-reconciling inside mint.
+        """
+        from runspecimen.certificate import load_certificate
+        from runspecimen.onlywhen_activity import (
+            _bound_promote_is_engine_trailing_trail,
+        )
+        from runspecimen.onlywhen_approve import lookup_promote_events_for_binding
+
+        proposal, binding = self._prepare_approve_and_promote()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = run_state_dir(self.ws, contract.campaign_id, contract.run_id)
+        started, completed = lookup_promote_events_for_binding(
+            self.ws, binding, now_unix=NOW_UNIX + 20
+        )
+        self.assertIsNotNone(started)
+        self.assertIsNotNone(completed)
+        cert = load_certificate(state_dir)
+        self.assertIsNotNone(cert)
+        self.assertTrue(
+            _bound_promote_is_engine_trailing_trail(
+                state_dir, cert, started=started, completed=completed
+            )
+        )
+        # Right length, wrong alphabet — length-only gates must not admit this.
+        non_hex_id = "g" * 64
+        self.assertEqual(len(non_hex_id), 64)
+        self.assertTrue(
+            any(ch not in "0123456789abcdef" for ch in non_hex_id.lower())
+        )
+        with patch(
+            "runspecimen.onlywhen_activity.verify_run_receipt",
+            return_value={"ok": True, "certificate_id": non_hex_id},
+        ):
+            with patch(
+                "runspecimen.onlywhen_activity._mint_live_outcome_check_success",
+                side_effect=AssertionError(
+                    "charset gate must refuse before live mint"
+                ),
+            ) as mint:
+                view = verify_and_seal_budget_activity(
+                    self.ws, binding, proposal, now_unix=NOW_UNIX + 20
+                )
+        mint.assert_not_called()
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+        self.assertFalse(view.verified)
+        self.assertFalse(activity_state_is_verified(view))
+        self.assertNotEqual(view.state, ACTIVITY_STATE_VERIFIED)
 
 
 class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):

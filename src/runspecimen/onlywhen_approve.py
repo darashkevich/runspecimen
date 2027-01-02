@@ -196,6 +196,18 @@ _APPLIED_DIR_PARTS: tuple[str, ...] = ("onlywhen", "applied")
 PROMOTE_RECEIPT_FILENAME = "budget-promote.receipt.json"
 PROMOTE_STARTED_EVENT = "promote_started"
 PROMOTE_COMPLETED_EVENT = "promote_completed"
+# Fixed amount/path-free trail refusal (also compared by identity in Activity).
+PROMOTE_TRAIL_ORDERING_REFUSED = (
+    "promote trail ordering invalid; refuse promote lookup"
+)
+# Fixed path-free binding identity refusal at public lookup entry.
+LOOKUP_BINDING_IDENTITY_REFUSED = (
+    "binding identity type mismatch; refuse promote lookup"
+)
+# Fixed path-free PathEscapeError/OSError wrap on public lookup IO.
+LOOKUP_PATH_IO_REFUSED = (
+    "promote lookup path unreadable; refuse promote lookup"
+)
 # Legacy single-shot event from earlier M1-07 revisions (still refuse if present).
 PROMOTE_LEGACY_EVENT = "onlywhen_budget_promoted"
 SCHEMA_KIND_PROMOTE_RECEIPT = "onlywhen.budget_promote_receipt"
@@ -817,11 +829,14 @@ __all__ = [
     "DEFAULT_RUN_ID",
     "EXECUTOR_IDENTITY",
     "HUMAN_APPROVE_STEPS",
+    "LOOKUP_BINDING_IDENTITY_REFUSED",
+    "LOOKUP_PATH_IO_REFUSED",
     "OnlyWhenApproveError",
     "PLANTED_OR_EDITED_APPROVAL",
     "PROMOTE_COMPLETED_EVENT",
     "PROMOTE_RECEIPT_FILENAME",
     "PROMOTE_STARTED_EVENT",
+    "PROMOTE_TRAIL_ORDERING_REFUSED",
     "SCHEMA_KIND_APPROVE_BINDING",
     "SCHEMA_KIND_PROMOTE_RECEIPT",
     "SCHEMA_KIND_PROPOSAL_SEAL",
@@ -1543,37 +1558,57 @@ def _promote_body_matches_auth(
     verified_seal_bytes_sha256: str,
     require_seal_bytes: bool = True,
 ) -> bool:
-    """True when a promote body binds to this authorization.
+    """True when promote event body binds to this authorization (exact types).
+
+    Disk JSON values must match expected types exactly before equality —
+    bare ``==`` would admit ``1.0`` / ``True`` for int fields and coerce
+    non-str digests via ``str(...)``.
 
     When ``require_seal_bytes`` is False, ``proposal_seal_sha256`` may differ
     (seal file byte drift after promote). Callers that relax the seal check
     must reconcile and must never mint verified from a drifted trail.
     """
+    # Binding fields themselves must be exact types so a forged float/bool
+    # revision cannot soft-match an int event field via ``1.0 == 1``.
+    if (
+        type(binding.proposal_id) is not str
+        or type(binding.proposal_revision) is not int
+        or type(binding.contract_hash) is not str
+        or type(verified_seal_bytes_sha256) is not str
+        or type(approval_event_hash) is not str
+    ):
+        return False
     if not (
-        body.get("campaign_id") == contract.campaign_id
-        and body.get("run_id") == contract.run_id
-        and body.get("approval_event_hash") == approval_event_hash
-        and body.get("proposal_id") == binding.proposal_id
-        and body.get("proposal_revision") == binding.proposal_revision
-        and str(body.get("contract_hash", "")).lower()
-        == binding.contract_hash.lower()
+        _exact_str_eq(body.get("campaign_id"), contract.campaign_id)
+        and _exact_str_eq(body.get("run_id"), contract.run_id)
+        and _exact_str_eq(body.get("approval_event_hash"), approval_event_hash)
+        and _exact_str_eq(body.get("proposal_id"), binding.proposal_id)
+        and _exact_int_eq(body.get("proposal_revision"), binding.proposal_revision)
+        and _exact_str_eq(
+            body.get("contract_hash"),
+            binding.contract_hash,
+            casefold=True,
+        )
     ):
         return False
     if not require_seal_bytes:
         return True
-    return (
-        str(body.get("proposal_seal_sha256", "")).lower()
-        == verified_seal_bytes_sha256.lower()
+    return _exact_str_eq(
+        body.get("proposal_seal_sha256"),
+        verified_seal_bytes_sha256,
+        casefold=True,
     )
+
 
 
 def _verified_event_log(state_dir: Path) -> EventLog:
     log = EventLog.for_state_dir(state_dir)
     if log.path.exists():
-        ok, msg = log.verify_chain()
+        ok, _msg = log.verify_chain()
         if not ok:
+            # Path/amount-free: never echo chain diagnostic text.
             raise OnlyWhenApproveError(
-                f"event log chain invalid before promote: {msg}"
+                "event log chain invalid; refuse promote lookup"
             )
     return log
 
@@ -1636,22 +1671,17 @@ def _scan_promote_events_for_auth(
         if rec.type == PROMOTE_STARTED_EVENT:
             if started is not None or completed is not None:
                 # Duplicate started, or started after a completed (reorder).
-                raise OnlyWhenApproveError(
-                    "promote trail ordering invalid; refuse promote lookup"
-                )
+                raise OnlyWhenApproveError(PROMOTE_TRAIL_ORDERING_REFUSED)
             started = rec
         elif rec.type == PROMOTE_COMPLETED_EVENT:
             if started is None or completed is not None:
                 # Completed without started, duplicate completed, or reorder.
-                raise OnlyWhenApproveError(
-                    "promote trail ordering invalid; refuse promote lookup"
-                )
-            if str(getattr(rec, "prev_hash", "") or "") != str(
-                getattr(started, "event_hash", "") or ""
+                raise OnlyWhenApproveError(PROMOTE_TRAIL_ORDERING_REFUSED)
+            if not _exact_str_eq(
+                getattr(rec, "prev_hash", None),
+                str(getattr(started, "event_hash", "") or ""),
             ):
-                raise OnlyWhenApproveError(
-                    "promote trail ordering invalid; refuse promote lookup"
-                )
+                raise OnlyWhenApproveError(PROMOTE_TRAIL_ORDERING_REFUSED)
             completed = rec
     return started, completed
 
@@ -1730,18 +1760,19 @@ def _promote_events_from_seal_and_log(
     _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
         _read_approval_bound_proposal_seal(workspace)
     )
-    disk_field_raw = seal_doc.get("proposal_seal_sha256")
-    if type(disk_field_raw) is not str:
+    disk_digest_raw = seal_doc.get("proposal_seal_sha256")
+    if type(disk_digest_raw) is not str:
         raise OnlyWhenApproveError(
             "approval-bound proposal seal proposal_seal_sha256 type mismatch"
         )
-    disk_field = disk_field_raw.lower()
-    if not disk_field:
+    if not disk_digest_raw:
         raise OnlyWhenApproveError(
             "approval-bound proposal seal missing proposal_seal_sha256"
         )
-    if not _exact_str_eq(
-        binding.proposal_seal_sha256, disk_field, casefold=True
+    if type(binding.proposal_seal_sha256) is not str or not _exact_str_eq(
+        binding.proposal_seal_sha256,
+        disk_digest_raw,
+        casefold=True,
     ):
         raise OnlyWhenApproveError(
             "binding proposal seal does not match approval-bound seal; "
@@ -1751,14 +1782,36 @@ def _promote_events_from_seal_and_log(
     approval_rec = latest_approval_event(state_dir)
     if approval_rec is None:
         raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+    approval_event_hash = getattr(approval_rec, "event_hash", None)
+    if type(approval_event_hash) is not str or not approval_event_hash:
+        raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
     return _find_promote_events_for_auth(
         state_dir,
         binding=binding,
         contract=contract,
-        approval_event_hash=str(approval_rec.event_hash),
+        approval_event_hash=approval_event_hash,
         verified_seal_bytes_sha256=verified_seal_bytes_sha256,
         allow_seal_bytes_relax=allow_seal_bytes_relax,
     )
+
+
+def _require_exact_binding_identity_for_lookup(binding: BudgetApproveBinding) -> None:
+    """Refuse forged binding identity types at public lookup entry.
+
+    ``_promote_body_matches_auth`` returning False for a float/bool revision
+    would soft-admit an empty trail ``(None, None)`` while the real promote
+    events remain on disk. Exact-type gate fails closed with a fixed message.
+    """
+    # Identity fields compared into promote bodies / seal. live_input_sha256 is
+    # Activity-side (before_digest); non-str there reconciles after promote
+    # rather than refusing lookup.
+    if (
+        type(binding.proposal_id) is not str
+        or type(binding.proposal_revision) is not int
+        or type(binding.proposal_seal_sha256) is not str
+        or type(binding.contract_hash) is not str
+    ):
+        raise OnlyWhenApproveError(LOOKUP_BINDING_IDENTITY_REFUSED)
 
 
 def lookup_promote_events_for_binding(
@@ -1781,33 +1834,52 @@ def lookup_promote_events_for_binding(
     """
     if not isinstance(binding, BudgetApproveBinding):
         raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
+    _require_exact_binding_identity_for_lookup(binding)
     clock = _require_unix_clock(now_unix)
     ws = resolve_workspace(workspace)
     contract_path = ws / DEFAULT_CONTRACT_RELPATH
     if not contract_path.is_file():
         raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
     # Path-free: load_contract wraps PermissionError into ContractError with paths.
-    lookup_contract_failure: Optional[OnlyWhenApproveError] = None
+    contract_load_failure: Optional[OnlyWhenApproveError] = None
     try:
         contract = load_contract(contract_path)
     except (OSError, ContractError):
-        lookup_contract_failure = OnlyWhenApproveError(
-            "pinned contract unreadable or invalid; refuse promote lookup"
+        contract_load_failure = OnlyWhenApproveError(
+            "pinned contract unreadable or invalid; refuse promote lookup "
+            "(live unchanged)"
         )
-    if lookup_contract_failure is not None:
-        raise lookup_contract_failure
-    if contract.contract_hash != binding.contract_hash:
+    if contract_load_failure is not None:
+        raise contract_load_failure
+    if not _exact_str_eq(
+        binding.contract_hash,
+        contract.contract_hash,
+        casefold=True,
+    ):
         raise OnlyWhenApproveError(
             "contract hash changed since binding; refuse stale promote lookup"
         )
-    # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
-    _require_valid_approval(
-        ws,
-        contract,
-        now_unix=clock,
-        expected_confirm_channel=binding.approval_method,
-    )
-    return _promote_events_from_seal_and_log(ws, binding, contract)
+    # Path-free: PathEscapeError is not an OSError; wrap both so public lookup
+    # never leaks abs paths / __cause__. Trail-ordering OnlyWhenApproveError
+    # (PROMOTE_TRAIL_ORDERING_REFUSED) must still propagate by identity so
+    # Activity reconcile mapping keeps working.
+    lookup_io_failure: Optional[OnlyWhenApproveError] = None
+    started: Optional[Any] = None
+    completed: Optional[Any] = None
+    try:
+        # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
+        _require_valid_approval(
+            ws,
+            contract,
+            now_unix=clock,
+            expected_confirm_channel=binding.approval_method,
+        )
+        started, completed = _promote_events_from_seal_and_log(ws, binding, contract)
+    except (PathEscapeError, OSError):
+        lookup_io_failure = OnlyWhenApproveError(LOOKUP_PATH_IO_REFUSED)
+    if lookup_io_failure is not None:
+        raise lookup_io_failure
+    return started, completed
 
 
 def _write_derived_promote_receipt(
