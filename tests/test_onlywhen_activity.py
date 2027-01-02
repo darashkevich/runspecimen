@@ -76,6 +76,7 @@ from runspecimen.onlywhen_activity import (  # noqa: E402
     ILLEGAL_ACTIVITY_TRANSITION_REFUSED,
     OnlyWhenActivityError,
     _is_promote_trail_ordering_refusal,
+    _promote_would_refuse,
     _recheck_live_after_under_lease,
     activity_authorized,
     activity_awaiting_auth,
@@ -4500,6 +4501,43 @@ class OnlyWhenActivityFinalMainQaTests(_OnlyWhenActivityWorkspace):
             )
         self.assertIn("json integer", str(ctx.exception).lower())
 
+    def test_p3_5_activity_exit_code_requires_exact_int(self) -> None:
+        """False/0.0 must not satisfy postflighted exit_code==0 (Astra P3-5)."""
+        proposal, binding = self._prepare_approve_through_postflight()
+        contract = load_contract(self.ws / DEFAULT_CONTRACT_RELPATH)
+        state_dir = self._state_dir()
+        state_doc = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+        seal_sha = _sha256_file(self.ws / DEFAULT_PROPOSAL_SEAL_RELPATH)
+        self.assertIs(type(state_doc.get("exit_code")), int)
+        self.assertEqual(state_doc.get("exit_code"), 0)
+        self.assertFalse(
+            _promote_would_refuse(
+                self.ws,
+                contract,
+                binding,
+                state_dir,
+                state_doc,
+                phase="postflighted",
+                seal_bytes_sha256=seal_sha,
+                byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+            )
+        )
+        for bad in (False, 0.0):
+            with self.subTest(exit_code=bad):
+                tampered = dict(state_doc)
+                tampered["exit_code"] = bad
+                self.assertTrue(
+                    _promote_would_refuse(
+                        self.ws,
+                        contract,
+                        binding,
+                        state_dir,
+                        tampered,
+                        phase="postflighted",
+                        seal_bytes_sha256=seal_sha,
+                        byte_limit=DEFAULT_PER_FILE_BYTE_LIMIT,
+                    )
+                )
 
 
 if __name__ == "__main__":
