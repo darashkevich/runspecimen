@@ -76,6 +76,11 @@ executor identity, isolation plan, policy, and expiry under the workspace
 lease. Changes to payload, target, policy, or executor after approval require
 **fresh review**.
 
+**Expiry rule (inclusive):** a clock value equal to `expires_at_unix` is
+already expired (`now >= expires_at`). This matches engine
+`approval_is_valid` (`ts >= expires`) and applies to proposal cards, approve
+binding/authorize, Activity derivation, and authorization references.
+
 - One exclusive `fcntl` lease per workspace (`execution.lock`).
 - Replayed approval, concurrent execution, and cross-session reuse must not
   create an extra local commit.
