@@ -64,7 +64,8 @@ event log.
 `prepare_budget_approve_binding`:
 
 1. Requires an existing live `budget.json` and the handoff patch amounts.
-2. Refuses expired proposals (`now_unix` required).
+2. Refuses expired proposals (`now_unix` required). Expiry is inclusive: a
+   clock value equal to `expires_at_unix` is expired (`now >= expires_at`).
 3. Keeps `budget_limit_patch` **propose_only** in policy until TTY approve.
 4. Completes **digest + financial validation before any capture / binding
    writes**.

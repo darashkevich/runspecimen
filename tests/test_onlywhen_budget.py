@@ -688,7 +688,8 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         self.assertFalse(activity_state_is_verified(view))
 
     def test_open_refuses_expired_card(self) -> None:
-        # P3(a): expires_at_unix <= now_unix refuses.
+        # P3(a) / P3-3: expiry is inclusive — now >= expires_at refuses
+        # (expires_at_unix <= now_unix).
         proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
         card = build_proposal_card(proposal)
         with self.assertRaises(OnlyWhenBudgetError) as ctx:

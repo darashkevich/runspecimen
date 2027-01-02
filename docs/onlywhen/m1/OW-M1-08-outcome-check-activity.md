@@ -149,6 +149,8 @@ promote events are gone, is `outcome_unknown` both before and after expiry.
 
 A prepared proposal that was never approved becomes `expired` at its deadline
 even if its contract or seal is damaged; it does not stay `awaiting_auth`.
+Expiry is inclusive: a clock value equal to `expires_at_unix` is expired
+(`now >= expires_at`).
 
 ## Closed public mint (T10)
 
