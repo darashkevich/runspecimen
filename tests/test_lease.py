@@ -180,6 +180,36 @@ class TestLease(RunSpecimenTestCase):
         finally:
             holder.release()
 
+    def test_lease_meta_rejects_coerced_and_nonfinite_fields(self) -> None:
+        """pid/created_ts/holder must be exact types; inf/nan refuse (P3-12)."""
+        from runspecimen.lease import LeaseMeta
+
+        ok = LeaseMeta.from_dict(
+            {"pid": 1, "created_ts": 1.5, "holder": "busy"}
+        )
+        self.assertEqual(ok.pid, 1)
+        self.assertEqual(ok.created_ts, 1.5)
+        self.assertEqual(ok.holder, "busy")
+        ok_int_ts = LeaseMeta.from_dict(
+            {"pid": 7, "created_ts": 2, "holder": "busy"}
+        )
+        self.assertEqual(ok_int_ts.pid, 7)
+        self.assertEqual(ok_int_ts.holder, "busy")
+
+        refused = (
+            {"pid": True, "created_ts": 1.5, "holder": "busy"},
+            {"pid": 1, "created_ts": float("inf"), "holder": "busy"},
+            {"pid": 1, "created_ts": float("nan"), "holder": "busy"},
+            {"pid": 1, "created_ts": "1.5", "holder": "busy"},
+            {"pid": 1, "created_ts": 1.5, "holder": 1},
+            {"pid": "1", "created_ts": 1.5, "holder": "busy"},
+            {"pid": 1, "created_ts": True, "holder": "busy"},
+        )
+        for payload in refused:
+            with self.subTest(payload=payload):
+                with self.assertRaises((TypeError, ValueError)):
+                    LeaseMeta.from_dict(payload)
+
     def test_lease_metadata_keyboardinterrupt_releases_lock(self) -> None:
         """Interrupted meta write must unlock/close then re-raise (run20 P3)."""
         import runspecimen.lease as lease_mod
