@@ -1563,6 +1563,32 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             r"requires workspace",
         )
 
+    def test_p3_10_duplicate_row_id_across_sources_refused(self) -> None:
+        from runspecimen.onlywhen_budget import _load_evidence_index_for_sources
+
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        first = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        second = "docs/onlywhen/fixtures/statements/november-charges-copy.csv"
+        (stmt / "november-charges.csv").write_text(csv_text, encoding="utf-8")
+        (stmt / "november-charges-copy.csv").write_text(
+            csv_text, encoding="utf-8"
+        )
+        single = _load_evidence_index_for_sources(
+            ws, [first], byte_limit=1024 * 1024
+        )
+        self.assertEqual(sorted(single), ["charge-1", "charge-2", "charge-3"])
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            _load_evidence_index_for_sources(
+                ws, [first, second], byte_limit=1024 * 1024
+            )
+        self.assertIn("duplicate evidence row_id", str(ctx.exception).lower())
+        self.assertIn("charge-1", str(ctx.exception))
 
     def test_p3_typed_budget_patch_direct_construction_enforces_schema(self) -> None:
         # Direct TypedBudgetPatch(schema_version=999) skipped parser on 6484176.

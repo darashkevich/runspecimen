@@ -2293,6 +2293,8 @@ def _load_evidence_index_for_sources(
 
     When ``evidence_bindings`` is provided, each source's raw bytes must match
     the sealed sha256 before the CSV is parsed into an evidence index.
+    The same ``row_id`` from more than one source refuses, even if citations
+    compare equal. A single source keeps ``charge-N`` ids unchanged.
     """
     bindings = dict(evidence_bindings) if evidence_bindings is not None else None
     if bindings is not None:
@@ -2366,9 +2368,12 @@ def _load_evidence_index_for_sources(
         if index_failure is not None:
             raise index_failure
         for row_id, citation in index.items():
-            if row_id in merged and merged[row_id] != citation:
+            if row_id in merged:
+                # Same row_id from more than one source is ambiguous even
+                # when the citation payloads compare equal. Single-source
+                # charge-N ids stay unchanged.
                 raise OnlyWhenBudgetError(
-                    f"conflicting evidence index entries for row_id {row_id!r}"
+                    f"duplicate evidence row_id {row_id!r} across sources"
                 )
             merged[row_id] = citation
     return merged
