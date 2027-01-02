@@ -701,6 +701,25 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         view = open_proposal_card(card, now_unix=card.expires_at_unix - 1)
         self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
 
+    def test_p3_4_unix_clock_refuses_intenum(self) -> None:
+        from enum import IntEnum
+
+        class Clock(IntEnum):
+            NOW = 1
+
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=Clock.NOW)  # type: ignore[arg-type]
+        self.assertIn("integer", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._require_unix_clock(Clock.NOW)
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._require_unix_clock(True)
+        self.assertEqual(budget_mod._require_unix_clock(1), 1)
+
     def test_public_outcome_check_success_mint_is_closed(self) -> None:
         # OW-M1-08: bare OutcomeCheckSuccess / public mint path closed.
         self.assertNotIn(

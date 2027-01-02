@@ -1464,8 +1464,12 @@ _MAX_UNIX_CLOCK = 4_102_444_800  # 2100-01-01 UTC
 
 
 def _require_unix_clock(value: Any, label: str = "now_unix") -> int:
-    """Require a finite non-negative unix clock integer (fail closed)."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    """Require a finite non-negative unix clock integer (fail closed).
+
+    Exact ``int`` only: ``bool`` and ``IntEnum`` are refused because
+    ``type(value) is int`` is false for those subclasses.
+    """
+    if type(value) is not int:
         raise OnlyWhenBudgetError(
             f"{label} must be a finite non-negative JSON integer"
         )
