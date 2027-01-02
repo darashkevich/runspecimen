@@ -24,20 +24,23 @@ planted/cross-channel refusal). Promote itself is the leased at-most-once
 live replace (**T14**).
 Run and resume re-bind the caller proposal to an **approval-bound** seal:
 prepare writes ``onlywhen/bindings/proposal-seal.v1.json`` under contract
-source roots (``operation``, ``target`` path+sha256, money digest) so TTY
-approval's ``source_hash`` covers it. Authorize reads those seal bytes
-exactly once and derives both the field assert and the audit
-``proposal_seal_sha256`` (bytes digest) from that read. Under the promote
-lease, after revalidating approval/``source_hash``, the seal is reloaded
-and re-asserted against the proposal and the authorize-time bytes digest;
-``promote_started`` / ``promote_completed`` and applied-bind record the
-lease-verified bytes digest (closes swap-restore TOCTOU).
-``dataclasses.replace`` on the binding cannot forge past the disk seal.
-Amount-free refusals; raise outside ``except``. Promote is **at most once**
-per authorization with the hash-chained event log as the trust anchor
-(same model as approvals): under the lease, after validation, append a
-durable ``promote_started`` event **before** any live mutation; then rename
-+ fsyncs; then append ``promote_completed``. A receipt file is only a
+source roots as **schema_version 2** (``operation``, ``target`` path+sha256,
+``canonical_arguments_sha256``, and full ``proposal_canonical_sha256`` over
+``Proposal.to_dict()``) so TTY approval's ``source_hash`` covers it.
+Authorize reads those seal bytes exactly once and derives both the field
+assert and the audit ``proposal_seal_sha256`` (bytes digest) from that
+read. Under the promote lease, after revalidating approval/``source_hash``,
+the seal is reloaded and re-asserted against the proposal and the
+authorize-time bytes digest; ``promote_started`` / ``promote_completed``
+and applied-bind record the lease-verified bytes digest (closes
+swap-restore TOCTOU). ``dataclasses.replace`` on the binding cannot forge
+past the disk seal. Postflight / lease / preflight refusals are fixed
+amount-free ``OnlyWhenApproveError`` messages raised outside ``except``
+(no ``__cause__`` / ``__context__``). Promote is **at most once** per
+authorization with the hash-chained event log as the trust anchor (same
+model as approvals): under the lease, after validation, append a durable
+``promote_started`` event **before** any live mutation; then rename +
+fsyncs; then append ``promote_completed``. A receipt file is only a
 derived convenience and never authorizes anything. If ``promote_started``
 exists without ``promote_completed`` and live already equals the bound
 after-state, recovery appends ``promote_completed`` only (no mutation). If
@@ -78,9 +81,15 @@ from runspecimen.approve import (
     load_approval,
 )
 from runspecimen.atomic import atomic_write_bytes_via_dir_fd
+from runspecimen.certificate import (
+    PROMOTED_OUTPUT_RELPATH,
+    certified_promoted_output_digest,
+    load_certificate,
+)
 from runspecimen.contract import Contract, ContractError, load_contract
 from runspecimen.errors import (
     ApprovalError,
+    CertificateError,
     LeaseError,
     PathEscapeError,
     PostflightError,
@@ -159,7 +168,7 @@ SCHEMA_KIND_PROPOSAL_SEAL = "onlywhen.proposal_seal.v1"
 # v2: full canonical proposal digest (every Proposal field, expiry included).
 CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION = 2
 # Engine asserted output (outside source roots). Promoted to live after run.
-DEFAULT_APPLIED_OUTPUT_RELPATH = "onlywhen/applied/budget-applied.json"
+DEFAULT_APPLIED_OUTPUT_RELPATH = PROMOTED_OUTPUT_RELPATH
 DEFAULT_APPLIED_DIGEST_RELPATH = "onlywhen/applied/budget-applied.bound-sha256"
 DEFAULT_LIVE_BUDGET_RELPATH = "budget.json"
 
@@ -243,6 +252,8 @@ HANDOFF_ANNUAL_BEFORE = Decimal("1200.00")
 HANDOFF_ANNUAL_AFTER = Decimal("1205.00")
 # Match onlywhen_budget._MAX_JSON_INT_DIGITS (approve / #133 JSON gates).
 _MAX_JSON_INT_DIGITS = 4300
+# Match onlywhen_budget._MAX_JSON_NESTING_DEPTH (interpreter-independent).
+_MAX_JSON_NESTING_DEPTH = 64
 
 
 class _BudgetJsonGateError(Exception):
@@ -293,17 +304,59 @@ def _json_parse_float_refuse_signed_zero(token: str) -> float:
     return float(token)
 
 
+def _assert_budget_json_nesting_within_limit(text: str) -> None:
+    """Refuse JSON whose brace/bracket container nesting exceeds the max depth.
+
+    Linear scan; characters inside JSON string literals (backslash escapes
+    included) do not affect depth. Matches onlywhen_budget nesting gate.
+    """
+    if not isinstance(text, str):
+        raise _BudgetJsonGateError("budget JSON must be a string")
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if ch == "\\\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch == "{" or ch == "[":
+            depth += 1
+            if depth > _MAX_JSON_NESTING_DEPTH:
+                raise _BudgetJsonGateError(
+                    "budget JSON parse failed: nesting too deep"
+                )
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
 def _loads_budget_json(text: str) -> Any:
     """Parse budget JSON; refuse duplicate keys and signed-zero number tokens.
 
-    Same contract as ``runspecimen.onlywhen_budget._loads_budget_json``.
+    Same contract as runspecimen.onlywhen_budget._loads_budget_json.
     """
-    return json.loads(
-        text,
-        object_pairs_hook=_object_without_duplicate_keys,
-        parse_int=_json_parse_int_refuse_signed_zero,
-        parse_float=_json_parse_float_refuse_signed_zero,
-    )
+    _assert_budget_json_nesting_within_limit(text)
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_object_without_duplicate_keys,
+            parse_int=_json_parse_int_refuse_signed_zero,
+            parse_float=_json_parse_float_refuse_signed_zero,
+        )
+    except RecursionError as exc:
+        raise _BudgetJsonGateError(
+            "budget JSON parse failed: nesting too deep"
+        ) from exc
 
 
 def _load_live_budget_input_dict(raw: bytes) -> Dict[str, Any]:
@@ -750,6 +803,7 @@ __all__ = [
     "SCHEMA_KIND_PROMOTE_RECEIPT",
     "SCHEMA_KIND_PROPOSAL_SEAL",
     "format_tty_approve_command",
+    "lookup_promote_events_for_binding",
     "prepare_budget_approve_binding",
     "promote_authorized_budget_patch",
     "proposal_seal_document",
@@ -1158,6 +1212,34 @@ def _validate_applied_bytes(
         )
 
 
+def _require_certified_promote_digest(state_dir: Path, digest: str) -> None:
+    """Refuse to promote bytes that postflight did not certify.
+
+    The engine rejects a promote trail whose ``after_digest`` differs from the
+    certificate, so an uncertified promote could never verify. Checking here
+    refuses while the live budget is still untouched (Astra run22 P2-1).
+    """
+    certified = ""
+    try:
+        certified = certified_promoted_output_digest(load_certificate(state_dir))
+    except (
+        CertificateError,
+        PathEscapeError,
+        OSError,
+        OverflowError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ):
+        # Missing or malformed certificate: nothing vouches for these bytes.
+        certified = ""
+    if not certified or digest.lower() != certified:
+        raise OnlyWhenApproveError(
+            "promoted bytes do not match the certified applied output digest; "
+            "refuse promote"
+        )
+
+
 def _applied_bind_payload(
     applied_bytes: bytes,
     binding: BudgetApproveBinding,
@@ -1181,22 +1263,17 @@ def _applied_bind_payload(
     }
 
 
-def _bind_or_verify_applied_digest(
+def _existing_applied_bind_matches(
     applied_parent_fd: int,
-    applied_bytes: bytes,
+    expected: Mapping[str, Any],
     *,
-    workspace: Path,
-    binding: BudgetApproveBinding,
-    verified_seal_bytes_sha256: str,
-) -> str:
-    """Bind applied digest under the applied dirfd, or verify an existing bind."""
-    expected = _applied_bind_payload(
-        applied_bytes,
-        binding,
-        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
-    )
-    digest = expected["applied_sha256"]
-    digest_label = workspace.joinpath(*_APPLIED_DIR_PARTS, _APPLIED_DIGEST_LEAF)
+    digest_label: Path,
+) -> bool:
+    """Verify an existing applied-digest bind; False when none exists yet.
+
+    Read-only. Raises when a bind exists but is unreadable, malformed, or
+    records different bytes or a different authorization.
+    """
     inspect_failure: Optional[OnlyWhenApproveError] = None
     try:
         existing_info = os.stat(
@@ -1252,6 +1329,29 @@ def _bind_or_verify_applied_digest(
                     "proposal/contract/before binding; refuse promote "
                     "(live unchanged)"
                 )
+        return True
+    return False
+
+
+def _bind_or_verify_applied_digest(
+    applied_parent_fd: int,
+    applied_bytes: bytes,
+    *,
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    verified_seal_bytes_sha256: str,
+) -> str:
+    """Bind applied digest under the applied dirfd, or verify an existing bind."""
+    expected = _applied_bind_payload(
+        applied_bytes,
+        binding,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
+    digest = expected["applied_sha256"]
+    digest_label = workspace.joinpath(*_APPLIED_DIR_PARTS, _APPLIED_DIGEST_LEAF)
+    if _existing_applied_bind_matches(
+        applied_parent_fd, expected, digest_label=digest_label
+    ):
         return digest
 
     payload = (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode(
@@ -1274,6 +1374,46 @@ def _bind_or_verify_applied_digest(
     finally:
         _snaps._close_quiet(fd)
     return digest
+
+
+def _assert_applied_output_promotable(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    *,
+    verified_seal_bytes_sha256: str,
+    byte_limit: int,
+) -> str:
+    """Refuse when promote would refuse the applied output; return its digest.
+
+    Runs promote's own validation and digest-bind checks without writing the
+    bind, so Activity cannot call a run resumable that promote rejects
+    (Astra run22 P2-8).
+    """
+    applied_bytes = _read_leaf_bytes_dirfd(
+        workspace,
+        _APPLIED_DIR_PARTS,
+        _APPLIED_OUTPUT_LEAF,
+        byte_limit=byte_limit,
+        label="applied-output",
+    )
+    _validate_applied_bytes(
+        applied_bytes, workspace=workspace, binding=binding, byte_limit=byte_limit
+    )
+    expected = _applied_bind_payload(
+        applied_bytes,
+        binding,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+    )
+    with _snaps._held_dir_walk(
+        workspace,
+        _APPLIED_DIR_PARTS,
+        create=False,
+        label="onlywhen-check-applied-digest",
+    ) as (applied_fd, applied_path):
+        _existing_applied_bind_matches(
+            applied_fd, expected, digest_label=applied_path / _APPLIED_DIGEST_LEAF
+        )
+    return str(expected["applied_sha256"])
 
 
 def _promote_receipt_path(state_dir: Path) -> Path:
@@ -1314,8 +1454,15 @@ def _promote_body_matches_auth(
     contract: Contract,
     approval_event_hash: str,
     verified_seal_bytes_sha256: str,
+    require_seal_bytes: bool = True,
 ) -> bool:
-    return (
+    """True when a promote body binds to this authorization.
+
+    When ``require_seal_bytes`` is False, ``proposal_seal_sha256`` may differ
+    (seal file byte drift after promote). Callers that relax the seal check
+    must reconcile and must never mint verified from a drifted trail.
+    """
+    if not (
         body.get("campaign_id") == contract.campaign_id
         and body.get("run_id") == contract.run_id
         and body.get("approval_event_hash") == approval_event_hash
@@ -1323,7 +1470,12 @@ def _promote_body_matches_auth(
         and body.get("proposal_revision") == binding.proposal_revision
         and str(body.get("contract_hash", "")).lower()
         == binding.contract_hash.lower()
-        and str(body.get("proposal_seal_sha256", "")).lower()
+    ):
+        return False
+    if not require_seal_bytes:
+        return True
+    return (
+        str(body.get("proposal_seal_sha256", "")).lower()
         == verified_seal_bytes_sha256.lower()
     )
 
@@ -1353,24 +1505,16 @@ def _legacy_promote_body_has_bind_identity(body: Mapping[str, Any]) -> bool:
     return any(body.get(key) not in (None, "") for key in _LEGACY_PROMOTE_IDENTITY_KEYS)
 
 
-def _find_promote_events_for_auth(
-    state_dir: Path,
+def _scan_promote_events_for_auth(
+    log: EventLog,
     *,
     binding: BudgetApproveBinding,
     contract: Contract,
     approval_event_hash: str,
     verified_seal_bytes_sha256: str,
+    require_seal_bytes: bool,
 ) -> Tuple[Optional[Any], Optional[Any]]:
-    """Return (promote_started, promote_completed) for this authorization.
-
-    Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
-    identity fields must match those fields. Bodies that only record ``run_id``
-    (pre-identity schema) still match on ``run_id`` alone — a documented residual
-    that cannot be tightened further without rewriting historical event bodies.
-    """
-    log = _verified_event_log(state_dir)
-    if not log.path.exists():
-        return None, None
+    """Scan one event log for a well-formed promote trail matching auth."""
     started = None
     completed = None
     for rec in log.read_all():
@@ -1383,6 +1527,7 @@ def _find_promote_events_for_auth(
                     contract=contract,
                     approval_event_hash=approval_event_hash,
                     verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+                    require_seal_bytes=require_seal_bytes,
                 ):
                     # Legacy single-shot event counts as both started and completed.
                     return rec, rec
@@ -1398,13 +1543,184 @@ def _find_promote_events_for_auth(
             contract=contract,
             approval_event_hash=approval_event_hash,
             verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+            require_seal_bytes=require_seal_bytes,
         ):
             continue
-        if rec.type == PROMOTE_STARTED_EVENT and started is None:
+        if rec.type == PROMOTE_STARTED_EVENT:
+            if started is not None or completed is not None:
+                # Duplicate started, or started after a completed (reorder).
+                raise OnlyWhenApproveError(
+                    "promote trail ordering invalid; refuse promote lookup"
+                )
             started = rec
         elif rec.type == PROMOTE_COMPLETED_EVENT:
+            if started is None or completed is not None:
+                # Completed without started, duplicate completed, or reorder.
+                raise OnlyWhenApproveError(
+                    "promote trail ordering invalid; refuse promote lookup"
+                )
+            if str(getattr(rec, "prev_hash", "") or "") != str(
+                getattr(started, "event_hash", "") or ""
+            ):
+                raise OnlyWhenApproveError(
+                    "promote trail ordering invalid; refuse promote lookup"
+                )
             completed = rec
     return started, completed
+
+
+def _find_promote_events_for_auth(
+    state_dir: Path,
+    *,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    approval_event_hash: str,
+    verified_seal_bytes_sha256: str,
+    allow_seal_bytes_relax: bool = False,
+) -> Tuple[Optional[Any], Optional[Any]]:
+    """Return (promote_started, promote_completed) for this authorization.
+
+    Accepts only a well-formed trail: at most one matching ``promote_started``
+    then at most one matching ``promote_completed`` (completed must hash-chain
+    to started). Duplicates, reversed order, or completed-without-started are
+    refused (``OnlyWhenApproveError``) so callers cannot treat a malformed
+    trail as clean execution (OW-M1-08 / Astra P2).
+
+    Legacy ``onlywhen_budget_promoted`` events that already carry approval/bind
+    identity fields must match those fields. Bodies that only record ``run_id``
+    (pre-identity schema) still match on ``run_id`` alone — a documented residual
+    that cannot be tightened further without rewriting historical event bodies.
+
+    Strict seal-file bytes matching is the default. When
+    ``allow_seal_bytes_relax`` is True (Activity derive/verify only), a second
+    scan without the seal-bytes pin surfaces trails after post-promote seal
+    file drift so Activity can reconcile — never mint verified, and never use
+    a relaxed match to complete promotion recovery (Astra run20 P2).
+    """
+    log = _verified_event_log(state_dir)
+    if not log.path.exists():
+        return None, None
+    started, completed = _scan_promote_events_for_auth(
+        log,
+        binding=binding,
+        contract=contract,
+        approval_event_hash=approval_event_hash,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+        require_seal_bytes=True,
+    )
+    if started is not None or completed is not None:
+        return started, completed
+    if not allow_seal_bytes_relax:
+        return None, None
+    # Activity-only: seal byte drift (e.g. trailing newline) must still surface
+    # the auth-bound trail for reconciliation — never for promote completion.
+    return _scan_promote_events_for_auth(
+        log,
+        binding=binding,
+        contract=contract,
+        approval_event_hash=approval_event_hash,
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+        require_seal_bytes=False,
+    )
+
+
+def _promote_events_from_seal_and_log(
+    workspace: Path,
+    binding: BudgetApproveBinding,
+    contract: Contract,
+    *,
+    allow_seal_bytes_relax: bool = False,
+) -> Tuple[Optional[Any], Optional[Any]]:
+    """Read seal + event log promote trail (no approval TTL gate).
+
+    Used by public lookup (after TTL pin) and by OW-M1-08 derive so expired
+    approval cannot hide a completed or incomplete promote trail.
+
+    Strict by default. A caller that passes ``allow_seal_bytes_relax=True``
+    asks for trails whose recorded seal digest does not match the seal file,
+    and must treat every trail it gets back as needing reconciliation.
+    """
+    _seal_raw, seal_doc, verified_seal_bytes_sha256 = (
+        _read_approval_bound_proposal_seal(workspace)
+    )
+    disk_field_raw = seal_doc.get("proposal_seal_sha256")
+    if type(disk_field_raw) is not str:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal proposal_seal_sha256 type mismatch"
+        )
+    disk_field = disk_field_raw.lower()
+    if not disk_field:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal missing proposal_seal_sha256"
+        )
+    if not _exact_str_eq(
+        binding.proposal_seal_sha256, disk_field, casefold=True
+    ):
+        raise OnlyWhenApproveError(
+            "binding proposal seal does not match approval-bound seal; "
+            "refuse forged binding"
+        )
+    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    approval_rec = latest_approval_event(state_dir)
+    if approval_rec is None:
+        raise OnlyWhenApproveError(PLANTED_OR_EDITED_APPROVAL)
+    return _find_promote_events_for_auth(
+        state_dir,
+        binding=binding,
+        contract=contract,
+        approval_event_hash=str(approval_rec.event_hash),
+        verified_seal_bytes_sha256=verified_seal_bytes_sha256,
+        allow_seal_bytes_relax=allow_seal_bytes_relax,
+    )
+
+
+def lookup_promote_events_for_binding(
+    workspace: Union[Path, str],
+    binding: BudgetApproveBinding,
+    *,
+    now_unix: int,
+) -> Tuple[Optional[Any], Optional[Any]]:
+    """Public read of chained promote_started / promote_completed for a binding.
+
+    Does not mutate disk. Requires a still-valid local-TTY approval (TTL /
+    chain / prepare-recorded ``confirm_channel``). Used by OW-M1-08 Outcome
+    Check wiring to bind verified Activity to the promote events from M1-07.
+
+    Promote bodies record the lease-verified seal *file bytes* digest. This
+    lookup re-reads the seal once, refuses a forged binding claim against the
+    approval-bound seal field, and matches ``proposal_seal_sha256`` on promote
+    events to that bytes digest (same identity promote recorded under lease).
+    A trail recorded under any other seal digest is not returned.
+    """
+    if not isinstance(binding, BudgetApproveBinding):
+        raise OnlyWhenApproveError("binding must be a BudgetApproveBinding")
+    clock = _require_unix_clock(now_unix)
+    ws = resolve_workspace(workspace)
+    contract_path = ws / DEFAULT_CONTRACT_RELPATH
+    if not contract_path.is_file():
+        raise OnlyWhenApproveError("pinned contract missing; prepare binding first")
+    # Path-free: load_contract wraps PermissionError into ContractError with paths.
+    lookup_contract_failure: Optional[OnlyWhenApproveError] = None
+    try:
+        contract = load_contract(contract_path)
+    except (OSError, ContractError):
+        lookup_contract_failure = OnlyWhenApproveError(
+            "pinned contract unreadable or invalid; refuse promote lookup"
+        )
+    if lookup_contract_failure is not None:
+        raise lookup_contract_failure
+    if contract.contract_hash != binding.contract_hash:
+        raise OnlyWhenApproveError(
+            "contract hash changed since binding; refuse stale promote lookup"
+        )
+    # Pin confirm_channel to prepare-recorded local TTY (same as run/promote).
+    _require_valid_approval(
+        ws,
+        contract,
+        now_unix=clock,
+        expected_confirm_channel=binding.approval_method,
+    )
+    return _promote_events_from_seal_and_log(ws, binding, contract)
 
 
 def _write_derived_promote_receipt(
@@ -1490,7 +1806,8 @@ def _recover_or_refuse_started_promote(
 ) -> str:
     """Recovery when ``promote_started`` exists without ``promote_completed``.
 
-    If live equals the bound after digest, append ``promote_completed`` only.
+    If live equals the bound after digest and that digest is certified, append
+    ``promote_completed`` only.
     Otherwise refuse — never re-apply; require a fresh human approval.
     """
     after_digest = str(started_body.get("after_digest", "")).lower()
@@ -1500,6 +1817,7 @@ def _recover_or_refuse_started_promote(
     )
     live_digest = _sha256_hex(live_now)
     if after_digest and live_digest == after_digest:
+        _require_certified_promote_digest(state_dir, after_digest)
         _append_promote_completed(workspace, state_dir, started_body)
         return after_digest
     if before_digest and live_digest == before_digest:
@@ -1605,6 +1923,7 @@ def _promote_under_lease(
                 )
                 live_digest = _sha256_hex(live_now)
                 if after_digest and live_digest == after_digest:
+                    _require_certified_promote_digest(state_dir, after_digest)
                     # Idempotent ack: promote already durable and live matches.
                     return after_digest
                 raise OnlyWhenApproveError(
@@ -1685,6 +2004,9 @@ def _promote_under_lease(
                 binding=binding,
                 byte_limit=byte_limit,
             )
+            # Before the digest bind and ``promote_started``: a refusal here
+            # leaves no trace and consumes nothing.
+            _require_certified_promote_digest(state_dir, _sha256_hex(applied_bytes))
 
             with _snaps._held_dir_walk(
                 workspace,
@@ -2258,8 +2580,16 @@ def _read_approval_bound_proposal_seal(
     bytes_digest = _sha256_hex(raw)
     load_failure: Optional[OnlyWhenApproveError] = None
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        # Depth-limit via shared budget JSON loader (64-level cap; Python 3.14
+        # does not raise RecursionError on deep nests — Astra P2).
+        text = raw.decode("utf-8")
+        doc = _loads_budget_json(text)
+    except RecursionError:
+        load_failure = OnlyWhenApproveError(
+            "approval-bound proposal seal is not valid JSON"
+        )
+        doc = None
+    except (UnicodeDecodeError, json.JSONDecodeError, OnlyWhenBudgetError, ValueError):
         load_failure = OnlyWhenApproveError(
             "approval-bound proposal seal is not valid JSON"
         )
@@ -2279,7 +2609,66 @@ def _read_approval_bound_proposal_seal(
         raise OnlyWhenApproveError(
             "approval-bound proposal seal schema_version mismatch"
         )
+    _assert_proposal_seal_fields_structurally_valid(doc)
     return raw, doc, bytes_digest
+
+
+# Distinct refuse token so Activity can reconcile corrupt stored seals without
+# treating them as a changed caller proposal / money rewrite (Astra run20 P2).
+PROPOSAL_SEAL_STRUCTURALLY_INVALID = (
+    "approval-bound proposal seal has structurally invalid fields"
+)
+
+
+def _assert_proposal_seal_fields_structurally_valid(
+    seal_doc: Mapping[str, Any],
+) -> None:
+    """Refuse seals with missing / null / empty / container-shaped fields.
+
+    Corrupt stored evidence (Astra run20 / run22 P2-3) — Activity maps this
+    token to reconciliation. JSON scalars of the wrong type (``1`` / ``1.0`` /
+    ``True`` / ``"1"``) fall through to the exact-type field gates so authorize
+    can emit the fixed mismatch messages. Non-hex or wrong-length digest
+    *strings* stay structural.
+    """
+
+    def _container_or_none(value: Any) -> bool:
+        return value is None or isinstance(value, (list, dict))
+
+    for key in ("proposal_id", "operation", "target_path"):
+        if key not in seal_doc:
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+        value = seal_doc.get(key)
+        if _container_or_none(value):
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+        if isinstance(value, str) and not value:
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+    for key in (
+        "target_sha256",
+        "canonical_arguments_sha256",
+        "proposal_canonical_sha256",
+        "proposal_seal_sha256",
+    ):
+        if key not in seal_doc:
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+        value = seal_doc.get(key)
+        if _container_or_none(value):
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+        if isinstance(value, str):
+            if (
+                not value
+                or len(value) != 64
+                or any(ch not in "0123456789abcdef" for ch in value.lower())
+            ):
+                raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+    for key in ("proposal_revision", "contract_version"):
+        if key not in seal_doc:
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+        number = seal_doc.get(key)
+        if _container_or_none(number):
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
+        if isinstance(number, str) and not number:
+            raise OnlyWhenApproveError(PROPOSAL_SEAL_STRUCTURALLY_INVALID)
 
 
 def _assert_proposal_matches_approval_bound_seal(
@@ -2305,6 +2694,10 @@ def _assert_proposal_matches_approval_bound_seal(
         raise OnlyWhenApproveError(
             "binding proposal_revision mismatch; revision bump requires fresh review"
         )
+
+    # Corrupt stored evidence (malformed fields) is distinct from a changed
+    # caller proposal; Activity maps this token to reconciliation.
+    _assert_proposal_seal_fields_structurally_valid(seal_doc)
 
     expected = proposal_seal_document(parsed)
     seal_digest = proposal_seal_sha256(parsed)

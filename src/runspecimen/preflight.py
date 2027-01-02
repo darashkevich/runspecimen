@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Optional
 
 from runspecimen.approve import (
     approval_is_valid,
@@ -71,54 +73,40 @@ def check_outputs_absent(workspace: Path, contract: Contract) -> None:
             raise PreflightError(f"asserted output already exists (refuse overwrite): {rel}")
 
 
-def preflight(
-    *,
-    contract_path: Path,
-    workspace: Path,
-    now: float | None = None,
-) -> dict:
-    """Refuse unsafe/stale conditions; record preflight_ok when clean."""
-    workspace = resolve_workspace(workspace)
-    contract = load_contract(contract_path)
-    check_contract_paths(contract, workspace)
-    validate_caps(contract.caps)
+@dataclass(frozen=True)
+class LaunchConditions:
+    """Live facts that ``check_launch_conditions`` matched to the approval."""
 
-    try:
-        with hold_workspace_lease(workspace, holder="preflight"):
-            return _preflight_under_lease(contract=contract, workspace=workspace, now=now)
-    except LeaseError as exc:
-        raise PreflightError(str(exc)) from exc
+    runtime: dict[str, Any]
+    isolation: dict[str, Any]
+    isolation_image: Optional[dict[str, Any]]
 
 
-def _preflight_under_lease(
-    *,
-    contract: Contract,
-    workspace: Path,
-    now: float | None,
-) -> dict:
-    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
-    state = load_state(state_dir)
-    phase = state.get("phase")
-    if phase in {"running", "completed", "failed", "postflighted", "abandoned"}:
-        raise PreflightError(f"run already in phase={phase!r}; refuse re-entry")
-    if contract.execution_approval is not None:
-        raise PreflightError(typed_phrase_fallback_refusal(contract.execution_approval))
-    approval = load_approval(state_dir)
-    if approval is None:
-        raise PreflightError("no approval present; run approve first")
-
-    source_hash, _ = hash_source(
-        workspace, list(contract.source.roots), list(contract.source.excludes)
-    )
-    ok, reason = approval_is_valid(
-        approval, contract, source_hash, now=now, state_dir=state_dir
-    )
-    if not ok:
-        raise PreflightError(reason)
+def check_runtime_unchanged(
+    workspace: Path, contract: Contract, approval: dict[str, Any]
+) -> dict[str, Any]:
+    """Refuse when the live executable provenance differs from the approval."""
     runtime = runtime_provenance(contract, workspace)
     ok, reason = runtime_matches(approval, runtime)
     if not ok:
         raise PreflightError(reason)
+    return runtime
+
+
+def check_launch_conditions(
+    workspace: Path,
+    contract: Contract,
+    approval: dict[str, Any],
+    *,
+    source_hash: str,
+) -> LaunchConditions:
+    """Refuse when an approved contract could not launch right now.
+
+    Read-only: writes no event and changes no state, so status views can ask
+    the same question preflight asks. Approval validity (chain and TTL) is the
+    caller's check, because only the caller knows which clock applies.
+    """
+    runtime = check_runtime_unchanged(workspace, contract, approval)
 
     if contract.contract_hash != approval["contract_hash"]:
         raise PreflightError("changed provenance: contract hash drift")
@@ -144,6 +132,61 @@ def _preflight_under_lease(
     from runspecimen.mcp_pinning import assert_contract_pins_unchanged
 
     assert_contract_pins_unchanged(contract, workspace)
+    return LaunchConditions(
+        runtime=runtime, isolation=isolation, isolation_image=isolation_image
+    )
+
+
+def preflight(
+    *,
+    contract_path: Path,
+    workspace: Path,
+    now: Optional[float] = None,
+) -> dict:
+    """Refuse unsafe/stale conditions; record preflight_ok when clean."""
+    workspace = resolve_workspace(workspace)
+    contract = load_contract(contract_path)
+    check_contract_paths(contract, workspace)
+    validate_caps(contract.caps)
+
+    try:
+        with hold_workspace_lease(workspace, holder="preflight"):
+            return _preflight_under_lease(contract=contract, workspace=workspace, now=now)
+    except LeaseError as exc:
+        raise PreflightError(str(exc)) from exc
+
+
+def _preflight_under_lease(
+    *,
+    contract: Contract,
+    workspace: Path,
+    now: Optional[float],
+) -> dict:
+    state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
+    state = load_state(state_dir)
+    phase = state.get("phase")
+    if phase in {"running", "completed", "failed", "postflighted", "abandoned"}:
+        raise PreflightError(f"run already in phase={phase!r}; refuse re-entry")
+    if contract.execution_approval is not None:
+        raise PreflightError(typed_phrase_fallback_refusal(contract.execution_approval))
+    approval = load_approval(state_dir)
+    if approval is None:
+        raise PreflightError("no approval present; run approve first")
+
+    source_hash, _ = hash_source(
+        workspace, list(contract.source.roots), list(contract.source.excludes)
+    )
+    ok, reason = approval_is_valid(
+        approval, contract, source_hash, now=now, state_dir=state_dir
+    )
+    if not ok:
+        raise PreflightError(reason)
+    conditions = check_launch_conditions(
+        workspace, contract, approval, source_hash=source_hash
+    )
+    runtime = conditions.runtime
+    isolation = conditions.isolation
+    isolation_image = conditions.isolation_image
 
     ts = time.time() if now is None else now
     ok, reason = approval_is_valid(
