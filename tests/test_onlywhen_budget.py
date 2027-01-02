@@ -2660,6 +2660,30 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         )
         self.assertNotIn(str(ws), str(ctx.exception))
 
+    def test_p3_9_budget_document_refuses_lowercase_eur(self) -> None:
+        raw = json.loads(BEFORE.read_text(encoding="utf-8"))
+        raw["currency"] = "eur"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            parse_budget_document(raw)
+        self.assertIn("EUR", str(ctx.exception))
+        self.assertIn("eur", str(ctx.exception))
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="eur",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="ok",
+            )
+        accepted = parse_budget_document(json.loads(BEFORE.read_text(encoding="utf-8")))
+        self.assertEqual(accepted.currency, "EUR")
+
     def test_p3_8_expired_and_conflicted_are_not_terminal_failures(self) -> None:
         terminal = budget_mod.ACTIVITY_TERMINAL_FAILURE_STATES
         self.assertNotIn(budget_mod.ACTIVITY_STATE_EXPIRED, terminal)

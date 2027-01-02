@@ -702,7 +702,7 @@ class BudgetDocument:
                 f"got {schema!r}"
             )
         object.__setattr__(self, "schema", schema)
-        currency = _require_str(self.currency, "currency").upper()
+        currency = _require_str(self.currency, "currency")
         if currency != HANDOFF_CURRENCY:
             raise OnlyWhenBudgetError(
                 f"first-pack budget currency must be {HANDOFF_CURRENCY!r}; "
@@ -2616,7 +2616,7 @@ def parse_budget_document(raw: Mapping[str, Any]) -> BudgetDocument:
         raise OnlyWhenBudgetError(
             f"budget.schema must be {SCHEMA_KIND_BUDGET_DOCUMENT!r}; got {schema!r}"
         )
-    currency = _require_str(raw.get("currency"), "currency").upper()
+    currency = _require_str(raw.get("currency"), "currency")
     if currency != HANDOFF_CURRENCY:
         raise OnlyWhenBudgetError(
             f"first-pack budget currency must be {HANDOFF_CURRENCY!r}; got {currency!r}"
