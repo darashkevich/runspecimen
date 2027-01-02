@@ -120,6 +120,11 @@ equal the citation key), quantized amount, currency, merchant, **date**, and
 exact ``source_relpath`` (wrong-file attribution refuses). Citation
 ``row_id`` values on a finding must be **unique** (no double-counting).
 
+When proposal-card binding loads more than one operator-selected CSV,
+``_load_evidence_index_for_sources`` refuses if the same ``row_id`` appears
+from more than one evidence source, even when the citation payloads compare
+equal. A single source keeps its ``charge-N`` ids unchanged.
+
 **Structural arithmetic / currency invariant** (shared validation path):
 
 - **Currencies:** ``Finding.currency``, ``calculation.result_currency``,

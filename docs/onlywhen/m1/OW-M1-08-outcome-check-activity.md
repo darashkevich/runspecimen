@@ -17,7 +17,9 @@ proposed → awaiting_auth → authorized → executing → executed → verifie
 Failure states: `failed`, `rejected`, `expired`, `revoked`, `conflicted`.
 `outcome_unknown` is a recoverable unknown and is **not** a failure state.
 `expired` and `conflicted` describe the evidence on disk now, so a history can
-leave them; see [Transitions](#transitions). Green **verified** appears only after a **live**
+leave them; see [Transitions](#transitions). `ACTIVITY_TERMINAL_FAILURE_STATES`
+is `failed`, `rejected`, and `revoked` only — `expired` and `conflicted` are
+not terminal because a later history step may leave them. Green **verified** appears only after a **live**
 Outcome Check bound to the authorized run and the M1-07 chained
 `promote_started` / `promote_completed` events.
 
@@ -149,6 +151,8 @@ promote events are gone, is `outcome_unknown` both before and after expiry.
 
 A prepared proposal that was never approved becomes `expired` at its deadline
 even if its contract or seal is damaged; it does not stay `awaiting_auth`.
+Expiry is inclusive: a clock value equal to `expires_at_unix` is expired
+(`now >= expires_at`).
 
 ## Closed public mint (T10)
 

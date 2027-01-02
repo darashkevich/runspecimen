@@ -688,7 +688,8 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         self.assertFalse(activity_state_is_verified(view))
 
     def test_open_refuses_expired_card(self) -> None:
-        # P3(a): expires_at_unix <= now_unix refuses.
+        # P3(a) / P3-3: expiry is inclusive — now >= expires_at refuses
+        # (expires_at_unix <= now_unix).
         proposal = parse_proposal(json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8")))
         card = build_proposal_card(proposal)
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
@@ -699,6 +700,25 @@ class OnlyWhenActivityCardOpenTests(unittest.TestCase):
         # Still openable before expiry.
         view = open_proposal_card(card, now_unix=card.expires_at_unix - 1)
         self.assertEqual(view.state, ACTIVITY_STATE_CARD_OPENED)
+
+    def test_p3_4_unix_clock_refuses_intenum(self) -> None:
+        from enum import IntEnum
+
+        class Clock(IntEnum):
+            NOW = 1
+
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            open_proposal_card(card, now_unix=Clock.NOW)  # type: ignore[arg-type]
+        self.assertIn("integer", str(ctx.exception).lower())
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._require_unix_clock(Clock.NOW)
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod._require_unix_clock(True)
+        self.assertEqual(budget_mod._require_unix_clock(1), 1)
 
     def test_public_outcome_check_success_mint_is_closed(self) -> None:
         # OW-M1-08: bare OutcomeCheckSuccess / public mint path closed.
@@ -1543,6 +1563,32 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
             r"requires workspace",
         )
 
+    def test_p3_10_duplicate_row_id_across_sources_refused(self) -> None:
+        from runspecimen.onlywhen_budget import _load_evidence_index_for_sources
+
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        stmt = ws / "docs" / "onlywhen" / "fixtures" / "statements"
+        stmt.mkdir(parents=True)
+        csv_text = (
+            ROOT / "docs/onlywhen/fixtures/statements/november-charges.csv"
+        ).read_text(encoding="utf-8")
+        first = "docs/onlywhen/fixtures/statements/november-charges.csv"
+        second = "docs/onlywhen/fixtures/statements/november-charges-copy.csv"
+        (stmt / "november-charges.csv").write_text(csv_text, encoding="utf-8")
+        (stmt / "november-charges-copy.csv").write_text(
+            csv_text, encoding="utf-8"
+        )
+        single = _load_evidence_index_for_sources(
+            ws, [first], byte_limit=1024 * 1024
+        )
+        self.assertEqual(sorted(single), ["charge-1", "charge-2", "charge-3"])
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            _load_evidence_index_for_sources(
+                ws, [first, second], byte_limit=1024 * 1024
+            )
+        self.assertIn("duplicate evidence row_id", str(ctx.exception).lower())
+        self.assertIn("charge-1", str(ctx.exception))
 
     def test_p3_typed_budget_patch_direct_construction_enforces_schema(self) -> None:
         # Direct TypedBudgetPatch(schema_version=999) skipped parser on 6484176.
@@ -1646,10 +1692,14 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 expires_at_unix=proposal.expires_at_unix,
                 operation=proposal.operation,
                 contract_version=proposal.contract_version,
+                session_id=proposal.session_id,
+                input_hashes=budget_mod._sealed_input_hashes_pairs(proposal),
+                expected_effects=tuple(proposal.expected_effects),
+                idempotency_key=proposal.idempotency_key,
             )
-        self.assertRegex(
+        self.assertIn(
+            "card money/category/currency must match",
             str(ctx_recon.exception).lower(),
-            r"must match sealed|canonical",
         )
 
     def test_p3_open_proposal_card_caps_findings_count(self) -> None:
@@ -2522,6 +2572,157 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 self.assertNotIsInstance(ctx.exception, RecursionError)
                 self.assertNotIn("/", str(ctx.exception))
                 self.assertNotIn("\\", str(ctx.exception))
+
+    def _assert_chain_and_path_free_exception(
+        self, exc: BaseException, *, leak_path: str
+    ) -> None:
+        self._assert_amount_free_exception(exc)
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        formatted = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+        self.assertNotIn(leak_path, str(exc))
+        self.assertNotIn(leak_path, formatted)
+        self.assertNotIn("/tmp/", str(exc))
+        self.assertNotIn("/tmp/", formatted)
+
+    def test_p2_5_build_proposal_card_parse_error_drops_chain(self) -> None:
+        from runspecimen.onlywhen_schemas import OnlyWhenSchemaError
+
+        leak_path = "/tmp/onlywhen-p25-card-parse/budget.json"
+        leak = OnlyWhenSchemaError(
+            f"proposal parse failed at {leak_path} amount 12.00"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.parse_proposal
+        budget_mod.parse_proposal = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "parse_proposal", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card({"proposal_id": "x"})
+        self.assertIn("invalid proposal", str(ctx.exception).lower())
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+
+    def test_p2_5_proposal_card_from_dict_parse_error_drops_chain(self) -> None:
+        from runspecimen.onlywhen_schemas import OnlyWhenSchemaError
+
+        leak_path = "/tmp/onlywhen-p25-card-from-dict/budget.json"
+        leak = OnlyWhenSchemaError(
+            f"sealed proposal parse failed at {leak_path} amount 999.00"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.parse_proposal
+        budget_mod.parse_proposal = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "parse_proposal", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict({}, proposal={"proposal_id": "x"})
+        self.assertIn("invalid proposal", str(ctx.exception).lower())
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+
+    def _rehearsal_workspace(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ws = Path(tmp.name)
+        budget = ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        budget_mod._seed_rehearsal_copy_from_before(ws)
+        return ws
+
+    def test_p2_5_rehearsal_write_oserror_is_path_free_without_chain(self) -> None:
+        ws = self._rehearsal_workspace()
+        leak_path = str(ws / "secret-abs" / "budget-rehearsal-copy.json")
+        payload = load_budget_document_nofollow(
+            ws, DEFAULT_BUDGET_REHEARSAL_RELPATH
+        ).to_dict()
+
+        def _boom(_fd, _leaf, _data):  # noqa: ANN001
+            raise OSError(f"write failed at {leak_path} amount 12.00")
+
+        real = budget_mod.atomic_write_bytes_via_dir_fd
+        budget_mod.atomic_write_bytes_via_dir_fd = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "atomic_write_bytes_via_dir_fd", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._atomic_write_rehearsal_json(ws, payload)
+        self.assertEqual(str(ctx.exception), "rehearsal write refused")
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+        self.assertNotIn(str(ws), str(ctx.exception))
+
+    def test_p2_5_rehearsal_write_path_error_is_path_free_without_chain(
+        self,
+    ) -> None:
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        ws = self._rehearsal_workspace()
+        leak_path = str(ws / "secret-abs" / "budget")
+        payload = load_budget_document_nofollow(
+            ws, DEFAULT_BUDGET_REHEARSAL_RELPATH
+        ).to_dict()
+
+        def _boom(*_args, **_kwargs):  # noqa: ANN001
+            raise OnlyWhenSnapshotError(
+                f"symlink refused at {leak_path} amount 999.00"
+            )
+
+        real = budget_mod._held_dir_walk
+        budget_mod._held_dir_walk = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "_held_dir_walk", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._atomic_write_rehearsal_json(ws, payload)
+        self.assertEqual(str(ctx.exception), "rehearsal write path refused")
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+        self.assertNotIn(str(ws), str(ctx.exception))
+
+    def test_p3_9_budget_document_refuses_lowercase_eur(self) -> None:
+        raw = json.loads(BEFORE.read_text(encoding="utf-8"))
+        raw["currency"] = "eur"
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            parse_budget_document(raw)
+        self.assertIn("EUR", str(ctx.exception))
+        self.assertIn("eur", str(ctx.exception))
+        with self.assertRaises(OnlyWhenBudgetError):
+            budget_mod.BudgetDocument(
+                schema=budget_mod.SCHEMA_KIND_BUDGET_DOCUMENT,
+                currency="eur",
+                planned_annual_total_eur=Decimal("1200.00"),
+                categories=(
+                    budget_mod.BudgetCategory(
+                        category_id="subscriptions",
+                        label="Subscriptions",
+                        limit_eur=Decimal("35.00"),
+                    ),
+                ),
+                notes="ok",
+            )
+        accepted = parse_budget_document(json.loads(BEFORE.read_text(encoding="utf-8")))
+        self.assertEqual(accepted.currency, "EUR")
+
+    def test_p3_8_expired_and_conflicted_are_not_terminal_failures(self) -> None:
+        terminal = budget_mod.ACTIVITY_TERMINAL_FAILURE_STATES
+        self.assertNotIn(budget_mod.ACTIVITY_STATE_EXPIRED, terminal)
+        self.assertNotIn(budget_mod.ACTIVITY_STATE_CONFLICTED, terminal)
+        self.assertIn(budget_mod.ACTIVITY_STATE_FAILED, terminal)
+        self.assertIn(budget_mod.ACTIVITY_STATE_REJECTED, terminal)
+        self.assertIn(budget_mod.ACTIVITY_STATE_REVOKED, terminal)
+        self.assertNotIn(budget_mod.ACTIVITY_STATE_OUTCOME_UNKNOWN, terminal)
+
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
