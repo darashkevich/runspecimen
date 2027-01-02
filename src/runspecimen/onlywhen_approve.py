@@ -67,6 +67,7 @@ import os
 import shlex
 import stat
 import sys
+import time
 import warnings
 from dataclasses import dataclass
 from pathlib import PurePosixPath, Path
@@ -85,6 +86,7 @@ from runspecimen.certificate import (
     PROMOTED_OUTPUT_RELPATH,
     certified_promoted_output_digest,
     load_certificate,
+    verify_run_receipt,
 )
 from runspecimen.contract import Contract, ContractError, load_contract
 from runspecimen.errors import (
@@ -167,6 +169,21 @@ DEFAULT_PROPOSAL_SEAL_RELPATH = "onlywhen/bindings/proposal-seal.v1.json"
 SCHEMA_KIND_PROPOSAL_SEAL = "onlywhen.proposal_seal.v1"
 # v2: full canonical proposal digest (every Proposal field, expiry included).
 CURRENT_PROPOSAL_SEAL_SCHEMA_VERSION = 2
+_PROPOSAL_SEAL_FIELDS = frozenset(
+    {
+        "schema_kind",
+        "schema_version",
+        "proposal_id",
+        "proposal_revision",
+        "contract_version",
+        "operation",
+        "target_path",
+        "target_sha256",
+        "canonical_arguments_sha256",
+        "proposal_canonical_sha256",
+        "proposal_seal_sha256",
+    }
+)
 # Engine asserted output (outside source roots). Promoted to live after run.
 DEFAULT_APPLIED_OUTPUT_RELPATH = PROMOTED_OUTPUT_RELPATH
 DEFAULT_APPLIED_DIGEST_RELPATH = "onlywhen/applied/budget-applied.bound-sha256"
@@ -596,15 +613,21 @@ def _atomic_write_json_via_dirfd(relpath: str, payload: dict) -> None:
                     written += n
                 os.fsync(fd)
             finally:
-                os.close(fd)
+                # Release ownership before close so a raising close() cannot be
+                # retried by the outer cleanup (never double-close; mirrors
+                # atomic_write_bytes_via_dir_fd / Astra final-main P3).
+                close_fd = fd
                 fd = -1
+                os.close(close_fd)
             os.replace(tmp_name, leaf, src_dir_fd=current, dst_dir_fd=current)
             tmp_name = None
             os.fsync(current)
         except Exception:
             if fd >= 0:
+                close_fd = fd
+                fd = -1
                 try:
-                    os.close(fd)
+                    os.close(close_fd)
                 except OSError:
                     pass
             if tmp_name is not None:
@@ -614,9 +637,9 @@ def _atomic_write_json_via_dirfd(relpath: str, payload: dict) -> None:
                     pass
             raise
     finally:
-        for fd in reversed(owned):
+        for owned_fd in reversed(owned):
             try:
-                os.close(fd)
+                os.close(owned_fd)
             except OSError:
                 pass
 
@@ -816,8 +839,25 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _wall_clock_unix() -> int:
+    """Current wall-clock unix seconds (tests may monkeypatch)."""
+    return int(time.time())
+
+
+def _lease_now_unix(entry_now_unix: int) -> int:
+    """Clock for under-lease approval TTL checks (Astra final-main P2).
+
+    Production re-reads the wall clock so a stale entry-time value cannot
+    outrun approval expiry under the lease. Tests may monkeypatch this to
+    return ``entry_now_unix`` (synthetic campaign clock).
+    """
+    del entry_now_unix
+    return _require_unix_clock(_wall_clock_unix())
+
+
 def _require_unix_clock(value: Any, label: str = "now_unix") -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    # Exact int only — ``isinstance(..., int)`` admits IntEnum / bool subclasses.
+    if type(value) is not int:
         raise OnlyWhenApproveError(f"{label} must be a JSON integer")
     if value < 0:
         raise OnlyWhenApproveError(f"{label} must be >= 0")
@@ -1237,6 +1277,53 @@ def _require_certified_promote_digest(state_dir: Path, digest: str) -> None:
         raise OnlyWhenApproveError(
             "promoted bytes do not match the certified applied output digest; "
             "refuse promote"
+        )
+
+
+def _require_engine_verified_receipt(
+    workspace: Path,
+    contract: Contract,
+    *,
+    require_trailing_promote: bool,
+) -> None:
+    """Require full engine certificate verification before promote (fail closed).
+
+    Digest equality against ``load_certificate`` alone is not enough — Activity's
+    stronger path calls ``verify_run_receipt`` with live provenance. Promote
+    must do the same before touching live bytes (Astra final-main P2).
+    """
+    verify_failure: Optional[OnlyWhenApproveError] = None
+    result: Any = None
+    try:
+        result = verify_run_receipt(
+            workspace=workspace,
+            campaign_id=contract.campaign_id,
+            run_id=contract.run_id,
+            contract=contract,
+            require_live_provenance=True,
+            require_trailing_promote=require_trailing_promote,
+        )
+    except (
+        CertificateError,
+        ContractError,
+        PathEscapeError,
+        OSError,
+        OverflowError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        AttributeError,
+        KeyError,
+        RunSpecimenError,
+    ):
+        verify_failure = OnlyWhenApproveError(
+            "certificate engine verification refused; refuse promote"
+        )
+    if verify_failure is not None:
+        raise verify_failure
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise OnlyWhenApproveError(
+            "certificate engine verification refused; refuse promote"
         )
 
 
@@ -1803,6 +1890,7 @@ def _recover_or_refuse_started_promote(
     started_body: Mapping[str, Any],
     *,
     byte_limit: int,
+    contract: Contract,
 ) -> str:
     """Recovery when ``promote_started`` exists without ``promote_completed``.
 
@@ -1817,6 +1905,11 @@ def _recover_or_refuse_started_promote(
     )
     live_digest = _sha256_hex(live_now)
     if after_digest and live_digest == after_digest:
+        _require_engine_verified_receipt(
+            workspace,
+            contract,
+            require_trailing_promote=False,
+        )
         _require_certified_promote_digest(state_dir, after_digest)
         _append_promote_completed(workspace, state_dir, started_body)
         return after_digest
@@ -1887,11 +1980,13 @@ def _promote_under_lease(
             state_dir = run_state_dir(
                 workspace, contract.campaign_id, contract.run_id
             )
-            # Re-check approval TTL / chain / local-TTY channel under lease.
+            # Re-read clock under lease so entry-time cannot outrun TTL
+            # (Astra final-main P2). Re-check approval TTL / chain / channel.
+            lease_now = _lease_now_unix(now_unix)
             _require_valid_approval(
                 workspace,
                 contract,
-                now_unix=now_unix,
+                now_unix=lease_now,
                 expected_confirm_channel=binding.approval_method,
             )
             # Immediately re-read seal under the same lease critical section.
@@ -1923,6 +2018,11 @@ def _promote_under_lease(
                 )
                 live_digest = _sha256_hex(live_now)
                 if after_digest and live_digest == after_digest:
+                    _require_engine_verified_receipt(
+                        workspace,
+                        contract,
+                        require_trailing_promote=True,
+                    )
                     _require_certified_promote_digest(state_dir, after_digest)
                     # Idempotent ack: promote already durable and live matches.
                     return after_digest
@@ -1939,6 +2039,7 @@ def _promote_under_lease(
                     state_dir,
                     body,
                     byte_limit=byte_limit,
+                    contract=contract,
                 )
 
             live_promote_failure: Optional[OnlyWhenApproveError] = None
@@ -2005,7 +2106,13 @@ def _promote_under_lease(
                 byte_limit=byte_limit,
             )
             # Before the digest bind and ``promote_started``: a refusal here
-            # leaves no trace and consumes nothing.
+            # leaves no trace and consumes nothing. Full engine verification
+            # (not merely load_certificate + digest) is required (Astra P2).
+            _require_engine_verified_receipt(
+                workspace,
+                contract,
+                require_trailing_promote=False,
+            )
             _require_certified_promote_digest(state_dir, _sha256_hex(applied_bytes))
 
             with _snaps._held_dir_walk(
@@ -2144,28 +2251,20 @@ def prepare_budget_approve_binding(
     )
     clock = _require_unix_clock(now_unix)
 
-    if isinstance(proposal, Mapping):
-        prepare_parse_failure: Optional[OnlyWhenApproveError] = None
-        try:
-            parsed = parse_proposal(proposal)
-        except OnlyWhenSchemaError:
-            prepare_parse_failure = OnlyWhenApproveError("invalid proposal")
-        if prepare_parse_failure is not None:
-            raise prepare_parse_failure
-    elif isinstance(proposal, Proposal):
-        parsed = proposal
-    else:
-        raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
+    # Typed Proposal objects take the same validation path as mappings so a
+    # forged/bool revision or unsupported schema_version cannot skip gates
+    # (Astra final-main P3).
+    parsed = _parse_proposal_arg(proposal)
 
-    if clock > parsed.expires_at_unix:
+    # Inclusive expiry: now >= expires_at is expired (engine approval_is_valid).
+    if clock >= parsed.expires_at_unix:
         raise OnlyWhenApproveError(
             "proposal expired; refuse approve binding (fresh review required)"
         )
 
     if parsed.target.path != DEFAULT_LIVE_BUDGET_RELPATH:
         raise OnlyWhenApproveError(
-            f"proposal target.path is pinned to {DEFAULT_LIVE_BUDGET_RELPATH!r} "
-            f"for first-pack dry integration; got {parsed.target.path!r}"
+            "proposal target.path is pinned for first-pack dry integration"
         )
 
     handoff = handoff_subscriptions_limit_patch()
@@ -2258,6 +2357,21 @@ def prepare_budget_approve_binding(
         )
     if live_read_failure is not None:
         raise live_read_failure
+    # Executor compares raw JSON currency to exact "EUR" (no casefold). Prepare
+    # must refuse lowercase/aliased currency before capture (Astra final-main P3).
+    # Malformed JSON is left to the existing prepare validation path below.
+    try:
+        live_raw = _loads_budget_json(live_bytes.decode("utf-8"))
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        OnlyWhenBudgetError,
+        ValueError,
+        RecursionError,
+    ):
+        live_raw = None
+    if isinstance(live_raw, dict) and live_raw.get("currency") != "EUR":
+        raise OnlyWhenApproveError("budget currency must be EUR")
     live_digest = _sha256_hex(live_bytes)
 
     # Finish digest + financial validation BEFORE any capture / binding writes.
@@ -2444,10 +2558,32 @@ def _require_valid_approval(
     authorize this path.
     """
     state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
-    approval = load_approval(state_dir)
+    approval_load_failure: Optional[OnlyWhenApproveError] = None
+    approval: Any = None
+    try:
+        approval = load_approval(state_dir)
+    except (
+        OSError,
+        PathEscapeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        json.JSONDecodeError,
+        OverflowError,
+        RecursionError,
+    ):
+        approval_load_failure = OnlyWhenApproveError(
+            "approval.json unreadable or invalid; refuse execution"
+        )
+    if approval_load_failure is not None:
+        raise approval_load_failure
     if approval is None:
         raise OnlyWhenApproveError(
             "no approval.json present; human must complete TTY APPROVE first"
+        )
+    if not isinstance(approval, dict):
+        raise OnlyWhenApproveError(
+            "approval.json must be a JSON object; refuse execution"
         )
     # Preserve planted-approval sentence when the chain alone is wrong.
     ok_chain, chain_reason = approval_matches_latest_event(approval, state_dir)
@@ -2493,7 +2629,15 @@ def _parse_proposal_arg(
         if parse_failure is not None:
             raise parse_failure
     if isinstance(proposal, Proposal):
-        return proposal
+        # Re-validate via the mapping parser so typed objects cannot carry a
+        # bool revision / unsupported schema_version past prepare (Astra P3).
+        reparse_failure: Optional[OnlyWhenApproveError] = None
+        try:
+            return parse_proposal(proposal.to_dict())
+        except OnlyWhenSchemaError:
+            reparse_failure = OnlyWhenApproveError("invalid proposal")
+        if reparse_failure is not None:
+            raise reparse_failure
     raise OnlyWhenApproveError("proposal must be a Proposal or mapping")
 
 
@@ -2599,6 +2743,11 @@ def _read_approval_bound_proposal_seal(
     if not isinstance(doc, dict):
         raise OnlyWhenApproveError(
             "approval-bound proposal seal must be a JSON object"
+        )
+    unknown = set(doc) - _PROPOSAL_SEAL_FIELDS
+    if unknown:
+        raise OnlyWhenApproveError(
+            "approval-bound proposal seal has unknown fields"
         )
     if not _exact_str_eq(doc.get("schema_kind"), SCHEMA_KIND_PROPOSAL_SEAL):
         raise OnlyWhenApproveError(
@@ -2797,7 +2946,8 @@ def _authorize_binding_context(
     clock = _require_unix_clock(now_unix)
     parsed = _parse_proposal_arg(proposal)
 
-    if clock > binding.expires_at_unix or clock > parsed.expires_at_unix:
+    # Inclusive expiry: now >= expires_at is expired (engine approval_is_valid).
+    if clock >= binding.expires_at_unix or clock >= parsed.expires_at_unix:
         raise OnlyWhenApproveError("proposal/binding expired; refuse execution")
 
     if not authorization_reference_valid(
@@ -2853,13 +3003,36 @@ def _ensure_contract_postflight(
 ) -> None:
     """Run contract postflight when phase is completed; honor postflighted."""
     state_dir = run_state_dir(workspace, contract.campaign_id, contract.run_id)
-    state = load_state(state_dir)
+    state_load_failure: Optional[OnlyWhenApproveError] = None
+    state: Any = None
+    try:
+        state = load_state(state_dir)
+    except (
+        OSError,
+        PathEscapeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        json.JSONDecodeError,
+        OverflowError,
+        RecursionError,
+        KeyError,
+    ):
+        state_load_failure = OnlyWhenApproveError(
+            "run state unreadable or invalid; refuse promote"
+        )
+    if state_load_failure is not None:
+        raise state_load_failure
+    if not isinstance(state, dict):
+        raise OnlyWhenApproveError(
+            "run state must be a JSON object; refuse promote"
+        )
     phase = state.get("phase")
     if phase == "postflighted":
         return
     if phase != "completed":
         raise OnlyWhenApproveError(
-            f"promote requires completed or postflighted run; phase={phase!r}"
+            "promote requires completed or postflighted run"
         )
     # Amount-free: PostflightError text embeds expected/got money literals
     # (json_equals). Raise a fixed message outside the except block so
@@ -3052,12 +3225,34 @@ def promote_authorized_budget_patch(
     )
 
     state_dir = run_state_dir(ws, contract.campaign_id, contract.run_id)
-    state = load_state(state_dir)
+    state_load_failure: Optional[OnlyWhenApproveError] = None
+    state: Any = None
+    try:
+        state = load_state(state_dir)
+    except (
+        OSError,
+        PathEscapeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        json.JSONDecodeError,
+        OverflowError,
+        RecursionError,
+        KeyError,
+    ):
+        state_load_failure = OnlyWhenApproveError(
+            "run state unreadable or invalid; refuse promote"
+        )
+    if state_load_failure is not None:
+        raise state_load_failure
+    if not isinstance(state, dict):
+        raise OnlyWhenApproveError(
+            "run state must be a JSON object; refuse promote"
+        )
     phase = state.get("phase")
     if phase not in {"completed", "postflighted"}:
         raise OnlyWhenApproveError(
-            f"promote resume requires completed or postflighted run; "
-            f"phase={phase!r}"
+            "promote resume requires completed or postflighted run"
         )
 
     # Honor or run contract postflight before promote.
