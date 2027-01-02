@@ -2860,11 +2860,13 @@ def build_proposal_card(
 ) -> ProposalCard:
     """Build an exact proposal card; findings go through findings validators."""
     if isinstance(proposal, Mapping):
+        parse_failure: Optional[OnlyWhenBudgetError] = None
         try:
             parsed = parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            safe = _redact_diagnostic_money_literals(str(exc))
-            raise OnlyWhenBudgetError(f"invalid proposal: {safe}") from None
+        except OnlyWhenSchemaError:
+            parse_failure = _budget_error_without_chain("invalid proposal")
+        if parse_failure is not None:
+            raise parse_failure
     elif isinstance(proposal, Proposal):
         parsed = proposal
     else:
@@ -2980,11 +2982,13 @@ def proposal_card_from_dict(
             "proposal card reconstruction requires sealed proposal"
         )
     if isinstance(proposal, Mapping):
+        parse_failure: Optional[OnlyWhenBudgetError] = None
         try:
             sealed = parse_proposal(proposal)
-        except OnlyWhenSchemaError as exc:
-            safe = _redact_diagnostic_money_literals(str(exc))
-            raise OnlyWhenBudgetError(f"invalid proposal: {safe}") from None
+        except OnlyWhenSchemaError:
+            parse_failure = _budget_error_without_chain("invalid proposal")
+        if parse_failure is not None:
+            raise parse_failure
     elif isinstance(proposal, Proposal):
         sealed = proposal
     else:
@@ -3444,20 +3448,30 @@ def _atomic_write_rehearsal_json(
     rel = DEFAULT_BUDGET_REHEARSAL_RELPATH
     parts = PurePosixPath(rel).parts
     *dir_parts, leaf = parts
+    write_failure: Optional[OnlyWhenBudgetError] = None
     try:
         with _held_dir_walk(
             workspace, dir_parts, create=False, label=rel
         ) as (parent_fd, _parent_path):
+            inner_failure: Optional[OnlyWhenBudgetError] = None
             try:
                 atomic_write_bytes_via_dir_fd(parent_fd, leaf, data)
-            except PathEscapeError as exc:
-                raise OnlyWhenBudgetError(f"rehearsal write refused: {exc}") from exc
-            except OSError as exc:
-                raise OnlyWhenBudgetError(
-                    f"rehearsal write refused: {exc}"
-                ) from exc
-    except OnlyWhenSnapshotError as exc:
-        raise OnlyWhenBudgetError(f"rehearsal write path refused: {exc}") from exc
+            except PathEscapeError:
+                inner_failure = _budget_error_without_chain(
+                    "rehearsal write refused"
+                )
+            except OSError:
+                inner_failure = _budget_error_without_chain(
+                    "rehearsal write refused"
+                )
+            if inner_failure is not None:
+                raise inner_failure
+    except OnlyWhenSnapshotError:
+        write_failure = _budget_error_without_chain(
+            "rehearsal write path refused"
+        )
+    if write_failure is not None:
+        raise write_failure
 
     # Re-check after write (TOCTOU: refuse if dest now aliases a protected file).
     _assert_rehearsal_write_destination_safe(

@@ -2523,6 +2523,124 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 self.assertNotIn("/", str(ctx.exception))
                 self.assertNotIn("\\", str(ctx.exception))
 
+    def _assert_chain_and_path_free_exception(
+        self, exc: BaseException, *, leak_path: str
+    ) -> None:
+        self._assert_amount_free_exception(exc)
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        formatted = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+        self.assertNotIn(leak_path, str(exc))
+        self.assertNotIn(leak_path, formatted)
+        self.assertNotIn("/tmp/", str(exc))
+        self.assertNotIn("/tmp/", formatted)
+
+    def test_p2_5_build_proposal_card_parse_error_drops_chain(self) -> None:
+        from runspecimen.onlywhen_schemas import OnlyWhenSchemaError
+
+        leak_path = "/tmp/onlywhen-p25-card-parse/budget.json"
+        leak = OnlyWhenSchemaError(
+            f"proposal parse failed at {leak_path} amount 12.00"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.parse_proposal
+        budget_mod.parse_proposal = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "parse_proposal", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            build_proposal_card({"proposal_id": "x"})
+        self.assertIn("invalid proposal", str(ctx.exception).lower())
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+
+    def test_p2_5_proposal_card_from_dict_parse_error_drops_chain(self) -> None:
+        from runspecimen.onlywhen_schemas import OnlyWhenSchemaError
+
+        leak_path = "/tmp/onlywhen-p25-card-from-dict/budget.json"
+        leak = OnlyWhenSchemaError(
+            f"sealed proposal parse failed at {leak_path} amount 999.00"
+        )
+
+        def _boom(_raw):  # noqa: ANN001
+            raise leak
+
+        real = budget_mod.parse_proposal
+        budget_mod.parse_proposal = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "parse_proposal", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict({}, proposal={"proposal_id": "x"})
+        self.assertIn("invalid proposal", str(ctx.exception).lower())
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+
+    def _rehearsal_workspace(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ws = Path(tmp.name)
+        budget = ws / "docs" / "onlywhen" / "fixtures" / "budget"
+        budget.mkdir(parents=True)
+        shutil.copy2(BEFORE, budget / "budget-before.json")
+        shutil.copy2(AFTER, budget / "budget-after.json")
+        budget_mod._seed_rehearsal_copy_from_before(ws)
+        return ws
+
+    def test_p2_5_rehearsal_write_oserror_is_path_free_without_chain(self) -> None:
+        ws = self._rehearsal_workspace()
+        leak_path = str(ws / "secret-abs" / "budget-rehearsal-copy.json")
+        payload = load_budget_document_nofollow(
+            ws, DEFAULT_BUDGET_REHEARSAL_RELPATH
+        ).to_dict()
+
+        def _boom(_fd, _leaf, _data):  # noqa: ANN001
+            raise OSError(f"write failed at {leak_path} amount 12.00")
+
+        real = budget_mod.atomic_write_bytes_via_dir_fd
+        budget_mod.atomic_write_bytes_via_dir_fd = _boom  # type: ignore[method-assign]
+        self.addCleanup(
+            lambda: setattr(budget_mod, "atomic_write_bytes_via_dir_fd", real)
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._atomic_write_rehearsal_json(ws, payload)
+        self.assertEqual(str(ctx.exception), "rehearsal write refused")
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+        self.assertNotIn(str(ws), str(ctx.exception))
+
+    def test_p2_5_rehearsal_write_path_error_is_path_free_without_chain(
+        self,
+    ) -> None:
+        from runspecimen.onlywhen_snapshots import OnlyWhenSnapshotError
+
+        ws = self._rehearsal_workspace()
+        leak_path = str(ws / "secret-abs" / "budget")
+        payload = load_budget_document_nofollow(
+            ws, DEFAULT_BUDGET_REHEARSAL_RELPATH
+        ).to_dict()
+
+        def _boom(*_args, **_kwargs):  # noqa: ANN001
+            raise OnlyWhenSnapshotError(
+                f"symlink refused at {leak_path} amount 999.00"
+            )
+
+        real = budget_mod._held_dir_walk
+        budget_mod._held_dir_walk = _boom  # type: ignore[method-assign]
+        self.addCleanup(lambda: setattr(budget_mod, "_held_dir_walk", real))
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            budget_mod._atomic_write_rehearsal_json(ws, payload)
+        self.assertEqual(str(ctx.exception), "rehearsal write path refused")
+        self._assert_chain_and_path_free_exception(
+            ctx.exception, leak_path=leak_path
+        )
+        self.assertNotIn(str(ws), str(ctx.exception))
+
+
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
         _ = handoff_subscriptions_limit_patch()
