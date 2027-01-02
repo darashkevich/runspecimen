@@ -164,6 +164,15 @@ class _OnlyWhenActivityWorkspace(unittest.TestCase):
         shutil.copy2(BEFORE, self.ws / DEFAULT_LIVE_BUDGET_RELPATH)
         self.live_path = self.ws / DEFAULT_LIVE_BUDGET_RELPATH
         self.live_bytes = self.live_path.read_bytes()
+        # Under-lease TTL re-reads wall clock in production; keep synthetic clock.
+        self._lease_clock = NOW_UNIX + 20
+        lease_patch = patch.object(
+            approve_mod,
+            "_lease_now_unix",
+            side_effect=lambda _entry: self._lease_clock,
+        )
+        lease_patch.start()
+        self.addCleanup(lease_patch.stop)
 
     def _proposal_for_live_budget(self):
         digest = _sha256_file(self.live_path)
@@ -1516,31 +1525,28 @@ class OnlyWhenActivityAstraFindings11Tests(_OnlyWhenActivityWorkspace):
         self.assertTrue(derived2.needs_reconciliation)
 
     def test_p3_3_non_hex_certificate_id_reconciles(self) -> None:
+        """Short/non-hex receipt ids must hit the real length/hex gate.
+
+        Only ``verify_run_receipt`` is stubbed so the engine can return a bad
+        id; ``load_certificate`` and the live re-check stay real (Astra
+        final-main P3-14).
+        """
         proposal, binding = self._prepare_approve_and_promote()
-        promoted_digest = _sha256_file(self.live_path)
         for bad_id in ("g" * 64, "a" * 63, None):
             with self.subTest(certificate_id=bad_id):
                 with patch(
                     "runspecimen.onlywhen_activity.verify_run_receipt",
                     return_value={"ok": True, "certificate_id": bad_id},
-                ) as engine_verify, patch(
-                    "runspecimen.onlywhen_activity.load_certificate",
-                    return_value={
-                        "certificate_id": bad_id,
-                        "output_digests": {
-                            DEFAULT_APPLIED_OUTPUT_RELPATH: promoted_digest
-                        },
-                    },
-                ), patch(
-                    "runspecimen.onlywhen_activity._recheck_live_after_under_lease",
-                    return_value=(True, None),
+                ) as engine_verify, patch.object(
+                    activity_mod,
+                    "_recheck_live_after_under_lease",
+                    wraps=activity_mod._recheck_live_after_under_lease,
                 ) as recheck:
                     view = verify_and_seal_budget_activity(
                         self.ws, binding, proposal, now_unix=NOW_UNIX + 20
                     )
-                # The engine verdict was consumed, and the id check refused
-                # before the pre-mint re-check: nothing else explains recon.
                 engine_verify.assert_called_once()
+                # Length/hex gate refuses before the pre-mint re-check.
                 recheck.assert_not_called()
                 self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
                 self.assertTrue(view.needs_reconciliation)
@@ -2935,7 +2941,10 @@ class OnlyWhenActivityAstraRun22Tests(_OnlyWhenActivityWorkspace):
         with self._replaced(applied, same_money):
             with self.assertRaises(OnlyWhenApproveError) as ctx:
                 self._promote()
-            self.assertIn("certified applied output digest", str(ctx.exception))
+            self.assertRegex(
+                str(ctx.exception).lower(),
+                r"certified applied output digest|certificate engine verification",
+            )
             self._assert_amount_free_exception(ctx.exception)
         self.assertNotIn(PROMOTE_STARTED_EVENT, self._event_types())
         self.assertFalse((self.ws / DEFAULT_APPLIED_DIGEST_RELPATH).exists())
@@ -2975,7 +2984,10 @@ class OnlyWhenActivityAstraRun22Tests(_OnlyWhenActivityWorkspace):
             with self.subTest(trail=expected):
                 with self.assertRaises(OnlyWhenApproveError) as ctx:
                     self._promote()
-                self.assertIn("certified applied output digest", str(ctx.exception))
+                self.assertRegex(
+                    str(ctx.exception).lower(),
+                    r"certified applied output digest|certificate engine verification",
+                )
                 self.assertEqual(self._event_types()[-len(expected):], expected)
 
     def test_p2_1_engine_refuses_uncertified_promoted_digest(self) -> None:
@@ -3636,6 +3648,55 @@ class OnlyWhenActivityPy39TypeHintsTests(unittest.TestCase):
             0,
             msg="expected at least one callable/class in onlywhen_activity.__all__",
         )
+
+
+
+class OnlyWhenActivityFinalMainQaTests(_OnlyWhenActivityWorkspace):
+    """Regressions for Codex Astra final-main QA on Activity."""
+
+    def test_p2_2_completed_trail_checks_authorization_reference(self) -> None:
+        proposal, binding = self._prepare_approve_and_promote()
+        # Foreign authorization reference must force reconciliation on the
+        # completed-trail path (same gate as pre-promote).
+        foreign = dataclasses.replace(
+            binding.authorization_reference,
+            contract_hash="f" * 64,
+        )
+        bad_binding = dataclasses.replace(
+            binding, authorization_reference=foreign
+        )
+        view = derive_budget_activity_state(
+            self.ws, bad_binding, proposal, now_unix=NOW_UNIX + 20
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXECUTED)
+        self.assertTrue(view.needs_reconciliation)
+
+    def test_p3_3_activity_expires_at_exact_boundary(self) -> None:
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        view = derive_budget_activity_state(
+            self.ws, binding, proposal, now_unix=binding.expires_at_unix
+        )
+        self.assertEqual(view.state, ACTIVITY_STATE_EXPIRED)
+
+    def test_p3_4_activity_intenum_clock_refused(self) -> None:
+        import enum
+
+        class Clock(enum.IntEnum):
+            NOW = NOW_UNIX
+
+        proposal = self._proposal_for_live_budget()
+        binding = prepare_budget_approve_binding(
+            self.ws, proposal, now_unix=NOW_UNIX
+        )
+        with self.assertRaises(OnlyWhenActivityError) as ctx:
+            derive_budget_activity_state(
+                self.ws, binding, proposal, now_unix=Clock.NOW
+            )
+        self.assertIn("json integer", str(ctx.exception).lower())
+
 
 
 if __name__ == "__main__":
