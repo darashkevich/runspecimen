@@ -10,8 +10,10 @@ read-only dashboard, or protected-mode coverage refusals. Agents never
 type ``APPROVE`` or pass ``--human-invoked``.
 
 Opening a proposal card never marks Activity as verified (threat-model
-Card findings round-trip through ``onlywhen_findings`` shared validation
-(``finding_from_dict`` / ``finding_from_dict_bound``). Display prose is
+T10). Card findings are attached only by ``build_proposal_card`` /
+``proposal_card_from_dict`` after shared validation + evidence binding
+(``finding_from_dict`` / ``finding_from_dict_bound``); direct
+``ProposalCard`` construction with findings is refused. Display prose is
 derived only from template-validated Finding fields.
 """
 
@@ -678,10 +680,14 @@ class ProposalCardEvidence:
 class ProposalCard:
     """Exact proposal card fields (F10 / A2). Agent prose cannot replace payload.
 
-    Findings are carried as validated ``Finding`` objects (rebuilt via
-    ``finding_from_dict`` in ``__post_init__``). Display prose is **always**
-    derived from template-validated Finding fields — never stored or
-    accepted as raw split fields.
+    Findings are carried as validated+bound ``Finding`` objects attached only
+    by ``build_proposal_card`` / ``proposal_card_from_dict`` (those factories
+    run ``finding_from_dict`` then ``finding_from_dict_bound`` /
+    ``assert_evidence_bound`` against sealed workspace evidence). Direct
+    ``ProposalCard(..., findings=non_empty)`` construction is refused so an
+    evidence-unsafe card cannot be produced outside those paths. Display
+    prose is **always** derived from template-validated Finding fields —
+    never stored or accepted as raw split fields.
     """
 
     schema_version: int
@@ -795,27 +801,20 @@ class ProposalCard:
                 f"findings exceeds max {_MAX_CARD_FINDINGS}"
             )
 
-        rebuilt: list[Finding] = []
-        # Raise outside except so amount-bearing Finding errors are not chained.
-        rebuild_failure: Optional[OnlyWhenBudgetError] = None
+        # Non-empty findings are factory-only (bound via workspace evidence).
+        # Direct construction with findings is refused — use
+        # ``build_proposal_card`` / ``proposal_card_from_dict``.
         for index, finding in enumerate(self.findings):
             if not isinstance(finding, Finding):
                 raise OnlyWhenBudgetError(
                     f"findings[{index}] must be a Finding (got {type(finding).__name__})"
                 )
-            try:
-                # Round-trip through the shared findings validation path
-                # (templates, digest ID, arithmetic). Binding happens later
-                # via finding_from_dict_bound on preview/reload with workspace.
-                payload = serialize_finding(finding)
-                rebuilt.append(finding_from_dict(payload))
-            except OnlyWhenFindingError:
-                rebuild_failure = _amount_free_findings_validator_error(
-                    f"findings[{index}] failed findings validators"
-                )
-                break
-        if rebuild_failure is not None:
-            raise rebuild_failure
+        if self.findings:
+            raise OnlyWhenBudgetError(
+                "direct ProposalCard construction with findings is refused; "
+                "use build_proposal_card or proposal_card_from_dict "
+                "(workspace evidence binding required)"
+            )
 
         object.__setattr__(self, "proposal_id", proposal_id)
         object.__setattr__(self, "proposal_revision", revision)
@@ -825,7 +824,7 @@ class ProposalCard:
         object.__setattr__(self, "approval_method", method)
         object.__setattr__(self, "operation", operation)
         object.__setattr__(self, "contract_version", contract_version)
-        object.__setattr__(self, "findings", tuple(rebuilt))
+        object.__setattr__(self, "findings", ())
         object.__setattr__(self, "session_id", session_id)
         object.__setattr__(self, "input_hashes", tuple(input_hashes))
         object.__setattr__(self, "expected_effects", tuple(self.expected_effects))
@@ -2555,7 +2554,9 @@ def build_proposal_card(
             evidence_bindings=evidence_bindings,
         )
 
-    return ProposalCard(
+    # Construct with findings=() (direct non-empty findings are refused), then
+    # attach factory-bound findings.
+    card = ProposalCard(
         schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
         proposal_id=parsed.proposal_id,
         proposal_revision=parsed.revision,
@@ -2567,12 +2568,15 @@ def build_proposal_card(
         operation=parsed.operation,
         rehearsal_authoritative=False,
         contract_version=parsed.contract_version,
-        findings=tuple(validated_findings),
+        findings=(),
         session_id=parsed.session_id,
         input_hashes=_sealed_input_hashes_pairs(parsed),
         expected_effects=tuple(parsed.expected_effects),
         idempotency_key=parsed.idempotency_key,
     )
+    if validated_findings:
+        object.__setattr__(card, "findings", tuple(validated_findings))
+    return card
 
 
 def proposal_card_from_dict(
@@ -2723,7 +2727,12 @@ def proposal_card_from_dict(
         idempotency_key=idempotency_key,
     )
 
-    findings_raw = raw.get("findings", [])
+    if "findings" not in raw:
+        raise OnlyWhenBudgetError(
+            "findings is required on proposal card reconstruction "
+            "(pass an explicit empty array when there are no findings)"
+        )
+    findings_raw = raw.get("findings")
     if not isinstance(findings_raw, list):
         raise OnlyWhenBudgetError("findings must be an array")
     if len(findings_raw) > _MAX_CARD_FINDINGS:
@@ -2777,7 +2786,9 @@ def proposal_card_from_dict(
     if type(rehearsal_raw) is not bool:
         raise OnlyWhenBudgetError("rehearsal_authoritative must be a bool")
 
-    return ProposalCard(
+    # Construct with findings=() (direct non-empty findings are refused), then
+    # attach factory-bound findings.
+    card = ProposalCard(
         schema_version=_require_schema_version(
             _require_int(raw.get("schema_version"), "schema_version")
         ),
@@ -2791,12 +2802,15 @@ def proposal_card_from_dict(
         operation=operation,
         rehearsal_authoritative=rehearsal_raw,
         contract_version=contract_version,
-        findings=tuple(findings),
+        findings=(),
         session_id=session_id,
         input_hashes=tuple(input_hash_pairs),
         expected_effects=expected_effects,
         idempotency_key=idempotency_key,
     )
+    if findings:
+        object.__setattr__(card, "findings", tuple(findings))
+    return card
 
 
 def open_proposal_card(

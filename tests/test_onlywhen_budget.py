@@ -1794,24 +1794,13 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         self.assertIn("failed findings validators", str(ctx.exception).lower())
         self._assert_amount_free_exception(ctx.exception)
 
-    def test_p3_proposal_card_init_finding_from_dict_amount_free(self) -> None:
-        # ProposalCard.__post_init__ wraps finding_from_dict (~534).
+    def test_p3_direct_proposal_card_with_findings_refused(self) -> None:
+        """Direct ProposalCard(..., findings=non_empty) is refused (factory-only)."""
         proposal = parse_proposal(
             json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
         )
         finding = findings_from_fixture_pack(ROOT)[0]
         patch = handoff_subscriptions_limit_patch()
-        leak = OnlyWhenFindingError(
-            "calculation addend amount for 'charge-1' must equal cited "
-            "evidence amount (got 1.00 != 12.00); also 999.00"
-        )
-
-        def _boom(_raw):  # noqa: ANN001
-            raise leak
-
-        real = budget_mod.finding_from_dict
-        budget_mod.finding_from_dict = _boom  # type: ignore[method-assign]
-        self.addCleanup(lambda: setattr(budget_mod, "finding_from_dict", real))
         with self.assertRaises(OnlyWhenBudgetError) as ctx:
             ProposalCard(
                 schema_version=CURRENT_BUDGET_SCHEMA_VERSION,
@@ -1827,7 +1816,10 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
                 contract_version=proposal.contract_version,
                 findings=(finding,),
             )
-        self.assertIn("failed findings validators", str(ctx.exception).lower())
+        self.assertRegex(
+            str(ctx.exception).lower(),
+            r"direct proposalcard construction with findings is refused",
+        )
         self._assert_amount_free_exception(ctx.exception)
 
 
@@ -2545,6 +2537,59 @@ class OnlyWhenBudgetFreeTextRedesignTests(unittest.TestCase):
         )
         build_proposal_card(proposal, findings=findings, workspace=ROOT)
         self.assertGreaterEqual(calls["n"], 1)
+
+    def test_open_findings_card_without_workspace_or_proposal_refuses(
+        self,
+    ) -> None:
+        """Opening a findings-bearing card must re-bind; omit args → refuse."""
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        findings = findings_from_fixture_pack(ROOT)
+        card = build_proposal_card(
+            proposal, findings=findings, workspace=ROOT
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_none:
+            open_proposal_card(card, now_unix=1)
+        self.assertRegex(
+            str(ctx_none.exception).lower(),
+            r"requires workspace|sealed proposal|evidence binding",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_ws:
+            open_proposal_card(card, now_unix=1, workspace=ROOT)
+        self.assertRegex(
+            str(ctx_ws.exception).lower(),
+            r"requires workspace|sealed proposal|evidence binding",
+        )
+        with self.assertRaises(OnlyWhenBudgetError) as ctx_prop:
+            open_proposal_card(card, now_unix=1, proposal=proposal)
+        self.assertRegex(
+            str(ctx_prop.exception).lower(),
+            r"requires workspace|sealed proposal|evidence binding",
+        )
+        opened = open_proposal_card(
+            card, now_unix=1, workspace=ROOT, proposal=proposal
+        )
+        self.assertEqual(opened.state, ACTIVITY_STATE_CARD_OPENED)
+        self.assertFalse(opened.verified)
+
+    def test_reconstruction_requires_explicit_findings_key(self) -> None:
+        """Omitted ``findings`` key refuses; explicit empty array is allowed."""
+        proposal = parse_proposal(
+            json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+        )
+        card = build_proposal_card(proposal)
+        payload = card.to_dict()
+        payload.pop("finding_prose", None)
+        missing = dict(payload)
+        del missing["findings"]
+        with self.assertRaises(OnlyWhenBudgetError) as ctx:
+            proposal_card_from_dict(missing, proposal=proposal)
+        self.assertIn("findings is required", str(ctx.exception).lower())
+        explicit_empty = dict(payload)
+        explicit_empty["findings"] = []
+        rebuilt = proposal_card_from_dict(explicit_empty, proposal=proposal)
+        self.assertEqual(rebuilt.findings, ())
 
     def test_notes_refuse_money_and_verified_savings(self) -> None:
         with self.assertRaises(OnlyWhenBudgetError):

@@ -19,7 +19,8 @@ marks Activity as verified.
 No model calls. No network. Never mutates the real before-file from the
 rehearsal path. Does not weaken TTY `APPROVE`, the read-only dashboard, or
 protected-mode coverage refusals. Agents never type `APPROVE` or pass
-`--human-invoked`. Live approve binding is OW-M1-07.
+`--human-invoked`. Live approve binding: see
+[`OW-M1-07-approve-lifecycle-bind.md`](OW-M1-07-approve-lifecycle-bind.md).
 
 ## Acceptance (handoff / ticket)
 
@@ -87,20 +88,27 @@ helper uses the same dirfd write path.
 - **expiry** — `expires_at_unix`
 - **approval method** — `local_tty_approve` (display only; does not settle)
 
-Attached findings are **carried as `Finding` objects** (rebuilt via
-`finding_from_dict` in `ProposalCard.__post_init__`). Display prose is
+Attached findings are **carried as `Finding` objects** attached only by
+`build_proposal_card` / `proposal_card_from_dict` (validate via
+`finding_from_dict`, then bind via `finding_from_dict_bound` /
+`assert_evidence_bound` against sealed workspace evidence). Direct
+`ProposalCard(..., findings=non_empty)` construction is refused so an
+evidence-unsafe card cannot bypass the factory. Display prose is
 **always derived** from template-validated Finding fields (title, summary,
 expression, step labels, kind, certainty, digest id) — never stored or
 accepted as raw split fields (`proposal_card_from_dict` refuses
 `finding_prose` input). Merchant aliases stay only on evidence rows.
-Preview construction / reload with workspace evidence uses
-`finding_from_dict_bound`. Completeness for observed amount-bearing
-`monthly_total` / `merchant_observation` findings uses typed kind +
-certainty + evidence dates (never parses the finding id). Reconstruction
-requires card `evidence` digests to match attached findings and sealed
-`workspace` CSV loads (an `evidence_index` alone is refused). When both
-`patch` and `before_after` are present they must agree. Policy
-`budget_limit_patch` remains `propose_only`.
+`proposal_card_from_dict` requires an explicit `findings` key (empty array
+allowed only when present and otherwise valid). Completeness for observed
+amount-bearing `monthly_total` / `merchant_observation` findings uses typed
+kind + certainty + evidence dates (never parses the finding id).
+Reconstruction requires card `evidence` digests to match attached findings
+and sealed `workspace` CSV loads (an `evidence_index` alone is refused).
+Monthly observed-total citation completeness and digest `finding_id`
+surfaces are **card-path gates** (findings + `build_proposal_card` /
+`proposal_card_from_dict`); they are not preconditions of OW-M1-07
+prepare/promote. When both `patch` and `before_after` are present they must
+agree. Policy `budget_limit_patch` remains `propose_only`.
 
 ## Activity (card open ≠ verified)
 
@@ -130,7 +138,7 @@ private `_seed_rehearsal_copy_from_before` test helper). Both:
 
 `rehearse_budget_patch_on_copy` is further pinned to the handoff patch
 amounts. Policy still decides by **operation table only** (open M1-02 P3)
-— see threat-model **T16**.
+— see threat-model **T14**.
 
 ## API
 
@@ -157,7 +165,7 @@ regression.
 
 ## Non-goals (this ticket)
 
-- Binding proposals into live `approve` (OW-M1-07)
+- Binding proposals into live `approve` (done in OW-M1-07)
 - Full Activity authorize → execute → verify machine (OW-M1-08)
 - Stop / revoke session (OW-M1-09)
 - Private Answers minimization (OW-M1-10)
