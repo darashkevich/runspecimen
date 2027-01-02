@@ -130,7 +130,8 @@ def evaluate_postflight(
     pf = contract.postflight
 
     actual_exit = state.get("exit_code")
-    if actual_exit != pf.exit_code:
+    # False == 0 and 0.0 == 0; require an exact int (reject bool/float).
+    if type(actual_exit) is not int or actual_exit != pf.exit_code:
         failures.append(f"exit_code: expected {pf.exit_code}, got {actual_exit}")
 
     output_digests: dict[str, str] = {}
