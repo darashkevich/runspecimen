@@ -181,14 +181,14 @@ ACTIVITY_EXECUTE_STATES = frozenset(
 ACTIVITY_VERIFY_STATES = frozenset({ACTIVITY_STATE_VERIFIED})
 # Terminal failures only. ``outcome_unknown`` is recoverable (promotion
 # recovery may legally move to executed / failed / conflicted) and must not
-# be classified as terminal (Astra run20 P3).
+# be classified as terminal (Astra run20 P3). ``expired`` and ``conflicted``
+# describe current evidence and may legally return to ``authorized`` after
+# an approval refresh or restored file, so they are not terminal.
 ACTIVITY_TERMINAL_FAILURE_STATES = frozenset(
     {
         ACTIVITY_STATE_FAILED,
         ACTIVITY_STATE_REJECTED,
-        ACTIVITY_STATE_EXPIRED,
         ACTIVITY_STATE_REVOKED,
-        ACTIVITY_STATE_CONFLICTED,
     }
 )
 

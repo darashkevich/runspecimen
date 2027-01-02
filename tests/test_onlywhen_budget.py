@@ -2660,6 +2660,15 @@ class OnlyWhenBudgetPr133ClosureTests(unittest.TestCase):
         )
         self.assertNotIn(str(ws), str(ctx.exception))
 
+    def test_p3_8_expired_and_conflicted_are_not_terminal_failures(self) -> None:
+        terminal = budget_mod.ACTIVITY_TERMINAL_FAILURE_STATES
+        self.assertNotIn(budget_mod.ACTIVITY_STATE_EXPIRED, terminal)
+        self.assertNotIn(budget_mod.ACTIVITY_STATE_CONFLICTED, terminal)
+        self.assertIn(budget_mod.ACTIVITY_STATE_FAILED, terminal)
+        self.assertIn(budget_mod.ACTIVITY_STATE_REJECTED, terminal)
+        self.assertIn(budget_mod.ACTIVITY_STATE_REVOKED, terminal)
+        self.assertNotIn(budget_mod.ACTIVITY_STATE_OUTCOME_UNKNOWN, terminal)
+
 
 class OnlyWhenBudgetCoverageRegressionTests(unittest.TestCase):
     def test_protected_mode_still_refuses_without_docker_proofs(self) -> None:
