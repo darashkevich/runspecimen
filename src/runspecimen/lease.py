@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -41,14 +42,22 @@ class LeaseMeta:
         if not isinstance(data, dict):
             raise TypeError("lease metadata must be a JSON object")
         try:
-            pid = int(data["pid"])
-            created_ts = float(data["created_ts"])
-            holder = str(data["holder"])
-        except (OverflowError, ValueError, TypeError, KeyError) as exc:
-            # Infinity / oversized numeric tokens must become the normal
-            # malformed-metadata path (Astra run20 P3), not escape acquire.
+            pid = data["pid"]
+            created_ts = data["created_ts"]
+            holder = data["holder"]
+        except KeyError as exc:
             raise ValueError("malformed lease metadata") from exc
-        return cls(pid=pid, created_ts=created_ts, holder=holder)
+        # Exact types only: no int()/float()/str() coercion, and no bool
+        # (bool is a subclass of int). Non-finite timestamps fail closed.
+        if type(pid) is not int:
+            raise ValueError("malformed lease metadata")
+        if type(created_ts) is bool or type(created_ts) not in (int, float):
+            raise ValueError("malformed lease metadata")
+        if not math.isfinite(created_ts):
+            raise ValueError("malformed lease metadata")
+        if type(holder) is not str:
+            raise ValueError("malformed lease metadata")
+        return cls(pid=pid, created_ts=float(created_ts), holder=holder)
 
 
 class Lease:

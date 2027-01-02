@@ -7,6 +7,7 @@ Acceptance (handoff arithmetic)
 -------------------------------
 * November charge rows sum to ``€39.00`` (``12 + 18 + 9``).
 * Jun–Nov history vector is ``30, 30, 32, 34, 36, 39``.
+* History match requires that vector, EUR currency, and a confident total.
 * Duplicate / locale / refund warning **hooks** are defined (detection may be
   minimal / stub-friendly for later parsers).
 * Mixed currency without an FX table yields a visible warning and **no**
@@ -1043,10 +1044,7 @@ def analyze_fixture_pack(
     november_sum = charges.total.amount if charges.total.confident else None
     november_confident = charges.total.confident and charges.total.amount is not None
 
-    history_matches = (
-        monthly.history_vector == HANDOFF_HISTORY_EUR
-        and monthly.history_months == HANDOFF_HISTORY_MONTHS
-    )
+    history_matches = _monthly_history_matches_handoff(monthly)
 
     november_matches_monthly = False
     if november_confident and november_sum is not None:
@@ -1085,13 +1083,24 @@ def handoff_november_sum_matches(
     )
 
 
+def _monthly_history_matches_handoff(monthly: MonthlyTotalsAnalysis) -> bool:
+    """True when history is a confident EUR match for the handoff series.
+
+    Fail closed when the monthly total is not confident or the currency is
+    not EUR, even if the numeric vector and month labels still match.
+    """
+    return (
+        monthly.total.confident
+        and monthly.total.currency == "EUR"
+        and monthly.history_vector == HANDOFF_HISTORY_EUR
+        and monthly.history_months == HANDOFF_HISTORY_MONTHS
+    )
+
+
 def handoff_history_matches(
     analysis: Union[MonthlyTotalsAnalysis, FixturePackAnalysis],
 ) -> bool:
-    """True when history vector matches the handoff Jun–Nov series."""
+    """True when history matches the handoff Jun–Nov EUR series confidently."""
     if isinstance(analysis, FixturePackAnalysis):
         return analysis.history_matches_handoff
-    return (
-        analysis.history_vector == HANDOFF_HISTORY_EUR
-        and analysis.history_months == HANDOFF_HISTORY_MONTHS
-    )
+    return _monthly_history_matches_handoff(analysis)
